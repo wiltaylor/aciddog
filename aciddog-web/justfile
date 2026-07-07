@@ -1,0 +1,18 @@
+_default:
+    @just --list
+
+# install dependencies
+install:
+    npm install
+
+# run the dev server (http://localhost:5175)
+dev:
+    npm run dev
+
+# type-check and build for production
+build:
+    npm run build
+
+# preview the production build
+preview:
+    npm run preview
