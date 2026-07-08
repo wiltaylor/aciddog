@@ -1,6 +1,16 @@
 #!/bin/sh
 set -e
 
+# A fresh named volume mounts empty over the home dir; seed it from the user
+# skeleton so a new home always has a profile (.bashrc etc). Docker's own
+# image→volume population doesn't happen on every runtime (podman/rootless/…),
+# so don't rely on it.
+if [ -z "$(ls -A /home/overseer 2>/dev/null)" ]; then
+    cp -a /etc/skel/. /home/overseer/ 2>/dev/null || true
+    chown -R overseer:overseer /home/overseer
+    echo "entrypoint: seeded /home/overseer from /etc/skel"
+fi
+
 # X server socket dir.
 mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix || true
 
