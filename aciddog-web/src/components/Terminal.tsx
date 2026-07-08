@@ -1,6 +1,7 @@
 import { onCleanup, onMount } from 'solid-js';
 import { Terminal as XTerm, type ITheme } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { WebLinksAddon } from '@xterm/addon-web-links';
 
 import { readPane, sendPaneKeys, sendPaneText } from '../api/client';
 
@@ -10,7 +11,7 @@ const POLL_MS = 400;
 // full-screen ANSI *snapshot* (not a byte stream), so we poll `pane.read`
 // (visible/ansi) and repaint xterm only when the pane's revision changes, and
 // translate xterm keystrokes back into pane.send_text / pane.send_keys.
-export default function Terminal(props: { paneId: string }) {
+export default function Terminal(props: { paneId: string; onOpenUrl?: (uri: string) => void }) {
   let host: HTMLDivElement | undefined;
 
   onMount(() => {
@@ -27,6 +28,15 @@ export default function Terminal(props: { paneId: string }) {
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
+    // Clickable URLs — open them in an in-app web tab when the host provides a
+    // handler, otherwise fall back to a real new browser tab.
+    term.loadAddon(
+      new WebLinksAddon((event, uri) => {
+        event.preventDefault();
+        if (props.onOpenUrl) props.onOpenUrl(uri);
+        else window.open(uri, '_blank', 'noreferrer');
+      }),
+    );
     term.open(host);
     safeFit(fit);
 

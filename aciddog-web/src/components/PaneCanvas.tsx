@@ -93,7 +93,14 @@ export default function PaneCanvas(props: { session: SessionStore }) {
                           </button>
                         </span>
                       </div>
-                      <Terminal paneId={paneId} />
+                      <Terminal
+                        paneId={paneId}
+                        onOpenUrl={
+                          state.features.preview
+                            ? (uri) => props.session.openExtraTab('web', uri)
+                            : undefined
+                        }
+                      />
                     </div>
                   </div>
                 )}

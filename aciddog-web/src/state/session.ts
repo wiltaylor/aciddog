@@ -210,7 +210,7 @@ export function createSessionStore() {
       id: nextExtraId(),
       kind,
       title: kind === 'desktop' ? 'Desktop' : 'Web',
-      url: kind === 'web' ? url || state.previewDefaultUrl || 'http://localhost:8090' : undefined,
+      url: kind === 'web' ? url || state.previewDefaultUrl || '' : undefined,
     };
     setState('extraTabs', wsId, (prev) => [...(prev ?? []), tab]);
     setState('activeExtraTabId', tab.id);

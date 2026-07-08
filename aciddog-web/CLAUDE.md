@@ -33,25 +33,31 @@ connected to herdr through a Rust bridge, behind JWT login.
   SSE event), `src/components/` (Login + workspace/tab/pane/agent views).
   `App.tsx` gates on the token and renders the live dashboard.
 
-### Demo container (`Dockerfile`, `docker-compose.yml`, `docker/`)
+### Container (`Dockerfile`, `docker-compose.yml`, `docker/`)
 
 `just demo` builds one image (debian-bookworm-slim) running the whole stack under
 supervisord, behind nginx on **:8080** (only exposed port):
 
-- SPA + `/api`→bridge + `/websockify`→websockify + `/preview/`→preview proxy;
-  a second nginx server block on :8090 is the preview **test site**.
+- SPA + `/api`→bridge + `/websockify`→websockify + `/preview/`→preview proxy.
+- OS user **`overseer`**; `/home/overseer` is a **named volume** (persists the
+  herdr session + user files). Dev tools installed: `git ripgrep nodejs npm` (apt)
+  + `just`/`uv` (standalone installers to `/usr/local/bin`).
 - herdr installed via `install.sh` (`HERDR_INSTALL_DIR=/usr/local/bin`); its
   static binary needs no libs. `herdr server` headless + `xterm -e herdr` on the
-  X display; `seed-herdr.sh` creates demo workspaces.
+  X display (the `herdr-tui` supervisord program). `seed-herdr.sh` creates one
+  workspace on first run only (marker-guarded — later starts restore the volume).
 - X stack: Xvfb :0 → openbox → x11vnc :5900 → websockify :6080, viewed via
-  noVNC (`Desktop` mode).
+  noVNC (`Desktop` tab).
 - **Preview proxy** = `bridge/src/bin/previewproxy.rs` (separate binary, port
   8788): `/preview/<abs target>` → fetch with target's Host (app unaware) →
   strip `X-Frame-Options`/CSP, rewrite `Location` + HTML/CSS urls so links stay
   under `/preview/`. Deliberately not JWT-gated (iframe subresources can't carry
-  a token) — a documented demo boundary.
+  a token) — a documented boundary. The Web-page tab starts blank; clicking a URL
+  in a terminal (xterm web-links addon) opens it in a web tab in the same
+  workspace.
 - Credentials come from compose env (`HERDR_WEB_USER`/`HERDR_WEB_PASS`);
-  `HERDR_WEB_DESKTOP`/`HERDR_WEB_PREVIEW` toggle the topbar modes via `/api/health`.
+  `HERDR_WEB_DESKTOP`/`HERDR_WEB_PREVIEW` toggle the Desktop/Web tab buttons via
+  `/api/health`.
 
 ### herdr socket reality (differs from the docs)
 

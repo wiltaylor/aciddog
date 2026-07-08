@@ -22,33 +22,38 @@ browser ──/api──▶ Vite proxy ──▶ Rust bridge :8787 ──NDJSON�
   not running, starts one (`herdr server`) before serving.
 - **Live updates:** herdr events stream over SSE; pane output is polled.
 
-## Demo container
+## Container
 
-The fastest way to see everything running — herdr, the bridge, the UI, a Linux
-desktop, and a preview browser — is the demo image:
+A self-contained herdr environment — herdr, the bridge, the UI, a Linux desktop,
+and a preview browser in one image:
 
 ```sh
 just demo            # docker compose up --build  →  http://localhost:8080
 ```
 
-Log in with the credentials from `docker-compose.yml` (default `user` /
-`password`; both come from `HERDR_WEB_USER` / `HERDR_WEB_PASS` env). A few herdr
-workspaces are seeded on start. In a workspace's tab strip, alongside the `+`
-that adds a herdr tab, two more buttons open **client-side tabs**:
+Log in with the credentials from `docker-compose.yml` (default `overseer` /
+`password`, from `HERDR_WEB_USER` / `HERDR_WEB_PASS`). You start with a **single
+terminal** (a shell in the overseer home). In a workspace's tab strip, alongside
+the `+` that adds a herdr tab, two more buttons open **client-side tabs**:
 
 - **Desktop** (monitor icon) — a live [noVNC](https://novnc.com/) view of the
   container's X session, including herdr's own TUI running in an xterm.
   Interactive.
 - **Web page** (globe icon) — an in-app browser (URL bar + back/forward/refresh)
-  that previews web apps running in the container through a transparent reverse
-  proxy. It defaults to the bundled nginx test site (`http://localhost:8090`);
-  the proxied app is unaware it's being framed.
+  that previews web apps you run in the container through a transparent reverse
+  proxy (the proxied app is unaware it's being framed). Starts blank — type any
+  URL, e.g. a dev server you launch inside. Clicking a URL printed in a terminal
+  also opens it in a web tab in the same workspace.
 
 You can open multiple desktop/web tabs per workspace; they stay live in the
 background while you switch tabs, and can be renamed (double-click) and closed.
 
-Everything is behind one published port (8080, nginx); the bridge, preview proxy,
-websockify, and X stack stay internal. `just demo-down` stops it.
+- **Persistent home:** the `overseer` user's home (`/home/overseer`) is a named
+  volume, so your files and herdr session survive restarts.
+- **Tooling:** `git`, `ripgrep` (`rg`), `node`/`npm`, `uv`, and `just` are
+  installed for real work in the terminals.
+- Everything is behind one published port (8080, nginx); the bridge, preview
+  proxy, websockify, and X stack stay internal. `just demo-down` stops it.
 
 ## Stack
 

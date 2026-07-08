@@ -5,17 +5,18 @@ import { ArrowLeft, ArrowRight, RotateCw, ArrowUpRight } from 'lucide-solid';
 // reverse proxy. The proxy serves the target under our own origin, so the
 // iframe is same-origin and we can read its location to sync the URL bar.
 export default function Browser(props: { url?: string; onUrlChange?: (u: string) => void }) {
-  const start = normalize(props.url || 'http://localhost:8090');
+  // May start blank (no target) — the user types a URL to navigate.
+  const start = props.url?.trim() ? normalize(props.url) : '';
 
   let iframe: HTMLIFrameElement | undefined;
   // Suppress the history push triggered by our own programmatic navigations
   // (back/forward/go); only user-initiated link clicks inside the iframe push.
   let suppressPush = true;
 
-  const [stack, setStack] = createSignal<string[]>([start]);
-  const [idx, setIdx] = createSignal(0);
+  const [stack, setStack] = createSignal<string[]>(start ? [start] : []);
+  const [idx, setIdx] = createSignal(start ? 0 : -1);
   const [urlInput, setUrlInput] = createSignal(start);
-  const [src, setSrc] = createSignal(toPreview(start));
+  const [src, setSrc] = createSignal(start ? toPreview(start) : '');
 
   const current = () => stack()[idx()];
   const canBack = () => idx() > 0;

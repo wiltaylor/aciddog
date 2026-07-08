@@ -1,19 +1,26 @@
 services:
   web-herdr:
     build: .
-    image: web-herdr-demo
-    container_name: web-herdr-demo
+    image: web-herdr
+    container_name: web-herdr
     ports:
       - "8080:8080"
     environment:
       # Login credentials for the web UI (change these).
-      HERDR_WEB_USER: user
+      HERDR_WEB_USER: overseer
       HERDR_WEB_PASS: password
       # JWT signing secret — replace for anything beyond a local demo.
       HERDR_WEB_JWT_SECRET: demo-only-change-me
       # Feature toggles surfaced to the UI.
       HERDR_WEB_DESKTOP: "1"
       HERDR_WEB_PREVIEW: "1"
-      HERDR_WEB_PREVIEW_DEFAULT_URL: http://localhost:8090
+      # No bundled site — the web tab starts blank; type any URL you run inside.
+      HERDR_WEB_PREVIEW_DEFAULT_URL: ""
+    volumes:
+      # Persist the overseer user's home (herdr session + your files/projects).
+      - overseer-home:/home/overseer
     shm_size: "256m"
     restart: unless-stopped
+
+volumes:
+  overseer-home:
