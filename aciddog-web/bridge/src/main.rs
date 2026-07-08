@@ -10,6 +10,7 @@ mod error;
 mod files;
 mod herdr;
 mod herdrclient;
+mod plugins;
 mod routes;
 
 use std::process::Stdio;
@@ -84,6 +85,7 @@ async fn main() -> Result<()> {
         desktops,
         herdr_client,
         viewports: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        plugin_locks: Arc::new(plugins::PluginLocks::default()),
     };
 
     // Periodically prune stale viewports (browsers that stopped reporting) and

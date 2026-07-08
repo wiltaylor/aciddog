@@ -10,6 +10,7 @@ import {
   Globe,
   Copy,
   Check,
+  Settings as SettingsIcon,
 } from 'lucide-solid';
 import { createSignal } from 'solid-js';
 
@@ -26,6 +27,7 @@ import PaneCanvas from './components/PaneCanvas';
 import Desktop from './components/Desktop';
 import Browser from './components/Browser';
 import FileBrowser from './components/FileBrowser';
+import Settings from './components/Settings';
 
 export default function App() {
   return (
@@ -50,6 +52,8 @@ function Dashboard() {
   const state = session.state;
   const isMobile = useIsMobile();
   const [drawerOpen, setDrawerOpen] = createSignal(false);
+  // Full-screen Settings (container-global; replaces the workspace view).
+  const [settingsOpen, setSettingsOpen] = createSignal(false);
 
   const [dark, setDark] = createSignal(true);
   const toggleTheme = () => {
@@ -192,6 +196,15 @@ function Dashboard() {
           <Show when={!isMobile()}>
             <button
               class="ftopbar-icon-btn"
+              classList={{ 'is-active': settingsOpen() }}
+              onClick={() => setSettingsOpen((v) => !v)}
+              title="Settings"
+              aria-label="Settings"
+            >
+              <SettingsIcon size={16} strokeWidth={1.5} />
+            </button>
+            <button
+              class="ftopbar-icon-btn"
               classList={{ 'is-loading': state.loading }}
               onClick={() => void session.refresh()}
               title="Refresh"
@@ -229,60 +242,73 @@ function Dashboard() {
         onRefresh={() => void session.refresh()}
         onToggleTheme={toggleTheme}
         onLogout={logout}
+        onOpenSettings={() => setSettingsOpen(true)}
       />
       <Show when={isMobile() && drawerOpen()}>
         <div class="app-backdrop" onClick={() => setDrawerOpen(false)} />
       </Show>
 
       <main class="app-main">
-        <Show when={state.error}>
-          <div class="main-error">
-            <span>{state.error}</span>
-            <button
-              class="main-error-x"
-              title="Dismiss"
-              aria-label="Dismiss error"
-              onClick={() => session.clearError()}
-            >
-              <X size={14} strokeWidth={1.5} />
-            </button>
-          </div>
+        <Show when={settingsOpen()}>
+          <Settings session={session} onClose={() => setSettingsOpen(false)} />
         </Show>
-        <TabStrip session={session} />
-        {/* Mobile-only per-pane switcher (panes can't sit side-by-side). */}
-        <Show when={isMobile() && !state.activeExtraTabId && (state.layout?.panes.length ?? 0) > 1}>
-          <PaneTabs session={session} />
-        </Show>
-        <div class="main-body">
-          {/* herdr panes — shown when no extra tab is active */}
-          <div class="view-layer" style={{ display: state.activeExtraTabId ? 'none' : 'flex' }}>
-            <PaneCanvas session={session} />
-          </div>
-          {/* desktop/web tabs — keyed by stable id and kept mounted so VNC/
+        {/* The workspace view stays mounted under Settings so VNC/iframe/
+            terminal state survives a visit to the gear. */}
+        <div class="app-workspace" style={{ display: settingsOpen() ? 'none' : 'contents' }}>
+          <Show when={state.error}>
+            <div class="main-error">
+              <span>{state.error}</span>
+              <button
+                class="main-error-x"
+                title="Dismiss"
+                aria-label="Dismiss error"
+                onClick={() => session.clearError()}
+              >
+                <X size={14} strokeWidth={1.5} />
+              </button>
+            </div>
+          </Show>
+          <TabStrip session={session} />
+          {/* Mobile-only per-pane switcher (panes can't sit side-by-side). */}
+          <Show
+            when={isMobile() && !state.activeExtraTabId && (state.layout?.panes.length ?? 0) > 1}
+          >
+            <PaneTabs session={session} />
+          </Show>
+          <div class="main-body">
+            {/* herdr panes — shown when no extra tab is active */}
+            <div class="view-layer" style={{ display: state.activeExtraTabId ? 'none' : 'flex' }}>
+              <PaneCanvas session={session} />
+            </div>
+            {/* desktop/web tabs — keyed by stable id and kept mounted so VNC/
               iframe state survives renames, URL changes, and tab switches */}
-          <For each={extras().map((t) => t.id)}>
-            {(id) => {
-              const tab = () => extras().find((t) => t.id === id);
-              return (
-                <Show when={tab()}>
-                  {(t) => (
-                    <div
-                      class="view-layer"
-                      style={{ display: state.activeExtraTabId === id ? 'flex' : 'none' }}
-                    >
-                      {t().kind === 'desktop' ? (
-                        <Desktop workspaceId={state.activeWorkspaceId ?? ''} />
-                      ) : t().kind === 'files' ? (
-                        <FileBrowser dir={t().dir ?? '~'} />
-                      ) : (
-                        <Browser url={t().url} onUrlChange={(u) => session.setExtraTabUrl(id, u)} />
-                      )}
-                    </div>
-                  )}
-                </Show>
-              );
-            }}
-          </For>
+            <For each={extras().map((t) => t.id)}>
+              {(id) => {
+                const tab = () => extras().find((t) => t.id === id);
+                return (
+                  <Show when={tab()}>
+                    {(t) => (
+                      <div
+                        class="view-layer"
+                        style={{ display: state.activeExtraTabId === id ? 'flex' : 'none' }}
+                      >
+                        {t().kind === 'desktop' ? (
+                          <Desktop workspaceId={state.activeWorkspaceId ?? ''} />
+                        ) : t().kind === 'files' ? (
+                          <FileBrowser dir={t().dir ?? '~'} />
+                        ) : (
+                          <Browser
+                            url={t().url}
+                            onUrlChange={(u) => session.setExtraTabUrl(id, u)}
+                          />
+                        )}
+                      </div>
+                    )}
+                  </Show>
+                );
+              }}
+            </For>
+          </div>
         </div>
       </main>
     </div>

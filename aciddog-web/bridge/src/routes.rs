@@ -25,6 +25,7 @@ use crate::error::ApiError;
 use crate::files;
 use crate::herdr;
 use crate::herdrclient::HerdrClient;
+use crate::plugins;
 
 /// Per-browser terminal viewport size (cols, rows, last-seen).
 pub type Viewports = Arc<tokio::sync::Mutex<HashMap<String, (u16, u16, Instant)>>>;
@@ -46,6 +47,7 @@ pub struct AppState {
     pub desktops: Desktops,
     pub herdr_client: Option<Arc<HerdrClient>>,
     pub viewports: Viewports,
+    pub plugin_locks: plugins::Locks,
 }
 
 /// Recompute the herdr client size from the (pruned) viewports: the min across
@@ -90,8 +92,34 @@ pub fn router(state: AppState) -> Router {
         .route("/api/terminal/viewport", post(terminal_viewport))
         .route("/api/fs/list", get(files::list_handler))
         .route("/api/fs/read", get(files::read_handler))
+        .route("/api/fs/write", post(files::write_handler))
         .route("/api/git/status", get(files::status_handler))
         .route("/api/git/diff", get(files::diff_handler))
+        // Settings: plugin/marketplace manager (shells out to agent CLIs; NOT
+        // /api/rpc, which deliberately denies herdr's own plugin methods).
+        .route("/api/plugins/agents", get(plugins::agents_handler))
+        .route(
+            "/api/plugins/marketplaces",
+            get(plugins::marketplaces_list_handler),
+        )
+        .route(
+            "/api/plugins/marketplaces/add",
+            post(plugins::marketplace_add_handler),
+        )
+        .route(
+            "/api/plugins/marketplaces/remove",
+            post(plugins::marketplace_remove_handler),
+        )
+        .route(
+            "/api/plugins/marketplaces/update",
+            post(plugins::marketplace_update_handler),
+        )
+        .route("/api/plugins/catalog", get(plugins::catalog_handler))
+        .route("/api/plugins/installed", get(plugins::installed_handler))
+        .route("/api/plugins/install", post(plugins::install_handler))
+        .route("/api/plugins/uninstall", post(plugins::uninstall_handler))
+        .route("/api/plugins/enable", post(plugins::enable_handler))
+        .route("/api/plugins/disable", post(plugins::disable_handler))
         // POST as well as GET: Cloudflare quick tunnels buffer GET streams
         // indefinitely (documented TryCloudflare limitation) but stream POST
         // responses in real time, so the web client subscribes via POST.

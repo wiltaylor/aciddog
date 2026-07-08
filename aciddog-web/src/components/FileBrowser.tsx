@@ -138,8 +138,9 @@ export default function FileBrowser(props: { dir: string }) {
 }
 
 /* -------------------------------- tree ---------------------------------- */
+// Exported for reuse by the Settings config editors (same fs endpoints).
 
-function TreeDir(props: {
+export function TreeDir(props: {
   path: string;
   name: string;
   depth: number;
@@ -343,10 +344,10 @@ function diffClass(l: string): string {
 
 /* -------------------------------- utils --------------------------------- */
 
-function joinPath(dir: string, name: string): string {
+export function joinPath(dir: string, name: string): string {
   return dir.endsWith('/') ? `${dir}${name}` : `${dir}/${name}`;
 }
-function basename(p: string): string {
+export function basename(p: string): string {
   const trimmed = p.replace(/\/+$/, '');
   return trimmed.slice(trimmed.lastIndexOf('/') + 1) || p;
 }

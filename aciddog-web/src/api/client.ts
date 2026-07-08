@@ -201,7 +201,7 @@ export async function sendImageToPane(paneId: string, blob: Blob): Promise<{ pat
   );
 }
 
-// --- filesystem / git (read-only, for the Files tab) ---------------------
+// --- filesystem / git (Files tab + Settings editors) ----------------------
 
 function apiGet<T>(path: string, params: Record<string, string>): Promise<T> {
   const qs = new URLSearchParams(params).toString();
@@ -210,6 +210,12 @@ function apiGet<T>(path: string, params: Record<string, string>): Promise<T> {
 
 export const fsList = (path: string) => apiGet<FsList>('/api/fs/list', { path });
 export const fsRead = (path: string) => apiGet<FsRead>('/api/fs/read', { path });
+export const fsWrite = (path: string, content: string) =>
+  authedJson<{ path: string; ok: boolean }>(
+    '/api/fs/write',
+    jsonInit({ path, content }),
+    'save failed',
+  );
 export const gitStatus = (dir: string) => apiGet<GitStatus>('/api/git/status', { dir });
 export const gitDiff = (dir: string, path: string) =>
   apiGet<{ diff: string }>('/api/git/diff', { dir, path });
@@ -234,6 +240,81 @@ export async function ensureDesktop(workspaceId: string): Promise<number> {
     return 0;
   }
 }
+
+// --- Settings: plugin/marketplace manager ---------------------------------
+// Dedicated bridge routes that shell out to the agent CLIs (claude/pi/omp).
+
+export interface AgentCapabilities {
+  marketplaces: boolean;
+  installBySource: boolean;
+  enableDisable: boolean;
+  scopes: string[];
+}
+
+export interface AgentInfo {
+  id: string;
+  label: string;
+  installed: boolean;
+  configDir: string;
+  capabilities: AgentCapabilities | null;
+}
+
+export const pluginAgents = () =>
+  authedJson<{ agents: AgentInfo[] }>('/api/plugins/agents', {}, 'agent list failed').then(
+    (r) => r.agents ?? [],
+  );
+
+export const marketplaceList = (agent: string) =>
+  apiGet<{ marketplaces: unknown }>('/api/plugins/marketplaces', { agent });
+
+export const marketplaceAdd = (agent: string, source: string) =>
+  authedJson<{ ok: boolean; marketplaces: unknown }>(
+    '/api/plugins/marketplaces/add',
+    jsonInit({ agent, source }),
+    'marketplace add failed',
+  );
+
+export const marketplaceRemove = (agent: string, name: string) =>
+  authedJson<{ ok: boolean }>(
+    '/api/plugins/marketplaces/remove',
+    jsonInit({ agent, name }),
+    'marketplace remove failed',
+  );
+
+export const marketplaceUpdate = (agent: string, name?: string) =>
+  authedJson<{ ok: boolean; output: unknown }>(
+    '/api/plugins/marketplaces/update',
+    jsonInit(name ? { agent, name } : { agent }),
+    'marketplace update failed',
+  );
+
+export const pluginCatalog = (agent: string, marketplace?: string) =>
+  apiGet<{ catalog: unknown }>(
+    '/api/plugins/catalog',
+    marketplace ? { agent, marketplace } : { agent },
+  );
+
+export const pluginInstalled = (agent: string, projectDir?: string) =>
+  apiGet<{ plugins: unknown }>(
+    '/api/plugins/installed',
+    projectDir ? { agent, project_dir: projectDir } : { agent },
+  );
+
+export interface PluginOpArgs {
+  agent: string;
+  plugin?: string;
+  marketplace?: string;
+  source?: string;
+  scope: 'user' | 'project' | 'local';
+  project_dir?: string;
+}
+
+export const pluginOp = (op: 'install' | 'uninstall' | 'enable' | 'disable', args: PluginOpArgs) =>
+  authedJson<{ ok: boolean; output: unknown }>(
+    `/api/plugins/${op}`,
+    jsonInit(args),
+    `plugin ${op} failed`,
+  );
 
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {

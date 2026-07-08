@@ -1,5 +1,5 @@
 import { For, Show } from 'solid-js';
-import { Plus, X, RefreshCw, Sun, Moon, LogOut } from 'lucide-solid';
+import { Plus, X, RefreshCw, Sun, Moon, LogOut, Settings as SettingsIcon } from 'lucide-solid';
 
 import { StatusDot } from '../forge/ui';
 import type { SessionStore } from '../state/session';
@@ -17,6 +17,7 @@ export default function Sidebar(props: {
   onRefresh?: () => void;
   onToggleTheme?: () => void;
   onLogout?: () => void;
+  onOpenSettings?: () => void;
 }) {
   const state = props.session.state;
   const isMobile = useIsMobile();
@@ -115,6 +116,17 @@ export default function Sidebar(props: {
       {/* On mobile the topbar collapses, so its actions live here. */}
       <Show when={isMobile()}>
         <div class="fsidebar-footer">
+          <button
+            class="ftopbar-icon-btn"
+            title="Settings"
+            aria-label="Settings"
+            onClick={() => {
+              props.onOpenSettings?.();
+              props.onClose?.();
+            }}
+          >
+            <SettingsIcon size={16} strokeWidth={1.5} />
+          </button>
           <button
             class="ftopbar-icon-btn"
             title="Refresh"

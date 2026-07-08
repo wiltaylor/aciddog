@@ -110,13 +110,36 @@ glibc fine. `just demo-reset` wipes the home volume.
   named volume. Note: compose-level bits (`privileged`/`runtime`/socket mount)
   can't be flipped by env — the user matches a commented compose stanza to
   `DOCKER_MODE`.
-- **Files tab** (`src/components/FileBrowser.tsx`): read-only fs/git endpoints on
-  the bridge (`bridge/src/files.rs` → `/api/fs/{list,read}`, `/api/git/{status,
-  diff}`; `git` shelled out) back a lazy tree + a CodeMirror viewer (languages
-  lazy-loaded via `@codemirror/language-data`) with an All-files mode and a
-  Git-diff mode (unified colored diff). The tab's `dir` is the workspace's pane
-  cwd. Paths are canonicalised and confined to `HERDR_WEB_FS_ROOT` (default
-  `$HOME`); anything outside is a 403.
+- **Files tab** (`src/components/FileBrowser.tsx`): fs/git endpoints on
+  the bridge (`bridge/src/files.rs` → `/api/fs/{list,read,write}`, `/api/git/
+  {status,diff}`; `git` shelled out) back a lazy tree + a CodeMirror viewer
+  (languages lazy-loaded via `@codemirror/language-data`) with an All-files
+  mode and a Git-diff mode (unified colored diff). The tab's `dir` is the
+  workspace's pane cwd. Paths are canonicalised and confined to
+  `HERDR_WEB_FS_ROOT` (default `$HOME`); anything outside is a 403. `fs/write`
+  exists for the Settings editors (new files confine the deepest existing
+  ancestor and reject `..`).
+- **Settings** (`src/components/Settings.tsx`, topbar gear → full-screen
+  `.view-layer` over the workspace view, which stays mounted): left nav lists
+  installed agents (from `GET /api/plugins/agents` — binary detection + config
+  dir + capabilities) plus Plugins/Marketplaces pages.
+  - Agent pages: `ConfigEditor.tsx` — the FileBrowser tree (exported `TreeDir`)
+    rooted at the agent's config dir + an **editable** CodeMirror with dirty
+    tracking and Save (`fsWrite`); offers a starter file when the dir is
+    missing.
+  - Plugin manager: `bridge/src/plugins.rs` — dedicated authed routes
+    (`/api/plugins/*`, NOT `/api/rpc`, which denies herdr's plugin methods)
+    shell out to agent CLIs via validated `Command` args. Adapters: claude
+    (full marketplace CLI; catalog read from
+    `~/.claude/plugins/marketplaces/<name>/`), omp (Claude-compatible
+    marketplaces; list read from `~/.omp/marketplaces.json`), pi (install by
+    `npm:/git:` source, `-l` for project scope; catalog = `npm search
+    keywords:pi-package`). Kebab-case name validation, source-format
+    allowlists (no leading `-`), project dirs confined via `files::resolve`
+    and passed as the CLI CWD, per-agent mutex, slow-op timeout
+    `HERDR_WEB_PLUGIN_TIMEOUT_SECS` (default 120s). CLI output is passed
+    through as JSON when parseable else `{raw}`; `src/components/plugindata.ts`
+    normalizes the shapes for `PluginsPanel.tsx`/`MarketplacesPanel.tsx`.
 - **web↔agent channel** (bridge is the daemon): `bridge/src/agent.rs` listens on
   a local unix socket (`~/.webui/agent.sock`); the **`webui` CLI**
   (`bridge/src/bin/webui.rs`, on PATH) sends commands — `webui open <url>` →

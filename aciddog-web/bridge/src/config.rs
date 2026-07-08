@@ -41,6 +41,8 @@ pub struct Config {
     /// File the cloudflared launcher writes the public tunnel URL to (absent
     /// or empty when no tunnel is running).
     pub tunnel_url_file: PathBuf,
+    /// Timeout for slow agent-CLI plugin operations (git clones etc.).
+    pub plugin_timeout_secs: u64,
 }
 
 impl Config {
@@ -143,6 +145,9 @@ impl Config {
             vnc_tokens,
             fs_root,
             tunnel_url_file,
+            plugin_timeout_secs: env_or("HERDR_WEB_PLUGIN_TIMEOUT_SECS", "120")
+                .parse()
+                .context("HERDR_WEB_PLUGIN_TIMEOUT_SECS must be a number of seconds")?,
         })
     }
 }

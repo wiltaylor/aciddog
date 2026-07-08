@@ -504,6 +504,181 @@ body {
   background: #fff;
 }
 
+/* ----- settings section ------------------------------------------------ */
+.settings-view {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 24px 32px;
+}
+.settings-topbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.settings-topbar h1 {
+  font-size: 18px;
+  margin: 0;
+}
+.settings-view .settings-layout {
+  max-width: 1100px;
+}
+.settings-nav a {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.settings-nav .eyebrow {
+  margin: 10px 8px 4px;
+}
+.settings-nav .eyebrow:first-child {
+  margin-top: 0;
+}
+.settings-content {
+  min-width: 0;
+}
+/* The embedded config editor needs a bounded height inside the scrolling page. */
+.settings-agent .cfg-editor {
+  height: min(64vh, 640px);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+}
+.cfg-file.is-dirty {
+  color: var(--warning, #d9a03f);
+}
+.cfg-file {
+  font-size: 12px;
+  color: var(--fg-1);
+  margin-left: auto;
+}
+.cfg-toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 60;
+}
+
+/* plugins / marketplaces panels */
+.plug-agent-tabs {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 2px;
+  margin-bottom: 14px;
+}
+.plug-agent-tabs button {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  padding: 3px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.plug-agent-tabs button:hover {
+  color: var(--fg-0);
+}
+.plug-agent-tabs button.is-active {
+  background: var(--bg-0);
+  color: var(--fg-0);
+}
+.plug-agent-tabs button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.plug-target {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  margin-bottom: 14px;
+}
+.plug-target label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fg-1);
+}
+.plug-target select,
+.plug-browse-bar select {
+  background: var(--bg-2);
+  color: var(--fg-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  max-width: 320px;
+}
+.plug-dir-input,
+.plug-search {
+  background: var(--bg-2);
+  color: var(--fg-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  flex: 1;
+  min-width: 160px;
+}
+.plug-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 2px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+.plug-row:last-child {
+  border-bottom: 0;
+}
+.plug-name {
+  color: var(--fg-0);
+}
+.plug-sub {
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.plug-desc {
+  color: var(--fg-1);
+  font-size: 12px;
+  flex: 1;
+  min-width: 140px;
+}
+.plug-actions {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 6px;
+}
+.plug-raw {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  font-size: 12px;
+  overflow: auto;
+  max-height: 300px;
+  white-space: pre-wrap;
+}
+.plug-browse-bar,
+.plug-source-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.plug-busy {
+  margin-top: 8px;
+}
+
 /* ----- file browser --------------------------------------------------- */
 .files-view {
   flex: 1;
@@ -808,4 +983,19 @@ body {
     background: rgba(0, 0, 0, 0.45);
     z-index: 20;
   }
+
+  /* Settings: single-column; the config editor stacks its tree above the
+     editor instead of using the Files tab's off-canvas drawer. */
+  .settings-view .settings-layout { grid-template-columns: 1fr; gap: 16px; }
+  .settings-nav { position: static; flex-direction: row; flex-wrap: wrap; }
+  .cfg-editor .files-body { display: flex; flex-direction: column; }
+  .cfg-editor .files-side {
+    position: static;
+    transform: none;
+    width: auto;
+    max-height: 30vh;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .cfg-editor .files-main { flex: 1; min-height: 0; }
 }

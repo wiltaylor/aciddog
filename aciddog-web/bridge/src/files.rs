@@ -1,7 +1,8 @@
-//! Read-only filesystem + git helpers for the Files browser tab. Every
-//! requested path is canonicalised and must stay under the configured root
-//! (`HERDR_WEB_FS_ROOT`, default `$HOME`) — a valid token is not a license to
-//! read the whole container filesystem.
+//! Filesystem + git helpers for the Files browser tab and the Settings
+//! editors. Reads everywhere; writing exists solely for the Settings config
+//! editors. Every requested path is canonicalised and must stay under the
+//! configured root (`HERDR_WEB_FS_ROOT`, default `$HOME`) — a valid token is
+//! not a license to touch the whole container filesystem.
 
 use std::path::{Path, PathBuf};
 
@@ -51,6 +52,22 @@ pub async fn read_handler(
     Ok(Json(read_file(&state.cfg.fs_root, &q.path).await?))
 }
 
+#[derive(Deserialize)]
+pub struct WriteBody {
+    path: String,
+    content: String,
+}
+
+pub async fn write_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<WriteBody>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        write_file(&state.cfg.fs_root, &body.path, body.content).await?,
+    ))
+}
+
 pub async fn status_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -80,16 +97,20 @@ impl FsError {
     }
 }
 
-/// Expand `~`, canonicalise (resolving symlinks), and require the result to
-/// stay under `root`.
-fn resolve(root: &Path, path: &str) -> Result<PathBuf, FsError> {
-    let expanded = if let Some(rest) = path.strip_prefix("~") {
+fn expand_home(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("~") {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         format!("{home}{rest}")
     } else {
         path.to_string()
-    };
-    let p = PathBuf::from(expanded);
+    }
+}
+
+/// Expand `~`, canonicalise (resolving symlinks), and require the result to
+/// stay under `root`. Shared confinement primitive (plugins.rs reuses it for
+/// project dirs).
+pub(crate) fn resolve(root: &Path, path: &str) -> Result<PathBuf, FsError> {
+    let p = PathBuf::from(expand_home(path));
     let canon = std::fs::canonicalize(&p).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => FsError::NotFound(p.display().to_string()),
         _ => FsError::io(e),
@@ -186,6 +207,76 @@ fn read_file_sync(root: &Path, path: &str) -> Result<Value, FsError> {
         "truncated": truncated,
         "binary": binary,
     }))
+}
+
+/// Write a text file (Settings editors). Existing files are canonicalised the
+/// usual way; a new file's deepest *existing* ancestor is canonicalised and
+/// confined instead (the file itself can't be), with `.`/`..` components
+/// rejected outright, then missing directories are created.
+pub async fn write_file(root: &Path, path: &str, content: String) -> Result<Value, FsError> {
+    let (root, path) = (root.to_path_buf(), path.to_string());
+    tokio::task::spawn_blocking(move || write_file_sync(&root, &path, &content))
+        .await
+        .map_err(|e| FsError::Io(e.to_string()))?
+}
+
+fn write_file_sync(root: &Path, path: &str, content: &str) -> Result<Value, FsError> {
+    if content.len() > MAX_READ_BYTES {
+        return Err(FsError::Io(format!(
+            "content exceeds the {} byte limit",
+            MAX_READ_BYTES
+        )));
+    }
+    let p = PathBuf::from(expand_home(path));
+    let target = match std::fs::canonicalize(&p) {
+        Ok(canon) => {
+            if !canon.starts_with(root) {
+                return Err(FsError::Forbidden(p.display().to_string()));
+            }
+            if canon.is_dir() {
+                return Err(FsError::Io("path is a directory".into()));
+            }
+            canon
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => new_file_target(root, &p)?,
+        Err(e) => return Err(FsError::io(e)),
+    };
+    std::fs::write(&target, content).map_err(FsError::io)?;
+    Ok(json!({ "path": target.display().to_string(), "ok": true }))
+}
+
+/// Confine a not-yet-existing file path: no relative/`.`/`..` forms, deepest
+/// existing ancestor must canonicalise under `root` (symlink-safe); missing
+/// intermediate directories are then created.
+fn new_file_target(root: &Path, p: &Path) -> Result<PathBuf, FsError> {
+    use std::path::Component;
+    let lexically_clean = p.is_absolute()
+        && !p
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir));
+    if !lexically_clean {
+        return Err(FsError::Forbidden(p.display().to_string()));
+    }
+    let mut existing = p
+        .parent()
+        .ok_or_else(|| FsError::Forbidden(p.display().to_string()))?;
+    while !existing.exists() {
+        existing = existing
+            .parent()
+            .ok_or_else(|| FsError::Forbidden(p.display().to_string()))?;
+    }
+    let canon_anc = std::fs::canonicalize(existing).map_err(FsError::io)?;
+    if !canon_anc.starts_with(root) {
+        return Err(FsError::Forbidden(p.display().to_string()));
+    }
+    let rest = p
+        .strip_prefix(existing)
+        .map_err(|_| FsError::Forbidden(p.display().to_string()))?;
+    let target = canon_anc.join(rest);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(FsError::io)?;
+    }
+    Ok(target)
 }
 
 /* -------------------------------- git ----------------------------------- */
@@ -356,6 +447,66 @@ mod tests {
         assert!(check_rel_path("/etc/shadow").is_err());
         assert!(check_rel_path("../up").is_err());
         assert!(check_rel_path("a/../../up").is_err());
+    }
+
+    #[test]
+    fn write_updates_an_existing_file() {
+        let root = test_root("write-existing");
+        std::fs::write(root.join("f.txt"), "old").unwrap();
+        write_file_sync(&root, root.join("f.txt").to_str().unwrap(), "new").unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("f.txt")).unwrap(), "new");
+    }
+
+    #[test]
+    fn write_creates_a_new_file_with_missing_dirs() {
+        let root = test_root("write-new");
+        let path = root.join("a/b/c.json");
+        write_file_sync(&root, path.to_str().unwrap(), "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+
+    #[test]
+    fn write_rejects_paths_outside_the_root() {
+        let root = test_root("write-outside");
+        assert!(matches!(
+            write_file_sync(&root, "/etc/evil", "x"),
+            Err(FsError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn write_rejects_dotdot_in_new_paths() {
+        let root = test_root("write-dotdot");
+        let sneaky = format!("{}/missing/../../evil.txt", root.display());
+        assert!(matches!(
+            write_file_sync(&root, &sneaky, "x"),
+            Err(FsError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn write_rejects_symlink_ancestor_escapes() {
+        let root = test_root("write-symlink");
+        std::os::unix::fs::symlink("/tmp", root.join("link")).unwrap();
+        // /tmp exists but is outside root — the canonicalised ancestor check
+        // must catch it for both existing and to-be-created files.
+        let out = write_file_sync(&root, root.join("link/deep/x.txt").to_str().unwrap(), "x");
+        assert!(matches!(out, Err(FsError::Forbidden(_))));
+    }
+
+    #[test]
+    fn write_rejects_directories_and_oversize() {
+        let root = test_root("write-misc");
+        std::fs::create_dir(root.join("d")).unwrap();
+        assert!(matches!(
+            write_file_sync(&root, root.join("d").to_str().unwrap(), "x"),
+            Err(FsError::Io(_))
+        ));
+        let big = "x".repeat(MAX_READ_BYTES + 1);
+        assert!(matches!(
+            write_file_sync(&root, root.join("f").to_str().unwrap(), &big),
+            Err(FsError::Io(_))
+        ));
     }
 
     #[test]

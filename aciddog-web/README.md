@@ -101,6 +101,21 @@ current tab's panes one at a time (each fills the screen).
   In a workspace terminal, `docker` and `docker compose` work without `sudo`
   (overseer is in the `docker` group). Images/containers persist in the
   `docker-data` volume (dind/sysbox); `just demo-reset` wipes it.
+- **Settings (gear icon in the topbar):** manage the AI agents from the
+  browser.
+  - **Per-agent config editors** — every installed agent gets a file editor
+    rooted at its user-level config folder (`~/.claude`, `~/.codex`,
+    `~/.copilot`, `~/.pi`, `~/.omp`): browse the tree, edit with syntax
+    highlighting, Save. If an agent hasn't run yet, one click creates a
+    starter config file.
+  - **Plugins** — install plugins into Claude Code / Oh My Pi from their
+    marketplaces (browse + filter the catalog), or into Pi by package source
+    (`npm:…`, `git:…`); Pi's catalog is an npm search for `pi-package`.
+    Installs target **User** (default) or a **Project** directory picked from
+    the open panes' working directories (or typed). Enable/disable/uninstall
+    from the same screen.
+  - **Marketplaces** — add (GitHub `owner/repo`, https URL, or local path),
+    update, and remove plugin marketplaces for Claude Code and Oh My Pi.
 - **Cloudflare tunnel (public access):** by default the container opens a
   **temporary** [TryCloudflare](https://try.cloudflare.com/) quick tunnel — a
   new random `https://….trycloudflare.com` URL each start, no account needed.
