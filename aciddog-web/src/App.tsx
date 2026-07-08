@@ -4,6 +4,7 @@ import { createSignal } from 'solid-js';
 
 import { StatusDot } from './forge/ui';
 import { AuthProvider, useAuth } from './auth/AuthProvider';
+import { sendImageToPane } from './api/client';
 import { createSessionStore } from './state/session';
 import Login from './components/Login';
 import Sidebar from './components/Sidebar';
@@ -46,6 +47,26 @@ function Dashboard() {
     if (token) session.start(token);
   });
   onCleanup(() => session.stop());
+
+  // Paste an image over an active terminal → send it to that pane's agent.
+  // Capture phase so we see it even though xterm handles paste on its textarea.
+  const onPaste = (e: ClipboardEvent) => {
+    if (state.activeExtraTabId) return; // a desktop/web tab is showing
+    const paneId = state.activePaneId;
+    if (!paneId || !e.clipboardData) return;
+    for (const item of e.clipboardData.items) {
+      if (item.type.startsWith('image/')) {
+        const blob = item.getAsFile();
+        if (blob) {
+          e.preventDefault();
+          void sendImageToPane(paneId, blob).catch(() => {});
+          return;
+        }
+      }
+    }
+  };
+  onMount(() => document.addEventListener('paste', onPaste, true));
+  onCleanup(() => document.removeEventListener('paste', onPaste, true));
 
   const logout = () => {
     session.stop();

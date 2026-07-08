@@ -21,6 +21,10 @@ path = "src/bin/mockherdr.rs"
 name = "previewproxy"
 path = "src/bin/previewproxy.rs"
 
+[[bin]]
+name = "webui"
+path = "src/bin/webui.rs"
+
 [dependencies]
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }
@@ -35,6 +39,7 @@ async-stream = "0.3"
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 regex = "1"
+base64 = "0.22"
 
 [profile.release]
 opt-level = 2

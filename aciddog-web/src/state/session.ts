@@ -50,6 +50,8 @@ export interface SessionState {
   // Extra tabs keyed by workspace id, and the active one (null → herdr panes).
   extraTabs: Record<string, ExtraTab[]>;
   activeExtraTabId: string | null;
+  // The pane the user last clicked/focused (paste target + focus ring).
+  activePaneId: string | null;
 }
 
 export function createSessionStore() {
@@ -69,6 +71,7 @@ export function createSessionStore() {
     previewDefaultUrl: '',
     extraTabs: {},
     activeExtraTabId: null,
+    activePaneId: null,
   });
 
   let conn: EventConnection | null = null;
@@ -173,7 +176,23 @@ export function createSessionStore() {
       setState('connected', false);
       return;
     }
+    // Agent-driven UI command: open a URL as a web tab in its workspace.
+    if (ev.type === 'ui.open_url') {
+      const url = typeof ev.url === 'string' ? ev.url : '';
+      const wsId = typeof ev.workspace_id === 'string' ? ev.workspace_id : '';
+      if (url) {
+        if (wsId && state.workspaces.some((w) => w.workspace_id === wsId)) {
+          selectWorkspace(wsId);
+        }
+        openExtraTab('web', url);
+      }
+      return;
+    }
     scheduleRefresh();
+  }
+
+  function setActivePane(paneId: string | null) {
+    setState('activePaneId', paneId);
   }
 
   // --- selection ----------------------------------------------------------
@@ -355,6 +374,7 @@ export function createSessionStore() {
     closeExtraTab,
     renameExtraTab,
     setExtraTabUrl,
+    setActivePane,
   };
 }
 

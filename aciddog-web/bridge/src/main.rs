@@ -1,6 +1,7 @@
 //! web-herdr bridge: exposes the local herdr unix-socket API as authenticated
 //! HTTP/JSON + SSE for the browser UI.
 
+mod agent;
 mod auth;
 mod config;
 mod herdr;
@@ -11,9 +12,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use tokio::sync::broadcast;
 use tracing_subscriber::EnvFilter;
 
 use config::Config;
+use routes::AppState;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -29,7 +32,14 @@ async fn main() -> Result<()> {
 
     ensure_session(&cfg).await;
 
-    let app = routes::router(cfg.clone());
+    // UI-command bus: agent socket → broadcast → SSE clients.
+    let (ui_tx, _) = broadcast::channel::<String>(256);
+    tokio::spawn(agent::serve(cfg.agent_socket.clone(), ui_tx.clone()));
+
+    let app = routes::router(AppState {
+        cfg: cfg.clone(),
+        ui_tx,
+    });
     let listener = tokio::net::TcpListener::bind(&cfg.addr)
         .await
         .with_context(|| format!("failed to bind {}", cfg.addr))?;

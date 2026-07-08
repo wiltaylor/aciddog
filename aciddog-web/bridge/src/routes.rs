@@ -3,29 +3,46 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
+use axum::extract::{FromRef, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
 use futures::Stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::broadcast;
 
 use crate::auth::{self, AuthUser};
 use crate::config::Config;
 use crate::herdr::{self, HerdrError};
 
-pub fn router(cfg: Arc<Config>) -> Router {
+/// Shared axum state: config + a broadcast of UI commands (from the agent
+/// socket) that the SSE stream forwards to the browser.
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<Config>,
+    pub ui_tx: broadcast::Sender<String>,
+}
+
+impl FromRef<AppState> for Arc<Config> {
+    fn from_ref(state: &AppState) -> Arc<Config> {
+        state.cfg.clone()
+    }
+}
+
+pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/auth/login", post(login))
         .route("/api/rpc", post(rpc))
+        .route("/api/agent/image", post(agent_image))
         .route("/api/events", get(events))
-        .with_state(cfg)
+        .with_state(state)
 }
 
 /* ----------------------------- error type ------------------------------- */
@@ -96,7 +113,8 @@ impl From<HerdrError> for ApiError {
 
 /* ------------------------------- health --------------------------------- */
 
-async fn health(State(cfg): State<Arc<Config>>) -> Json<Value> {
+async fn health(State(state): State<AppState>) -> Json<Value> {
+    let cfg = &state.cfg;
     let connected = herdr::is_up(&cfg.socket_path).await;
     Json(json!({
         "herdr": if connected { "connected" } else { "down" },
@@ -114,15 +132,16 @@ struct LoginReq {
 }
 
 async fn login(
-    State(cfg): State<Arc<Config>>,
+    State(state): State<AppState>,
     Json(req): Json<LoginReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let cfg = &state.cfg;
     let user_ok = req.user == cfg.user;
     let pass_ok = bcrypt::verify(&req.pass, &cfg.pass_hash).unwrap_or(false);
     if !(user_ok && pass_ok) {
         return Err(ApiError::unauthorized());
     }
-    let (token, expires_at) = auth::issue(&cfg, &req.user)?;
+    let (token, expires_at) = auth::issue(cfg, &req.user)?;
     Ok(Json(json!({ "token": token, "expiresAt": expires_at })))
 }
 
@@ -154,7 +173,7 @@ fn method_allowed(method: &str) -> bool {
 
 async fn rpc(
     _auth: AuthUser,
-    State(cfg): State<Arc<Config>>,
+    State(state): State<AppState>,
     Json(req): Json<RpcReq>,
 ) -> Result<Json<Value>, ApiError> {
     if !method_allowed(&req.method) {
@@ -165,17 +184,77 @@ async fn rpc(
     } else {
         req.params
     };
-    let result = herdr::rpc(&cfg.socket_path, &req.method, params).await?;
+    let result = herdr::rpc(&state.cfg.socket_path, &req.method, params).await?;
     Ok(Json(result))
+}
+
+/* ---------------------------- agent: image ------------------------------ */
+
+#[derive(Deserialize)]
+struct ImageReq {
+    pane_id: String,
+    #[serde(default)]
+    filename: Option<String>,
+    data_base64: String,
+}
+
+/// Accept a pasted image from the browser, write it to the pastes dir, and hand
+/// its path to the pane (agents like Claude Code attach an image by path).
+async fn agent_image(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<ImageReq>,
+) -> Result<Json<Value>, ApiError> {
+    // Accept a bare base64 string or a full `data:...;base64,...` URL.
+    let b64 = req
+        .data_base64
+        .rsplit_once(",")
+        .map(|(_, d)| d)
+        .unwrap_or(&req.data_base64);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| ApiError::internal(format!("bad image data: {e}")))?;
+
+    let name = sanitize_filename(req.filename.as_deref());
+    std::fs::create_dir_all(&state.cfg.pastes_dir)
+        .map_err(|e| ApiError::internal(format!("pastes dir: {e}")))?;
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = state.cfg.pastes_dir.join(format!("{ms}-{name}"));
+    std::fs::write(&path, &bytes).map_err(|e| ApiError::internal(format!("write image: {e}")))?;
+
+    let path_str = path.display().to_string();
+    herdr::rpc(
+        &state.cfg.socket_path,
+        "pane.send_text",
+        json!({ "pane_id": req.pane_id, "text": format!("{path_str} ") }),
+    )
+    .await?;
+
+    Ok(Json(json!({ "path": path_str })))
+}
+
+fn sanitize_filename(name: Option<&str>) -> String {
+    let base = name
+        .and_then(|n| n.rsplit(['/', '\\']).next())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("paste.png");
+    base.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect()
 }
 
 /* -------------------------------- events -------------------------------- */
 
 async fn events(
     _auth: AuthUser,
-    State(cfg): State<Arc<Config>>,
+    State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let sock = cfg.socket_path.clone();
+    let sock = state.cfg.socket_path.clone();
+    let mut ui_rx = state.ui_tx.subscribe();
 
     let stream = async_stream::stream! {
         // Tell the client we are up; it can reset any "disconnected" banner.
@@ -185,12 +264,19 @@ async fn events(
         match herdr::open_event_stream(&sock, &pane_ids).await {
             Ok(mut lines) => {
                 loop {
-                    match lines.next_line().await {
-                        Ok(Some(line)) if line.trim().is_empty() => continue,
-                        // herdr already sends one JSON object per line; forward
-                        // it verbatim as the SSE data payload.
-                        Ok(Some(line)) => yield Ok(Event::default().data(line)),
-                        Ok(None) | Err(_) => break,
+                    tokio::select! {
+                        // herdr events (one JSON object per line, forwarded verbatim)
+                        line = lines.next_line() => match line {
+                            Ok(Some(l)) if l.trim().is_empty() => continue,
+                            Ok(Some(l)) => yield Ok(Event::default().data(l)),
+                            Ok(None) | Err(_) => break,
+                        },
+                        // UI commands from the agent socket
+                        ui = ui_rx.recv() => match ui {
+                            Ok(msg) => yield Ok(Event::default().data(msg)),
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => continue,
+                        },
                     }
                 }
             }

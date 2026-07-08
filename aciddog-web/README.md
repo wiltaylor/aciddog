@@ -48,6 +48,11 @@ the `+` that adds a herdr tab, two more buttons open **client-side tabs**:
 You can open multiple desktop/web tabs per workspace; they stay live in the
 background while you switch tabs, and can be renamed (double-click) and closed.
 
+- **Agents ↔ UI:** inside the container, agents can drive the web UI with the
+  `webui` CLI — `webui open <url>` opens the page as a web tab in the agent's
+  workspace. It's also the default browser (`xdg-open`/`$BROWSER`), so anything
+  opening a URL lands in a tab. Pasting an image over an active terminal sends it
+  into that pane's agent (saved to `~/.webui/pastes/` and its path typed in).
 - **Persistent home:** the `overseer` user's home (`/home/overseer`) is a named
   volume, so your files and herdr session survive restarts.
 - **Tooling:** `git`, `gh`, `ripgrep` (`rg`), `node`/`npm`, `uv`, `just`, `go`,

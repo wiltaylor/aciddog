@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::FromRequestParts;
+use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -60,16 +60,18 @@ fn now_secs() -> u64 {
 pub struct AuthUser(#[allow(dead_code)] pub String);
 
 #[axum::async_trait]
-impl FromRequestParts<Arc<Config>> for AuthUser {
+impl<S> FromRequestParts<S> for AuthUser
+where
+    S: Send + Sync,
+    Arc<Config>: FromRef<S>,
+{
     type Rejection = ApiError;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        cfg: &Arc<Config>,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let cfg = Arc::<Config>::from_ref(state);
         let token = bearer_token(parts).or_else(|| query_token(parts));
         let token = token.ok_or_else(ApiError::unauthorized)?;
-        let claims = verify(cfg, &token)?;
+        let claims = verify(&cfg, &token)?;
         Ok(AuthUser(claims.sub))
     }
 }

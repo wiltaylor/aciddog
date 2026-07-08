@@ -13,7 +13,7 @@ RUN npm run build            # -> /app/dist
 FROM rust:1-bookworm AS bridge
 WORKDIR /app/bridge
 COPY bridge/ .
-RUN cargo build --release --bin web-herdr-bridge --bin previewproxy
+RUN cargo build --release --bin web-herdr-bridge --bin previewproxy --bin webui
 
 # ---- runtime ----
 FROM fedora:latest AS runtime
@@ -56,6 +56,16 @@ ENV SHELL=/bin/bash
 COPY --from=web /app/dist /var/www/web-herdr
 COPY --from=bridge /app/bridge/target/release/web-herdr-bridge /usr/local/bin/
 COPY --from=bridge /app/bridge/target/release/previewproxy /usr/local/bin/
+COPY --from=bridge /app/bridge/target/release/webui /usr/local/bin/
+
+# Make `webui open` the default browser: anything that shells out to xdg-open /
+# $BROWSER / www-browser to open a URL lands in a web tab. /usr/local/bin is
+# ahead of /usr/bin, so these shims shadow any real xdg-open.
+RUN for n in xdg-open www-browser x-www-browser sensible-browser; do \
+      printf '#!/bin/sh\nexec webui open "$@"\n' > "/usr/local/bin/$n"; \
+      chmod +x "/usr/local/bin/$n"; \
+    done
+ENV BROWSER=/usr/local/bin/xdg-open
 
 # configs + scripts
 COPY docker/nginx.conf /etc/nginx/nginx.conf

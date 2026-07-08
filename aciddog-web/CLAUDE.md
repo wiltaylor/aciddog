@@ -69,6 +69,16 @@ glibc fine. `just demo-reset` wipes the home volume.
 - Credentials come from compose env (`HERDR_WEB_USER`/`HERDR_WEB_PASS`);
   `HERDR_WEB_DESKTOP`/`HERDR_WEB_PREVIEW` toggle the Desktop/Web tab buttons via
   `/api/health`.
+- **web↔agent channel** (bridge is the daemon): `bridge/src/agent.rs` listens on
+  a local unix socket (`~/.webui/agent.sock`); the **`webui` CLI**
+  (`bridge/src/bin/webui.rs`, on PATH) sends commands — `webui open <url>` →
+  `ui.open_url` broadcast, merged into `/api/events` SSE, which the frontend
+  turns into a web tab in the agent's workspace (`HERDR_WORKSPACE_ID`). `webui`
+  is also the **default browser** (`/usr/local/bin/xdg-open` shim + `$BROWSER`),
+  so anything opening a URL lands in a tab. **Image paste:** the UI's global
+  paste handler `POST`s the image to `/api/agent/image`, which writes it to
+  `~/.webui/pastes/` and `pane.send_text`s the path into the active pane (the
+  store's `activePaneId`) so a terminal agent can attach it.
 
 ### herdr socket reality (differs from the docs)
 

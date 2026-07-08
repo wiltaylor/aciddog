@@ -17,6 +17,9 @@ if [ -n "${HERDR_WEB_PASS:-}" ]; then
     echo "overseer:${HERDR_WEB_PASS}" | chpasswd
 fi
 
+# web↔agent control channel + paste scratch dir (owned by overseer).
+mkdir -p /home/overseer/.webui/pastes && chown -R overseer:overseer /home/overseer/.webui || true
+
 # X server socket dir.
 mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix || true
 

@@ -1653,6 +1653,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "axum",
+ "base64",
  "bcrypt",
  "futures",
  "jsonwebtoken",

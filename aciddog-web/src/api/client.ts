@@ -141,3 +141,36 @@ export const renameTab = (tabId: string, label: string) =>
 
 export const renamePane = (paneId: string, label: string) =>
   rpc('pane.rename', { pane_id: paneId, label });
+
+// Send a pasted image to a pane's agent: the bridge writes it to a file and
+// injects the path into the pane. Returns { path }.
+export async function sendImageToPane(
+  paneId: string,
+  blob: Blob,
+): Promise<{ path: string }> {
+  const dataUrl = await blobToDataUrl(blob);
+  const ext = (blob.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (authToken) headers.authorization = `Bearer ${authToken}`;
+  const res = await fetch('/api/agent/image', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ pane_id: paneId, filename: `paste.${ext}`, data_base64: dataUrl }),
+  });
+  if (res.status === 401) {
+    onUnauthorized();
+    throw new Error('Session expired');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error?.message ?? 'image upload failed');
+  return data as { path: string };
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}

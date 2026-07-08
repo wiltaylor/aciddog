@@ -30,6 +30,10 @@ pub struct Config {
     pub feature_preview: bool,
     /// Initial URL shown in the preview browser.
     pub preview_default_url: String,
+    /// Local unix socket agents use (via the `webui` CLI) to drive the web UI.
+    pub agent_socket: PathBuf,
+    /// Directory pasted images are written to before being handed to a pane.
+    pub pastes_dir: PathBuf,
 }
 
 impl Config {
@@ -79,6 +83,15 @@ impl Config {
             .parse()
             .context("HERDR_WEB_TOKEN_TTL must be a number of seconds")?;
 
+        // Agent control channel + paste scratch dir, under ~/.webui by default.
+        let webui_dir =
+            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".webui");
+        let agent_socket = match std::env::var("WEBUI_AGENT_SOCK") {
+            Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+            _ => webui_dir.join("agent.sock"),
+        };
+        let pastes_dir = webui_dir.join("pastes");
+
         Ok(Config {
             addr,
             socket_path,
@@ -90,6 +103,8 @@ impl Config {
             feature_desktop: env_bool("HERDR_WEB_DESKTOP"),
             feature_preview: env_bool("HERDR_WEB_PREVIEW"),
             preview_default_url: env_or("HERDR_WEB_PREVIEW_DEFAULT_URL", ""),
+            agent_socket,
+            pastes_dir,
         })
     }
 }
