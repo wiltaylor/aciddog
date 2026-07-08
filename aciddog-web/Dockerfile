@@ -20,7 +20,7 @@ FROM fedora:latest AS runtime
 RUN dnf -y install \
       nginx xorg-x11-server-Xvfb x11vnc python3-websockify openbox xterm \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
-      git ripgrep nodejs npm \
+      git ripgrep nodejs npm golang rust cargo \
       gawk tar gzip xz findutils \
     && dnf clean all
 
@@ -35,6 +35,12 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://just.systems/install.sh \
 RUN curl -LsSf https://astral.sh/uv/install.sh \
       | env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh \
     && uv --version
+
+# starship prompt (binary + enable it for every interactive bash).
+RUN curl -sS https://starship.rs/install.sh | sh -s -- -y -b /usr/local/bin \
+    && starship --version
+RUN printf '\n# starship prompt\nif command -v starship >/dev/null 2>&1; then eval "$(starship init bash)"; fi\n' \
+      >> /etc/bashrc
 
 RUN useradd -m -s /bin/bash overseer
 
