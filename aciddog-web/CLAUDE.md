@@ -21,10 +21,13 @@ connected to herdr through a Rust bridge, behind JWT login.
   - `POST /api/rpc {method, params}` → allowlisted passthrough to a herdr socket
     method. One short-lived socket connection per call (an invalid request
     resets the whole herdr connection, so calls are isolated).
-  - `GET /api/events` (SSE) → one herdr `events.subscribe` connection per client;
-    herdr replays current state on subscribe, so it doubles as a bootstrap. Auth
-    via `?token=` (EventSource can't set headers).
-  - `GET /api/health` → herdr connected/down.
+  - `GET|POST /api/events` (SSE wire format) → one herdr `events.subscribe`
+    connection per client; herdr replays current state on subscribe, so it
+    doubles as a bootstrap. The web client uses **POST + fetch-stream** (not
+    EventSource): Cloudflare quick tunnels buffer GET streams indefinitely but
+    stream POST responses (`src/api/events.ts` parses the frames + reconnects).
+    Auth: Bearer header or `?token=`.
+  - `GET /api/health` → herdr connected/down, feature flags, `tunnelUrl`.
   - On startup `ensure_session()` connects; if the socket is missing it runs
     `HERDR_WEB_BOOTSTRAP_CMD` (default `herdr server`, headless) and retries.
   - Config from env only (see `.env.example`). Helper bins: `hash`, `mockherdr`.
@@ -85,6 +88,16 @@ glibc fine. `just demo-reset` wipes the home volume.
 - Credentials come from compose env (`HERDR_WEB_USER`/`HERDR_WEB_PASS`);
   `HERDR_WEB_DESKTOP`/`HERDR_WEB_PREVIEW` toggle the Desktop/Web tab buttons via
   `/api/health`.
+- **Cloudflare tunnel:** `TUNNEL_MODE` (compose env) — `temp` (default,
+  TryCloudflare quick tunnel), `token` (permanent; `TUNNEL_TOKEN` persisted
+  0600 to `~/.webui/cloudflared/token` so the env var can be removed later;
+  optional `TUNNEL_HOSTNAME` for display), `off`. `[program:cloudflared]` runs
+  `docker/cloudflared-tunnel.sh` (same one-shot-or-daemon shape as dockerd);
+  it writes the public URL to `~/.webui/cloudflared/url`, which the bridge
+  serves as `tunnelUrl` on `/api/health` (path override:
+  `HERDR_WEB_TUNNEL_URL_FILE`) and `App.tsx` shows as a topbar globe link.
+  nginx uses relative redirects (`absolute_redirect off`) so nothing pins
+  `http://…:8080` behind the https edge.
 - **Docker in the container:** the docker engine (`moby-engine` + Compose v2) is
   baked into the image; `docker-compose.yml`'s `DOCKER_MODE` env var selects how
   it runs — `dind` (default, `privileged: true`), `sysbox` (`runtime:

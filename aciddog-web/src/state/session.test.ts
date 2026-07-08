@@ -39,6 +39,7 @@ const baseState = (over: Partial<SessionState> = {}): SessionState => ({
   highlightPaneId: null,
   features: { desktop: false, preview: false },
   previewDefaultUrl: '',
+  tunnelUrl: '',
   extraTabs: {},
   activeExtraTabId: null,
   activePaneId: null,
@@ -157,6 +158,28 @@ describe('createSessionStore selection', () => {
     store.closeExtraTab(tabs[0].id);
     expect(store.state.extraTabs['w2']).toHaveLength(0);
     expect(store.state.activeExtraTabId).toBeNull();
+  });
+
+  it('stores the tunnel URL from /api/health on refresh', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: unknown, init?: RequestInit) => {
+        if (String(url) === '/api/health') {
+          return new Response(
+            JSON.stringify({ herdr: 'connected', tunnelUrl: 'https://demo.trycloudflare.com' }),
+            { status: 200 },
+          );
+        }
+        const body = init?.body
+          ? (JSON.parse(String(init.body)) as { method: string })
+          : { method: '' };
+        return new Response(JSON.stringify(rpcFixture(body.method)), { status: 200 });
+      }),
+    );
+    const store = createSessionStore();
+    await store.refresh();
+    // loadHealth is fire-and-forget inside refresh; wait for it to land.
+    await vi.waitFor(() => expect(store.state.tunnelUrl).toBe('https://demo.trycloudflare.com'));
   });
 
   it('surfaces refresh failures in state.error and clears them on demand', async () => {

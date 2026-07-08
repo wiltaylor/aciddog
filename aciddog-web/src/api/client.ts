@@ -75,6 +75,8 @@ export interface HealthResult {
   herdr: 'connected' | 'down';
   features?: { desktop?: boolean; preview?: boolean };
   previewDefaultUrl?: string;
+  // Public Cloudflare tunnel URL, when the container runs one.
+  tunnelUrl?: string | null;
 }
 
 export async function health(): Promise<HealthResult> {

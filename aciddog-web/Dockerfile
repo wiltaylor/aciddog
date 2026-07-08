@@ -52,6 +52,13 @@ RUN curl -LsSf https://astral.sh/uv/install.sh \
       | env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh \
     && uv --version
 
+# cloudflared (Cloudflare tunnel connector; release assets use amd64/arm64).
+RUN case "$(uname -m)" in aarch64) a=arm64 ;; *) a=amd64 ;; esac \
+    && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$a" \
+         -o /usr/local/bin/cloudflared \
+    && chmod +x /usr/local/bin/cloudflared \
+    && cloudflared --version
+
 # starship prompt (binary + enable it for every interactive bash).
 RUN curl -sS https://starship.rs/install.sh | sh -s -- -y -b /usr/local/bin \
     && starship --version
@@ -101,6 +108,7 @@ COPY docker/install-harnesses.sh /usr/local/bin/install-harnesses.sh
 COPY docker/docker-daemon.sh /usr/local/bin/docker-daemon
 COPY docker/desktop-up.sh /usr/local/bin/desktop-up
 COPY docker/desktop-watch.sh /usr/local/bin/desktop-watch
+COPY docker/cloudflared-tunnel.sh /usr/local/bin/cloudflared-tunnel
 # IceWM system-wide config: dark theme + minimal taskbar (users' $HOME is a
 # persistent volume, so config must live outside it).
 COPY docker/icewm/ /etc/icewm/
@@ -108,6 +116,7 @@ COPY docker/icewm/ /etc/icewm/
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/seed-herdr.sh \
       /usr/local/bin/install-harnesses.sh /usr/local/bin/docker-daemon \
       /usr/local/bin/desktop-up /usr/local/bin/desktop-watch \
+      /usr/local/bin/cloudflared-tunnel \
     && chown -R overseer:overseer /home/overseer
 
 # In a herdr pane, point the shell at its workspace's isolated X display (and

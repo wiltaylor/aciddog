@@ -38,6 +38,9 @@ pub struct Config {
     pub vnc_tokens: PathBuf,
     /// Root the fs/git endpoints are confined to (canonicalised).
     pub fs_root: PathBuf,
+    /// File the cloudflared launcher writes the public tunnel URL to (absent
+    /// or empty when no tunnel is running).
+    pub tunnel_url_file: PathBuf,
 }
 
 impl Config {
@@ -119,6 +122,11 @@ impl Config {
         };
         let fs_root = std::fs::canonicalize(&fs_root).unwrap_or(fs_root);
 
+        let tunnel_url_file = match std::env::var("HERDR_WEB_TUNNEL_URL_FILE") {
+            Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+            _ => webui_dir.join("cloudflared").join("url"),
+        };
+
         Ok(Config {
             addr,
             socket_path,
@@ -134,6 +142,7 @@ impl Config {
             pastes_dir,
             vnc_tokens,
             fs_root,
+            tunnel_url_file,
         })
     }
 }

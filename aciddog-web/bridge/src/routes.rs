@@ -92,7 +92,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/fs/read", get(files::read_handler))
         .route("/api/git/status", get(files::status_handler))
         .route("/api/git/diff", get(files::diff_handler))
-        .route("/api/events", get(events))
+        // POST as well as GET: Cloudflare quick tunnels buffer GET streams
+        // indefinitely (documented TryCloudflare limitation) but stream POST
+        // responses in real time, so the web client subscribes via POST.
+        .route("/api/events", get(events).post(events))
         // nginx auth_request gates for the surfaces that bypass /api (not
         // proxied externally — only nginx's internal subrequests reach them).
         .route("/internal/ws-auth", get(ws_auth))
@@ -105,10 +108,21 @@ pub fn router(state: AppState) -> Router {
 async fn health(State(state): State<AppState>) -> Json<Value> {
     let cfg = &state.cfg;
     let connected = herdr::is_up(&cfg.socket_path).await;
+    // Public tunnel URL, written by the cloudflared launcher. Read per request
+    // (health isn't polled — login + SSE reconnects only) so a restarted quick
+    // tunnel's fresh URL shows up. Not a secret: it's the address visitors use
+    // to reach the login page in the first place. Require an http(s) prefix
+    // since the UI renders it as a link.
+    let tunnel_url = tokio::fs::read_to_string(&cfg.tunnel_url_file)
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
     Json(json!({
         "herdr": if connected { "connected" } else { "down" },
         "features": { "desktop": cfg.feature_desktop, "preview": cfg.feature_preview },
         "previewDefaultUrl": cfg.preview_default_url,
+        "tunnelUrl": tunnel_url,
     }))
 }
 

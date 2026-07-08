@@ -98,6 +98,14 @@ body {
   color: var(--fg-2);
 }
 
+/* Public tunnel link (topbar; hidden entirely when no tunnel is running). */
+.tunnel-link {
+  text-decoration: none;
+}
+.tunnel-link:hover {
+  color: var(--fg-0);
+}
+
 /* Bare icon buttons — reset the UA chrome so they read as Forge ghost icons
    (matches .ftopbar-icon-btn) rather than default grey boxes. */
 .side-add,
@@ -770,6 +778,8 @@ body {
   }
   .ftopbar-crumbs { display: none; }
   .conn-label { display: none; }
+  /* Tunnel link collapses to the tappable globe icon. */
+  .tunnel-host { display: none; }
 
   /* File browser: the tree/git list becomes a drawer over the viewer, so a
      picked file gets the full screen. */

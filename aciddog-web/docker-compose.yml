@@ -27,6 +27,21 @@ services:
       #   dood   share the host daemon (bind-mount its docker.sock)
       #   off    no docker
       DOCKER_MODE: dind
+      # --- Cloudflare tunnel ---------------------------------------------
+      # temp | token | off. Exposes the (login-protected) web UI publicly.
+      #   temp   TryCloudflare quick tunnel — a new random
+      #          https://*.trycloudflare.com URL each start, no account needed.
+      #          The URL shows in `docker logs web-herdr` and the UI topbar.
+      #   token  permanent named tunnel: create it in the Cloudflare Zero Trust
+      #          dashboard (public hostname -> http://localhost:8080), paste the
+      #          connector token below. The token is saved into the home volume
+      #          on first run, so it can be removed from this file afterwards.
+      #   off    no tunnel
+      TUNNEL_MODE: temp
+      # TUNNEL_TOKEN: ""
+      # Token mode only, optional: the tunnel's public hostname, so the UI can
+      # show the link (the container can't discover it from the token).
+      # TUNNEL_HOSTNAME: ""
       # --- AI coding harnesses -------------------------------------------
       # Set any to "1" to auto-install it into the (persistent) home on start;
       # already-installed ones are skipped.

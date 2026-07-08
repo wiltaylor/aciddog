@@ -101,6 +101,21 @@ current tab's panes one at a time (each fills the screen).
   In a workspace terminal, `docker` and `docker compose` work without `sudo`
   (overseer is in the `docker` group). Images/containers persist in the
   `docker-data` volume (dind/sysbox); `just demo-reset` wipes it.
+- **Cloudflare tunnel (public access):** by default the container opens a
+  **temporary** [TryCloudflare](https://try.cloudflare.com/) quick tunnel — a
+  new random `https://….trycloudflare.com` URL each start, no account needed.
+  The URL shows up in `docker logs web-herdr` and as a globe link in the UI
+  topbar (with a copy button). Everything behind it still requires the web
+  login, and the desktop (noVNC websocket) and preview tabs work through it.
+  Controlled by env vars in `docker-compose.yml`:
+  - `TUNNEL_MODE` — `temp` (default) | `token` | `off`.
+  - `token` — a **permanent** named tunnel: create it in the
+    [Cloudflare Zero Trust dashboard](https://one.dash.cloudflare.com/)
+    (Networks → Tunnels), point its public hostname at
+    `http://localhost:8080`, and set `TUNNEL_TOKEN` to the connector token.
+    The token is saved into the home volume (mode 0600) on first run, so you
+    can remove it from the compose file afterwards. Optionally set
+    `TUNNEL_HOSTNAME` to your public hostname so the topbar link shows it.
 - Everything is behind one published port (8080, nginx); the bridge, preview
   proxy, websockify, and X stack stay internal. `just demo-down` stops it.
 

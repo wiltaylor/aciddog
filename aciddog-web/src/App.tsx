@@ -1,5 +1,16 @@
 import { createMemo, For, onCleanup, onMount, Show } from 'solid-js';
-import { SquareTerminal, RefreshCw, LogOut, Sun, Moon, Menu, X } from 'lucide-solid';
+import {
+  SquareTerminal,
+  RefreshCw,
+  LogOut,
+  Sun,
+  Moon,
+  Menu,
+  X,
+  Globe,
+  Copy,
+  Check,
+} from 'lucide-solid';
 import { createSignal } from 'solid-js';
 
 import { StatusDot } from './forge/ui';
@@ -101,6 +112,22 @@ function Dashboard() {
         ? 'Bridge up, but herdr is not responding'
         : 'Connected to herdr';
 
+  // Public Cloudflare tunnel link (shown only when the container runs one).
+  const tunnelHost = createMemo(() => {
+    try {
+      return new URL(state.tunnelUrl).host;
+    } catch {
+      return state.tunnelUrl;
+    }
+  });
+  const [copied, setCopied] = createSignal(false);
+  const copyTunnelUrl = () => {
+    void navigator.clipboard.writeText(state.tunnelUrl).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    });
+  };
+
   return (
     <div class="app-shell">
       <header class="ftopbar">
@@ -135,6 +162,28 @@ function Dashboard() {
             gap: 'var(--sp-3)',
           }}
         >
+          <Show when={state.tunnelUrl}>
+            <a
+              class="conn-status tunnel-link"
+              href={state.tunnelUrl}
+              target="_blank"
+              rel="noreferrer"
+              title={`Public URL: ${state.tunnelUrl}`}
+            >
+              <Globe size={16} strokeWidth={1.5} />
+              <span class="tunnel-host">{tunnelHost()}</span>
+            </a>
+            <button
+              class="ftopbar-icon-btn"
+              onClick={copyTunnelUrl}
+              title="Copy public URL"
+              aria-label="Copy public URL"
+            >
+              <Show when={copied()} fallback={<Copy size={16} strokeWidth={1.5} />}>
+                <Check size={16} strokeWidth={1.5} />
+              </Show>
+            </button>
+          </Show>
           <span class="conn-status" title={connTitle()}>
             <StatusDot tone={connTone()} />
             <span class="conn-label">{connLabel()}</span>

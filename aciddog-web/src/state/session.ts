@@ -52,6 +52,8 @@ export interface SessionState {
   highlightPaneId: string | null;
   features: { desktop: boolean; preview: boolean };
   previewDefaultUrl: string;
+  // Public Cloudflare tunnel URL from /api/health ('' → no tunnel).
+  tunnelUrl: string;
   // Extra tabs keyed by workspace id, and the active one (null → herdr panes).
   extraTabs: Record<string, ExtraTab[]>;
   activeExtraTabId: string | null;
@@ -92,6 +94,7 @@ export function createSessionStore() {
     highlightPaneId: null,
     features: { desktop: false, preview: false },
     previewDefaultUrl: '',
+    tunnelUrl: '',
     extraTabs: {},
     activeExtraTabId: null,
     activePaneId: null,
@@ -176,6 +179,9 @@ export function createSessionStore() {
 
   async function refresh() {
     setState('loading', true);
+    // Health too: a quick tunnel's URL is written a few seconds after start,
+    // so the Refresh button picks it up if login beat cloudflared to it.
+    void loadHealth();
     await doRefresh();
     setState('loading', false);
   }
@@ -383,6 +389,7 @@ export function createSessionStore() {
         preview: !!h.features?.preview,
       });
       setState('previewDefaultUrl', h.previewDefaultUrl ?? '');
+      setState('tunnelUrl', h.tunnelUrl ?? '');
     } catch {
       /* bridge unreachable; features stay off, herdr status unknown */
     }
@@ -398,7 +405,7 @@ export function createSessionStore() {
       () => setState('connected', true),
       () => {
         // Connection dropped (or never opened). Show it — and if the token has
-        // expired, stop EventSource from retrying a dead token forever.
+        // expired, stop the event stream from retrying a dead token forever.
         setState('connected', false);
         if (tokenExpired()) {
           conn?.close();
