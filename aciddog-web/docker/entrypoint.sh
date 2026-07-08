@@ -36,7 +36,8 @@ fi
 # X server socket dir.
 mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix || true
 
-# nginx runtime dirs.
+# nginx runtime dirs (workers run as the nginx user; see nginx.conf).
 mkdir -p /var/log/nginx /var/lib/nginx/tmp /run || true
+chown -R nginx:nginx /var/log/nginx /var/lib/nginx 2>/dev/null || true
 
 exec supervisord -n -c /etc/supervisor/web-herdr.conf

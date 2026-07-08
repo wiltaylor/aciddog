@@ -16,7 +16,11 @@ COPY bridge/ .
 RUN cargo build --release --bin web-herdr-bridge --bin previewproxy --bin webui
 
 # ---- runtime ----
-FROM fedora:latest AS runtime
+# Pinned by release (not :latest) so rebuilds are reproducible-ish. The
+# `curl | sh` installers below (herdr, just, uv, starship, compose) are an
+# accepted risk for this demo image: upstream endpoints are HTTPS but the
+# scripts are unpinned/unchecksummed — pin versions if that matters to you.
+FROM fedora:42 AS runtime
 RUN dnf -y install \
       nginx xorg-x11-server-Xvfb x11vnc python3-websockify openbox xterm wmctrl \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \

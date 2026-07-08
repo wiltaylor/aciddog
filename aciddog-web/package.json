@@ -1,6 +1,6 @@
 {
   "name": "web-herdr",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Browser UI for herdr — the terminal-native agent multiplexer",
   "type": "module",
   "scripts": {

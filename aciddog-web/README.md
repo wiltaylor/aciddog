@@ -17,7 +17,12 @@ browser ──/api──▶ Vite proxy ──▶ Rust bridge :8787 ──NDJSON�
 ```
 
 - **Auth:** a single username/password (JWT). The bridge is the security
-  boundary — herdr's own socket has no auth.
+  boundary — herdr's own socket has no auth. In the container, the desktop
+  websocket and the preview proxy are gated too (nginx `auth_request` against
+  the bridge; the preview uses an HttpOnly cookie set at login).
+- **Transport:** everything is plaintext HTTP on one port. There is no TLS —
+  front it with a TLS proxy (Caddy/Traefik/nginx) or keep it on a trusted
+  network/VPN; the login password and JWT ride that connection.
 - **Session:** on startup the bridge connects to the herdr socket, and if it's
   not running, starts one (`herdr server`) before serving.
 - **Live updates:** herdr events stream over SSE; pane output is polled.
@@ -32,7 +37,10 @@ just demo            # docker compose up --build  →  http://localhost:8080
 ```
 
 Log in with the credentials from `docker-compose.yml` (default `overseer` /
-`password`, from `HERDR_WEB_USER` / `HERDR_WEB_PASS`). You start with a **single
+`password`, from `HERDR_WEB_USER` / `HERDR_WEB_PASS` — **change them**; the same
+password is also the `overseer` OS account's, and the bridge logs a warning on
+the shipped default). Local dev via `.env` uses its own credentials
+(`.env.example` suggests `user`); the two are independent. You start with a **single
 terminal** (a shell in the overseer home). In a workspace's tab strip, alongside
 the `+` that adds a herdr tab, two more buttons open **client-side tabs**:
 
@@ -97,8 +105,8 @@ current tab's panes one at a time (each fills the screen).
 ## Stack
 
 - [SolidJS](https://www.solidjs.com/) + [Vite](https://vite.dev/) + TypeScript
-- [Forge design system](../meta/.claude/skills/forge-design) — assets in
-  `src/forge/`
+- Forge design system (synced from the in-repo `.claude/skills/forge-design`
+  skill) — assets in `src/forge/`
 - `lucide-solid` icons
 - Bridge: Rust ([axum](https://github.com/tokio-rs/axum) + tokio)
 
@@ -122,7 +130,9 @@ HERDR_WEB_PASS_HASH='$2b$12$...'   # from `just hash 'password'`, in single quot
 HERDR_WEB_JWT_SECRET=some-long-random-string
 ```
 
-The committed `.env.example` defaults to `user` / `password` — change these.
+The committed `.env.example` defaults to `user` with a placeholder hash — set
+your own. `HERDR_WEB_JWT_SECRET` must be at least 32 characters (leave it unset
+to get a random ephemeral secret; logins then reset on every restart).
 
 ## Run
 
@@ -132,6 +142,16 @@ just dev-all      # bridge (:8787) + frontend (:5175) together
 
 Then open http://localhost:5175 and sign in. Run the two halves separately with
 `just bridge` and `just dev` if you prefer.
+
+## Tests & checks
+
+```sh
+just check        # tsc + eslint + prettier + vitest + cargo fmt/clippy/test
+just test         # vitest + cargo test only
+just fmt          # prettier + rustfmt, in place
+```
+
+CI (GitHub Actions) runs the same set on every push/PR.
 
 ### Without a real herdr
 
