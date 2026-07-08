@@ -48,18 +48,23 @@ install HARNESS_CRUSH       crush        npm @charmland/crush
 install HARNESS_CONTINUE    cn           npm @continuedev/cli
 install HARNESS_PI          pi           npm --ignore-scripts @earendil-works/pi-coding-agent
 
-# --- uv (Python) based ---
-install HARNESS_AIDER       aider        uv aider-chat
-install HARNESS_OPENHANDS   openhands    uv openhands-ai
+# --- uv (Python) based --- pin an older Python where the latest has no wheels
+# (e.g. aider/interpreter pull numpy, which won't build without a C toolchain).
+install HARNESS_AIDER       aider        uv --python 3.12 aider-chat
+install HARNESS_OPENHANDS   openhands    uv --python 3.12 openhands-ai
 install HARNESS_LLM         llm          uv llm
 install HARNESS_SGPT        sgpt         uv shell-gpt
-install HARNESS_INTERPRETER interpreter  uv open-interpreter
+install HARNESS_INTERPRETER interpreter  uv --python 3.11 open-interpreter
 
 # --- upstream install scripts ---
+install HARNESS_ANTIGRAVITY agy       sh 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
+install HARNESS_HERMES   hermes       sh 'curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash'
 install HARNESS_CURSOR   cursor-agent sh 'curl https://cursor.com/install -fsS | bash'
 install HARNESS_DROID    droid        sh 'curl -fsSL https://app.factory.ai/cli | sh'
-install HARNESS_GOOSE    goose        sh 'curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash'
-install HARNESS_PLANDEX  plandex      sh 'curl -sL https://plandex.ai/install.sh | bash'
+# goose / plandex are best-effort: their upstream installers can 404 or need a
+# TTY/root, so they may not always land on PATH.
+install HARNESS_GOOSE    goose        sh 'curl -fsSL https://github.com/block/goose/releases/download/stable/download_cli.sh | CONFIGURE=false GOOSE_BIN_DIR="$HOME/.local/bin" bash'
+install HARNESS_PLANDEX  plandex      sh 'cd "$HOME/.local/bin" && curl -sL https://plandex.ai/install.sh | bash'
 
 # --- escape hatch: arbitrary extra npm globals (space-separated) ---
 if [ -n "${HARNESS_EXTRA_NPM:-}" ]; then
