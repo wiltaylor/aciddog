@@ -55,8 +55,12 @@ glibc fine. `just demo-reset` wipes the home volume.
   is in `docker-compose.yml`.
 - herdr installed via `install.sh` (`HERDR_INSTALL_DIR=/usr/local/bin`); its
   static binary needs no libs. `herdr server` runs **headless** (no desktop —
-  the TUI is intentionally not shown). `seed-herdr.sh` creates one workspace on
-  first run only (marker-guarded — later starts restore the volume).
+  the TUI is not shown). `seed-herdr.sh` creates one workspace on first run only
+  (marker-guarded — later starts restore the volume).
+- **herdr sizing:** herdr sizes panes to its attached client, so the bridge runs
+  a **headless herdr client on a PTY** (`bridge/src/herdrclient.rs`) and resizes
+  it to the **smallest** connected browser viewport — each PaneCanvas reports its
+  cell size to `POST /api/terminal/viewport`; the min (+ chrome) drives the PTY.
 - **Isolated per-workspace desktops:** each workspace gets its own X server —
   `desktop-up <N>` starts `Xvfb :N` + openbox + `x11vnc :5900+N` (N = workspace
   number), spawned lazily by the bridge (`bridge/src/desktop.rs`) when the
@@ -64,6 +68,9 @@ glibc fine. `just demo-reset` wipes the home volume.
   the pane's `DISPLAY=:N` so GUI apps land there) or its Desktop tab opens. One
   websockify (TokenFile plugin, `~/.webui/vnc-tokens`) fans out to the right
   x11vnc by `?token=N`; the Desktop tab connects with the workspace's number.
+  A `desktop-watch <N>` (`wmctrl` poll) makes the bridge broadcast
+  `ui.open_desktop` when a window appears, so the frontend auto-opens the
+  workspace's Desktop tab to reveal the app.
 - **Preview proxy** = `bridge/src/bin/previewproxy.rs` (separate binary, port
   8788): `/preview/<abs target>` → fetch with target's Host (app unaware) →
   strip `X-Frame-Options`/CSP, rewrite `Location` + HTML/CSS urls so links stay

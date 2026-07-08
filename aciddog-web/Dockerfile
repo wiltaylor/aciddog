@@ -18,7 +18,7 @@ RUN cargo build --release --bin web-herdr-bridge --bin previewproxy --bin webui
 # ---- runtime ----
 FROM fedora:latest AS runtime
 RUN dnf -y install \
-      nginx xorg-x11-server-Xvfb x11vnc python3-websockify openbox xterm \
+      nginx xorg-x11-server-Xvfb x11vnc python3-websockify openbox xterm wmctrl \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
       git gh ripgrep nodejs npm golang rust cargo fastfetch \
       gawk tar gzip xz findutils \
@@ -74,9 +74,11 @@ COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/seed-herdr.sh /usr/local/bin/seed-herdr.sh
 COPY docker/install-harnesses.sh /usr/local/bin/install-harnesses.sh
 COPY docker/desktop-up.sh /usr/local/bin/desktop-up
+COPY docker/desktop-watch.sh /usr/local/bin/desktop-watch
 
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/seed-herdr.sh \
       /usr/local/bin/install-harnesses.sh /usr/local/bin/desktop-up \
+      /usr/local/bin/desktop-watch \
     && chown -R overseer:overseer /home/overseer
 
 # In a herdr pane, point the shell at its workspace's isolated X display (and

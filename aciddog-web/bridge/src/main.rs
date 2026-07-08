@@ -7,6 +7,7 @@ mod config;
 mod desktop;
 mod files;
 mod herdr;
+mod herdrclient;
 mod routes;
 
 use std::process::Stdio;
@@ -44,11 +45,35 @@ async fn main() -> Result<()> {
         desktops.clone(),
     ));
 
-    let app = routes::router(AppState {
+    // Headless herdr client on a PTY, resized to the connected web viewports so
+    // herdr renders panes at a size the browsers can display.
+    let herdr_client = herdrclient::HerdrClient::spawn(routes::DEFAULT_COLS, routes::DEFAULT_ROWS)
+        .map(Arc::new);
+    if herdr_client.is_none() {
+        tracing::warn!("could not start the herdr sizing client");
+    }
+
+    let state = AppState {
         cfg: cfg.clone(),
         ui_tx,
         desktops,
-    });
+        herdr_client,
+        viewports: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+    };
+
+    // Periodically prune stale viewports (browsers that stopped reporting) and
+    // re-apply the size (falls back to the default when nobody's viewing).
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                routes::apply_viewport_size(&state).await;
+            }
+        });
+    }
+
+    let app = routes::router(state);
     let listener = tokio::net::TcpListener::bind(&cfg.addr)
         .await
         .with_context(|| format!("failed to bind {}", cfg.addr))?;

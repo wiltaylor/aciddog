@@ -67,10 +67,11 @@ async fn handle(
             // request/response: which X display for this workspace? (ensures it)
             Some("display") => {
                 let ws = cmd.get("workspace_id").and_then(Value::as_str).unwrap_or("");
-                let reply = match desktop::ensure_for_workspace(&cfg, &desktops, ws).await {
-                    Some(n) => json!({ "display": format!(":{n}") }),
-                    None => json!({ "display": "" }),
-                };
+                let reply =
+                    match desktop::ensure_for_workspace(cfg.clone(), &desktops, &ui_tx, ws).await {
+                        Some(n) => json!({ "display": format!(":{n}") }),
+                        None => json!({ "display": "" }),
+                    };
                 let mut buf = reply.to_string();
                 buf.push('\n');
                 let _ = write_half.write_all(buf.as_bytes()).await;

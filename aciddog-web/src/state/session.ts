@@ -189,6 +189,17 @@ export function createSessionStore() {
       }
       return;
     }
+    // A GUI app opened on a workspace's desktop: reveal it (open/focus the tab).
+    if (ev.type === 'ui.open_desktop') {
+      const wsId = typeof ev.workspace_id === 'string' ? ev.workspace_id : '';
+      if (wsId && state.workspaces.some((w) => w.workspace_id === wsId)) {
+        selectWorkspace(wsId);
+        const existing = (state.extraTabs[wsId] ?? []).find((t) => t.kind === 'desktop');
+        if (existing) selectExtraTab(existing.id);
+        else openExtraTab('desktop');
+      }
+      return;
+    }
     scheduleRefresh();
   }
 

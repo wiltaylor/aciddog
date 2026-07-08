@@ -198,6 +198,18 @@ export const gitStatus = (dir: string) => apiGet<GitStatus>('/api/git/status', {
 export const gitDiff = (dir: string, path: string) =>
   apiGet<{ diff: string }>('/api/git/diff', { dir, path });
 
+// Report this browser's terminals-view size (in character cells); the bridge
+// sizes herdr to the smallest across connected browsers.
+export function reportViewport(id: string, cols: number, rows: number): void {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (authToken) headers.authorization = `Bearer ${authToken}`;
+  void fetch('/api/terminal/viewport', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ id, cols, rows }),
+  }).catch(() => {});
+}
+
 // Ensure a workspace's isolated desktop is running; returns its display number
 // (the websockify ?token). 0 on failure.
 export async function ensureDesktop(workspaceId: string): Promise<number> {

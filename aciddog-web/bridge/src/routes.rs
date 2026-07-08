@@ -1,9 +1,10 @@
 //! HTTP surface: login, health, a guarded RPC passthrough, and the SSE event
 //! stream. Everything under `/api` except login and health requires a token.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{FromRef, Query, State};
 use axum::http::StatusCode;
@@ -22,14 +23,48 @@ use crate::config::Config;
 use crate::desktop::{self, Desktops};
 use crate::files::{self, FsError};
 use crate::herdr::{self, HerdrError};
+use crate::herdrclient::HerdrClient;
+
+/// Per-browser terminal viewport size (cols, rows, last-seen).
+pub type Viewports = Arc<tokio::sync::Mutex<HashMap<String, (u16, u16, Instant)>>>;
+
+// herdr's own chrome (sidebar/statusline) sits outside the pane area; add it so
+// the pane area ≈ the browser's reported canvas. Defaults when nobody's viewing.
+const CHROME_COLS: u16 = 26;
+const CHROME_ROWS: u16 = 1;
+pub const DEFAULT_COLS: u16 = 120;
+pub const DEFAULT_ROWS: u16 = 40;
 
 /// Shared axum state: config, a broadcast of UI commands (from the agent socket)
-/// forwarded to the browser over SSE, and the set of live per-workspace desktops.
+/// forwarded to the browser over SSE, the live per-workspace desktops, and the
+/// headless herdr client + reported viewports that drive its size.
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<Config>,
     pub ui_tx: broadcast::Sender<String>,
     pub desktops: Desktops,
+    pub herdr_client: Option<Arc<HerdrClient>>,
+    pub viewports: Viewports,
+}
+
+/// Recompute the herdr client size from the (pruned) viewports: the min across
+/// live browsers, plus herdr's chrome. Returns the size it applied.
+pub async fn apply_viewport_size(state: &AppState) {
+    let now = Instant::now();
+    let (cols, rows) = {
+        let mut vp = state.viewports.lock().await;
+        vp.retain(|_, (_, _, ts)| now.duration_since(*ts) < Duration::from_secs(8));
+        if vp.is_empty() {
+            (DEFAULT_COLS, DEFAULT_ROWS)
+        } else {
+            let c = vp.values().map(|v| v.0).min().unwrap_or(DEFAULT_COLS);
+            let r = vp.values().map(|v| v.1).min().unwrap_or(DEFAULT_ROWS);
+            (c + CHROME_COLS, r + CHROME_ROWS)
+        }
+    };
+    if let Some(client) = &state.herdr_client {
+        client.resize(cols, rows);
+    }
 }
 
 impl FromRef<AppState> for Arc<Config> {
@@ -45,6 +80,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/rpc", post(rpc))
         .route("/api/agent/image", post(agent_image))
         .route("/api/desktop/ensure", post(desktop_ensure))
+        .route("/api/terminal/viewport", post(terminal_viewport))
         .route("/api/fs/list", get(fs_list))
         .route("/api/fs/read", get(fs_read))
         .route("/api/git/status", get(git_status))
@@ -274,10 +310,44 @@ async fn desktop_ensure(
     State(state): State<AppState>,
     Json(req): Json<EnsureReq>,
 ) -> Result<Json<Value>, ApiError> {
-    match desktop::ensure_for_workspace(&state.cfg, &state.desktops, &req.workspace_id).await {
+    match desktop::ensure_for_workspace(
+        state.cfg.clone(),
+        &state.desktops,
+        &state.ui_tx,
+        &req.workspace_id,
+    )
+    .await
+    {
         Some(n) => Ok(Json(json!({ "number": n }))),
         None => Err(ApiError::not_found("workspace not found")),
     }
+}
+
+/* ------------------------ terminal: viewport size ----------------------- */
+
+#[derive(Deserialize)]
+struct ViewportReq {
+    id: String,
+    cols: u16,
+    rows: u16,
+}
+
+/// A browser reports the character size of its terminals view; the herdr client
+/// is sized to the smallest across connected browsers.
+async fn terminal_viewport(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<ViewportReq>,
+) -> StatusCode {
+    if req.cols >= 20 && req.rows >= 5 {
+        state
+            .viewports
+            .lock()
+            .await
+            .insert(req.id, (req.cols, req.rows, Instant::now()));
+    }
+    apply_viewport_size(&state).await;
+    StatusCode::NO_CONTENT
 }
 
 /* ---------------------------- files / git ------------------------------- */
