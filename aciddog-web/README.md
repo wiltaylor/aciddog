@@ -4,29 +4,69 @@ A browser UI for [herdr](https://herdr.dev) — the terminal-native agent
 multiplexer. View and control workspaces, tabs, panes, and agents from a web
 page instead of (or alongside) the TUI.
 
-## Status
+## How it works
 
-Scaffold. The SolidJS front-end and the Forge design system are wired up; it
-does not yet talk to herdr. See `CLAUDE.md` for the plan.
+Browsers can't reach herdr's unix socket, so a small **Rust bridge** (in
+`bridge/`) speaks the herdr socket API and re-exposes it as authenticated
+HTTP/JSON + SSE. The SolidJS app talks to `/api`, which Vite proxies to the
+bridge.
+
+```
+browser ──/api──▶ Vite proxy ──▶ Rust bridge :8787 ──NDJSON──▶ herdr.sock
+  login → JWT                     (axum, jsonwebtoken, bcrypt)
+```
+
+- **Auth:** a single username/password (JWT). The bridge is the security
+  boundary — herdr's own socket has no auth.
+- **Session:** on startup the bridge connects to the herdr socket, and if it's
+  not running, starts one (`herdr server`) before serving.
+- **Live updates:** herdr events stream over SSE; pane output is polled.
 
 ## Stack
 
 - [SolidJS](https://www.solidjs.com/) + [Vite](https://vite.dev/) + TypeScript
-- [Forge design system](../meta/.claude/skills/forge-design) (dark-default,
-  dense, technical) — assets in `src/forge/`
+- [Forge design system](../meta/.claude/skills/forge-design) — assets in
+  `src/forge/`
 - `lucide-solid` icons
+- Bridge: Rust ([axum](https://github.com/tokio-rs/axum) + tokio)
 
-## Develop
+## Setup
+
+Requires Node and a Rust toolchain (`cargo`).
 
 ```sh
-npm install
-npm run dev      # http://localhost:5175
+just install                      # frontend deps
+
+cp .env.example .env              # then edit .env:
+just hash 'your password'         # → paste into HERDR_WEB_PASS_HASH
+#   set HERDR_WEB_USER and HERDR_WEB_JWT_SECRET too
 ```
 
-Or with `just`:
+Minimal `.env` (single-quote the hash — it contains `$`):
 
 ```sh
-just dev
+HERDR_WEB_USER=user
+HERDR_WEB_PASS_HASH='$2b$12$...'   # from `just hash 'password'`, in single quotes
+HERDR_WEB_JWT_SECRET=some-long-random-string
+```
+
+The committed `.env.example` defaults to `user` / `password` — change these.
+
+## Run
+
+```sh
+just dev-all      # bridge (:8787) + frontend (:5175) together
+```
+
+Then open http://localhost:5175 and sign in. Run the two halves separately with
+`just bridge` and `just dev` if you prefer.
+
+### Without a real herdr
+
+```sh
+just mock /tmp/herdr-mock.sock                      # terminal 1
+HERDR_SOCKET_PATH=/tmp/herdr-mock.sock just bridge  # terminal 2
+just dev                                            # terminal 3
 ```
 
 ## Layout
@@ -34,7 +74,12 @@ just dev
 ```
 src/
   index.tsx          app entry — imports Forge CSS, mounts App
-  App.tsx            app shell (topbar / sidebar / main)
-  components/        app-specific components
+  App.tsx            app shell + auth gate + live dashboard
+  api/               bridge client (rpc, events, types)
+  auth/              AuthProvider (JWT context)
+  state/             live session store
+  components/        Login + workspace/tab/pane/agent views
   forge/             Forge design system assets (do not edit; re-synced)
+                     custom.css is project-owned
+bridge/              Rust bridge (herdr socket ↔ HTTP/JWT/SSE)
 ```

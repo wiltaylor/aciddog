@@ -8,8 +8,43 @@ Project context for Claude Code.
 multiplexer (`herdr` binary; home `https://herdr.dev`). The goal is to view and
 drive herdr's workspaces, tabs, panes, and agents from a web page.
 
-This repo was scaffolded from the **meta** manager instance. The stack and the
-Forge design system are already wired; the app is not yet connected to herdr.
+This repo was scaffolded from the **meta** manager instance. The app is now
+connected to herdr through a Rust bridge, behind JWT login.
+
+## Architecture (built)
+
+- **`bridge/`** — Rust (axum + tokio) process that speaks the herdr NDJSON
+  unix-socket API and exposes it as authenticated HTTP/JSON + SSE on
+  `127.0.0.1:8787`. It is the security boundary (herdr's socket has no auth).
+  - `POST /api/auth/login` → HS256 JWT (single user; `HERDR_WEB_USER` +
+    bcrypt `HERDR_WEB_PASS_HASH`, secret `HERDR_WEB_JWT_SECRET`).
+  - `POST /api/rpc {method, params}` → allowlisted passthrough to a herdr socket
+    method. One short-lived socket connection per call (an invalid request
+    resets the whole herdr connection, so calls are isolated).
+  - `GET /api/events` (SSE) → one herdr `events.subscribe` connection per client;
+    herdr replays current state on subscribe, so it doubles as a bootstrap. Auth
+    via `?token=` (EventSource can't set headers).
+  - `GET /api/health` → herdr connected/down.
+  - On startup `ensure_session()` connects; if the socket is missing it runs
+    `HERDR_WEB_BOOTSTRAP_CMD` (default `herdr server`, headless) and retries.
+  - Config from env only (see `.env.example`). Helper bins: `hash`, `mockherdr`.
+- **Frontend** — `src/api/` (client + SSE + types), `src/auth/AuthProvider.tsx`
+  (JWT context), `src/state/session.ts` (live store; debounced refresh on every
+  SSE event), `src/components/` (Login + workspace/tab/pane/agent views).
+  `App.tsx` gates on the token and renders the live dashboard.
+
+### herdr socket reality (differs from the docs)
+
+Verified against herdr 0.7 / protocol 14:
+- **No `session.snapshot`.** State comes from `workspace.list` (carries
+  `tab_count`/`pane_count`), `tab.list` (needs `workspace_id`), `pane.list`
+  (all panes if no `workspace_id`), `agent.list`.
+- **No raw pane-output event.** `PanesView` polls `pane.read` (~1.2s).
+- Event envelope: `{"data":{...,"type":"workspace_created"},"event":"..."}`;
+  `events.subscribe` replays `*_created`/`*_focused` for current state.
+- `pane.agent_status_changed` subscriptions require a `pane_id` (the bridge adds
+  one per live pane); lifecycle events take a type-only filter.
+- Run `just dev-all` (bridge + Vite) or the two halves separately.
 
 ## Stack
 
@@ -23,22 +58,17 @@ Forge design system are already wired; the app is not yet connected to herdr.
 - Solid rules: never destructure props; `class`/`classList`; `<Show>`/`<For>`;
   inputs fire `onInput`. Dark by default; honor `prefers-color-scheme`.
 
-## The herdr interface (the work to be done)
+## The herdr interface
 
 herdr is controlled over a **local unix socket** via its CLI (`herdr workspace
-list`, `herdr tab list`, `herdr pane list`, `herdr pane read`, `herdr wait …`)
-and a documented **socket API**: https://herdr.dev/docs/socket-api/.
+list`, `herdr pane read`, …) and a **socket API**:
+https://herdr.dev/docs/socket-api/ — but treat the "herdr socket reality" notes
+above as authoritative where the two disagree (the published docs are partly
+aspirational). Vite proxies `/api` → the bridge in `vite.config.ts`.
 
-Browsers can't reach a unix socket directly, so the plan is:
-
-1. A small **backend bridge** (own process) that speaks the herdr socket API and
-   exposes it as HTTP/JSON (and likely WebSocket/SSE for live pane output).
-2. Vite proxies `/api` → that bridge (`vite.config.ts`, proxy block is stubbed).
-3. The Solid app replaces the placeholders in `App.tsx` with live workspace /
-   tab / pane / agent state, and adds pane-output streaming.
-
-Decide the bridge language with the user before building it. Read the socket API
-docs first.
+To extend the surface: add the method to the bridge allowlist
+(`bridge/src/routes.rs::method_allowed`), a helper in `src/api/client.ts`, and
+wire it into a view/store. Most reads need no bridge change (generic `/api/rpc`).
 
 ## Conventions
 
