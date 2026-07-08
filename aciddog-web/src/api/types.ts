@@ -55,6 +55,8 @@ export interface FsEntry {
 export interface FsList {
   path: string;
   entries: FsEntry[];
+  // Set when the listing was clipped at the server's entry cap.
+  truncated?: boolean;
 }
 
 export interface FsRead {

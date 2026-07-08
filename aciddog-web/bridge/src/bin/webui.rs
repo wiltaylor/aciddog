@@ -7,7 +7,10 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+
+#[path = "../agentsock.rs"]
+mod agentsock;
+use agentsock::agent_socket_path as socket_path;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -84,16 +87,6 @@ fn extract_display(reply: &str) -> Option<String> {
     } else {
         Some(value.to_string())
     }
-}
-
-fn socket_path() -> PathBuf {
-    if let Ok(p) = std::env::var("WEBUI_AGENT_SOCK") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".webui").join("agent.sock")
 }
 
 fn send(msg: &str) -> Result<(), String> {

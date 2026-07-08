@@ -2,9 +2,11 @@
 //! HTTP/JSON + SSE for the browser UI.
 
 mod agent;
+mod agentsock;
 mod auth;
 mod config;
 mod desktop;
+mod error;
 mod files;
 mod herdr;
 mod herdrclient;

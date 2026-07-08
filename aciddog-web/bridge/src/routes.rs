@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{DefaultBodyLimit, FromRef, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRef, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -21,8 +21,9 @@ use tokio::sync::broadcast;
 use crate::auth::{self, AuthUser};
 use crate::config::Config;
 use crate::desktop::{self, Desktops};
-use crate::files::{self, FsError};
-use crate::herdr::{self, HerdrError};
+use crate::error::ApiError;
+use crate::files;
+use crate::herdr;
 use crate::herdrclient::HerdrClient;
 
 /// Per-browser terminal viewport size (cols, rows, last-seen).
@@ -87,103 +88,16 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/desktop/ensure", post(desktop_ensure))
         .route("/api/terminal/viewport", post(terminal_viewport))
-        .route("/api/fs/list", get(fs_list))
-        .route("/api/fs/read", get(fs_read))
-        .route("/api/git/status", get(git_status))
-        .route("/api/git/diff", get(git_diff))
+        .route("/api/fs/list", get(files::list_handler))
+        .route("/api/fs/read", get(files::read_handler))
+        .route("/api/git/status", get(files::status_handler))
+        .route("/api/git/diff", get(files::diff_handler))
         .route("/api/events", get(events))
         // nginx auth_request gates for the surfaces that bypass /api (not
         // proxied externally — only nginx's internal subrequests reach them).
         .route("/internal/ws-auth", get(ws_auth))
         .route("/internal/preview-auth", get(preview_auth))
         .with_state(state)
-}
-
-/* ----------------------------- error type ------------------------------- */
-
-pub struct ApiError {
-    status: StatusCode,
-    code: String,
-    message: String,
-}
-
-impl ApiError {
-    pub fn unauthorized() -> Self {
-        Self {
-            status: StatusCode::UNAUTHORIZED,
-            code: "unauthorized".into(),
-            message: "invalid credentials or token".into(),
-        }
-    }
-    pub fn forbidden(method: &str) -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            code: "method_not_allowed".into(),
-            message: format!("method '{method}' is not permitted"),
-        }
-    }
-    pub fn unavailable(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "herdr_unavailable".into(),
-            message: message.into(),
-        }
-    }
-    pub fn herdr(code: String, message: String) -> Self {
-        Self {
-            status: StatusCode::BAD_GATEWAY,
-            code,
-            message,
-        }
-    }
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "internal".into(),
-            message: message.into(),
-        }
-    }
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::NOT_FOUND,
-            code: "not_found".into(),
-            message: message.into(),
-        }
-    }
-}
-
-impl From<FsError> for ApiError {
-    fn from(e: FsError) -> Self {
-        match e {
-            FsError::NotFound(p) => ApiError::not_found(format!("not found: {p}")),
-            FsError::Forbidden(p) => Self {
-                status: StatusCode::FORBIDDEN,
-                code: "path_outside_root".into(),
-                message: format!("path is outside the allowed root: {p}"),
-            },
-            FsError::Io(m) => ApiError::internal(m),
-        }
-    }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(json!({ "error": { "code": self.code, "message": self.message } })),
-        )
-            .into_response()
-    }
-}
-
-impl From<HerdrError> for ApiError {
-    fn from(e: HerdrError) -> Self {
-        match e {
-            HerdrError::Unavailable(m) => ApiError::unavailable(m),
-            HerdrError::Herdr { code, message } => ApiError::herdr(code, message),
-            HerdrError::Protocol(m) => ApiError::internal(m),
-        }
-    }
 }
 
 /* ------------------------------- health --------------------------------- */
@@ -421,58 +335,6 @@ async fn terminal_viewport(
     }
     apply_viewport_size(&state).await;
     StatusCode::NO_CONTENT
-}
-
-/* ---------------------------- files / git ------------------------------- */
-
-#[derive(Deserialize)]
-struct PathQ {
-    path: String,
-}
-
-#[derive(Deserialize)]
-struct DirQ {
-    dir: String,
-}
-
-#[derive(Deserialize)]
-struct DirPathQ {
-    dir: String,
-    path: String,
-}
-
-async fn fs_list(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Query(q): Query<PathQ>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(files::list_dir(&state.cfg.fs_root, &q.path).await?))
-}
-
-async fn fs_read(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Query(q): Query<PathQ>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(files::read_file(&state.cfg.fs_root, &q.path).await?))
-}
-
-async fn git_status(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Query(q): Query<DirQ>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(files::git_status(&state.cfg.fs_root, &q.dir).await?))
-}
-
-async fn git_diff(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Query(q): Query<DirPathQ>,
-) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        files::git_diff(&state.cfg.fs_root, &q.dir, &q.path).await?,
-    ))
 }
 
 fn sanitize_filename(name: Option<&str>) -> String {

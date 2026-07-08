@@ -61,6 +61,22 @@ impl std::fmt::Display for HerdrError {
     }
 }
 
+/// Serialise one request frame and write it as an NDJSON line.
+async fn send_frame(
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    frame: &Value,
+) -> Result<(), HerdrError> {
+    let line = serde_json::to_string(frame).map_err(|e| HerdrError::Protocol(e.to_string()))?;
+    write_half
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| HerdrError::Unavailable(e.to_string()))?;
+    write_half
+        .write_all(b"\n")
+        .await
+        .map_err(|e| HerdrError::Unavailable(e.to_string()))
+}
+
 /// Issue a single request and return the `result` object.
 pub async fn rpc(sock: &Path, method: &str, params: Value) -> Result<Value, HerdrError> {
     let fut = async {
@@ -69,20 +85,11 @@ pub async fn rpc(sock: &Path, method: &str, params: Value) -> Result<Value, Herd
             .map_err(|e| HerdrError::Unavailable(e.to_string()))?;
         let (read_half, mut write_half) = stream.into_split();
 
-        let line = serde_json::to_string(&json!({
-            "id": "1",
-            "method": method,
-            "params": params,
-        }))
-        .map_err(|e| HerdrError::Protocol(e.to_string()))?;
-        write_half
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| HerdrError::Unavailable(e.to_string()))?;
-        write_half
-            .write_all(b"\n")
-            .await
-            .map_err(|e| HerdrError::Unavailable(e.to_string()))?;
+        send_frame(
+            &mut write_half,
+            &json!({ "id": "1", "method": method, "params": params }),
+        )
+        .await?;
 
         let mut lines = BufReader::new(read_half).lines();
         loop {
@@ -161,20 +168,15 @@ async fn open_stream_inner(
         subs.push(json!({ "type": "pane.agent_status_changed", "pane_id": id }));
     }
 
-    let line = serde_json::to_string(&json!({
-        "id": "sub",
-        "method": "events.subscribe",
-        "params": { "subscriptions": subs },
-    }))
-    .map_err(|e| HerdrError::Protocol(e.to_string()))?;
-    write_half
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| HerdrError::Unavailable(e.to_string()))?;
-    write_half
-        .write_all(b"\n")
-        .await
-        .map_err(|e| HerdrError::Unavailable(e.to_string()))?;
+    send_frame(
+        &mut write_half,
+        &json!({
+            "id": "sub",
+            "method": "events.subscribe",
+            "params": { "subscriptions": subs },
+        }),
+    )
+    .await?;
     // Drop the write half without shutting down the write direction, so herdr
     // keeps the subscription open while we only read from it.
     write_half.forget();

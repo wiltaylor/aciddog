@@ -14,7 +14,7 @@ use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation}
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
-use crate::routes::ApiError;
+use crate::error::ApiError;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
@@ -63,7 +63,9 @@ fn now_secs() -> u64 {
 }
 
 /// Extractor that proves the caller holds a valid token. Rejects with 401.
-pub struct AuthUser(#[allow(dead_code)] pub String);
+/// (Single-user system — the subject is always the configured user, so the
+/// claims themselves carry no information worth keeping.)
+pub struct AuthUser;
 
 #[axum::async_trait]
 impl<S> FromRequestParts<S> for AuthUser
@@ -77,8 +79,8 @@ where
         let cfg = Arc::<Config>::from_ref(state);
         let token = bearer_token(parts).or_else(|| query_token(parts));
         let token = token.ok_or_else(ApiError::unauthorized)?;
-        let claims = verify(&cfg, &token)?;
-        Ok(AuthUser(claims.sub))
+        verify(&cfg, &token)?;
+        Ok(AuthUser)
     }
 }
 

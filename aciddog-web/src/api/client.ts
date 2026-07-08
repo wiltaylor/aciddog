@@ -82,31 +82,48 @@ export async function health(): Promise<HealthResult> {
   return res.json();
 }
 
-// Generic guarded passthrough to a herdr socket method. Returns the `result`
-// object the bridge forwards.
-export async function rpc<T = any>(
-  method: string,
-  params: Record<string, unknown> = {},
-): Promise<T> {
-  const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (authToken) headers.authorization = `Bearer ${authToken}`;
-
-  const res = await fetch('/api/rpc', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ method, params }),
-  });
-
+// Attach the token and funnel 401s into the unauthorized handler — the one
+// place this logic lives.
+async function authedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (authToken) headers.set('authorization', `Bearer ${authToken}`);
+  const res = await fetch(path, { ...init, headers });
   if (res.status === 401) {
     onUnauthorized();
     throw new Error('Session expired');
   }
+  return res;
+}
 
+// authedFetch + JSON body/response + error unwrapping.
+async function authedJson<T>(path: string, init: RequestInit, failMsg: string): Promise<T> {
+  const res = await authedFetch(path, init);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data?.error?.message ?? `${method} failed`);
+    throw new Error((data as ErrorBody)?.error?.message ?? failMsg);
   }
   return data as T;
+}
+
+interface ErrorBody {
+  error?: { message?: string };
+}
+
+function jsonInit(body: unknown): RequestInit {
+  return {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  };
+}
+
+// Generic guarded passthrough to a herdr socket method. Returns the `result`
+// object the bridge forwards.
+export function rpc<T = unknown>(
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<T> {
+  return authedJson<T>('/api/rpc', jsonInit({ method, params }), `${method} failed`);
 }
 
 export const listWorkspaces = () =>
@@ -181,36 +198,18 @@ export async function sendImageToPane(
 ): Promise<{ path: string }> {
   const dataUrl = await blobToDataUrl(blob);
   const ext = (blob.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
-  const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (authToken) headers.authorization = `Bearer ${authToken}`;
-  const res = await fetch('/api/agent/image', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ pane_id: paneId, filename: `paste.${ext}`, data_base64: dataUrl }),
-  });
-  if (res.status === 401) {
-    onUnauthorized();
-    throw new Error('Session expired');
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error?.message ?? 'image upload failed');
-  return data as { path: string };
+  return authedJson<{ path: string }>(
+    '/api/agent/image',
+    jsonInit({ pane_id: paneId, filename: `paste.${ext}`, data_base64: dataUrl }),
+    'image upload failed',
+  );
 }
 
 // --- filesystem / git (read-only, for the Files tab) ---------------------
 
-async function apiGet<T>(path: string, params: Record<string, string>): Promise<T> {
+function apiGet<T>(path: string, params: Record<string, string>): Promise<T> {
   const qs = new URLSearchParams(params).toString();
-  const headers: Record<string, string> = {};
-  if (authToken) headers.authorization = `Bearer ${authToken}`;
-  const res = await fetch(`${path}?${qs}`, { headers });
-  if (res.status === 401) {
-    onUnauthorized();
-    throw new Error('Session expired');
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error?.message ?? `${path} failed`);
-  return data as T;
+  return authedJson<T>(`${path}?${qs}`, {}, `${path} failed`);
 }
 
 export const fsList = (path: string) => apiGet<FsList>('/api/fs/list', { path });
@@ -222,31 +221,22 @@ export const gitDiff = (dir: string, path: string) =>
 // Report this browser's terminals-view size (in character cells); the bridge
 // sizes herdr to the smallest across connected browsers.
 export function reportViewport(id: string, cols: number, rows: number): void {
-  const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (authToken) headers.authorization = `Bearer ${authToken}`;
-  void fetch('/api/terminal/viewport', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ id, cols, rows }),
-  }).catch(() => {});
+  void authedFetch('/api/terminal/viewport', jsonInit({ id, cols, rows })).catch(() => {});
 }
 
 // Ensure a workspace's isolated desktop is running; returns its display number
-// (the websockify ?token). 0 on failure.
+// (the websockify ?token). 0 on failure (callers show "disconnected").
 export async function ensureDesktop(workspaceId: string): Promise<number> {
-  const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (authToken) headers.authorization = `Bearer ${authToken}`;
-  const res = await fetch('/api/desktop/ensure', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ workspace_id: workspaceId }),
-  });
-  if (res.status === 401) {
-    onUnauthorized();
-    throw new Error('Session expired');
+  try {
+    const data = await authedJson<{ number?: unknown }>(
+      '/api/desktop/ensure',
+      jsonInit({ workspace_id: workspaceId }),
+      'desktop ensure failed',
+    );
+    return typeof data.number === 'number' ? data.number : 0;
+  } catch {
+    return 0;
   }
-  const data = await res.json().catch(() => ({}));
-  return typeof data?.number === 'number' ? data.number : 0;
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {

@@ -107,10 +107,7 @@ impl Config {
         // Agent control channel + paste scratch dir, under ~/.webui by default.
         let webui_dir =
             PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".webui");
-        let agent_socket = match std::env::var("WEBUI_AGENT_SOCK") {
-            Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
-            _ => webui_dir.join("agent.sock"),
-        };
+        let agent_socket = crate::agentsock::agent_socket_path();
         let pastes_dir = webui_dir.join("pastes");
         let vnc_tokens = webui_dir.join("vnc-tokens");
 

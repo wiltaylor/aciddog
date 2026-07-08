@@ -211,11 +211,41 @@ body {
   min-height: 0;
 }
 .main-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   color: var(--danger-fg);
   background: var(--danger-bg);
   border-bottom: 1px solid var(--danger);
   padding: 6px 14px;
   font-size: 12px;
+}
+.main-error span {
+  flex: 1;
+  min-width: 0;
+}
+.main-error-x {
+  display: inline-flex;
+  align-items: center;
+  background: none;
+  border: 0;
+  padding: 2px;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.7;
+}
+.main-error-x:hover {
+  opacity: 1;
+}
+
+/* Refresh button spins while a manual refresh is in flight. */
+.ftopbar-icon-btn.is-loading svg {
+  animation: spin 1s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 .tabstrip {
   display: flex;

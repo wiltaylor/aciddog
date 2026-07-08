@@ -29,11 +29,25 @@ export default function Sidebar(props: {
     props.onClose?.();
   };
 
+  // The nav rows contain nested buttons, so they can't be <button>s themselves;
+  // give the divs button semantics + keyboard activation instead.
+  const keyActivate = (fn: () => void) => (e: KeyboardEvent) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fn();
+    }
+  };
+
   return (
     <nav class="fsidebar" classList={{ 'is-open': props.open }}>
       <div class="side-head">
         <span class="fsidebar-section">Workspaces</span>
-        <button class="side-add" title="New workspace" onClick={() => void props.session.addWorkspace()}>
+        <button
+          class="side-add"
+          title="New workspace"
+          aria-label="New workspace"
+          onClick={() => void props.session.addWorkspace()}
+        >
           <Plus size={14} strokeWidth={1.5} />
         </button>
       </div>
@@ -43,7 +57,10 @@ export default function Sidebar(props: {
           <div
             class="side-item"
             classList={{ 'is-active': state.activeWorkspaceId === w.workspace_id }}
+            role="button"
+            tabIndex={0}
             onClick={() => selectWorkspace(w.workspace_id)}
+            onKeyDown={keyActivate(() => selectWorkspace(w.workspace_id))}
           >
             <StatusDot tone={statusTone(w.agent_status)} />
             <InlineEdit
@@ -55,6 +72,7 @@ export default function Sidebar(props: {
             <button
               class="side-x"
               title="Close workspace"
+              aria-label="Close workspace"
               onClick={(e) => {
                 e.stopPropagation();
                 void props.session.removeWorkspace(w.workspace_id);
@@ -78,10 +96,16 @@ export default function Sidebar(props: {
           {(a) => (
             <div
               class="side-item"
+              role="button"
+              tabIndex={0}
               onClick={() => {
                 props.session.jumpToAgent(a);
                 props.onClose?.();
               }}
+              onKeyDown={keyActivate(() => {
+                props.session.jumpToAgent(a);
+                props.onClose?.();
+              })}
             >
               <StatusBadge status={a.agent_status} />
               <span class="side-label">{a.agent}</span>
@@ -94,15 +118,30 @@ export default function Sidebar(props: {
       {/* On mobile the topbar collapses, so its actions live here. */}
       <Show when={isMobile()}>
         <div class="fsidebar-footer">
-          <button class="ftopbar-icon-btn" title="Refresh" onClick={() => props.onRefresh?.()}>
+          <button
+            class="ftopbar-icon-btn"
+            title="Refresh"
+            aria-label="Refresh"
+            onClick={() => props.onRefresh?.()}
+          >
             <RefreshCw size={16} strokeWidth={1.5} />
           </button>
-          <button class="ftopbar-icon-btn" title="Toggle theme" onClick={() => props.onToggleTheme?.()}>
+          <button
+            class="ftopbar-icon-btn"
+            title="Toggle theme"
+            aria-label="Toggle theme"
+            onClick={() => props.onToggleTheme?.()}
+          >
             <Show when={props.dark?.()} fallback={<Sun size={16} strokeWidth={1.5} />}>
               <Moon size={16} strokeWidth={1.5} />
             </Show>
           </button>
-          <button class="ftopbar-icon-btn" title="Sign out" onClick={() => props.onLogout?.()}>
+          <button
+            class="ftopbar-icon-btn"
+            title="Sign out"
+            aria-label="Sign out"
+            onClick={() => props.onLogout?.()}
+          >
             <LogOut size={16} strokeWidth={1.5} />
           </button>
         </div>

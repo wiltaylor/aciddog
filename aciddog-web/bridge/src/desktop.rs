@@ -44,7 +44,8 @@ pub async fn ensure_for_workspace(
     Some(n)
 }
 
-async fn workspace_number(cfg: &Config, workspace_id: &str) -> Option<u32> {
+/// Fetch `workspace.list` and return the first workspace matching `pred`.
+async fn find_workspace(cfg: &Config, pred: impl Fn(&Value) -> bool) -> Option<Value> {
     let result = herdr::rpc(&cfg.socket_path, "workspace.list", json!({}))
         .await
         .ok()?;
@@ -52,24 +53,28 @@ async fn workspace_number(cfg: &Config, workspace_id: &str) -> Option<u32> {
         .get("workspaces")?
         .as_array()?
         .iter()
-        .find(|w| w.get("workspace_id").and_then(Value::as_str) == Some(workspace_id))
-        .and_then(|w| w.get("number"))
-        .and_then(Value::as_u64)
-        .map(|n| n as u32)
+        .find(|w| pred(w))
+        .cloned()
+}
+
+async fn workspace_number(cfg: &Config, workspace_id: &str) -> Option<u32> {
+    find_workspace(cfg, |w| {
+        w.get("workspace_id").and_then(Value::as_str) == Some(workspace_id)
+    })
+    .await?
+    .get("number")
+    .and_then(Value::as_u64)
+    .map(|n| n as u32)
 }
 
 async fn workspace_for_number(cfg: &Config, n: u32) -> Option<String> {
-    let result = herdr::rpc(&cfg.socket_path, "workspace.list", json!({}))
-        .await
-        .ok()?;
-    result
-        .get("workspaces")?
-        .as_array()?
-        .iter()
-        .find(|w| w.get("number").and_then(Value::as_u64) == Some(n as u64))
-        .and_then(|w| w.get("workspace_id"))
-        .and_then(Value::as_str)
-        .map(String::from)
+    find_workspace(cfg, |w| {
+        w.get("number").and_then(Value::as_u64) == Some(n as u64)
+    })
+    .await?
+    .get("workspace_id")
+    .and_then(Value::as_str)
+    .map(String::from)
 }
 
 /// Spawn `desktop-up <n>` (idempotent) if we haven't already, refresh the

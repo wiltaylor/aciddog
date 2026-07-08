@@ -59,6 +59,13 @@ export interface SessionState {
   activePaneId: string | null;
 }
 
+// Display label for a pane: its explicit label, else its agent name, else the
+// short tail of its id.
+export function paneLabel(state: SessionState, paneId: string): string {
+  const p = state.panes.find((pp) => pp.pane_id === paneId);
+  return p?.label ?? p?.agent ?? paneId.split(':').pop() ?? paneId;
+}
+
 // The pane shown on mobile (single-pane view): the web-selected pane if it's
 // still in the current layout, else herdr's focused pane, else the first.
 export function displayPaneId(state: SessionState): string | null {
@@ -224,6 +231,10 @@ export function createSessionStore() {
 
   function setActivePane(paneId: string | null) {
     setState('activePaneId', paneId);
+  }
+
+  function clearError() {
+    setState('error', null);
   }
 
   // --- selection ----------------------------------------------------------
@@ -431,6 +442,7 @@ export function createSessionStore() {
     renameExtraTab,
     setExtraTabUrl,
     setActivePane,
+    clearError,
   };
 }
 

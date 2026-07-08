@@ -3,7 +3,7 @@ import { PanelRight, PanelBottom, X } from 'lucide-solid';
 
 import type { LayoutPane, PaneLayout } from '../api/types';
 import type { SessionStore } from '../state/session';
-import { displayPaneId } from '../state/session';
+import { displayPaneId, paneLabel } from '../state/session';
 import { useIsMobile } from '../state/mobile';
 import { reportViewport } from '../api/client';
 import Terminal from './Terminal';
@@ -48,11 +48,6 @@ export default function PaneCanvas(props: { session: SessionStore }) {
     top: '0',
     width: '100%',
     height: '100%',
-  };
-
-  const paneLabel = (paneId: string) => {
-    const p = state.panes.find((pp) => pp.pane_id === paneId);
-    return p?.label ?? p?.agent ?? paneId.split(':').pop() ?? paneId;
   };
 
   // Web-side active pane (in the store, so the image-paste handler can target
@@ -142,24 +137,27 @@ export default function PaneCanvas(props: { session: SessionStore }) {
                       <div class="pane-frame-head">
                         <InlineEdit
                           class="pane-frame-label"
-                          value={paneLabel(paneId)}
+                          value={paneLabel(state, paneId)}
                           onRename={(label) => void props.session.renamePane(paneId, label)}
                         />
                         <span class="pane-frame-actions">
                           <button
                             title="Split right"
+                            aria-label="Split right"
                             onClick={() => void props.session.split(paneId, 'right')}
                           >
                             <PanelRight size={13} strokeWidth={1.5} />
                           </button>
                           <button
                             title="Split down"
+                            aria-label="Split down"
                             onClick={() => void props.session.split(paneId, 'down')}
                           >
                             <PanelBottom size={13} strokeWidth={1.5} />
                           </button>
                           <button
                             title="Close pane"
+                            aria-label="Close pane"
                             onClick={() => void props.session.removePane(paneId)}
                           >
                             <X size={13} strokeWidth={1.5} />

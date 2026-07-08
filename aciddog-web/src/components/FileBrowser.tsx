@@ -16,9 +16,11 @@ export default function FileBrowser(props: { dir: string }) {
   const [mode, setMode] = createSignal<'files' | 'git'>('files');
   const [selected, setSelected] = createSignal<string | null>(null);
   const [file, setFile] = createSignal<FsRead | null>(null);
+  const [fileError, setFileError] = createSignal<string | null>(null);
   const [git, setGit] = createSignal<GitStatus | null>(null);
   const [diffPath, setDiffPath] = createSignal<string | null>(null);
   const [diff, setDiff] = createSignal('');
+  const [diffError, setDiffError] = createSignal<string | null>(null);
   // Mobile: the tree/git list is an off-canvas drawer over the viewer. Starts
   // open (browse first); picking a file closes it so the viewer fills the screen.
   const [sideOpen, setSideOpen] = createSignal(true);
@@ -28,8 +30,10 @@ export default function FileBrowser(props: { dir: string }) {
     setSideOpen(false);
     try {
       setFile(await fsRead(path));
+      setFileError(null);
     } catch (e) {
-      setFile({ path, content: String(e), truncated: false, binary: false });
+      setFile(null);
+      setFileError(e instanceof Error ? e.message : String(e));
     }
   };
   const loadGit = async () => {
@@ -44,8 +48,10 @@ export default function FileBrowser(props: { dir: string }) {
     setSideOpen(false);
     try {
       setDiff((await gitDiff(props.dir, relPath)).diff);
+      setDiffError(null);
     } catch (e) {
-      setDiff(String(e));
+      setDiff('');
+      setDiffError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -55,6 +61,7 @@ export default function FileBrowser(props: { dir: string }) {
         <button
           class="files-side-toggle"
           title="Browse files"
+          aria-label="Browse files"
           onClick={() => setSideOpen((v) => !v)}
         >
           <PanelLeft size={16} strokeWidth={1.5} />
@@ -102,13 +109,28 @@ export default function FileBrowser(props: { dir: string }) {
         </div>
 
         <div class="files-main">
-          <Show when={mode() === 'files'} fallback={<DiffView text={diff()} path={diffPath()} />}>
-            <Show when={file()} fallback={<div class="files-empty">Select a file to view.</div>}>
+          <Show
+            when={mode() === 'files'}
+            fallback={
               <Show
-                when={!file()!.binary}
-                fallback={<div class="files-empty">Binary file — not shown.</div>}
+                when={!diffError()}
+                fallback={<div class="files-empty">Could not load diff: {diffError()}</div>}
               >
-                <CodeView content={file()!.content ?? ''} filename={file()!.path} />
+                <DiffView text={diff()} path={diffPath()} />
+              </Show>
+            }
+          >
+            <Show
+              when={!fileError()}
+              fallback={<div class="files-empty">Could not open file: {fileError()}</div>}
+            >
+              <Show when={file()} fallback={<div class="files-empty">Select a file to view.</div>}>
+                <Show
+                  when={!file()!.binary}
+                  fallback={<div class="files-empty">Binary file — not shown.</div>}
+                >
+                  <CodeView content={file()!.content ?? ''} filename={file()!.path} />
+                </Show>
               </Show>
             </Show>
           </Show>

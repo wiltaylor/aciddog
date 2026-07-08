@@ -5,10 +5,67 @@
 
 use std::path::{Path, PathBuf};
 
+use axum::extract::{Query, State};
+use axum::Json;
+use serde::Deserialize;
 use serde_json::{json, Value};
+
+use crate::auth::AuthUser;
+use crate::error::ApiError;
+use crate::routes::AppState;
 
 const MAX_ENTRIES: usize = 2000;
 const MAX_READ_BYTES: usize = 2 * 1024 * 1024;
+
+/* ---------------------------- HTTP handlers ------------------------------ */
+
+#[derive(Deserialize)]
+pub struct PathQ {
+    path: String,
+}
+
+#[derive(Deserialize)]
+pub struct DirQ {
+    dir: String,
+}
+
+#[derive(Deserialize)]
+pub struct DirPathQ {
+    dir: String,
+    path: String,
+}
+
+pub async fn list_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<PathQ>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(list_dir(&state.cfg.fs_root, &q.path).await?))
+}
+
+pub async fn read_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<PathQ>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(read_file(&state.cfg.fs_root, &q.path).await?))
+}
+
+pub async fn status_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<DirQ>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(git_status(&state.cfg.fs_root, &q.dir).await?))
+}
+
+pub async fn diff_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<DirPathQ>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(git_diff(&state.cfg.fs_root, &q.dir, &q.path).await?))
+}
 
 pub enum FsError {
     NotFound(String),

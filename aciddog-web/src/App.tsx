@@ -1,5 +1,5 @@
 import { createMemo, For, onCleanup, onMount, Show } from 'solid-js';
-import { SquareTerminal, RefreshCw, LogOut, Sun, Moon, Menu } from 'lucide-solid';
+import { SquareTerminal, RefreshCw, LogOut, Sun, Moon, Menu, X } from 'lucide-solid';
 import { createSignal } from 'solid-js';
 
 import { StatusDot } from './forge/ui';
@@ -110,6 +110,7 @@ function Dashboard() {
         <button
           class="ftopbar-icon-btn ftopbar-hamburger"
           title="Menu"
+          aria-label="Menu"
           onClick={() => setDrawerOpen((v) => !v)}
         >
           <Menu size={18} strokeWidth={1.5} />
@@ -136,15 +137,26 @@ function Dashboard() {
           </span>
           {/* On mobile these move into the drawer footer (see Sidebar). */}
           <Show when={!isMobile()}>
-            <button class="ftopbar-icon-btn" onClick={() => void session.refresh()} title="Refresh">
+            <button
+              class="ftopbar-icon-btn"
+              classList={{ 'is-loading': state.loading }}
+              onClick={() => void session.refresh()}
+              title="Refresh"
+              aria-label="Refresh"
+            >
               <RefreshCw size={16} strokeWidth={1.5} />
             </button>
-            <button class="ftopbar-icon-btn" onClick={toggleTheme} title="Toggle theme">
+            <button
+              class="ftopbar-icon-btn"
+              onClick={toggleTheme}
+              title="Toggle theme"
+              aria-label="Toggle theme"
+            >
               <Show when={dark()} fallback={<Sun size={16} strokeWidth={1.5} />}>
                 <Moon size={16} strokeWidth={1.5} />
               </Show>
             </button>
-            <button class="ftopbar-icon-btn" onClick={logout} title="Sign out">
+            <button class="ftopbar-icon-btn" onClick={logout} title="Sign out" aria-label="Sign out">
               <LogOut size={16} strokeWidth={1.5} />
             </button>
           </Show>
@@ -166,7 +178,17 @@ function Dashboard() {
 
       <main class="app-main">
         <Show when={state.error}>
-          <div class="main-error">{state.error}</div>
+          <div class="main-error">
+            <span>{state.error}</span>
+            <button
+              class="main-error-x"
+              title="Dismiss"
+              aria-label="Dismiss error"
+              onClick={() => session.clearError()}
+            >
+              <X size={14} strokeWidth={1.5} />
+            </button>
+          </div>
         </Show>
         <TabStrip session={session} />
         {/* Mobile-only per-pane switcher (panes can't sit side-by-side). */}

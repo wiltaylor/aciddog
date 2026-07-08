@@ -12,6 +12,15 @@ export default function TabStrip(props: { session: SessionStore }) {
   const extras = () =>
     state.activeWorkspaceId ? state.extraTabs[state.activeWorkspaceId] ?? [] : [];
 
+  // Tabs contain nested buttons, so they can't be <button>s themselves; give
+  // the divs button semantics + keyboard activation instead.
+  const keyActivate = (fn: () => void) => (e: KeyboardEvent) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fn();
+    }
+  };
+
   return (
     <div class="tabstrip">
       <For each={tabs()}>
@@ -19,7 +28,10 @@ export default function TabStrip(props: { session: SessionStore }) {
           <div
             class="tab"
             classList={{ 'is-active': !state.activeExtraTabId && state.activeTabId === t.tab_id }}
+            role="button"
+            tabIndex={0}
             onClick={() => props.session.selectTab(t.tab_id)}
+            onKeyDown={keyActivate(() => props.session.selectTab(t.tab_id))}
           >
             <InlineEdit
               class="tab-label"
@@ -29,6 +41,7 @@ export default function TabStrip(props: { session: SessionStore }) {
             <button
               class="tab-x"
               title="Close tab"
+              aria-label="Close tab"
               onClick={(e) => {
                 e.stopPropagation();
                 void props.session.removeTab(t.tab_id);
@@ -45,7 +58,10 @@ export default function TabStrip(props: { session: SessionStore }) {
           <div
             class="tab tab-extra"
             classList={{ 'is-active': state.activeExtraTabId === t.id }}
+            role="button"
+            tabIndex={0}
             onClick={() => props.session.selectExtraTab(t.id)}
+            onKeyDown={keyActivate(() => props.session.selectExtraTab(t.id))}
           >
             {t.kind === 'desktop' ? (
               <Monitor size={13} strokeWidth={1.5} />
@@ -62,6 +78,7 @@ export default function TabStrip(props: { session: SessionStore }) {
             <button
               class="tab-x"
               title="Close"
+              aria-label="Close tab"
               onClick={(e) => {
                 e.stopPropagation();
                 props.session.closeExtraTab(t.id);
@@ -75,13 +92,19 @@ export default function TabStrip(props: { session: SessionStore }) {
 
       <Show when={state.activeWorkspaceId}>
         <div class="tab-adds">
-          <button class="tab-add" title="New tab" onClick={() => void props.session.addTab()}>
+          <button
+            class="tab-add"
+            title="New tab"
+            aria-label="New tab"
+            onClick={() => void props.session.addTab()}
+          >
             <Plus size={14} strokeWidth={1.5} />
           </button>
           <Show when={state.features.desktop}>
             <button
               class="tab-add"
               title="New desktop tab"
+              aria-label="New desktop tab"
               onClick={() => props.session.openExtraTab('desktop')}
             >
               <Monitor size={14} strokeWidth={1.5} />
@@ -91,6 +114,7 @@ export default function TabStrip(props: { session: SessionStore }) {
             <button
               class="tab-add"
               title="New web page tab"
+              aria-label="New web page tab"
               onClick={() => props.session.openExtraTab('web')}
             >
               <Globe size={14} strokeWidth={1.5} />
@@ -99,6 +123,7 @@ export default function TabStrip(props: { session: SessionStore }) {
           <button
             class="tab-add"
             title="New files tab"
+            aria-label="New files tab"
             onClick={() => props.session.openExtraTab('files')}
           >
             <FolderTree size={14} strokeWidth={1.5} />

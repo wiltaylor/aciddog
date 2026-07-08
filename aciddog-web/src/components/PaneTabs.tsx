@@ -1,7 +1,7 @@
 import { For } from 'solid-js';
 
 import type { SessionStore } from '../state/session';
-import { displayPaneId } from '../state/session';
+import { displayPaneId, paneLabel } from '../state/session';
 
 // Secondary tab row (mobile): one tab per pane of the active herdr tab, so panes
 // that would sit side-by-side in a TUI split can be switched one at a time.
@@ -9,11 +9,6 @@ import { displayPaneId } from '../state/session';
 export default function PaneTabs(props: { session: SessionStore }) {
   const state = props.session.state;
   const panes = () => state.layout?.panes ?? [];
-
-  const paneLabel = (paneId: string) => {
-    const p = state.panes.find((pp) => pp.pane_id === paneId);
-    return p?.label ?? p?.agent ?? paneId.split(':').pop() ?? paneId;
-  };
 
   return (
     <div class="pane-tabs">
@@ -24,7 +19,7 @@ export default function PaneTabs(props: { session: SessionStore }) {
             classList={{ 'is-active': displayPaneId(state) === p.pane_id }}
             onClick={() => props.session.setActivePane(p.pane_id)}
           >
-            {paneLabel(p.pane_id)}
+            {paneLabel(state, p.pane_id)}
           </div>
         )}
       </For>
