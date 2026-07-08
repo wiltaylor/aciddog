@@ -38,7 +38,16 @@ export default function Terminal(props: { paneId: string; onOpenUrl?: (uri: stri
       }),
     );
     term.open(host);
-    safeFit(fit);
+    // Fit to the pane box and publish the resulting cell dimensions on the host
+    // so PaneCanvas can size herdr to what actually fits (see reportSize).
+    const stampSize = () => {
+      safeFit(fit);
+      if (host) {
+        host.dataset.cols = String(term.cols);
+        host.dataset.rows = String(term.rows);
+      }
+    };
+    stampSize();
 
     // Keep the theme in sync with the app's light/dark toggle.
     const themeObserver = new MutationObserver(() => (term.options.theme = buildTheme()));
@@ -48,7 +57,7 @@ export default function Terminal(props: { paneId: string; onOpenUrl?: (uri: stri
     });
 
     // Refit on container resize (display only — herdr owns the real pane size).
-    const resizeObserver = new ResizeObserver(() => safeFit(fit));
+    const resizeObserver = new ResizeObserver(() => stampSize());
     resizeObserver.observe(host);
 
     // Forward keystrokes to the pane.

@@ -7,24 +7,6 @@ import { reportViewport } from '../api/client';
 import Terminal from './Terminal';
 import InlineEdit from './InlineEdit';
 
-// Measure a monospace cell for the terminal font (once). Height is estimated
-// from the width (typical mono aspect); erring slightly large keeps the reported
-// size a touch small, so herdr never renders wider than the browser.
-let cell: { w: number; h: number } | null = null;
-function cellSize() {
-  if (cell) return cell;
-  const c = document.createElement('canvas');
-  const ctx = c.getContext('2d');
-  let w = 7.2;
-  if (ctx) {
-    ctx.font =
-      "12px 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace";
-    w = ctx.measureText('M').width || 7.2;
-  }
-  cell = { w, h: w * 2.15 };
-  return cell;
-}
-
 const viewportId = crypto.randomUUID();
 
 // Renders the active tab's panes in their real TUI split arrangement, by
@@ -70,19 +52,53 @@ export default function PaneCanvas(props: { session: SessionStore }) {
     return state.highlightPaneId === paneId || layout()?.focused_pane_id === paneId;
   };
 
-  // Report the canvas size (in cells) to the bridge so herdr sizes to the
-  // smallest connected viewer. Heartbeat doubles as the keepalive.
+  // Tell the bridge what size to render herdr at, so it sizes to the smallest
+  // connected viewer (and reflows when this browser resizes). herdr sizes each
+  // pane to a fraction of its "area"; each browser pane's xterm reports the
+  // exact cols/rows that fit it (Terminal stamps data-cols/rows). The area that
+  // keeps a pane within its xterm is cols / paneFraction, so the area that keeps
+  // *every* pane within its xterm is the min of that over panes. Report that;
+  // the bridge adds herdr's own chrome to derive the client terminal size.
   let canvasEl: HTMLDivElement | undefined;
   const reportSize = () => {
-    const w = canvasEl?.clientWidth ?? 0;
-    const h = canvasEl?.clientHeight ?? 0;
-    if (w < 40 || h < 40) return; // hidden (a desktop/web tab is showing)
-    const { w: cw, h: ch } = cellSize();
-    reportViewport(viewportId, Math.floor(w / cw), Math.floor(h / ch));
+    const lay = layout();
+    if (!lay || !canvasEl) return;
+    if (canvasEl.clientWidth < 40 || canvasEl.clientHeight < 40) return; // hidden tab
+    const a = lay.area;
+    let minCols = Infinity;
+    let minRows = Infinity;
+    for (const p of lay.panes) {
+      const host = canvasEl.querySelector(
+        `[data-pane="${p.pane_id}"] .terminal-host`,
+      ) as HTMLElement | null;
+      const cols = host ? Number(host.dataset.cols) : NaN;
+      const rows = host ? Number(host.dataset.rows) : NaN;
+      if (!cols || !rows) continue; // not fitted yet — next tick
+      const fracW = a.width > 0 ? p.rect.width / a.width : 1;
+      const fracH = a.height > 0 ? p.rect.height / a.height : 1;
+      if (fracW > 0) minCols = Math.min(minCols, cols / fracW);
+      if (fracH > 0) minRows = Math.min(minRows, rows / fracH);
+    }
+    if (!isFinite(minCols) || !isFinite(minRows)) return;
+    reportViewport(viewportId, Math.max(20, Math.floor(minCols)), Math.max(5, Math.floor(minRows)));
   };
   onMount(() => {
-    const timer = window.setInterval(reportSize, 2000);
-    onCleanup(() => clearInterval(timer));
+    // React promptly to browser/layout resizes (debounced so terminals have
+    // refitted first), with a slow heartbeat as keepalive + catch-all.
+    let deb: number | undefined;
+    const schedule = () => {
+      if (deb) clearTimeout(deb);
+      deb = window.setTimeout(reportSize, 200);
+    };
+    const ro = new ResizeObserver(schedule);
+    if (canvasEl) ro.observe(canvasEl);
+    const beat = window.setInterval(reportSize, 2000);
+    reportSize();
+    onCleanup(() => {
+      ro.disconnect();
+      clearInterval(beat);
+      if (deb) clearTimeout(deb);
+    });
   });
 
   return (
@@ -94,7 +110,7 @@ export default function PaneCanvas(props: { session: SessionStore }) {
             return (
               <Show when={lp()}>
                 {(p) => (
-                  <div class="pane-box" style={boxStyle(layout()!, p())}>
+                  <div class="pane-box" data-pane={paneId} style={boxStyle(layout()!, p())}>
                     <div
                       class="pane-frame"
                       classList={{ 'is-focused': isActive(paneId) }}
