@@ -16,14 +16,13 @@ COPY bridge/ .
 RUN cargo build --release --bin web-herdr-bridge --bin previewproxy
 
 # ---- runtime ----
-FROM debian:bookworm-slim AS runtime
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      nginx xvfb x11vnc websockify openbox xterm \
-      x11-utils x11-xserver-utils fonts-dejavu-core \
-      supervisor procps ca-certificates curl tini bash \
+FROM fedora:latest AS runtime
+RUN dnf -y install \
+      nginx xorg-x11-server-Xvfb x11vnc python3-websockify openbox xterm \
+      dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
       git ripgrep nodejs npm \
-    && rm -rf /var/lib/apt/lists/*
+      gawk tar gzip xz findutils \
+    && dnf clean all
 
 # herdr (statically linked); install.sh honours HERDR_INSTALL_DIR.
 RUN curl -fsSL https://herdr.dev/install.sh | HERDR_INSTALL_DIR=/usr/local/bin sh \
@@ -46,7 +45,7 @@ COPY --from=bridge /app/bridge/target/release/previewproxy /usr/local/bin/
 
 # configs + scripts
 COPY docker/nginx.conf /etc/nginx/nginx.conf
-COPY docker/supervisord.conf /etc/supervisor/conf.d/web-herdr.conf
+COPY docker/supervisord.conf /etc/supervisor/web-herdr.conf
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/seed-herdr.sh /usr/local/bin/seed-herdr.sh
 
@@ -54,5 +53,5 @@ RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/seed-herdr.sh \
     && chown -R overseer:overseer /home/overseer
 
 EXPOSE 8080
-ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["/usr/local/bin/entrypoint.sh"]
+# Docker's built-in init (compose `init: true`) reaps zombies (replaces tini).
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

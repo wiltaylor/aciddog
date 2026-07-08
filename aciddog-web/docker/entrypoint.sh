@@ -5,6 +5,6 @@ set -e
 mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix || true
 
 # nginx runtime dirs.
-mkdir -p /var/log/nginx /var/lib/nginx/body || true
+mkdir -p /var/log/nginx /var/lib/nginx/tmp /run || true
 
-exec /usr/bin/supervisord -n -c /etc/supervisor/supervisord.conf
+exec supervisord -n -c /etc/supervisor/web-herdr.conf

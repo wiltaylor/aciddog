@@ -44,10 +44,14 @@ build:
 preview:
     npm run preview
 
-# build and run the full demo container (http://localhost:8080)
+# build and run the container (http://localhost:8080)
 demo:
     docker compose up --build
 
-# stop and remove the demo container
+# stop and remove the container (keeps the home volume)
 demo-down:
     docker compose down
+
+# stop the container AND wipe the overseer-home volume (fresh start next time)
+demo-reset:
+    docker compose down -v

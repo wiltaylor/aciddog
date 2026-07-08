@@ -19,6 +19,8 @@ services:
     volumes:
       # Persist the overseer user's home (herdr session + your files/projects).
       - overseer-home:/home/overseer
+    # Reap zombies (PID 1 init) — replaces tini, which Fedora doesn't package.
+    init: true
     shm_size: "256m"
     restart: unless-stopped
 

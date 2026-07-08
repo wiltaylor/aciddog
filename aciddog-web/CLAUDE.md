@@ -35,8 +35,11 @@ connected to herdr through a Rust bridge, behind JWT login.
 
 ### Container (`Dockerfile`, `docker-compose.yml`, `docker/`)
 
-`just demo` builds one image (debian-bookworm-slim) running the whole stack under
-supervisord, behind nginx on **:8080** (only exposed port):
+`just demo` builds one image (fedora, for current dev-tool versions) running the
+whole stack under supervisord (self-contained config, PID1 via compose
+`init: true`), behind nginx on **:8080** (only exposed port). The SPA/bridge
+build stages stay on node/rust bookworm; the Rust binaries run on Fedora's newer
+glibc fine. `just demo-reset` wipes the home volume.
 
 - SPA + `/api`→bridge + `/websockify`→websockify + `/preview/`→preview proxy.
 - OS user **`overseer`**; `/home/overseer` is a **named volume** (persists the
