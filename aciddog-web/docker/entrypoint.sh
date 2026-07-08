@@ -11,6 +11,12 @@ if [ -z "$(ls -A /home/overseer 2>/dev/null)" ]; then
     echo "entrypoint: seeded /home/overseer from /etc/skel"
 fi
 
+# Give the overseer OS account the same password as the web login (from
+# compose), so you can su/login as overseer with the same credentials.
+if [ -n "${HERDR_WEB_PASS:-}" ]; then
+    echo "overseer:${HERDR_WEB_PASS}" | chpasswd
+fi
+
 # X server socket dir.
 mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix || true
 
