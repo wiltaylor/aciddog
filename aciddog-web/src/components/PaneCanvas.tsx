@@ -1,4 +1,4 @@
-import { createMemo, For, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, Show } from 'solid-js';
 import { PanelRight, PanelBottom, X } from 'lucide-solid';
 
 import type { LayoutPane, PaneLayout } from '../api/types';
@@ -34,6 +34,22 @@ export default function PaneCanvas(props: { session: SessionStore }) {
     return p?.label ?? p?.agent ?? paneId.split(':').pop() ?? paneId;
   };
 
+  // Web-side active pane: clicking/focusing a pane rings it. Selection is
+  // web-only (we don't move herdr's TUI focus), so we can't rely on the
+  // layout's focused_pane_id here. Reset when the tab changes so a fresh tab
+  // falls back to herdr's focus / the jumped-to agent pane.
+  const [activePane, setActivePane] = createSignal<string | null>(null);
+  createEffect(() => {
+    state.activeTabId;
+    setActivePane(null);
+  });
+
+  const isActive = (paneId: string) => {
+    const explicit = activePane();
+    if (explicit) return explicit === paneId;
+    return state.highlightPaneId === paneId || layout()?.focused_pane_id === paneId;
+  };
+
   return (
     <Show when={paneIds().length > 0} fallback={<div class="canvas-empty">No panes in this tab.</div>}>
       <div class="pane-canvas">
@@ -46,11 +62,9 @@ export default function PaneCanvas(props: { session: SessionStore }) {
                   <div class="pane-box" style={boxStyle(layout()!, p())}>
                     <div
                       class="pane-frame"
-                      classList={{
-                        'is-focused':
-                          layout()!.focused_pane_id === paneId ||
-                          state.highlightPaneId === paneId,
-                      }}
+                      classList={{ 'is-focused': isActive(paneId) }}
+                      onMouseDown={() => setActivePane(paneId)}
+                      onFocusIn={() => setActivePane(paneId)}
                     >
                       <div class="pane-frame-head">
                         <InlineEdit
