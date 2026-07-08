@@ -1,0 +1,5 @@
+# Launched by openbox on the container's X display. Shows some desktop apps in
+# the noVNC view — notably herdr's own TUI running in an xterm.
+xsetroot -solid "#0B0D10" &
+xclock -digital -update 1 -geometry 220x60+20+20 &
+xterm -fa 'DejaVu Sans Mono' -fs 11 -geometry 120x34+20+100 -title "herdr" -e herdr &

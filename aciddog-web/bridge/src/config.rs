@@ -24,6 +24,12 @@ pub struct Config {
     pub jwt_secret: Vec<u8>,
     /// Lifetime of an issued token, in seconds.
     pub token_ttl_secs: u64,
+    /// Whether the noVNC desktop view is available (set in the demo container).
+    pub feature_desktop: bool,
+    /// Whether the web preview browser is available.
+    pub feature_preview: bool,
+    /// Initial URL shown in the preview browser.
+    pub preview_default_url: String,
 }
 
 impl Config {
@@ -81,8 +87,18 @@ impl Config {
             pass_hash,
             jwt_secret,
             token_ttl_secs,
+            feature_desktop: env_bool("HERDR_WEB_DESKTOP"),
+            feature_preview: env_bool("HERDR_WEB_PREVIEW"),
+            preview_default_url: env_or("HERDR_WEB_PREVIEW_DEFAULT_URL", ""),
         })
     }
+}
+
+fn env_bool(key: &str) -> bool {
+    matches!(
+        std::env::var(key).unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 fn env_or(key: &str, default: &str) -> String {

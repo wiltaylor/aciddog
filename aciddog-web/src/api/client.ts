@@ -42,6 +42,8 @@ export async function login(user: string, pass: string): Promise<LoginResult> {
 
 export interface HealthResult {
   herdr: 'connected' | 'down';
+  features?: { desktop?: boolean; preview?: boolean };
+  previewDefaultUrl?: string;
 }
 
 export async function health(): Promise<HealthResult> {

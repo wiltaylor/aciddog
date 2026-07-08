@@ -22,6 +22,30 @@ browser ──/api──▶ Vite proxy ──▶ Rust bridge :8787 ──NDJSON�
   not running, starts one (`herdr server`) before serving.
 - **Live updates:** herdr events stream over SSE; pane output is polled.
 
+## Demo container
+
+The fastest way to see everything running — herdr, the bridge, the UI, a Linux
+desktop, and a preview browser — is the demo image:
+
+```sh
+just demo            # docker compose up --build  →  http://localhost:8080
+```
+
+Log in with the credentials from `docker-compose.yml` (default `user` /
+`password`; both come from `HERDR_WEB_USER` / `HERDR_WEB_PASS` env). The topbar
+has three modes:
+
+- **Terminals** — the herdr workspaces/tabs/panes (a few are seeded on start).
+- **Desktop** — a live [noVNC](https://novnc.com/) view of the container's X
+  session, including herdr's own TUI running in an xterm. Interactive.
+- **Browser** — an in-app browser (URL bar + back/forward/refresh) that previews
+  web apps running in the container through a transparent reverse proxy. It
+  defaults to the bundled nginx test site (`http://localhost:8090`); the proxied
+  app is unaware it's being framed.
+
+Everything is behind one published port (8080, nginx); the bridge, preview proxy,
+websockify, and X stack stay internal. `just demo-down` stops it.
+
 ## Stack
 
 - [SolidJS](https://www.solidjs.com/) + [Vite](https://vite.dev/) + TypeScript

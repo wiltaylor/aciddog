@@ -43,3 +43,11 @@ build:
 # preview the production build
 preview:
     npm run preview
+
+# build and run the full demo container (http://localhost:8080)
+demo:
+    docker compose up --build
+
+# stop and remove the demo container
+demo-down:
+    docker compose down

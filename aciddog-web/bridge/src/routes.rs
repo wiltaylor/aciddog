@@ -98,7 +98,11 @@ impl From<HerdrError> for ApiError {
 
 async fn health(State(cfg): State<Arc<Config>>) -> Json<Value> {
     let connected = herdr::is_up(&cfg.socket_path).await;
-    Json(json!({ "herdr": if connected { "connected" } else { "down" } }))
+    Json(json!({
+        "herdr": if connected { "connected" } else { "down" },
+        "features": { "desktop": cfg.feature_desktop, "preview": cfg.feature_preview },
+        "previewDefaultUrl": cfg.preview_default_url,
+    }))
 }
 
 /* -------------------------------- login --------------------------------- */

@@ -1,5 +1,5 @@
 import { createMemo, onCleanup, onMount, Show } from 'solid-js';
-import { SquareTerminal, RefreshCw, LogOut, Sun, Moon } from 'lucide-solid';
+import { SquareTerminal, RefreshCw, LogOut, Sun, Moon, Monitor, Globe } from 'lucide-solid';
 import { createSignal } from 'solid-js';
 
 import { StatusDot } from './forge/ui';
@@ -9,6 +9,10 @@ import Login from './components/Login';
 import Sidebar from './components/Sidebar';
 import TabStrip from './components/TabStrip';
 import PaneCanvas from './components/PaneCanvas';
+import Desktop from './components/Desktop';
+import Browser from './components/Browser';
+
+type Mode = 'terminals' | 'desktop' | 'browser';
 
 export default function App() {
   return (
@@ -32,6 +36,7 @@ function Dashboard() {
   const session = createSessionStore();
   const state = session.state;
 
+  const [mode, setMode] = createSignal<Mode>('terminals');
   const [dark, setDark] = createSignal(true);
   const toggleTheme = () => {
     const next = !dark();
@@ -75,7 +80,37 @@ function Dashboard() {
             <span>{activeTab()!.label}</span>
           </Show>
         </div>
-        <div style={{ 'margin-left': 'auto', display: 'flex', 'align-items': 'center', gap: 'var(--sp-3)' }}>
+        <div class="mode-switch" style={{ 'margin-left': 'auto' }}>
+          <button
+            classList={{ 'is-active': mode() === 'terminals' }}
+            onClick={() => setMode('terminals')}
+            title="Terminals"
+          >
+            <SquareTerminal size={15} strokeWidth={1.5} />
+            <span>Terminals</span>
+          </button>
+          <Show when={state.features.desktop}>
+            <button
+              classList={{ 'is-active': mode() === 'desktop' }}
+              onClick={() => setMode('desktop')}
+              title="Desktop"
+            >
+              <Monitor size={15} strokeWidth={1.5} />
+              <span>Desktop</span>
+            </button>
+          </Show>
+          <Show when={state.features.preview}>
+            <button
+              classList={{ 'is-active': mode() === 'browser' }}
+              onClick={() => setMode('browser')}
+              title="Browser"
+            >
+              <Globe size={15} strokeWidth={1.5} />
+              <span>Browser</span>
+            </button>
+          </Show>
+        </div>
+        <div style={{ display: 'flex', 'align-items': 'center', gap: 'var(--sp-3)' }}>
           <span class="conn-status">
             <StatusDot tone={state.connected ? 'success' : 'danger'} />
             {state.connected ? 'connected' : 'disconnected'}
@@ -100,8 +135,16 @@ function Dashboard() {
         <Show when={state.error}>
           <div class="main-error">{state.error}</div>
         </Show>
-        <TabStrip session={session} />
-        <PaneCanvas session={session} />
+        <Show when={mode() === 'terminals'}>
+          <TabStrip session={session} />
+          <PaneCanvas session={session} />
+        </Show>
+        <Show when={mode() === 'desktop'}>
+          <Desktop />
+        </Show>
+        <Show when={mode() === 'browser'}>
+          <Browser defaultUrl={state.previewDefaultUrl} />
+        </Show>
       </main>
     </div>
   );

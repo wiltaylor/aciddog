@@ -10,6 +10,7 @@ import {
   closeWorkspace,
   createTab,
   createWorkspace,
+  health,
   listAgents,
   listPanes,
   listTabs,
@@ -35,6 +36,8 @@ export interface SessionState {
   activeTabId: string | null;
   layout: PaneLayout | null;
   highlightPaneId: string | null;
+  features: { desktop: boolean; preview: boolean };
+  previewDefaultUrl: string;
 }
 
 export function createSessionStore() {
@@ -50,6 +53,8 @@ export function createSessionStore() {
     activeTabId: null,
     layout: null,
     highlightPaneId: null,
+    features: { desktop: false, preview: false },
+    previewDefaultUrl: '',
   });
 
   let conn: EventConnection | null = null;
@@ -239,8 +244,22 @@ export function createSessionStore() {
 
   // --- lifecycle ----------------------------------------------------------
 
+  async function loadFeatures() {
+    try {
+      const h = await health();
+      setState('features', {
+        desktop: !!h.features?.desktop,
+        preview: !!h.features?.preview,
+      });
+      setState('previewDefaultUrl', h.previewDefaultUrl ?? '');
+    } catch {
+      /* features stay off */
+    }
+  }
+
   function start(token: string) {
     setState('connected', true);
+    void loadFeatures();
     void refresh();
     conn = connectEvents(token, handleEvent, () => setState('connected', true));
   }
