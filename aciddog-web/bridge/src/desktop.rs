@@ -1,5 +1,5 @@
 //! Per-workspace isolated desktops. Each herdr workspace gets its own X server
-//! (`Xvfb :N` + openbox + `x11vnc :5900+N`, where N is the workspace number),
+//! (`Xvfb :N` + icewm + `x11vnc :5900+N`, where N is the workspace number),
 //! spawned lazily via `desktop-up`. One websockify (TokenFile plugin) fans out
 //! to the right VNC by `?token=N`; we keep its token file in sync here. When a
 //! desktop comes up we also watch it for new windows and broadcast

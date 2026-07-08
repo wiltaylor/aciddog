@@ -61,8 +61,9 @@ glibc fine. `just demo-reset` wipes the home volume.
   it to the **smallest** connected browser viewport — each PaneCanvas reports its
   cell size to `POST /api/terminal/viewport`; the min (+ chrome) drives the PTY.
 - **Isolated per-workspace desktops:** each workspace gets its own X server —
-  `desktop-up <N>` starts `Xvfb :N` + openbox + `x11vnc :5900+N` (N = workspace
-  number), spawned lazily by the bridge (`bridge/src/desktop.rs`) when the
+  `desktop-up <N>` starts `Xvfb :N` + icewm (taskbar + start menu; dark
+  IceAdwaita theme + applet prefs set via `docker/icewm/` → `/etc/icewm`) +
+  `x11vnc :5900+N` (N = workspace number), spawned lazily by the bridge (`bridge/src/desktop.rs`) when the
   workspace is first used (a pane's shell runs `webui display`, which also sets
   the pane's `DISPLAY=:N` so GUI apps land there) or its Desktop tab opens. One
   websockify (TokenFile plugin, `~/.webui/vnc-tokens`) fans out to the right

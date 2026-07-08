@@ -45,7 +45,9 @@ terminal** (a shell in the overseer home). In a workspace's tab strip, alongside
 the `+` that adds a herdr tab, two more buttons open **client-side tabs**:
 
 - **Desktop** (monitor icon) — a live [noVNC](https://novnc.com/) view of that
-  workspace's **own isolated desktop** (its own Xvfb X server). GUI apps launched
+  workspace's **own isolated desktop** (its own Xvfb X server, running the
+  lightweight [IceWM](https://ice-wm.org/) window manager with a taskbar and
+  start menu, dark-themed). GUI apps launched
   from a terminal in that workspace appear only on its desktop; other workspaces
   have separate ones. Launching an app auto-opens the Desktop tab so it's
   visible. (herdr itself runs headless and isn't shown; terminals auto-size to

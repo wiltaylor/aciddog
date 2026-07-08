@@ -1,6 +1,6 @@
 #!/bin/sh
 # desktop-up <N> — ensure an isolated X desktop on display :N is fully up
-# (Xvfb + openbox + x11vnc on port 5900+N). Idempotent AND self-healing: it
+# (Xvfb + icewm + x11vnc on port 5900+N). Idempotent AND self-healing: it
 # checks that each component's actual PROCESS is running — not merely that a
 # socket file exists — so a desktop whose server died (leaving a stale
 # /tmp/.X11-unix socket behind, e.g. after a container/stack restart) is
@@ -30,9 +30,10 @@ if ! pgrep -f "Xvfb $disp " >/dev/null 2>&1; then
     [ -S "/tmp/.X11-unix/X$N" ] || { echo "desktop-up: Xvfb :$N did not start" >&2; exit 1; }
 fi
 
-# Window manager: start openbox if nothing is managing this display yet.
+# Window manager: start icewm (taskbar included; themed via /etc/icewm) if
+# nothing is managing this display yet.
 if ! DISPLAY="$disp" wmctrl -m >/dev/null 2>&1; then
-    DISPLAY="$disp" openbox >/dev/null 2>&1 &
+    DISPLAY="$disp" icewm >/dev/null 2>&1 &
     DISPLAY="$disp" xsetroot -solid "#0B0D10" >/dev/null 2>&1 || true
 fi
 

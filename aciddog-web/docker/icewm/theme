@@ -1,0 +1,6 @@
+# Dark theme, shipped with Fedora's icewm package. Chosen over a hand-rolled
+# theme because IceWM title buttons/taskbar need pixmaps (colors alone render
+# blank buttons); this one is complete, flat-dark, and its accent blue is
+# near-identical to the app's Forge accent. If a future icewm update drops the
+# name, icewm falls back to its built-in default theme (still usable).
+Theme="IceAdwaita-Dark-Medium-alpha/default.theme"

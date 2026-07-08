@@ -22,7 +22,7 @@ RUN cargo build --release --bin web-herdr-bridge --bin previewproxy --bin webui
 # scripts are unpinned/unchecksummed — pin versions if that matters to you.
 FROM fedora:42 AS runtime
 RUN dnf -y install \
-      nginx xorg-x11-server-Xvfb x11vnc python3-websockify openbox xterm wmctrl \
+      nginx xorg-x11-server-Xvfb x11vnc python3-websockify icewm xterm wmctrl \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
       git gh ripgrep nodejs npm golang rust cargo fastfetch \
       gawk tar gzip xz findutils \
@@ -58,8 +58,12 @@ RUN curl -sS https://starship.rs/install.sh | sh -s -- -y -b /usr/local/bin \
 RUN printf '\n# starship prompt\nif command -v starship >/dev/null 2>&1; then eval "$(starship init bash)"; fi\n' \
       >> /etc/bashrc
 
-# Show a system-info banner when an interactive terminal starts.
-RUN printf '\n# fastfetch banner on interactive shell start\nif command -v fastfetch >/dev/null 2>&1; then fastfetch; fi\n' \
+# Show a system-info banner when an interactive terminal starts. Kept narrow —
+# small logo stacked ON TOP of the info, not beside it: herdr panes are resized
+# to the browser viewport AFTER the first shell has started, and herdr truncates
+# already-printed lines when shrinking — so every banner line must stay narrower
+# than any realistic pane (~45 cols).
+RUN printf '\n# fastfetch banner on interactive shell start (kept narrow: see Dockerfile)\nif command -v fastfetch >/dev/null 2>&1; then fastfetch --logo fedora_small --logo-position top --structure title:separator:os:kernel:uptime:packages:memory:disk; fi\n' \
       >> /etc/bashrc
 
 RUN useradd -m -s /bin/bash overseer
@@ -97,6 +101,9 @@ COPY docker/install-harnesses.sh /usr/local/bin/install-harnesses.sh
 COPY docker/docker-daemon.sh /usr/local/bin/docker-daemon
 COPY docker/desktop-up.sh /usr/local/bin/desktop-up
 COPY docker/desktop-watch.sh /usr/local/bin/desktop-watch
+# IceWM system-wide config: dark theme + minimal taskbar (users' $HOME is a
+# persistent volume, so config must live outside it).
+COPY docker/icewm/ /etc/icewm/
 
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/seed-herdr.sh \
       /usr/local/bin/install-harnesses.sh /usr/local/bin/docker-daemon \
