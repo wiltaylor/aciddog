@@ -10,7 +10,9 @@ import {
   closeWorkspace,
   createTab,
   createWorkspace,
+  forceUnauthorized,
   health,
+  tokenExpired,
   listAgents,
   listPanes,
   listTabs,
@@ -36,6 +38,8 @@ export interface ExtraTab {
 
 export interface SessionState {
   connected: boolean;
+  // Whether herdr itself is reachable behind the bridge (from /api/health).
+  herdr: 'connected' | 'down' | 'unknown';
   loading: boolean;
   error: string | null;
   workspaces: Workspace[];
@@ -68,6 +72,7 @@ export function displayPaneId(state: SessionState): string | null {
 export function createSessionStore() {
   const [state, setState] = createStore<SessionState>({
     connected: false,
+    herdr: 'unknown',
     loading: false,
     error: null,
     workspaces: [],
@@ -180,11 +185,15 @@ export function createSessionStore() {
   function handleEvent(ev: BridgeEvent) {
     if (ev.type === 'bridge_connected') {
       setState('connected', true);
+      void loadHealth();
       void doRefresh();
       return;
     }
     if (ev.type === 'bridge_disconnected') {
+      // The bridge is up but its herdr event stream ended — check which half
+      // is down so the status dot can say "herdr down" vs "disconnected".
       setState('connected', false);
+      void loadHealth();
       return;
     }
     // Agent-driven UI command: open a URL as a web tab in its workspace.
@@ -355,24 +364,39 @@ export function createSessionStore() {
 
   // --- lifecycle ----------------------------------------------------------
 
-  async function loadFeatures() {
+  async function loadHealth() {
     try {
       const h = await health();
+      setState('herdr', h.herdr === 'connected' ? 'connected' : 'down');
       setState('features', {
         desktop: !!h.features?.desktop,
         preview: !!h.features?.preview,
       });
       setState('previewDefaultUrl', h.previewDefaultUrl ?? '');
     } catch {
-      /* features stay off */
+      /* bridge unreachable; features stay off, herdr status unknown */
     }
   }
 
   function start(token: string) {
     setState('connected', true);
-    void loadFeatures();
+    void loadHealth();
     void refresh();
-    conn = connectEvents(token, handleEvent, () => setState('connected', true));
+    conn = connectEvents(
+      token,
+      handleEvent,
+      () => setState('connected', true),
+      () => {
+        // Connection dropped (or never opened). Show it — and if the token has
+        // expired, stop EventSource from retrying a dead token forever.
+        setState('connected', false);
+        if (tokenExpired()) {
+          conn?.close();
+          conn = null;
+          forceUnauthorized();
+        }
+      },
+    );
   }
 
   function stop() {

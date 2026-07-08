@@ -14,22 +14,43 @@ import type {
 } from './types';
 
 const TOKEN_KEY = 'herdr_jwt';
+const EXPIRES_KEY = 'herdr_jwt_expires';
 
 let authToken: string | null = localStorage.getItem(TOKEN_KEY);
 let onUnauthorized: () => void = () => {};
 
-export function setAuthToken(token: string | null) {
+export function setAuthToken(token: string | null, expiresAt?: number) {
   authToken = token;
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
+  if (token) {
+    localStorage.setItem(TOKEN_KEY, token);
+    if (expiresAt) localStorage.setItem(EXPIRES_KEY, String(expiresAt));
+  } else {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(EXPIRES_KEY);
+  }
 }
 
 export function getAuthToken(): string | null {
   return authToken;
 }
 
+// True when the stored token is past its login-reported expiry (unknown expiry
+// counts as valid — the bridge 401s if it isn't).
+export function tokenExpired(): boolean {
+  const raw = localStorage.getItem(EXPIRES_KEY);
+  if (!raw) return false;
+  const exp = Number(raw);
+  return Number.isFinite(exp) && exp > 0 && Date.now() / 1000 >= exp;
+}
+
 export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn;
+}
+
+// Drop to the login screen (used when the token expires with only the SSE
+// connection open, where no fetch ever sees a 401).
+export function forceUnauthorized(): void {
+  onUnauthorized();
 }
 
 export interface LoginResult {

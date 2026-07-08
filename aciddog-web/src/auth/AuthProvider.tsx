@@ -35,8 +35,8 @@ export function AuthProvider(props: { children: JSX.Element }) {
   };
 
   const login = async (user: string, pass: string) => {
-    const { token: t } = await apiLogin(user, pass);
-    setAuthToken(t);
+    const { token: t, expiresAt } = await apiLogin(user, pass);
+    setAuthToken(t, expiresAt);
     setToken(t);
   };
 

@@ -65,17 +65,33 @@ export default function Terminal(props: { paneId: string; onOpenUrl?: (uri: stri
 
     // Poll the pane's visible screen; repaint only when the snapshot text
     // actually changes. (herdr's `revision` field tracks agent/layout state, not
-    // terminal output, so it can't be used to gate repaints.)
+    // terminal output, so it can't be used to gate repaints.) The in-flight
+    // guard stops slow round trips from stacking overlapping requests — a
+    // keystroke or tick during a pull coalesces into one trailing pull.
     let lastText: string | null = null;
+    let inFlight = false;
+    let pending = false;
     const pull = async () => {
       if (document.hidden) return;
+      if (inFlight) {
+        pending = true;
+        return;
+      }
+      inFlight = true;
       try {
         const read = await readPane(props.paneId, 'visible', term.rows, 'ansi');
-        if (!read || read.text === lastText) return;
-        lastText = read.text;
-        term.write('\x1b[2J\x1b[3J\x1b[H\x1b[0m' + read.text);
+        if (read && read.text !== lastText) {
+          lastText = read.text;
+          term.write('\x1b[2J\x1b[3J\x1b[H\x1b[0m' + read.text);
+        }
       } catch {
         /* transient read failure; next tick retries */
+      } finally {
+        inFlight = false;
+        if (pending) {
+          pending = false;
+          void pull();
+        }
       }
     };
     void pull();

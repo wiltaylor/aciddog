@@ -342,14 +342,17 @@ async fn agent_image(
         .map_err(|e| ApiError::internal(format!("bad image data: {e}")))?;
 
     let name = sanitize_filename(req.filename.as_deref());
-    std::fs::create_dir_all(&state.cfg.pastes_dir)
+    tokio::fs::create_dir_all(&state.cfg.pastes_dir)
+        .await
         .map_err(|e| ApiError::internal(format!("pastes dir: {e}")))?;
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let path = state.cfg.pastes_dir.join(format!("{ms}-{name}"));
-    std::fs::write(&path, &bytes).map_err(|e| ApiError::internal(format!("write image: {e}")))?;
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| ApiError::internal(format!("write image: {e}")))?;
 
     let path_str = path.display().to_string();
     herdr::rpc(
@@ -398,6 +401,10 @@ struct ViewportReq {
     rows: u16,
 }
 
+// Sanity bounds for reported viewports — a rogue value would balloon the PTY.
+const MAX_COLS: u16 = 500;
+const MAX_ROWS: u16 = 200;
+
 /// A browser reports the character size of its terminals view; the herdr client
 /// is sized to the smallest across connected browsers.
 async fn terminal_viewport(
@@ -405,7 +412,7 @@ async fn terminal_viewport(
     State(state): State<AppState>,
     Json(req): Json<ViewportReq>,
 ) -> StatusCode {
-    if req.cols >= 20 && req.rows >= 5 {
+    if (20..=MAX_COLS).contains(&req.cols) && (5..=MAX_ROWS).contains(&req.rows) {
         state
             .viewports
             .lock()
@@ -439,7 +446,7 @@ async fn fs_list(
     State(state): State<AppState>,
     Query(q): Query<PathQ>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(files::list_dir(&state.cfg.fs_root, &q.path)?))
+    Ok(Json(files::list_dir(&state.cfg.fs_root, &q.path).await?))
 }
 
 async fn fs_read(
@@ -447,7 +454,7 @@ async fn fs_read(
     State(state): State<AppState>,
     Query(q): Query<PathQ>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(files::read_file(&state.cfg.fs_root, &q.path)?))
+    Ok(Json(files::read_file(&state.cfg.fs_root, &q.path).await?))
 }
 
 async fn git_status(
@@ -492,27 +499,59 @@ async fn events(
         // Tell the client we are up; it can reset any "disconnected" banner.
         yield Ok(Event::default().data(r#"{"type":"bridge_connected"}"#));
 
-        let pane_ids = herdr::all_pane_ids(&sock).await;
-        match herdr::open_event_stream(&sock, &pane_ids).await {
-            Ok(mut lines) => {
-                loop {
-                    tokio::select! {
-                        // herdr events (one JSON object per line, forwarded verbatim)
-                        line = lines.next_line() => match line {
-                            Ok(Some(l)) if l.trim().is_empty() => continue,
-                            Ok(Some(l)) => yield Ok(Event::default().data(l)),
-                            Ok(None) | Err(_) => break,
-                        },
-                        // UI commands from the agent socket
-                        ui = ui_rx.recv() => match ui {
-                            Ok(msg) => yield Ok(Event::default().data(msg)),
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => continue,
-                        },
-                    }
+        // Agent-status subscriptions need a pane_id each, and herdr resets the
+        // connection on a second events.subscribe — so when an unseen pane
+        // appears, reopen the stream with the full pane set. `known`
+        // accumulates every pane id seen on this SSE connection (herdr's
+        // replay-on-subscribe includes *historical* events, even for panes
+        // that no longer exist, so it must never be rebuilt from pane.list
+        // alone — each unseen pane triggers at most one reopen).
+        let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+        'reopen: loop {
+            let pane_ids = herdr::all_pane_ids(&sock).await;
+            known.extend(pane_ids.iter().cloned());
+            let mut lines = match herdr::open_event_stream(&sock, &pane_ids).await {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::warn!("event stream open failed: {e}");
+                    break 'reopen;
+                }
+            };
+            loop {
+                tokio::select! {
+                    // herdr events (one JSON object per line, forwarded verbatim)
+                    line = lines.next_line() => match line {
+                        Ok(Some(l)) if l.trim().is_empty() => continue,
+                        Ok(Some(l)) => {
+                            let unseen = created_pane_id(&l).filter(|id| !known.contains(id));
+                            yield Ok(Event::default().data(l));
+                            if let Some(id) = unseen {
+                                known.insert(id.clone());
+                                // Replays include long-dead panes; only a pane
+                                // that exists right now warrants a resubscribe
+                                // (which replays the whole log again).
+                                if herdr::all_pane_ids(&sock).await.contains(&id) {
+                                    continue 'reopen;
+                                }
+                            }
+                        }
+                        Ok(None) => break 'reopen,
+                        Err(e) => {
+                            tracing::warn!("event stream read failed: {e}");
+                            break 'reopen;
+                        }
+                    },
+                    // UI commands from the agent socket
+                    ui = ui_rx.recv() => match ui {
+                        Ok(msg) => yield Ok(Event::default().data(msg)),
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!("SSE client lagged; dropped {n} UI events");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => continue,
+                    },
                 }
             }
-            Err(_) => { /* fall through to disconnect notice */ }
         }
 
         yield Ok(Event::default().data(r#"{"type":"bridge_disconnected"}"#));
@@ -523,4 +562,20 @@ async fn events(
             .interval(Duration::from_secs(15))
             .text("keep-alive"),
     )
+}
+
+/// If `line` is a `pane_created` event, return the new pane's id. Envelope:
+/// `{"data":{"pane":{"pane_id":...},"type":"pane_created"},"event":"pane_created"}`.
+fn created_pane_id(line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let data = v.get("data")?;
+    if data.get("type").and_then(Value::as_str) != Some("pane_created") {
+        return None;
+    }
+    let id = data
+        .get("pane")
+        .and_then(|p| p.get("pane_id"))
+        .or_else(|| data.get("pane_id"))
+        .and_then(Value::as_str)?;
+    Some(id.to_string())
 }

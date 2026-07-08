@@ -20,6 +20,7 @@ export function connectEvents(
   token: string,
   onEvent: (ev: BridgeEvent) => void,
   onOpen: () => void,
+  onError: () => void,
 ): EventConnection {
   const es = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
 
@@ -31,9 +32,10 @@ export function connectEvents(
       /* ignore keep-alive / non-JSON frames */
     }
   };
-  // EventSource reconnects automatically on error; nothing to do here beyond
-  // letting the store mark itself disconnected when a bridge_disconnected frame
-  // or an onerror gap occurs.
+  // EventSource reconnects automatically; the callback lets the store show
+  // "disconnected" during the gap — and break the retry loop once the token
+  // has expired (EventSource would otherwise retry a dead token forever).
+  es.onerror = () => onError();
 
   return { close: () => es.close() };
 }

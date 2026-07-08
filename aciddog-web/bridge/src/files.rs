@@ -43,7 +43,15 @@ fn resolve(root: &Path, path: &str) -> Result<PathBuf, FsError> {
 }
 
 /// List a directory: dirs first, then files, each `{name, type, size}`.
-pub fn list_dir(root: &Path, path: &str) -> Result<Value, FsError> {
+/// Blocking fs work runs off the async worker.
+pub async fn list_dir(root: &Path, path: &str) -> Result<Value, FsError> {
+    let (root, path) = (root.to_path_buf(), path.to_string());
+    tokio::task::spawn_blocking(move || list_dir_sync(&root, &path))
+        .await
+        .map_err(|e| FsError::Io(e.to_string()))?
+}
+
+fn list_dir_sync(root: &Path, path: &str) -> Result<Value, FsError> {
     let dir = resolve(root, path)?;
     let read = std::fs::read_dir(&dir).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => FsError::NotFound(dir.display().to_string()),
@@ -84,7 +92,14 @@ pub fn list_dir(root: &Path, path: &str) -> Result<Value, FsError> {
 }
 
 /// Read a text file (capped). Binary/oversize is flagged with no content.
-pub fn read_file(root: &Path, path: &str) -> Result<Value, FsError> {
+pub async fn read_file(root: &Path, path: &str) -> Result<Value, FsError> {
+    let (root, path) = (root.to_path_buf(), path.to_string());
+    tokio::task::spawn_blocking(move || read_file_sync(&root, &path))
+        .await
+        .map_err(|e| FsError::Io(e.to_string()))?
+}
+
+fn read_file_sync(root: &Path, path: &str) -> Result<Value, FsError> {
     let file = resolve(root, path)?;
     let meta = std::fs::metadata(&file).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => FsError::NotFound(file.display().to_string()),
@@ -117,14 +132,19 @@ pub fn read_file(root: &Path, path: &str) -> Result<Value, FsError> {
 
 /* -------------------------------- git ----------------------------------- */
 
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn git(dir: &Path, args: &[&str]) -> Result<std::process::Output, FsError> {
-    tokio::process::Command::new("git")
+    let run = tokio::process::Command::new("git")
         .arg("-C")
         .arg(dir)
         .args(args)
-        .output()
-        .await
-        .map_err(FsError::io)
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(GIT_TIMEOUT, run).await {
+        Ok(out) => out.map_err(FsError::io),
+        Err(_) => Err(FsError::Io(format!("git {} timed out", args.join(" ")))),
+    }
 }
 
 /// Repo root + changed files (porcelain). `is_repo:false` outside a repo.

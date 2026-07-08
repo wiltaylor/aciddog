@@ -35,6 +35,29 @@ async fn main() -> Result<()> {
 
     ensure_session(&cfg).await;
 
+    // Watchdog: if herdr dies later, re-run the bootstrap (with backoff so a
+    // permanently broken herdr doesn't get respawned in a tight loop).
+    {
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_secs(15);
+            loop {
+                tokio::time::sleep(backoff).await;
+                if herdr::is_up(&cfg.socket_path).await {
+                    backoff = Duration::from_secs(15);
+                    continue;
+                }
+                tracing::warn!("herdr is down — attempting re-bootstrap");
+                ensure_session(&cfg).await;
+                backoff = if herdr::is_up(&cfg.socket_path).await {
+                    Duration::from_secs(15)
+                } else {
+                    (backoff * 2).min(Duration::from_secs(300))
+                };
+            }
+        });
+    }
+
     // UI-command bus: agent socket → broadcast → SSE clients.
     let (ui_tx, _) = broadcast::channel::<String>(256);
     let desktops = desktop::new_tracker();

@@ -122,7 +122,12 @@ Verified against herdr 0.7 / protocol 14:
   (all panes if no `workspace_id`), `agent.list`.
 - **No raw pane-output event.** `PanesView` polls `pane.read` (~1.2s).
 - Event envelope: `{"data":{...,"type":"workspace_created"},"event":"..."}`;
-  `events.subscribe` replays `*_created`/`*_focused` for current state.
+  `events.subscribe` replays a **historical event log** (not just current
+  state) — including `*_created`/`*_closed` for entities that no longer exist.
+- A **second `events.subscribe` on the same connection resets it** — to change
+  subscriptions you must reconnect. The bridge reopens the stream when a pane
+  it hasn't subscribed appears live in `pane.list` (dead replayed panes are
+  ignored) — see `routes.rs::events`.
 - `pane.agent_status_changed` subscriptions require a `pane_id` (the bridge adds
   one per live pane); lifecycle events take a type-only filter.
 - Run `just dev-all` (bridge + Vite) or the two halves separately.

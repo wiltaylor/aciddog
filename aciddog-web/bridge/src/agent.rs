@@ -80,12 +80,17 @@ async fn handle(
                     };
                 let mut buf = reply.to_string();
                 buf.push('\n');
-                let _ = write_half.write_all(buf.as_bytes()).await;
+                if let Err(e) = write_half.write_all(buf.as_bytes()).await {
+                    tracing::warn!("agent socket reply failed: {e}");
+                }
             }
             // fire-and-forget UI command
             _ => {
                 if let Some(event) = to_ui_event(&cmd) {
-                    let _ = ui_tx.send(event.to_string());
+                    // send() only fails with no SSE clients connected — normal.
+                    if ui_tx.send(event.to_string()).is_err() {
+                        tracing::debug!("UI command dropped: no browser connected");
+                    }
                 }
             }
         }

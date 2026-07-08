@@ -130,7 +130,21 @@ pub async fn is_up(sock: &Path) -> bool {
 /// Connect, subscribe to lifecycle events plus per-pane agent-status changes,
 /// and return the reader half streaming NDJSON event lines. The caller pumps
 /// lines to the browser as SSE.
+///
+/// Note: herdr resets the connection on a *second* `events.subscribe` (verified
+/// against 0.7), so subscriptions can't be extended in place — callers reopen
+/// the stream when the pane set changes.
 pub async fn open_event_stream(
+    sock: &Path,
+    pane_ids: &[String],
+) -> Result<tokio::io::Lines<BufReader<OwnedReadHalf>>, HerdrError> {
+    match tokio::time::timeout(Duration::from_secs(10), open_stream_inner(sock, pane_ids)).await {
+        Ok(r) => r,
+        Err(_) => Err(HerdrError::Protocol("event subscribe timed out".into())),
+    }
+}
+
+async fn open_stream_inner(
     sock: &Path,
     pane_ids: &[String],
 ) -> Result<tokio::io::Lines<BufReader<OwnedReadHalf>>, HerdrError> {

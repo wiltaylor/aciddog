@@ -18,11 +18,18 @@ use crate::herdr;
 
 const VNC_BASE: u32 = 5900;
 
-/// Tracks which display numbers are currently up.
-pub type Desktops = Arc<Mutex<HashSet<u32>>>;
+/// Tracks which display numbers are up, and which are mid-`desktop-up` (so two
+/// ensures for the same display don't race while others proceed in parallel).
+#[derive(Default)]
+pub struct DesktopSet {
+    live: HashSet<u32>,
+    starting: HashSet<u32>,
+}
+
+pub type Desktops = Arc<Mutex<DesktopSet>>;
 
 pub fn new_tracker() -> Desktops {
-    Arc::new(Mutex::new(HashSet::new()))
+    Arc::new(Mutex::new(DesktopSet::default()))
 }
 
 /// Ensure the isolated desktop for a workspace is running; returns its number.
@@ -67,26 +74,42 @@ async fn workspace_for_number(cfg: &Config, n: u32) -> Option<String> {
 
 /// Spawn `desktop-up <n>` (idempotent) if we haven't already, refresh the
 /// websockify token file, and start watching the display for new windows.
+///
+/// We run desktop-up every time — it's idempotent and self-heals a desktop
+/// whose X server/x11vnc died — but only spawn the window watcher (and log)
+/// the first time we see this display. The subprocess runs *outside* the lock
+/// (a per-display `starting` marker prevents same-display races) so one slow
+/// start doesn't serialize every other workspace's desktop.
 async fn ensure_display(
     cfg: Arc<Config>,
     desktops: &Desktops,
     ui_tx: &broadcast::Sender<String>,
     n: u32,
 ) {
-    // Hold the lock across desktop-up so ensures serialize (no two starts of the
-    // same display race). We run desktop-up every time — it's idempotent and
-    // self-heals a desktop whose X server/x11vnc died — but only spawn the
-    // window watcher (and log) the first time we see this display.
-    let mut set = desktops.lock().await;
-    let already = set.contains(&n);
-    match tokio::process::Command::new("desktop-up")
+    loop {
+        let mut set = desktops.lock().await;
+        if !set.starting.contains(&n) {
+            set.starting.insert(n);
+            break;
+        }
+        // Another task is starting this display; wait for it, then run our own
+        // desktop-up anyway (cheap when already up, and it self-heals).
+        drop(set);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let result = tokio::process::Command::new("desktop-up")
         .arg(n.to_string())
         .status()
-        .await
-    {
+        .await;
+
+    let mut set = desktops.lock().await;
+    set.starting.remove(&n);
+    match result {
         Ok(status) if status.success() => {
-            set.insert(n);
-            write_tokens(&cfg, &set);
+            let already = set.live.contains(&n);
+            set.live.insert(n);
+            write_tokens(&cfg, &set.live);
             if !already {
                 tracing::info!("desktop up for display :{n}");
                 tokio::spawn(watch_display(cfg.clone(), ui_tx.clone(), n));
@@ -113,10 +136,22 @@ async fn watch_display(cfg: Arc<Config>, ui_tx: broadcast::Sender<String>, n: u3
     };
     let Some(stdout) = child.stdout.take() else { return };
     let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(_)) = lines.next_line().await {
-        if let Some(ws) = workspace_for_number(&cfg, n).await {
-            let ev = json!({ "type": "ui.open_desktop", "workspace_id": ws, "number": n });
-            let _ = ui_tx.send(ev.to_string());
+    loop {
+        match lines.next_line().await {
+            Ok(Some(_)) => {
+                if let Some(ws) = workspace_for_number(&cfg, n).await {
+                    let ev = json!({ "type": "ui.open_desktop", "workspace_id": ws, "number": n });
+                    // send() only fails with no SSE clients connected — normal.
+                    if ui_tx.send(ev.to_string()).is_err() {
+                        tracing::debug!("desktop-watch {n}: window event with no browser connected");
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!("desktop-watch {n} read failed: {e}");
+                break;
+            }
         }
     }
 }

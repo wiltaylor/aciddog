@@ -92,6 +92,18 @@ function Dashboard() {
   );
   const crumbTail = createMemo(() => activeExtra()?.title ?? activeTab()?.label);
 
+  // Distinguish "the bridge is unreachable" from "the bridge is up but herdr
+  // behind it is down" (the latter is reported by /api/health).
+  const herdrDown = () => state.connected && state.herdr === 'down';
+  const connTone = () => (!state.connected ? 'danger' : herdrDown() ? 'warning' : 'success');
+  const connLabel = () => (!state.connected ? 'disconnected' : herdrDown() ? 'herdr down' : 'connected');
+  const connTitle = () =>
+    !state.connected
+      ? 'Bridge unreachable'
+      : herdrDown()
+        ? 'Bridge up, but herdr is not responding'
+        : 'Connected to herdr';
+
   return (
     <div class="app-shell">
       <header class="ftopbar">
@@ -118,9 +130,9 @@ function Dashboard() {
           </Show>
         </div>
         <div style={{ 'margin-left': 'auto', display: 'flex', 'align-items': 'center', gap: 'var(--sp-3)' }}>
-          <span class="conn-status">
-            <StatusDot tone={state.connected ? 'success' : 'danger'} />
-            <span class="conn-label">{state.connected ? 'connected' : 'disconnected'}</span>
+          <span class="conn-status" title={connTitle()}>
+            <StatusDot tone={connTone()} />
+            <span class="conn-label">{connLabel()}</span>
           </span>
           {/* On mobile these move into the drawer footer (see Sidebar). */}
           <Show when={!isMobile()}>
