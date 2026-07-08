@@ -122,6 +122,12 @@ Verified against herdr 0.7 / protocol 14:
 - Icons: `lucide-solid` (16px, 1.5px stroke, `currentColor`).
 - Solid rules: never destructure props; `class`/`classList`; `<Show>`/`<For>`;
   inputs fire `onInput`. Dark by default; honor `prefers-color-scheme`.
+- **Responsive:** below 768px a hamburger drawer replaces the `.fsidebar`
+  (workspaces/agents; the topbar's refresh/theme/logout move into its footer) and
+  `PaneCanvas` shows one pane at a time, chosen by a secondary `PaneTabs` row
+  (`displayPaneId` in `state/session.ts`). Gate on `useIsMobile()`
+  (`src/state/mobile.ts`); mobile CSS lives in `custom.css` under
+  `@media (max-width: 768px)`.
 
 ## The herdr interface
 

@@ -54,6 +54,11 @@ the `+` that adds a herdr tab, two more buttons open **client-side tabs**:
 You can open multiple desktop/web tabs per workspace; they stay live in the
 background while you switch tabs, and can be renamed (double-click) and closed.
 
+On a phone (viewport ≤768px) the layout adapts: the workspaces/agents sidebar
+collapses into a **hamburger menu** (top-left), and since split panes can't sit
+side-by-side, a **secondary tab row** under the main tabs switches between the
+current tab's panes one at a time (each fills the screen).
+
 - **Agents ↔ UI:** inside the container, agents can drive the web UI with the
   `webui` CLI — `webui open <url>` opens the page as a web tab in the agent's
   workspace. It's also the default browser (`xdg-open`/`$BROWSER`), so anything

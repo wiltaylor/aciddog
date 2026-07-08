@@ -1,14 +1,16 @@
 import { createMemo, For, onCleanup, onMount, Show } from 'solid-js';
-import { SquareTerminal, RefreshCw, LogOut, Sun, Moon } from 'lucide-solid';
+import { SquareTerminal, RefreshCw, LogOut, Sun, Moon, Menu } from 'lucide-solid';
 import { createSignal } from 'solid-js';
 
 import { StatusDot } from './forge/ui';
 import { AuthProvider, useAuth } from './auth/AuthProvider';
 import { sendImageToPane } from './api/client';
 import { createSessionStore } from './state/session';
+import { useIsMobile } from './state/mobile';
 import Login from './components/Login';
 import Sidebar from './components/Sidebar';
 import TabStrip from './components/TabStrip';
+import PaneTabs from './components/PaneTabs';
 import PaneCanvas from './components/PaneCanvas';
 import Desktop from './components/Desktop';
 import Browser from './components/Browser';
@@ -35,6 +37,8 @@ function Dashboard() {
   const auth = useAuth();
   const session = createSessionStore();
   const state = session.state;
+  const isMobile = useIsMobile();
+  const [drawerOpen, setDrawerOpen] = createSignal(false);
 
   const [dark, setDark] = createSignal(true);
   const toggleTheme = () => {
@@ -91,6 +95,13 @@ function Dashboard() {
   return (
     <div class="app-shell">
       <header class="ftopbar">
+        <button
+          class="ftopbar-icon-btn ftopbar-hamburger"
+          title="Menu"
+          onClick={() => setDrawerOpen((v) => !v)}
+        >
+          <Menu size={18} strokeWidth={1.5} />
+        </button>
         <div class="ftopbar-brand">
           <SquareTerminal size={18} strokeWidth={1.5} />
           <span>web-herdr</span>
@@ -109,29 +120,49 @@ function Dashboard() {
         <div style={{ 'margin-left': 'auto', display: 'flex', 'align-items': 'center', gap: 'var(--sp-3)' }}>
           <span class="conn-status">
             <StatusDot tone={state.connected ? 'success' : 'danger'} />
-            {state.connected ? 'connected' : 'disconnected'}
+            <span class="conn-label">{state.connected ? 'connected' : 'disconnected'}</span>
           </span>
-          <button class="ftopbar-icon-btn" onClick={() => void session.refresh()} title="Refresh">
-            <RefreshCw size={16} strokeWidth={1.5} />
-          </button>
-          <button class="ftopbar-icon-btn" onClick={toggleTheme} title="Toggle theme">
-            <Show when={dark()} fallback={<Sun size={16} strokeWidth={1.5} />}>
-              <Moon size={16} strokeWidth={1.5} />
-            </Show>
-          </button>
-          <button class="ftopbar-icon-btn" onClick={logout} title="Sign out">
-            <LogOut size={16} strokeWidth={1.5} />
-          </button>
+          {/* On mobile these move into the drawer footer (see Sidebar). */}
+          <Show when={!isMobile()}>
+            <button class="ftopbar-icon-btn" onClick={() => void session.refresh()} title="Refresh">
+              <RefreshCw size={16} strokeWidth={1.5} />
+            </button>
+            <button class="ftopbar-icon-btn" onClick={toggleTheme} title="Toggle theme">
+              <Show when={dark()} fallback={<Sun size={16} strokeWidth={1.5} />}>
+                <Moon size={16} strokeWidth={1.5} />
+              </Show>
+            </button>
+            <button class="ftopbar-icon-btn" onClick={logout} title="Sign out">
+              <LogOut size={16} strokeWidth={1.5} />
+            </button>
+          </Show>
         </div>
       </header>
 
-      <Sidebar session={session} />
+      <Sidebar
+        session={session}
+        open={drawerOpen()}
+        onClose={() => setDrawerOpen(false)}
+        dark={dark}
+        onRefresh={() => void session.refresh()}
+        onToggleTheme={toggleTheme}
+        onLogout={logout}
+      />
+      <Show when={isMobile() && drawerOpen()}>
+        <div class="app-backdrop" onClick={() => setDrawerOpen(false)} />
+      </Show>
 
       <main class="app-main">
         <Show when={state.error}>
           <div class="main-error">{state.error}</div>
         </Show>
         <TabStrip session={session} />
+        {/* Mobile-only per-pane switcher (panes can't sit side-by-side). */}
+        <Show
+          when={isMobile() && !state.activeExtraTabId && (state.layout?.panes.length ?? 0) > 1}
+        >
+          <PaneTabs session={session} />
+        </Show>
         <div class="main-body">
           {/* herdr panes — shown when no extra tab is active */}
           <div class="view-layer" style={{ display: state.activeExtraTabId ? 'none' : 'flex' }}>

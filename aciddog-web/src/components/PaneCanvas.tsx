@@ -3,6 +3,8 @@ import { PanelRight, PanelBottom, X } from 'lucide-solid';
 
 import type { LayoutPane, PaneLayout } from '../api/types';
 import type { SessionStore } from '../state/session';
+import { displayPaneId } from '../state/session';
+import { useIsMobile } from '../state/mobile';
 import { reportViewport } from '../api/client';
 import Terminal from './Terminal';
 import InlineEdit from './InlineEdit';
@@ -14,11 +16,18 @@ const viewportId = crypto.randomUUID();
 export default function PaneCanvas(props: { session: SessionStore }) {
   const state = props.session.state;
   const layout = () => state.layout;
+  const isMobile = useIsMobile();
 
   // Iterate over stable pane-id strings so a layout refetch (new object every
   // ~0.5s) doesn't remount the xterm terminals; each row derives its rect
-  // reactively from the current layout.
-  const paneIds = createMemo(() => (layout()?.panes ?? []).map((p) => p.pane_id));
+  // reactively from the current layout. On mobile we render only the selected
+  // pane (single-pane view); rendering just that one also makes reportSize size
+  // herdr so it fills the screen.
+  const paneIds = createMemo(() =>
+    isMobile()
+      ? ([displayPaneId(state)].filter(Boolean) as string[])
+      : (layout()?.panes ?? []).map((p) => p.pane_id),
+  );
 
   const boxStyle = (lay: PaneLayout, p: LayoutPane) => {
     const a = lay.area;
@@ -30,6 +39,15 @@ export default function PaneCanvas(props: { session: SessionStore }) {
       width: pct(p.rect.width, a.width),
       height: pct(p.rect.height, a.height),
     };
+  };
+
+  // Mobile: the single visible pane fills the canvas (no TUI split geometry).
+  const fillStyle = {
+    position: 'absolute' as const,
+    left: '0',
+    top: '0',
+    width: '100%',
+    height: '100%',
   };
 
   const paneLabel = (paneId: string) => {
@@ -110,7 +128,11 @@ export default function PaneCanvas(props: { session: SessionStore }) {
             return (
               <Show when={lp()}>
                 {(p) => (
-                  <div class="pane-box" data-pane={paneId} style={boxStyle(layout()!, p())}>
+                  <div
+                    class="pane-box"
+                    data-pane={paneId}
+                    style={isMobile() ? fillStyle : boxStyle(layout()!, p())}
+                  >
                     <div
                       class="pane-frame"
                       classList={{ 'is-focused': isActive(paneId) }}

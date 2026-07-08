@@ -640,3 +640,89 @@ body {
 .diff-line.hunk { color: var(--info-fg); background: var(--bg-1); }
 .diff-line.meta { color: var(--fg-3); }
 .diff-line.ctx { color: var(--fg-1); }
+
+/* ----- mobile / phone layout ------------------------------------------------
+   Below 768px the workspaces/agents sidebar collapses into a hamburger drawer
+   and panes are shown one at a time via a secondary pane-tab row. The Forge
+   base (console.css) is read-only, so the .app-shell grid is overridden here. */
+
+/* Hidden on desktop; revealed inside the media query. */
+.ftopbar-hamburger { display: none; }
+.app-backdrop { display: none; }
+
+/* Secondary per-pane tab row (only rendered on mobile). */
+.pane-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  flex: 0 0 auto;
+}
+.pane-tab {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 12px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+.pane-tab.is-active {
+  background: var(--bg-1);
+  color: var(--fg-0);
+  border-color: var(--border);
+}
+
+/* Drawer footer holding the topbar actions on mobile. */
+.fsidebar-footer {
+  display: none;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  gap: 8px;
+}
+
+@media (max-width: 768px) {
+  .app-shell {
+    grid-template-columns: 1fr;
+    grid-template-areas:
+      "topbar"
+      "main";
+  }
+  /* Lift the sidebar out of the grid into an off-canvas drawer. */
+  .fsidebar {
+    position: fixed;
+    top: 48px;
+    left: 0;
+    bottom: 0;
+    width: min(80vw, 280px);
+    z-index: 50;
+    background: var(--bg-0);
+    border-right: 1px solid var(--border);
+    overflow-y: auto;
+    transform: translateX(-100%);
+    transition: transform 0.2s ease;
+  }
+  .fsidebar.is-open { transform: translateX(0); }
+  .fsidebar-footer { display: flex; }
+
+  .app-backdrop {
+    display: block;
+    position: fixed;
+    inset: 48px 0 0 0;
+    background: rgba(0, 0, 0, 0.45);
+    z-index: 40;
+  }
+
+  .ftopbar-hamburger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ftopbar-crumbs { display: none; }
+  .conn-label { display: none; }
+}

@@ -1,20 +1,36 @@
 import { For, Show } from 'solid-js';
-import { Plus, X } from 'lucide-solid';
+import { Plus, X, RefreshCw, Sun, Moon, LogOut } from 'lucide-solid';
 
 import { StatusDot } from '../forge/ui';
 import type { SessionStore } from '../state/session';
+import { useIsMobile } from '../state/mobile';
 import { StatusBadge, statusTone } from './status';
 import InlineEdit from './InlineEdit';
 
-// Left nav: workspaces (primary) on top, agents below.
-export default function Sidebar(props: { session: SessionStore }) {
+// Left nav: workspaces (primary) on top, agents below. On mobile it becomes an
+// off-canvas drawer (open/onClose) and hosts the topbar actions in a footer.
+export default function Sidebar(props: {
+  session: SessionStore;
+  open?: boolean;
+  onClose?: () => void;
+  dark?: () => boolean;
+  onRefresh?: () => void;
+  onToggleTheme?: () => void;
+  onLogout?: () => void;
+}) {
   const state = props.session.state;
+  const isMobile = useIsMobile();
 
   const wsLabel = (workspaceId: string) =>
     state.workspaces.find((w) => w.workspace_id === workspaceId)?.label ?? workspaceId;
 
+  const selectWorkspace = (workspaceId: string) => {
+    props.session.selectWorkspace(workspaceId);
+    props.onClose?.();
+  };
+
   return (
-    <nav class="fsidebar">
+    <nav class="fsidebar" classList={{ 'is-open': props.open }}>
       <div class="side-head">
         <span class="fsidebar-section">Workspaces</span>
         <button class="side-add" title="New workspace" onClick={() => void props.session.addWorkspace()}>
@@ -27,7 +43,7 @@ export default function Sidebar(props: { session: SessionStore }) {
           <div
             class="side-item"
             classList={{ 'is-active': state.activeWorkspaceId === w.workspace_id }}
-            onClick={() => props.session.selectWorkspace(w.workspace_id)}
+            onClick={() => selectWorkspace(w.workspace_id)}
           >
             <StatusDot tone={statusTone(w.agent_status)} />
             <InlineEdit
@@ -60,13 +76,36 @@ export default function Sidebar(props: { session: SessionStore }) {
       >
         <For each={state.agents}>
           {(a) => (
-            <div class="side-item" onClick={() => props.session.jumpToAgent(a)}>
+            <div
+              class="side-item"
+              onClick={() => {
+                props.session.jumpToAgent(a);
+                props.onClose?.();
+              }}
+            >
               <StatusBadge status={a.agent_status} />
               <span class="side-label">{a.agent}</span>
               <span class="side-sub">{wsLabel(a.workspace_id)}</span>
             </div>
           )}
         </For>
+      </Show>
+
+      {/* On mobile the topbar collapses, so its actions live here. */}
+      <Show when={isMobile()}>
+        <div class="fsidebar-footer">
+          <button class="ftopbar-icon-btn" title="Refresh" onClick={() => props.onRefresh?.()}>
+            <RefreshCw size={16} strokeWidth={1.5} />
+          </button>
+          <button class="ftopbar-icon-btn" title="Toggle theme" onClick={() => props.onToggleTheme?.()}>
+            <Show when={props.dark?.()} fallback={<Sun size={16} strokeWidth={1.5} />}>
+              <Moon size={16} strokeWidth={1.5} />
+            </Show>
+          </button>
+          <button class="ftopbar-icon-btn" title="Sign out" onClick={() => props.onLogout?.()}>
+            <LogOut size={16} strokeWidth={1.5} />
+          </button>
+        </div>
       </Show>
     </nav>
   );

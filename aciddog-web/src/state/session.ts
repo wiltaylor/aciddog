@@ -55,6 +55,16 @@ export interface SessionState {
   activePaneId: string | null;
 }
 
+// The pane shown on mobile (single-pane view): the web-selected pane if it's
+// still in the current layout, else herdr's focused pane, else the first.
+export function displayPaneId(state: SessionState): string | null {
+  const panes = state.layout?.panes ?? [];
+  if (state.activePaneId && panes.some((p) => p.pane_id === state.activePaneId)) {
+    return state.activePaneId;
+  }
+  return state.layout?.focused_pane_id ?? panes[0]?.pane_id ?? null;
+}
+
 export function createSessionStore() {
   const [state, setState] = createStore<SessionState>({
     connected: false,
