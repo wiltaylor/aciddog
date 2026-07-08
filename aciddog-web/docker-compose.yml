@@ -41,10 +41,6 @@ services:
       HARNESS_HERMES: "1"        # Hermes Agent (Nous)    -> hermes
       HARNESS_CURSOR: "1"        # Cursor CLI             -> cursor-agent
       HARNESS_DROID: "1"         # Factory Droid          -> droid
-      #   off by default — best-effort / upstream-flaky (enable to try):
-      # HARNESS_OPENHANDS: "1"   # OpenHands — pip pkg ships no CLI entrypoint
-      # HARNESS_GOOSE: "1"       # Block Goose — upstream installer 404s
-      # HARNESS_PLANDEX: "1"     # Plandex — installer needs root/TTY
       #   escape hatch (space-separated extra npm globals):
       # HARNESS_EXTRA_NPM: "some-cli another-cli"
     volumes:
