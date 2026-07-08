@@ -536,6 +536,21 @@ body {
   color: var(--fg-2);
   font-size: 13px;
 }
+/* The tree/git-list drawer toggle + backdrop are mobile-only (see @media). */
+.files-side-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-2);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 6px;
+}
+.files-side-toggle:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.files-backdrop { display: none; }
 
 .tree-row,
 .git-row {
@@ -725,4 +740,32 @@ body {
   }
   .ftopbar-crumbs { display: none; }
   .conn-label { display: none; }
+
+  /* File browser: the tree/git list becomes a drawer over the viewer, so a
+     picked file gets the full screen. */
+  .files-side-toggle { display: inline-flex; }
+  .files-body {
+    display: block;
+    position: relative;
+  }
+  .files-main { height: 100%; }
+  .files-side {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: min(80vw, 300px);
+    z-index: 30;
+    background: var(--bg-0);
+    transform: translateX(-100%);
+    transition: transform 0.2s ease;
+  }
+  .files-side.is-open { transform: translateX(0); }
+  .files-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+    z-index: 20;
+  }
 }

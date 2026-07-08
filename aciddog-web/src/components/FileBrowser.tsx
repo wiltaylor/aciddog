@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
-import { ChevronRight, Folder, File as FileIcon } from 'lucide-solid';
+import { ChevronRight, Folder, File as FileIcon, PanelLeft } from 'lucide-solid';
 import { EditorView, basicSetup } from 'codemirror';
 import { Compartment, EditorState } from '@codemirror/state';
 import { LanguageDescription } from '@codemirror/language';
@@ -19,9 +19,13 @@ export default function FileBrowser(props: { dir: string }) {
   const [git, setGit] = createSignal<GitStatus | null>(null);
   const [diffPath, setDiffPath] = createSignal<string | null>(null);
   const [diff, setDiff] = createSignal('');
+  // Mobile: the tree/git list is an off-canvas drawer over the viewer. Starts
+  // open (browse first); picking a file closes it so the viewer fills the screen.
+  const [sideOpen, setSideOpen] = createSignal(true);
 
   const openFile = async (path: string) => {
     setSelected(path);
+    setSideOpen(false);
     try {
       setFile(await fsRead(path));
     } catch (e) {
@@ -37,6 +41,7 @@ export default function FileBrowser(props: { dir: string }) {
   };
   const openDiff = async (relPath: string) => {
     setDiffPath(relPath);
+    setSideOpen(false);
     try {
       setDiff((await gitDiff(props.dir, relPath)).diff);
     } catch (e) {
@@ -47,6 +52,13 @@ export default function FileBrowser(props: { dir: string }) {
   return (
     <div class="files-view">
       <div class="files-bar">
+        <button
+          class="files-side-toggle"
+          title="Browse files"
+          onClick={() => setSideOpen((v) => !v)}
+        >
+          <PanelLeft size={16} strokeWidth={1.5} />
+        </button>
         <div class="files-modes">
           <button
             classList={{ 'is-active': mode() === 'files' }}
@@ -70,7 +82,10 @@ export default function FileBrowser(props: { dir: string }) {
       </div>
 
       <div class="files-body">
-        <div class="files-side">
+        <Show when={sideOpen()}>
+          <div class="files-backdrop" onClick={() => setSideOpen(false)} />
+        </Show>
+        <div class="files-side" classList={{ 'is-open': sideOpen() }}>
           <Show
             when={mode() === 'files'}
             fallback={<GitList git={git()} picked={diffPath} onPick={openDiff} />}
