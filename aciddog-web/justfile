@@ -1,3 +1,5 @@
+set dotenv-load := true
+
 _default:
     @just --list
 
@@ -5,11 +7,36 @@ _default:
 install:
     npm install
 
-# run the dev server (http://localhost:5175)
+# run the frontend dev server only (http://localhost:5175)
 dev:
     npm run dev
 
-# type-check and build for production
+# run the Rust bridge only (http://127.0.0.1:8787), reading .env
+bridge:
+    cd bridge && cargo run
+
+# run the bridge and frontend together (Ctrl-C stops both)
+dev-all:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    ( cd bridge && cargo run ) &
+    bridge_pid=$!
+    trap 'kill $bridge_pid 2>/dev/null || true' EXIT
+    npm run dev
+
+# build the bridge in release mode
+bridge-build:
+    cd bridge && cargo build --release
+
+# print a bcrypt hash for a password (use as HERDR_WEB_PASS_HASH)
+hash password:
+    @cd bridge && cargo run --quiet --bin hash -- "{{ password }}"
+
+# run a stub herdr socket for testing without a real herdr
+mock socket="/tmp/herdr-mock.sock":
+    cd bridge && cargo run --bin mockherdr -- "{{ socket }}"
+
+# type-check and build the frontend for production
 build:
     npm run build
 

@@ -3,3 +3,9 @@ dist/
 *.local
 .DS_Store
 *.log
+
+# rust bridge build output
+bridge/target/
+
+# local secrets / config
+.env
