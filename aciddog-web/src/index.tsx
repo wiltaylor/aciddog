@@ -2,6 +2,7 @@
 import { render } from 'solid-js/web';
 
 import '@xterm/xterm/css/xterm.css';
+import 'devicon/devicon.min.css';
 import './forge/colors_and_type.css';
 import './forge/console.css';
 import './forge/custom.css';

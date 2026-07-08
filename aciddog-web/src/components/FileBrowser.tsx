@@ -8,6 +8,7 @@ import { oneDark } from '@codemirror/theme-one-dark';
 
 import { fsList, fsRead, gitDiff, gitStatus } from '../api/client';
 import type { FsRead, GitStatus } from '../api/types';
+import { deviconClass, fallbackLanguageName } from './filetypes';
 
 // A Files tab: expandable tree + read-only code viewer, with an all-files mode
 // and a git-diff mode. Starts in `dir` (the workspace's directory).
@@ -168,7 +169,7 @@ function TreeDir(props: {
                 style={{ 'padding-left': `${(props.depth + 1) * 12 + 6}px` }}
                 onClick={() => props.onSelect(joinPath(props.path, e.name))}
               >
-                <FileIcon size={14} strokeWidth={1.5} />
+                <FileTypeIcon name={e.name} />
                 <span class="tree-name">{e.name}</span>
               </div>
             )
@@ -176,6 +177,17 @@ function TreeDir(props: {
         </For>
       </Show>
     </>
+  );
+}
+
+/** File-type icon: a colored devicon when we recognize the type, else the
+ *  generic lucide file glyph. */
+function FileTypeIcon(props: { name: string }) {
+  const cls = () => deviconClass(props.name);
+  return (
+    <Show when={cls()} fallback={<FileIcon size={14} strokeWidth={1.5} />}>
+      <i class={`file-icon ${cls()}`} />
+    </Show>
   );
 }
 
@@ -210,10 +222,15 @@ function CodeView(props: { content: string; filename: string }) {
   });
 
   // Load + apply the language for the current filename (lazy, code-split).
+  // Try filename matching first, then a curated extension→language fallback so
+  // many more file types highlight.
   createEffect(() => {
     const name = props.filename;
-    const desc = LanguageDescription.matchFilename(languages, name);
     if (!view) return;
+    const fallback = fallbackLanguageName(name);
+    const desc =
+      LanguageDescription.matchFilename(languages, name) ??
+      (fallback ? LanguageDescription.matchLanguageName(languages, fallback) : null);
     if (desc) {
       void desc.load().then((support) => {
         view?.dispatch({ effects: lang.reconfigure(support) });

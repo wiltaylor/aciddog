@@ -536,6 +536,18 @@
 .tree-row.is-file .tree-chevron {
   display: none;
 }
+.file-icon {
+  font-size: 15px;
+  line-height: 1;
+  width: 15px;
+  flex: 0 0 auto;
+  text-align: center;
+}
+/* devicons that render dark against a dark bg get a subtle brighten */
+.file-icon.devicon-git-plain,
+.file-icon.devicon-c-plain {
+  filter: brightness(1.15);
+}
 
 .git-badge {
   display: inline-flex;
