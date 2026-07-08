@@ -55,7 +55,7 @@ export default function PaneCanvas(props: { session: SessionStore }) {
   // herdr's TUI focus). Reset when the tab changes so a fresh tab falls back to
   // herdr's focus / the jumped-to agent pane.
   createEffect(() => {
-    state.activeTabId;
+    void state.activeTabId; // tracked: reset the selection when the tab changes
     props.session.setActivePane(null);
   });
 
@@ -115,7 +115,10 @@ export default function PaneCanvas(props: { session: SessionStore }) {
   });
 
   return (
-    <Show when={paneIds().length > 0} fallback={<div class="canvas-empty">No panes in this tab.</div>}>
+    <Show
+      when={paneIds().length > 0}
+      fallback={<div class="canvas-empty">No panes in this tab.</div>}
+    >
       <div class="pane-canvas" ref={canvasEl}>
         <For each={paneIds()}>
           {(paneId) => {

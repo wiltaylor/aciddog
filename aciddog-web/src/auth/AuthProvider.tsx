@@ -43,9 +43,7 @@ export function AuthProvider(props: { children: JSX.Element }) {
   onMount(() => setUnauthorizedHandler(logout));
 
   return (
-    <AuthContext.Provider value={{ token, login, logout }}>
-      {props.children}
-    </AuthContext.Provider>
+    <AuthContext.Provider value={{ token, login, logout }}>{props.children}</AuthContext.Provider>
   );
 }
 

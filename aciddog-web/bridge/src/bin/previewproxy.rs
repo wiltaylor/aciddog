@@ -38,7 +38,9 @@ async fn main() {
 
     let addr = std::env::var("PREVIEW_ADDR").unwrap_or_else(|_| "127.0.0.1:8788".to_string());
     let app = Router::new().fallback(handle);
-    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind previewproxy");
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .expect("bind previewproxy");
     tracing::info!("previewproxy listening on http://{addr}");
     axum::serve(listener, app).await.expect("serve");
 }
@@ -154,7 +156,10 @@ async fn handle(req: Request) -> Response {
     let client = match client_for(&host, addr) {
         Ok(c) => c,
         Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("client build failed: {e}"))
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("client build failed: {e}"),
+            )
                 .into_response()
         }
     };
@@ -182,7 +187,11 @@ async fn handle(req: Request) -> Response {
     let resp = match upstream {
         Ok(r) => r,
         Err(e) => {
-            return (StatusCode::BAD_GATEWAY, format!("preview fetch failed: {e}")).into_response()
+            return (
+                StatusCode::BAD_GATEWAY,
+                format!("preview fetch failed: {e}"),
+            )
+                .into_response()
         }
     };
 
@@ -203,9 +212,13 @@ async fn handle(req: Request) -> Response {
 
     // Rewrite textual bodies so sub-resources & links stay under /preview/.
     let out_body: Bytes = if content_type.contains("text/html") {
-        rewrite_html(&String::from_utf8_lossy(&raw), &scheme, &authority).into_bytes().into()
+        rewrite_html(&String::from_utf8_lossy(&raw), &scheme, &authority)
+            .into_bytes()
+            .into()
     } else if content_type.contains("text/css") {
-        rewrite_css(&String::from_utf8_lossy(&raw), &scheme, &authority).into_bytes().into()
+        rewrite_css(&String::from_utf8_lossy(&raw), &scheme, &authority)
+            .into_bytes()
+            .into()
     } else {
         raw
     };
@@ -258,9 +271,10 @@ fn build_response(
         if n == "location" {
             if let Ok(v) = value.to_str() {
                 if let Some(mapped) = map_url(v, scheme, authority) {
-                    if let (Ok(hn), Ok(hv)) =
-                        (HeaderName::from_bytes(b"location"), HeaderValue::from_str(&mapped))
-                    {
+                    if let (Ok(hn), Ok(hv)) = (
+                        HeaderName::from_bytes(b"location"),
+                        HeaderValue::from_str(&mapped),
+                    ) {
                         headers.insert(hn, hv);
                     }
                     continue;
@@ -289,7 +303,15 @@ fn map_url(v: &str, scheme: &str, authority: &str) -> Option<String> {
         return None;
     }
     let low = vt.to_ascii_lowercase();
-    for skip in ["data:", "mailto:", "javascript:", "tel:", "blob:", "about:", "#"] {
+    for skip in [
+        "data:",
+        "mailto:",
+        "javascript:",
+        "tel:",
+        "blob:",
+        "about:",
+        "#",
+    ] {
         if low.starts_with(skip) {
             return None;
         }
@@ -347,7 +369,11 @@ fn rewrite_html(html: &str, scheme: &str, authority: &str) -> String {
                 let url = parts.next().unwrap_or("");
                 let desc = parts.next().unwrap_or("");
                 let u = map_url(url, scheme, authority).unwrap_or_else(|| url.to_string());
-                if desc.is_empty() { u } else { format!("{u} {desc}") }
+                if desc.is_empty() {
+                    u
+                } else {
+                    format!("{u} {desc}")
+                }
             })
             .collect();
         format!("srcset={q}{}{q}", mapped.join(", "))
@@ -367,4 +393,105 @@ fn rewrite_css(css: &str, scheme: &str, authority: &str) -> String {
             }
         })
         .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_target_adds_scheme_and_repairs_collapsed_slashes() {
+        assert_eq!(normalize_target("localhost:3000"), "http://localhost:3000");
+        assert_eq!(normalize_target("http://a/b"), "http://a/b");
+        assert_eq!(normalize_target("https://a/b"), "https://a/b");
+        // nginx may collapse // — repair it
+        assert_eq!(normalize_target("http:/a/b"), "http://a/b");
+        assert_eq!(normalize_target("https:/a/b"), "https://a/b");
+    }
+
+    #[test]
+    fn map_url_maps_navigable_urls_under_preview() {
+        let s = "http";
+        let a = "app:3000";
+        assert_eq!(
+            map_url("http://other/x", s, a),
+            Some("/preview/http://other/x".into())
+        );
+        assert_eq!(
+            map_url("//cdn/x.js", s, a),
+            Some("/preview/http://cdn/x.js".into())
+        );
+        assert_eq!(
+            map_url("/assets/x.css", s, a),
+            Some("/preview/http://app:3000/assets/x.css".into())
+        );
+        // relative URLs already resolve under /preview/ — leave them alone
+        assert_eq!(map_url("img/logo.png", s, a), None);
+        // non-navigable schemes and anchors are left alone
+        for u in [
+            "data:image/png;base64,xx",
+            "mailto:x@y",
+            "javascript:void(0)",
+            "#top",
+            "",
+        ] {
+            assert_eq!(map_url(u, s, a), None, "{u}");
+        }
+    }
+
+    #[test]
+    fn rewrite_html_rewrites_attrs_and_srcset() {
+        let html = r#"<a href="/x">x</a><img srcset="/a.png 1x, http://cdn/b.png 2x"><p data-note="/keep">t</p>"#;
+        let out = rewrite_html(html, "http", "app");
+        assert!(out.contains(r#"href="/preview/http://app/x""#), "{out}");
+        assert!(out.contains("/preview/http://app/a.png 1x"), "{out}");
+        assert!(out.contains("/preview/http://cdn/b.png 2x"), "{out}");
+    }
+
+    #[test]
+    fn rewrite_css_rewrites_url_calls() {
+        let css = r#"body { background: url('/bg.png'); } .x { background: url(data:image/gif;base64,x); }"#;
+        let out = rewrite_css(css, "https", "app");
+        assert!(out.contains("url('/preview/https://app/bg.png')"), "{out}");
+        assert!(out.contains("url(data:image/gif;base64,x)"), "{out}");
+    }
+
+    #[test]
+    fn ip_policy_always_blocks_link_local() {
+        for allow_private in [true, false] {
+            assert!(ip_allowed("169.254.169.254".parse().unwrap(), allow_private).is_err());
+            assert!(ip_allowed("169.254.0.1".parse().unwrap(), allow_private).is_err());
+            assert!(ip_allowed("fe80::1".parse().unwrap(), allow_private).is_err());
+            // v4-mapped v6 can't smuggle the metadata range through
+            assert!(ip_allowed("::ffff:169.254.169.254".parse().unwrap(), allow_private).is_err());
+            assert!(ip_allowed("0.0.0.0".parse().unwrap(), allow_private).is_err());
+        }
+    }
+
+    #[test]
+    fn ip_policy_gates_private_ranges_on_the_flag() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.1.1",
+            "172.16.0.1",
+            "::1",
+            "fd00::1",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(
+                ip_allowed(ip, true).is_ok(),
+                "{ip} should pass with private allowed"
+            );
+            assert!(
+                ip_allowed(ip, false).is_err(),
+                "{ip} should fail with private blocked"
+            );
+        }
+        // public addresses always pass
+        for ip in ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(ip_allowed(ip, false).is_ok(), "{ip}");
+        }
+    }
 }

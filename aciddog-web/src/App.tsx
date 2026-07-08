@@ -81,22 +81,19 @@ function Dashboard() {
   const activeWorkspace = createMemo(() =>
     state.workspaces.find((w) => w.workspace_id === state.activeWorkspaceId),
   );
-  const activeTab = createMemo(() =>
-    state.tabs.find((t) => t.tab_id === state.activeTabId),
-  );
+  const activeTab = createMemo(() => state.tabs.find((t) => t.tab_id === state.activeTabId));
   const extras = createMemo(() =>
-    state.activeWorkspaceId ? state.extraTabs[state.activeWorkspaceId] ?? [] : [],
+    state.activeWorkspaceId ? (state.extraTabs[state.activeWorkspaceId] ?? []) : [],
   );
-  const activeExtra = createMemo(() =>
-    extras().find((t) => t.id === state.activeExtraTabId),
-  );
+  const activeExtra = createMemo(() => extras().find((t) => t.id === state.activeExtraTabId));
   const crumbTail = createMemo(() => activeExtra()?.title ?? activeTab()?.label);
 
   // Distinguish "the bridge is unreachable" from "the bridge is up but herdr
   // behind it is down" (the latter is reported by /api/health).
   const herdrDown = () => state.connected && state.herdr === 'down';
   const connTone = () => (!state.connected ? 'danger' : herdrDown() ? 'warning' : 'success');
-  const connLabel = () => (!state.connected ? 'disconnected' : herdrDown() ? 'herdr down' : 'connected');
+  const connLabel = () =>
+    !state.connected ? 'disconnected' : herdrDown() ? 'herdr down' : 'connected';
   const connTitle = () =>
     !state.connected
       ? 'Bridge unreachable'
@@ -130,7 +127,14 @@ function Dashboard() {
             <span>{crumbTail()}</span>
           </Show>
         </div>
-        <div style={{ 'margin-left': 'auto', display: 'flex', 'align-items': 'center', gap: 'var(--sp-3)' }}>
+        <div
+          style={{
+            'margin-left': 'auto',
+            display: 'flex',
+            'align-items': 'center',
+            gap: 'var(--sp-3)',
+          }}
+        >
           <span class="conn-status" title={connTitle()}>
             <StatusDot tone={connTone()} />
             <span class="conn-label">{connLabel()}</span>
@@ -156,7 +160,12 @@ function Dashboard() {
                 <Moon size={16} strokeWidth={1.5} />
               </Show>
             </button>
-            <button class="ftopbar-icon-btn" onClick={logout} title="Sign out" aria-label="Sign out">
+            <button
+              class="ftopbar-icon-btn"
+              onClick={logout}
+              title="Sign out"
+              aria-label="Sign out"
+            >
               <LogOut size={16} strokeWidth={1.5} />
             </button>
           </Show>
@@ -192,9 +201,7 @@ function Dashboard() {
         </Show>
         <TabStrip session={session} />
         {/* Mobile-only per-pane switcher (panes can't sit side-by-side). */}
-        <Show
-          when={isMobile() && !state.activeExtraTabId && (state.layout?.panes.length ?? 0) > 1}
-        >
+        <Show when={isMobile() && !state.activeExtraTabId && (state.layout?.panes.length ?? 0) > 1}>
           <PaneTabs session={session} />
         </Show>
         <div class="main-body">

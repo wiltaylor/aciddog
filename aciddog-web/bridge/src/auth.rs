@@ -147,3 +147,36 @@ fn hex_val(b: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urldecode_handles_percent_plus_and_garbage() {
+        assert_eq!(urldecode("plain"), "plain");
+        assert_eq!(urldecode("a%20b"), "a b");
+        assert_eq!(urldecode("a+b"), "a b");
+        assert_eq!(urldecode("%41%42"), "AB");
+        // malformed escapes pass through untouched
+        assert_eq!(urldecode("%zz"), "%zz");
+        assert_eq!(urldecode("%4"), "%4");
+        assert_eq!(urldecode(""), "");
+    }
+
+    #[test]
+    fn query_param_matches_whole_keys_only() {
+        assert_eq!(query_param("token=abc", "token"), Some("abc".into()));
+        assert_eq!(
+            query_param("a=1&token=abc&b=2", "token"),
+            Some("abc".into())
+        );
+        assert_eq!(query_param("token=1&auth=xyz", "auth"), Some("xyz".into()));
+        // a longer key must not match a shorter one
+        assert_eq!(query_param("xtoken=1", "token"), None);
+        assert_eq!(query_param("tokenx=1", "token"), None);
+        assert_eq!(query_param("", "token"), None);
+        // percent-decoding applies
+        assert_eq!(query_param("auth=a%2Bb", "auth"), Some("a+b".into()));
+    }
+}

@@ -84,7 +84,10 @@ const highlight = HighlightStyle.define([
   },
   { tag: [t.variableName], color: 'var(--code-variable)' },
   { tag: [t.propertyName, t.attributeValue], color: 'var(--code-property)' },
-  { tag: [t.operator, t.punctuation, t.separator, t.bracket, t.derefOperator], color: 'var(--code-punct)' },
+  {
+    tag: [t.operator, t.punctuation, t.separator, t.bracket, t.derefOperator],
+    color: 'var(--code-punct)',
+  },
   { tag: [t.tagName, t.angleBracket], color: 'var(--code-tag)' },
   { tag: [t.attributeName], color: 'var(--code-attr)' },
   { tag: [t.meta, t.processingInstruction, t.documentMeta], color: 'var(--fg-3)' },

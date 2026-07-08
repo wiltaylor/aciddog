@@ -158,8 +158,7 @@ export function createSessionStore() {
         setState('activeTabId', def?.active_tab_id ?? firstTabId(wsId));
       } else {
         // Active workspace still exists; ensure the active tab is still in it.
-        const tabValid =
-          state.activeTabId && tabs.some((t) => t.tab_id === state.activeTabId);
+        const tabValid = state.activeTabId && tabs.some((t) => t.tab_id === state.activeTabId);
         if (!tabValid) setState('activeTabId', firstTabId(wsId));
       }
 

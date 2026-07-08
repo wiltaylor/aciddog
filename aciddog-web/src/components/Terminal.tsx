@@ -20,8 +20,7 @@ export default function Terminal(props: { paneId: string; onOpenUrl?: (uri: stri
     const term = new XTerm({
       convertEol: false,
       cursorBlink: true,
-      fontFamily:
-        "'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace",
+      fontFamily: "'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace",
       fontSize: 12,
       scrollback: 1000,
       theme: buildTheme(),

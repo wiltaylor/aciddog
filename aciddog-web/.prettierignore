@@ -1,0 +1,9 @@
+# build output + deps
+dist/
+node_modules/
+bridge/target/
+
+# synced from the forge-design skill — read-only here
+src/forge/
+
+package-lock.json

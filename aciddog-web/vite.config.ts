@@ -1,8 +1,14 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from 'vite';
 import solid from 'vite-plugin-solid';
 
 export default defineConfig({
   plugins: [solid()],
+  test: {
+    environment: 'happy-dom',
+    include: ['src/**/*.test.{ts,tsx}'],
+    setupFiles: ['src/test-setup.ts'],
+  },
   // @novnc/novnc uses top-level await (WebCodecs feature check); target a
   // baseline that supports it. All current browsers do.
   build: { target: 'esnext' },

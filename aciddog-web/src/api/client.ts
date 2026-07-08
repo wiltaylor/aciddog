@@ -119,10 +119,7 @@ function jsonInit(body: unknown): RequestInit {
 
 // Generic guarded passthrough to a herdr socket method. Returns the `result`
 // object the bridge forwards.
-export function rpc<T = unknown>(
-  method: string,
-  params: Record<string, unknown> = {},
-): Promise<T> {
+export function rpc<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
   return authedJson<T>('/api/rpc', jsonInit({ method, params }), `${method} failed`);
 }
 
@@ -137,8 +134,7 @@ export const listPanes = (workspaceId?: string) =>
     (r) => r.panes ?? [],
   );
 
-export const listAgents = () =>
-  rpc<{ agents: Agent[] }>('agent.list').then((r) => r.agents ?? []);
+export const listAgents = () => rpc<{ agents: Agent[] }>('agent.list').then((r) => r.agents ?? []);
 
 export const readPane = (paneId: string, source = 'recent', lines = 200, format = 'text') =>
   rpc<{ read: PaneRead }>('pane.read', { pane_id: paneId, source, lines, format }).then(
@@ -165,9 +161,10 @@ export const createWorkspace = (label?: string) =>
   );
 
 export const createTab = (workspaceId: string, label?: string) =>
-  rpc<{ tab: Tab }>('tab.create', label ? { workspace_id: workspaceId, label } : { workspace_id: workspaceId }).then(
-    (r) => r.tab,
-  );
+  rpc<{ tab: Tab }>(
+    'tab.create',
+    label ? { workspace_id: workspaceId, label } : { workspace_id: workspaceId },
+  ).then((r) => r.tab);
 
 export const splitPane = (paneId: string, direction: 'right' | 'down', ratio = 0.5) =>
   rpc<{ pane: Pane }>('pane.split', { target_pane_id: paneId, direction, ratio }).then(
@@ -192,10 +189,7 @@ export const renamePane = (paneId: string, label: string) =>
 
 // Send a pasted image to a pane's agent: the bridge writes it to a file and
 // injects the path into the pane. Returns { path }.
-export async function sendImageToPane(
-  paneId: string,
-  blob: Blob,
-): Promise<{ path: string }> {
+export async function sendImageToPane(paneId: string, blob: Blob): Promise<{ path: string }> {
   const dataUrl = await blobToDataUrl(blob);
   const ext = (blob.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
   return authedJson<{ path: string }>(

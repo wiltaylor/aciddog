@@ -10,7 +10,7 @@ export default function TabStrip(props: { session: SessionStore }) {
   const state = props.session.state;
   const tabs = () => state.tabs.filter((t) => t.workspace_id === state.activeWorkspaceId);
   const extras = () =>
-    state.activeWorkspaceId ? state.extraTabs[state.activeWorkspaceId] ?? [] : [];
+    state.activeWorkspaceId ? (state.extraTabs[state.activeWorkspaceId] ?? []) : [];
 
   // Tabs contain nested buttons, so they can't be <button>s themselves; give
   // the divs button semantics + keyboard activation instead.

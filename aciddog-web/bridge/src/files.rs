@@ -67,6 +67,7 @@ pub async fn diff_handler(
     Ok(Json(git_diff(&state.cfg.fs_root, &q.dir, &q.path).await?))
 }
 
+#[derive(Debug)]
 pub enum FsError {
     NotFound(String),
     Forbidden(String),
@@ -234,7 +235,11 @@ fn parse_porcelain(text: &str) -> Vec<Value> {
         if let Some((_, new)) = path.split_once(" -> ") {
             path = new.to_string();
         }
-        let status = if x == "?" { "untracked" } else { git_code(x, y) };
+        let status = if x == "?" {
+            "untracked"
+        } else {
+            git_code(x, y)
+        };
         files.push(json!({
             "path": path,
             "status": status,
@@ -283,4 +288,99 @@ pub async fn git_diff(root: &Path, dir: &str, path: &str) -> Result<Value, FsErr
     };
     // `--no-index` returns exit 1 when there is a diff; that's fine.
     Ok(json!({ "diff": String::from_utf8_lossy(&out.stdout) }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fresh unique dir under the system temp dir (no tempfile dep needed).
+    fn test_root(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("web-herdr-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::canonicalize(&root).unwrap()
+    }
+
+    #[test]
+    fn resolve_allows_paths_under_the_root() {
+        let root = test_root("inside");
+        std::fs::write(root.join("f.txt"), "x").unwrap();
+        let got = resolve(&root, root.join("f.txt").to_str().unwrap()).unwrap();
+        assert_eq!(got, root.join("f.txt"));
+    }
+
+    #[test]
+    fn resolve_rejects_paths_outside_the_root() {
+        let root = test_root("outside");
+        match resolve(&root, "/etc") {
+            Err(FsError::Forbidden(_)) => {}
+            _ => panic!("expected Forbidden for /etc"),
+        }
+    }
+
+    #[test]
+    fn resolve_rejects_dotdot_escapes() {
+        let root = test_root("dotdot");
+        let sneaky = format!("{}/../", root.display());
+        match resolve(&root, &sneaky) {
+            Err(FsError::Forbidden(_)) => {}
+            _ => panic!("expected Forbidden for .. escape"),
+        }
+    }
+
+    #[test]
+    fn resolve_reports_missing_paths_as_not_found() {
+        let root = test_root("missing");
+        match resolve(&root, root.join("nope").to_str().unwrap()) {
+            Err(FsError::NotFound(_)) => {}
+            _ => panic!("expected NotFound"),
+        }
+    }
+
+    #[test]
+    fn resolve_rejects_symlinks_pointing_outside() {
+        let root = test_root("symlink");
+        std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
+        match resolve(&root, root.join("link").to_str().unwrap()) {
+            Err(FsError::Forbidden(_)) => {}
+            _ => panic!("expected Forbidden for symlink escape"),
+        }
+    }
+
+    #[test]
+    fn check_rel_path_blocks_absolute_and_parent_components() {
+        assert!(check_rel_path("src/main.rs").is_ok());
+        assert!(check_rel_path("a b/c.txt").is_ok());
+        assert!(check_rel_path("/etc/shadow").is_err());
+        assert!(check_rel_path("../up").is_err());
+        assert!(check_rel_path("a/../../up").is_err());
+    }
+
+    #[test]
+    fn parse_porcelain_maps_statuses() {
+        let text = " M src/a.rs\n?? new.txt\nR  old.rs -> new.rs\nA  added.rs\n D gone.rs\nxx\n";
+        let files = parse_porcelain(text);
+        assert_eq!(files.len(), 5);
+
+        assert_eq!(files[0]["path"], "src/a.rs");
+        assert_eq!(files[0]["status"], "modified");
+        assert_eq!(files[0]["staged"], false);
+
+        assert_eq!(files[1]["path"], "new.txt");
+        assert_eq!(files[1]["status"], "untracked");
+        assert_eq!(files[1]["staged"], false);
+
+        // renames keep the new path
+        assert_eq!(files[2]["path"], "new.rs");
+        assert_eq!(files[2]["status"], "renamed");
+        assert_eq!(files[2]["staged"], true);
+
+        assert_eq!(files[3]["status"], "added");
+        assert_eq!(files[3]["staged"], true);
+
+        assert_eq!(files[4]["status"], "deleted");
+        assert_eq!(files[4]["staged"], false);
+    }
 }

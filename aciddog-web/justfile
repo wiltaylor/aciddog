@@ -1,57 +1,139 @@
 set dotenv-load := true
 
-_default:
-    @just --list
+[default, private]
+main:
+	@just --list
 
-# install dependencies
+# --- dev ------------------------------------------------------------------
+
+# Install frontend dependencies
+[group('dev')]
 install:
-    npm install
+	npm install
 
-# run the frontend dev server only (http://localhost:5175)
+# Run the frontend dev server only (http://localhost:5175)
+[group('dev')]
 dev:
-    npm run dev
+	npm run dev
 
-# run the Rust bridge only (http://127.0.0.1:8787), reading .env
+# Run the Rust bridge only (http://127.0.0.1:8787), reading .env
+[group('dev')]
 bridge:
-    cd bridge && cargo run
+	cd bridge && cargo run
 
-# run the bridge and frontend together (Ctrl-C stops both)
+# Run the bridge and frontend together (Ctrl-C stops both)
+[group('dev')]
 dev-all:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    ( cd bridge && cargo run ) &
-    bridge_pid=$!
-    trap 'kill $bridge_pid 2>/dev/null || true' EXIT
-    npm run dev
+	#!/usr/bin/env bash
+	set -euo pipefail
+	( cd bridge && cargo run ) &
+	bridge_pid=$!
+	trap 'kill $bridge_pid 2>/dev/null || true' EXIT
+	npm run dev
 
-# build the bridge in release mode
-bridge-build:
-    cd bridge && cargo build --release
-
-# print a bcrypt hash for a password (use as HERDR_WEB_PASS_HASH)
+# Print a bcrypt hash for a password (use as HERDR_WEB_PASS_HASH)
+[group('dev')]
 hash password:
-    @cd bridge && cargo run --quiet --bin hash -- "{{ password }}"
+	@cd bridge && cargo run --quiet --bin hash -- "{{ password }}"
 
-# run a stub herdr socket for testing without a real herdr
+# Run a stub herdr socket for testing without a real herdr
+[group('dev')]
 mock socket="/tmp/herdr-mock.sock":
-    cd bridge && cargo run --bin mockherdr -- "{{ socket }}"
+	cd bridge && cargo run --bin mockherdr -- "{{ socket }}"
 
-# type-check and build the frontend for production
+# --- build ----------------------------------------------------------------
+
+# Type-check and build the frontend for production
+[group('build')]
 build:
-    npm run build
+	npm run build
 
-# preview the production build
+# Build the bridge in release mode
+[group('build')]
+bridge-build:
+	cd bridge && cargo build --release
+
+# Preview the production build
+[group('build')]
 preview:
-    npm run preview
+	npm run preview
 
-# build and run the container (http://localhost:8080)
+# --- check ----------------------------------------------------------------
+
+# Run the frontend tests (vitest)
+[group('check')]
+web-test:
+	npm run test
+
+# Lint the frontend (eslint)
+[group('check')]
+web-lint:
+	npm run lint
+
+# Check frontend formatting (prettier)
+[group('check')]
+web-fmt-check:
+	npm run format:check
+
+# Format the frontend in place (prettier)
+[group('check')]
+web-fmt:
+	npm run format
+
+# Type-check the frontend without emitting
+[group('check')]
+web-typecheck:
+	npx tsc --noEmit
+
+# Run the bridge tests (cargo test)
+[group('check')]
+bridge-test:
+	cd bridge && cargo test
+
+# Lint the bridge (clippy, warnings are errors)
+[group('check')]
+bridge-lint:
+	cd bridge && cargo clippy --all-targets -- -D warnings
+
+# Check bridge formatting (rustfmt)
+[group('check')]
+bridge-fmt-check:
+	cd bridge && cargo fmt --check
+
+# Format the bridge in place (rustfmt)
+[group('check')]
+bridge-fmt:
+	cd bridge && cargo fmt
+
+# Run all tests
+[group('check')]
+test: web-test bridge-test
+
+# Lint everything
+[group('check')]
+lint: web-lint bridge-lint
+
+# Format everything in place
+[group('check')]
+fmt: web-fmt bridge-fmt
+
+# Everything CI runs: types, lint, format, tests (both halves)
+[group('check')]
+check: web-typecheck web-lint web-fmt-check web-test bridge-fmt-check bridge-lint bridge-test
+
+# --- demo container ---------------------------------------------------------
+
+# Build and run the container (http://localhost:8080)
+[group('demo')]
 demo:
-    docker compose up --build
+	docker compose up --build
 
-# stop and remove the container (keeps the home volume)
+# Stop and remove the container (keeps the home volume)
+[group('demo')]
 demo-down:
-    docker compose down
+	docker compose down
 
-# stop the container AND wipe the overseer-home volume (fresh start next time)
+# Stop the container AND wipe the overseer-home volume (fresh start next time)
+[group('demo')]
 demo-reset:
-    docker compose down -v
+	docker compose down -v

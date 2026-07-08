@@ -88,10 +88,7 @@ export default function Sidebar(props: {
         <span class="fsidebar-section">Agents</span>
       </div>
 
-      <Show
-        when={state.agents.length > 0}
-        fallback={<div class="side-empty">No agents.</div>}
-      >
+      <Show when={state.agents.length > 0} fallback={<div class="side-empty">No agents.</div>}>
         <For each={state.agents}>
           {(a) => (
             <div

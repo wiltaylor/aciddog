@@ -140,7 +140,11 @@ impl Config {
 
 fn env_bool(key: &str) -> bool {
     matches!(
-        std::env::var(key).unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+        std::env::var(key)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
         "1" | "true" | "yes" | "on"
     )
 }

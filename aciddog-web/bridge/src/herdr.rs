@@ -97,7 +97,9 @@ pub async fn rpc(sock: &Path, method: &str, params: Value) -> Result<Value, Herd
                 Ok(Some(l)) if l.trim().is_empty() => continue,
                 Ok(Some(l)) => return parse_response(&l),
                 Ok(None) => {
-                    return Err(HerdrError::Protocol("connection closed with no response".into()))
+                    return Err(HerdrError::Protocol(
+                        "connection closed with no response".into(),
+                    ))
                 }
                 Err(e) => return Err(HerdrError::Unavailable(e.to_string())),
             }
@@ -111,8 +113,7 @@ pub async fn rpc(sock: &Path, method: &str, params: Value) -> Result<Value, Herd
 }
 
 fn parse_response(line: &str) -> Result<Value, HerdrError> {
-    let v: Value =
-        serde_json::from_str(line).map_err(|e| HerdrError::Protocol(e.to_string()))?;
+    let v: Value = serde_json::from_str(line).map_err(|e| HerdrError::Protocol(e.to_string()))?;
     if let Some(err) = v.get("error") {
         let code = err
             .get("code")

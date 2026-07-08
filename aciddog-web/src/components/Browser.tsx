@@ -113,7 +113,13 @@ export default function Browser(props: { url?: string; onUrlChange?: (u: string)
             placeholder="http://localhost:8090"
           />
         </form>
-        <a class="browser-btn" href={src()} target="_blank" rel="noreferrer" title="Open in new tab">
+        <a
+          class="browser-btn"
+          href={src()}
+          target="_blank"
+          rel="noreferrer"
+          title="Open in new tab"
+        >
           <ArrowUpRight size={16} strokeWidth={1.5} />
         </a>
       </div>

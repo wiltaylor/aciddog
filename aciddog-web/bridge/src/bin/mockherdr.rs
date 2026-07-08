@@ -53,7 +53,11 @@ async fn handle(stream: tokio::net::UnixStream) {
                     return;
                 }
             }
-            let _ = send(&mut write_half, &json!({"id": id, "result": {"type":"subscription_started"}})).await;
+            let _ = send(
+                &mut write_half,
+                &json!({"id": id, "result": {"type":"subscription_started"}}),
+            )
+            .await;
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 let ev = json!({"data": {"type":"pane_focused","pane_id":"wMOCK1:p1","workspace_id":"wMOCK1"}, "event":"pane_focused"});
@@ -66,7 +70,9 @@ async fn handle(stream: tokio::net::UnixStream) {
         let result = respond(method);
         let frame = match result {
             Some(r) => json!({ "id": id, "result": r }),
-            None => json!({ "id": id, "error": {"code":"unknown","message": format!("mock has no {method}")} }),
+            None => {
+                json!({ "id": id, "error": {"code":"unknown","message": format!("mock has no {method}")} })
+            }
         };
         if send(&mut write_half, &frame).await.is_err() {
             return;

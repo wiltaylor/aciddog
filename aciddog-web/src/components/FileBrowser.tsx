@@ -67,10 +67,7 @@ export default function FileBrowser(props: { dir: string }) {
           <PanelLeft size={16} strokeWidth={1.5} />
         </button>
         <div class="files-modes">
-          <button
-            classList={{ 'is-active': mode() === 'files' }}
-            onClick={() => setMode('files')}
-          >
+          <button classList={{ 'is-active': mode() === 'files' }} onClick={() => setMode('files')}>
             All files
           </button>
           <button
@@ -288,10 +285,7 @@ function GitList(props: {
   onPick: (p: string) => void;
 }) {
   return (
-    <Show
-      when={props.git}
-      fallback={<div class="files-empty">Loading…</div>}
-    >
+    <Show when={props.git} fallback={<div class="files-empty">Loading…</div>}>
       <Show
         when={props.git!.is_repo}
         fallback={<div class="files-empty">Not a git repository.</div>}
@@ -323,9 +317,7 @@ function DiffView(props: { text: string; path: string | null }) {
   return (
     <Show when={props.path} fallback={<div class="files-empty">Select a changed file.</div>}>
       <pre class="diff-view">
-        <For each={lines()}>
-          {(l) => <div class={`diff-line ${diffClass(l)}`}>{l || ' '}</div>}
-        </For>
+        <For each={lines()}>{(l) => <div class={`diff-line ${diffClass(l)}`}>{l || ' '}</div>}</For>
       </pre>
     </Show>
   );

@@ -72,8 +72,8 @@ async fn main() -> Result<()> {
 
     // Headless herdr client on a PTY, resized to the connected web viewports so
     // herdr renders panes at a size the browsers can display.
-    let herdr_client = herdrclient::HerdrClient::spawn(routes::DEFAULT_COLS, routes::DEFAULT_ROWS)
-        .map(Arc::new);
+    let herdr_client =
+        herdrclient::HerdrClient::spawn(routes::DEFAULT_COLS, routes::DEFAULT_ROWS).map(Arc::new);
     if herdr_client.is_none() {
         tracing::warn!("could not start the herdr sizing client");
     }

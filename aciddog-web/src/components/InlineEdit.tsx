@@ -33,11 +33,7 @@ export default function InlineEdit(props: {
     <Show
       when={editing()}
       fallback={
-        <span
-          class={props.class}
-          onDblClick={begin}
-          title="double-click to rename"
-        >
+        <span class={props.class} onDblClick={begin} title="double-click to rename">
           {props.value}
         </span>
       }

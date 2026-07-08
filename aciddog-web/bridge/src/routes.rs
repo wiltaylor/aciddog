@@ -344,7 +344,13 @@ fn sanitize_filename(name: Option<&str>) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or("paste.png");
     base.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -440,4 +446,83 @@ fn created_pane_id(line: &str) -> Option<String> {
         .or_else(|| data.get("pane_id"))
         .and_then(Value::as_str)?;
     Some(id.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn method_allowlist_allows_reads_and_drives() {
+        for m in [
+            "ping",
+            "notification.show",
+            "workspace.list",
+            "workspace.create",
+            "tab.list",
+            "pane.read",
+            "pane.send_text",
+            "agent.list",
+            "layout.get",
+            "worktree.list",
+        ] {
+            assert!(method_allowed(m), "{m} should be allowed");
+        }
+    }
+
+    #[test]
+    fn method_allowlist_denies_admin_surface() {
+        for m in [
+            "server.shutdown",
+            "config.set",
+            "plugin.install",
+            "events.subscribe",
+            "panes", // prefix match must include the dot
+            "workspaces",
+            "",
+        ] {
+            assert!(!method_allowed(m), "{m} should be denied");
+        }
+    }
+
+    #[test]
+    fn sanitize_filename_defaults_and_strips_paths() {
+        assert_eq!(sanitize_filename(None), "paste.png");
+        assert_eq!(sanitize_filename(Some("")), "paste.png");
+        assert_eq!(sanitize_filename(Some("   ")), "paste.png");
+        assert_eq!(sanitize_filename(Some("shot.png")), "shot.png");
+        assert_eq!(sanitize_filename(Some("/etc/passwd")), "passwd");
+        assert_eq!(
+            sanitize_filename(Some("..\\..\\evil sh.png")),
+            "evil_sh.png"
+        );
+        assert_eq!(sanitize_filename(Some("a/b/c.jpg")), "c.jpg");
+    }
+
+    #[test]
+    fn cookie_value_finds_named_cookie() {
+        assert_eq!(
+            cookie_value("a=1; herdr_preview=tok; b=2", "herdr_preview"),
+            Some("tok".to_string())
+        );
+        assert_eq!(
+            cookie_value("herdr_preview=tok", "herdr_preview"),
+            Some("tok".into())
+        );
+        assert_eq!(cookie_value("herdr_previewx=tok", "herdr_preview"), None);
+        assert_eq!(cookie_value("", "herdr_preview"), None);
+    }
+
+    #[test]
+    fn created_pane_id_parses_the_event_envelope() {
+        let line =
+            r#"{"data":{"pane":{"pane_id":"w1:p2"},"type":"pane_created"},"event":"pane_created"}"#;
+        assert_eq!(created_pane_id(line), Some("w1:p2".to_string()));
+        // other events and non-JSON lines are ignored
+        assert_eq!(
+            created_pane_id(r#"{"data":{"type":"pane_closed","pane_id":"w1:p2"}}"#),
+            None
+        );
+        assert_eq!(created_pane_id("not json"), None);
+    }
 }

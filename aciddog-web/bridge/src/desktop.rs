@@ -139,7 +139,9 @@ async fn watch_display(cfg: Arc<Config>, ui_tx: broadcast::Sender<String>, n: u3
             return;
         }
     };
-    let Some(stdout) = child.stdout.take() else { return };
+    let Some(stdout) = child.stdout.take() else {
+        return;
+    };
     let mut lines = BufReader::new(stdout).lines();
     loop {
         match lines.next_line().await {
@@ -148,7 +150,9 @@ async fn watch_display(cfg: Arc<Config>, ui_tx: broadcast::Sender<String>, n: u3
                     let ev = json!({ "type": "ui.open_desktop", "workspace_id": ws, "number": n });
                     // send() only fails with no SSE clients connected — normal.
                     if ui_tx.send(ev.to_string()).is_err() {
-                        tracing::debug!("desktop-watch {n}: window event with no browser connected");
+                        tracing::debug!(
+                            "desktop-watch {n}: window event with no browser connected"
+                        );
                     }
                 }
             }
