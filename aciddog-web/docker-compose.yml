@@ -16,6 +16,14 @@ services:
       HERDR_WEB_PREVIEW: "1"
       # No bundled site — the web tab starts blank; type any URL you run inside.
       HERDR_WEB_PREVIEW_DEFAULT_URL: ""
+      # --- Docker inside the container -----------------------------------
+      # dind | sysbox | dood | off. Match the stanza in the service body below
+      # to this value (compose can't switch runtime/privileged/mounts by env).
+      #   dind   full docker daemon inside (needs `privileged: true`) — default
+      #   sysbox unprivileged DinD via Sysbox (`runtime: sysbox-runc`, host setup)
+      #   dood   share the host daemon (bind-mount its docker.sock)
+      #   off    no docker
+      DOCKER_MODE: dind
       # --- AI coding harnesses -------------------------------------------
       # Set any to "1" to auto-install it into the (persistent) home on start;
       # already-installed ones are skipped.
@@ -31,6 +39,17 @@ services:
     volumes:
       # Persist the overseer user's home (herdr session + your files/projects).
       - overseer-home:/home/overseer
+      # Docker images/containers for dind/sysbox (empty + unused in dood/off).
+      - docker-data:/var/lib/docker
+      # DOCKER_MODE=dood: share the host daemon — uncomment (set DOCKER_MODE=dood
+      # and drop `privileged: true` below):
+      # - /var/run/docker.sock:/var/run/docker.sock
+    # --- Docker mode (must match DOCKER_MODE above) --------------------------
+    # DOCKER_MODE=dind (default): full docker daemon inside — needs privileged.
+    privileged: true
+    # DOCKER_MODE=sysbox: unprivileged DinD via Sysbox (install sysbox-runc on
+    # the host). Comment out `privileged: true` above and uncomment:
+    # runtime: sysbox-runc
     # Reap zombies (PID 1 init) — replaces tini, which Fedora doesn't package.
     init: true
     shm_size: "256m"
@@ -38,3 +57,4 @@ services:
 
 volumes:
   overseer-home:
+  docker-data:

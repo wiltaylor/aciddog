@@ -74,6 +74,23 @@ current tab's panes one at a time (each fills the screen).
   into the home on start. They install
   into the persistent home (`~/.local`), so it happens once for a new home and
   survives restarts.
+- **Docker inside the container:** agents can build and run containers. The
+  docker engine is baked into the image; the `DOCKER_MODE` env var in
+  `docker-compose.yml` selects how it runs — match the commented compose stanza
+  to your choice:
+  - `dind` (**default**) — a full docker daemon inside the container. Needs
+    `privileged: true` (shipped active). Works on most hosts.
+  - `sysbox` — unprivileged docker-in-docker via the [Sysbox](https://github.com/nestybox/sysbox)
+    runtime. Stronger isolation, but requires Sysbox installed on the **host**;
+    comment out `privileged: true` and uncomment `runtime: sysbox-runc`.
+  - `dood` — share the host's docker daemon (containers are host siblings).
+    Comment out `privileged: true` and uncomment the `/var/run/docker.sock`
+    mount.
+  - `off` — no docker (the `docker` CLI is still present).
+
+  In a workspace terminal, `docker` and `docker compose` work without `sudo`
+  (overseer is in the `docker` group). Images/containers persist in the
+  `docker-data` volume (dind/sysbox); `just demo-reset` wipes it.
 - Everything is behind one published port (8080, nginx); the bridge, preview
   proxy, websockify, and X stack stay internal. `just demo-down` stops it.
 

@@ -22,7 +22,19 @@ RUN dnf -y install \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
       git gh ripgrep nodejs npm golang rust cargo fastfetch \
       gawk tar gzip xz findutils \
+      moby-engine containerd runc fuse-overlayfs iptables-nft \
     && dnf clean all
+
+# Docker Compose v2, from upstream (Fedora's docker-compose package is a broken
+# switch shim). Install as the `docker compose` CLI plugin, plus a `docker-compose`
+# shim so the hyphenated form works too.
+RUN mkdir -p /usr/local/lib/docker/cli-plugins \
+    && curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)" \
+         -o /usr/local/lib/docker/cli-plugins/docker-compose \
+    && chmod +x /usr/local/lib/docker/cli-plugins/docker-compose \
+    && printf '#!/bin/sh\nexec docker compose "$@"\n' > /usr/local/bin/docker-compose \
+    && chmod +x /usr/local/bin/docker-compose \
+    && docker compose version
 
 # herdr (statically linked); install.sh honours HERDR_INSTALL_DIR.
 RUN curl -fsSL https://herdr.dev/install.sh | HERDR_INSTALL_DIR=/usr/local/bin sh \
@@ -47,6 +59,11 @@ RUN printf '\n# fastfetch banner on interactive shell start\nif command -v fastf
       >> /etc/bashrc
 
 RUN useradd -m -s /bin/bash overseer
+
+# Docker group + membership: with dockerd running inside (dind/sysbox) the socket
+# is root:docker 0660, so overseer's terminals get docker without sudo. The dood
+# case (host socket gid differs) is fixed up at runtime in entrypoint.sh.
+RUN groupadd -f docker && usermod -aG docker overseer
 
 # herdr picks the pane shell from $SHELL; without it, it falls back to /bin/sh
 # (bash in POSIX mode), which ignores ~/.bashrc. Make bash the default.
@@ -73,12 +90,13 @@ COPY docker/supervisord.conf /etc/supervisor/web-herdr.conf
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/seed-herdr.sh /usr/local/bin/seed-herdr.sh
 COPY docker/install-harnesses.sh /usr/local/bin/install-harnesses.sh
+COPY docker/docker-daemon.sh /usr/local/bin/docker-daemon
 COPY docker/desktop-up.sh /usr/local/bin/desktop-up
 COPY docker/desktop-watch.sh /usr/local/bin/desktop-watch
 
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/seed-herdr.sh \
-      /usr/local/bin/install-harnesses.sh /usr/local/bin/desktop-up \
-      /usr/local/bin/desktop-watch \
+      /usr/local/bin/install-harnesses.sh /usr/local/bin/docker-daemon \
+      /usr/local/bin/desktop-up /usr/local/bin/desktop-watch \
     && chown -R overseer:overseer /home/overseer
 
 # In a herdr pane, point the shell at its workspace's isolated X display (and

@@ -80,6 +80,18 @@ glibc fine. `just demo-reset` wipes the home volume.
 - Credentials come from compose env (`HERDR_WEB_USER`/`HERDR_WEB_PASS`);
   `HERDR_WEB_DESKTOP`/`HERDR_WEB_PREVIEW` toggle the Desktop/Web tab buttons via
   `/api/health`.
+- **Docker in the container:** the docker engine (`moby-engine` + Compose v2) is
+  baked into the image; `docker-compose.yml`'s `DOCKER_MODE` env var selects how
+  it runs — `dind` (default, `privileged: true`), `sysbox` (`runtime:
+  sysbox-runc`, host-installed), `dood` (bind-mount host `docker.sock`), or `off`.
+  A root supervisord one-shot/daemon `[program:dockerd]`
+  (`docker/docker-daemon.sh`) reads `DOCKER_MODE` and either `exec dockerd` or
+  exits cleanly (dood/off). The image adds overseer to a `docker` group so
+  terminals use docker without sudo; for `dood` the entrypoint remaps that group
+  to the mounted socket's gid. dind/sysbox data-root persists in the `docker-data`
+  named volume. Note: compose-level bits (`privileged`/`runtime`/socket mount)
+  can't be flipped by env — the user matches a commented compose stanza to
+  `DOCKER_MODE`.
 - **Files tab** (`src/components/FileBrowser.tsx`): read-only fs/git endpoints on
   the bridge (`bridge/src/files.rs` → `/api/fs/{list,read}`, `/api/git/{status,
   diff}`; `git` shelled out) back a lazy tree + a CodeMirror viewer (languages

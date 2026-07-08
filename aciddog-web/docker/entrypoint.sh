@@ -23,6 +23,16 @@ mkdir -p /home/overseer/.webui/pastes || true
 touch /home/overseer/.webui/vnc-tokens || true
 chown -R overseer:overseer /home/overseer/.webui || true
 
+# Docker-outside-of-Docker: the bind-mounted host socket carries the host's
+# docker gid, which usually won't match the image's `docker` group. Make overseer
+# a member of whatever group owns the socket so its terminals can use docker.
+if [ "$(printf '%s' "${DOCKER_MODE:-}" | tr '[:upper:]' '[:lower:]')" = "dood" ] \
+   && [ -S /var/run/docker.sock ]; then
+    sockgid="$(stat -c %g /var/run/docker.sock)"
+    getent group "$sockgid" >/dev/null || groupadd -g "$sockgid" hostdocker
+    usermod -aG "$(getent group "$sockgid" | cut -d: -f1)" overseer || true
+fi
+
 # X server socket dir.
 mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix || true
 
