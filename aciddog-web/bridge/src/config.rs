@@ -36,6 +36,8 @@ pub struct Config {
     pub pastes_dir: PathBuf,
     /// websockify TokenFile source: `<n>: localhost:(5900+n)` per live desktop.
     pub vnc_tokens: PathBuf,
+    /// Root the fs/git endpoints are confined to (canonicalised).
+    pub fs_root: PathBuf,
 }
 
 impl Config {
@@ -62,13 +64,30 @@ impl Config {
                 let plain = std::env::var("HERDR_WEB_PASS").map_err(|_| {
                     anyhow!("set HERDR_WEB_PASS_HASH (preferred) or HERDR_WEB_PASS")
                 })?;
+                if plain == "password" {
+                    tracing::warn!(
+                        "HERDR_WEB_PASS is the shipped default 'password' — anyone who can \
+                         reach the published port can log in (and it is also the overseer \
+                         OS password in the container). Change it before exposing this \
+                         beyond localhost."
+                    );
+                }
                 bcrypt::hash(plain, bcrypt::DEFAULT_COST)
                     .context("failed to hash HERDR_WEB_PASS")?
             }
         };
 
         let jwt_secret = match std::env::var("HERDR_WEB_JWT_SECRET") {
-            Ok(s) if !s.trim().is_empty() => s.into_bytes(),
+            Ok(s) if !s.trim().is_empty() => {
+                if s.len() < 32 {
+                    return Err(anyhow!(
+                        "HERDR_WEB_JWT_SECRET must be at least 32 bytes (got {}); \
+                         use a long random string, or unset it to get an ephemeral secret",
+                        s.len()
+                    ));
+                }
+                s.into_bytes()
+            }
             _ => {
                 // No secret configured: mint an ephemeral one so we never sign
                 // with a predictable default. Tokens then become invalid across
@@ -95,6 +114,14 @@ impl Config {
         let pastes_dir = webui_dir.join("pastes");
         let vnc_tokens = webui_dir.join("vnc-tokens");
 
+        // Confine the fs/git endpoints; canonicalise so the prefix check in
+        // files.rs compares like with like (best-effort if the root is missing).
+        let fs_root = match std::env::var("HERDR_WEB_FS_ROOT") {
+            Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+            _ => PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())),
+        };
+        let fs_root = std::fs::canonicalize(&fs_root).unwrap_or(fs_root);
+
         Ok(Config {
             addr,
             socket_path,
@@ -109,6 +136,7 @@ impl Config {
             agent_socket,
             pastes_dir,
             vnc_tokens,
+            fs_root,
         })
     }
 }

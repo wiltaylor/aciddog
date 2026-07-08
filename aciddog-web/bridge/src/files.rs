@@ -1,6 +1,7 @@
-//! Read-only filesystem + git helpers for the Files browser tab. Single-user
-//! trusted container: these read whatever the bridge process can, after
-//! canonicalising the requested path.
+//! Read-only filesystem + git helpers for the Files browser tab. Every
+//! requested path is canonicalised and must stay under the configured root
+//! (`HERDR_WEB_FS_ROOT`, default `$HOME`) — a valid token is not a license to
+//! read the whole container filesystem.
 
 use std::path::{Path, PathBuf};
 
@@ -11,6 +12,7 @@ const MAX_READ_BYTES: usize = 2 * 1024 * 1024;
 
 pub enum FsError {
     NotFound(String),
+    Forbidden(String),
     Io(String),
 }
 
@@ -20,27 +22,41 @@ impl FsError {
     }
 }
 
-/// Resolve `~` and make the path absolute (best-effort; missing paths error).
-fn resolve(path: &str) -> PathBuf {
+/// Expand `~`, canonicalise (resolving symlinks), and require the result to
+/// stay under `root`.
+fn resolve(root: &Path, path: &str) -> Result<PathBuf, FsError> {
     let expanded = if let Some(rest) = path.strip_prefix("~") {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         format!("{home}{rest}")
     } else {
         path.to_string()
     };
-    PathBuf::from(expanded)
+    let p = PathBuf::from(expanded);
+    let canon = std::fs::canonicalize(&p).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => FsError::NotFound(p.display().to_string()),
+        _ => FsError::io(e),
+    })?;
+    if !canon.starts_with(root) {
+        return Err(FsError::Forbidden(p.display().to_string()));
+    }
+    Ok(canon)
 }
 
 /// List a directory: dirs first, then files, each `{name, type, size}`.
-pub fn list_dir(path: &str) -> Result<Value, FsError> {
-    let dir = resolve(path);
+pub fn list_dir(root: &Path, path: &str) -> Result<Value, FsError> {
+    let dir = resolve(root, path)?;
     let read = std::fs::read_dir(&dir).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => FsError::NotFound(dir.display().to_string()),
         _ => FsError::io(e),
     })?;
 
     let mut entries: Vec<(bool, String, u64)> = Vec::new();
-    for item in read.take(MAX_ENTRIES).flatten() {
+    let mut truncated = false;
+    for item in read.flatten() {
+        if entries.len() >= MAX_ENTRIES {
+            truncated = true;
+            break;
+        }
         let name = item.file_name().to_string_lossy().into_owned();
         let meta = item.metadata();
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
@@ -61,14 +77,15 @@ pub fn list_dir(path: &str) -> Result<Value, FsError> {
         .collect();
 
     Ok(json!({
-        "path": canonical_str(&dir),
+        "path": dir.display().to_string(),
         "entries": out,
+        "truncated": truncated,
     }))
 }
 
 /// Read a text file (capped). Binary/oversize is flagged with no content.
-pub fn read_file(path: &str) -> Result<Value, FsError> {
-    let file = resolve(path);
+pub fn read_file(root: &Path, path: &str) -> Result<Value, FsError> {
+    let file = resolve(root, path)?;
     let meta = std::fs::metadata(&file).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => FsError::NotFound(file.display().to_string()),
         _ => FsError::io(e),
@@ -77,32 +94,33 @@ pub fn read_file(path: &str) -> Result<Value, FsError> {
         return Err(FsError::Io("path is a directory".into()));
     }
 
-    let bytes = std::fs::read(&file).map_err(FsError::io)?;
-    let truncated = bytes.len() > MAX_READ_BYTES;
-    let slice = &bytes[..bytes.len().min(MAX_READ_BYTES)];
-    let binary = slice.contains(&0) || std::str::from_utf8(slice).is_err();
+    // Cap what we read, not just what we return — a huge file must never be
+    // buffered whole.
+    let truncated = meta.len() > MAX_READ_BYTES as u64;
+    let mut slice = Vec::with_capacity(meta.len().min(MAX_READ_BYTES as u64) as usize);
+    {
+        use std::io::Read;
+        let f = std::fs::File::open(&file).map_err(FsError::io)?;
+        f.take(MAX_READ_BYTES as u64)
+            .read_to_end(&mut slice)
+            .map_err(FsError::io)?;
+    }
+    let binary = slice.contains(&0) || std::str::from_utf8(&slice).is_err();
 
     Ok(json!({
-        "path": canonical_str(&file),
-        "content": if binary { Value::Null } else { json!(String::from_utf8_lossy(slice)) },
+        "path": file.display().to_string(),
+        "content": if binary { Value::Null } else { json!(String::from_utf8_lossy(&slice)) },
         "truncated": truncated,
         "binary": binary,
     }))
 }
 
-fn canonical_str(p: &Path) -> String {
-    std::fs::canonicalize(p)
-        .unwrap_or_else(|_| p.to_path_buf())
-        .display()
-        .to_string()
-}
-
 /* -------------------------------- git ----------------------------------- */
 
-async fn git(dir: &str, args: &[&str]) -> Result<std::process::Output, FsError> {
+async fn git(dir: &Path, args: &[&str]) -> Result<std::process::Output, FsError> {
     tokio::process::Command::new("git")
         .arg("-C")
-        .arg(resolve(dir))
+        .arg(dir)
         .args(args)
         .output()
         .await
@@ -110,15 +128,23 @@ async fn git(dir: &str, args: &[&str]) -> Result<std::process::Output, FsError> 
 }
 
 /// Repo root + changed files (porcelain). `is_repo:false` outside a repo.
-pub async fn git_status(dir: &str) -> Result<Value, FsError> {
-    let root = git(dir, &["rev-parse", "--show-toplevel"]).await?;
-    if !root.status.success() {
+pub async fn git_status(root: &Path, dir: &str) -> Result<Value, FsError> {
+    let dir = resolve(root, dir)?;
+    let out = git(&dir, &["rev-parse", "--show-toplevel"]).await?;
+    if !out.status.success() {
         return Ok(json!({ "is_repo": false, "root": Value::Null, "files": [] }));
     }
-    let root_path = String::from_utf8_lossy(&root.stdout).trim().to_string();
+    let root_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
 
-    let out = git(dir, &["status", "--porcelain=v1", "--untracked-files=all"]).await?;
+    let out = git(&dir, &["status", "--porcelain=v1", "--untracked-files=all"]).await?;
     let text = String::from_utf8_lossy(&out.stdout);
+    let files = parse_porcelain(&text);
+
+    Ok(json!({ "is_repo": true, "root": root_path, "files": files }))
+}
+
+/// Parse `git status --porcelain=v1` output into file entries.
+fn parse_porcelain(text: &str) -> Vec<Value> {
     let mut files = Vec::new();
     for line in text.lines() {
         if line.len() < 3 {
@@ -138,8 +164,7 @@ pub async fn git_status(dir: &str) -> Result<Value, FsError> {
             "staged": x != " " && x != "?",
         }));
     }
-
-    Ok(json!({ "is_repo": true, "root": root_path, "files": files }))
+    files
 }
 
 fn git_code(x: &str, y: &str) -> &'static str {
@@ -154,14 +179,30 @@ fn git_code(x: &str, y: &str) -> &'static str {
     }
 }
 
+/// A repo-relative path (as reported by `git status`). Lexical check — the
+/// file may be deleted, so it can't be canonicalised — that stops `--no-index`
+/// from diffing absolute paths or `..` escapes against /dev/null.
+fn check_rel_path(path: &str) -> Result<(), FsError> {
+    let p = Path::new(path);
+    let escapes = p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+    if escapes {
+        return Err(FsError::Forbidden(path.to_string()));
+    }
+    Ok(())
+}
+
 /// Unified diff for one file. Untracked files diff against /dev/null.
-pub async fn git_diff(dir: &str, path: &str) -> Result<Value, FsError> {
+pub async fn git_diff(root: &Path, dir: &str, path: &str) -> Result<Value, FsError> {
+    let dir = resolve(root, dir)?;
+    check_rel_path(path)?;
     // untracked? then `git diff HEAD` won't show it — diff against /dev/null.
-    let tracked = git(dir, &["ls-files", "--error-unmatch", "--", path]).await?;
+    let tracked = git(&dir, &["ls-files", "--error-unmatch", "--", path]).await?;
     let out = if tracked.status.success() {
-        git(dir, &["diff", "HEAD", "--", path]).await?
+        git(&dir, &["diff", "HEAD", "--", path]).await?
     } else {
-        git(dir, &["diff", "--no-index", "--", "/dev/null", path]).await?
+        git(&dir, &["diff", "--no-index", "--", "/dev/null", path]).await?
     };
     // `--no-index` returns exit 1 when there is a diff; that's fine.
     Ok(json!({ "diff": String::from_utf8_lossy(&out.stdout) }))

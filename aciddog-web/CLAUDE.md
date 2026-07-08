@@ -73,10 +73,14 @@ glibc fine. `just demo-reset` wipes the home volume.
 - **Preview proxy** = `bridge/src/bin/previewproxy.rs` (separate binary, port
   8788): `/preview/<abs target>` → fetch with target's Host (app unaware) →
   strip `X-Frame-Options`/CSP, rewrite `Location` + HTML/CSS urls so links stay
-  under `/preview/`. Deliberately not JWT-gated (iframe subresources can't carry
-  a token) — a documented boundary. The Web-page tab starts blank; clicking a URL
-  in a terminal (xterm web-links addon) opens it in a web tab in the same
-  workspace.
+  under `/preview/`. Auth: iframe subresources can't carry a Bearer token, so
+  login sets an `HttpOnly; SameSite=Strict; Path=/preview` JWT cookie and nginx
+  `auth_request`s it against the bridge (`/internal/preview-auth`); `/websockify`
+  is gated the same way via an `&auth=<jwt>` query param (`/internal/ws-auth`).
+  SSRF guard: targets are DNS-resolved and pinned; link-local/metadata is always
+  blocked, loopback/RFC1918 allowed unless `PREVIEW_ALLOW_PRIVATE=0`. The
+  Web-page tab starts blank; clicking a URL in a terminal (xterm web-links
+  addon) opens it in a web tab in the same workspace.
 - Credentials come from compose env (`HERDR_WEB_USER`/`HERDR_WEB_PASS`);
   `HERDR_WEB_DESKTOP`/`HERDR_WEB_PREVIEW` toggle the Desktop/Web tab buttons via
   `/api/health`.
@@ -97,7 +101,8 @@ glibc fine. `just demo-reset` wipes the home volume.
   diff}`; `git` shelled out) back a lazy tree + a CodeMirror viewer (languages
   lazy-loaded via `@codemirror/language-data`) with an All-files mode and a
   Git-diff mode (unified colored diff). The tab's `dir` is the workspace's pane
-  cwd. Endpoints read any path the process can (single-user trust).
+  cwd. Paths are canonicalised and confined to `HERDR_WEB_FS_ROOT` (default
+  `$HOME`); anything outside is a 403.
 - **web↔agent channel** (bridge is the daemon): `bridge/src/agent.rs` listens on
   a local unix socket (`~/.webui/agent.sock`); the **`webui` CLI**
   (`bridge/src/bin/webui.rs`, on PATH) sends commands — `webui open <url>` →

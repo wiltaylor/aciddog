@@ -10,7 +10,9 @@
 //! site); complex SPAs (client-side routing, XHR to root paths) and WebSockets
 //! are out of scope.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
@@ -22,6 +24,8 @@ use reqwest::redirect::Policy;
 
 const PREVIEW_PREFIX: &str = "/preview/";
 const MAX_BODY: usize = 32 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() {
@@ -39,15 +43,83 @@ async fn main() {
     axum::serve(listener, app).await.expect("serve");
 }
 
-fn client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .redirect(Policy::none())
-            .user_agent("web-herdr-preview")
-            .build()
-            .expect("build client")
+/// Previewing apps running *inside* the container (localhost:3000 etc.) is the
+/// main use case, so loopback/RFC1918 targets are allowed unless
+/// `PREVIEW_ALLOW_PRIVATE` is explicitly turned off. Link-local (cloud
+/// metadata) is always blocked.
+fn allow_private() -> bool {
+    static ALLOW: OnceLock<bool> = OnceLock::new();
+    *ALLOW.get_or_init(|| {
+        !matches!(
+            std::env::var("PREVIEW_ALLOW_PRIVATE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "no" | "off"
+        )
     })
+}
+
+/// SSRF policy for one resolved address.
+fn ip_allowed(ip: IpAddr, allow_private: bool) -> Result<(), &'static str> {
+    let v4 = match ip {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    if let Some(v4) = v4 {
+        if v4.is_link_local() {
+            return Err("link-local address (metadata range) is blocked");
+        }
+        if v4.is_unspecified() || v4.is_broadcast() {
+            return Err("non-routable address is blocked");
+        }
+        if !allow_private && (v4.is_private() || v4.is_loopback()) {
+            return Err("private address blocked (PREVIEW_ALLOW_PRIVATE is off)");
+        }
+    } else if let IpAddr::V6(v6) = ip {
+        if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+            return Err("link-local address is blocked");
+        }
+        if v6.is_unspecified() {
+            return Err("non-routable address is blocked");
+        }
+        let unique_local = (v6.segments()[0] & 0xfe00) == 0xfc00;
+        if !allow_private && (v6.is_loopback() || unique_local) {
+            return Err("private address blocked (PREVIEW_ALLOW_PRIVATE is off)");
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the target host, apply the SSRF policy to *every* address, and
+/// return a socket address to pin the connection to (defeats DNS rebinding —
+/// the checked address is the one reqwest connects to).
+async fn checked_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("cannot resolve {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("cannot resolve {host}: no addresses"));
+    }
+    let allow = allow_private();
+    for addr in &addrs {
+        ip_allowed(addr.ip(), allow).map_err(|reason| format!("{host}: {reason}"))?;
+    }
+    Ok(addrs[0])
+}
+
+/// One client per request so the connection is pinned to the address we just
+/// checked (`resolve` overrides DNS for that host).
+fn client_for(host: &str, addr: SocketAddr) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .redirect(Policy::none())
+        .user_agent("web-herdr-preview")
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .resolve(host, addr)
+        .build()
 }
 
 async fn handle(req: Request) -> Response {
@@ -70,6 +142,23 @@ async fn handle(req: Request) -> Response {
     let scheme = url.scheme().to_string();
     let authority = url.authority().to_string();
 
+    // SSRF gate: resolve the host, vet every address, pin the connection.
+    let Some(host) = url.host_str().map(str::to_string) else {
+        return (StatusCode::BAD_REQUEST, format!("bad target url: {target}")).into_response();
+    };
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addr = match checked_addr(&host, port).await {
+        Ok(a) => a,
+        Err(reason) => return (StatusCode::FORBIDDEN, reason).into_response(),
+    };
+    let client = match client_for(&host, addr) {
+        Ok(c) => c,
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("client build failed: {e}"))
+                .into_response()
+        }
+    };
+
     // Read the incoming body (needed for POST/PUT).
     let body_bytes = match axum::body::to_bytes(body, MAX_BODY).await {
         Ok(b) => b,
@@ -83,7 +172,7 @@ async fn handle(req: Request) -> Response {
     }
     req_headers.insert("accept-encoding", HeaderValue::from_static("identity"));
 
-    let upstream = client()
+    let upstream = client
         .request(parts.method.clone(), url.clone())
         .headers(req_headers)
         .body(body_bytes.to_vec())

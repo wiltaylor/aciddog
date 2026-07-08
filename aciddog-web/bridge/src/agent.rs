@@ -24,8 +24,13 @@ pub async fn serve(
     cfg: Arc<Config>,
     desktops: Desktops,
 ) {
+    use std::os::unix::fs::PermissionsExt;
+
     if let Some(parent) = socket.parent() {
         let _ = std::fs::create_dir_all(parent);
+        // The socket is unauthenticated by design (local trust); keep it and
+        // its dir private to this user rather than trusting the umask.
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
     let _ = std::fs::remove_file(&socket);
 
@@ -36,6 +41,7 @@ pub async fn serve(
             return;
         }
     };
+    let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
     tracing::info!("agent control socket at {}", socket.display());
 
     loop {

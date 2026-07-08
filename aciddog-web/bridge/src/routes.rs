@@ -6,8 +6,8 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{FromRef, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, FromRef, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -73,12 +73,18 @@ impl FromRef<AppState> for Arc<Config> {
     }
 }
 
+/// Pasted screenshots can be large; axum's default 2 MB Json limit is too tight.
+const IMAGE_BODY_LIMIT: usize = 32 * 1024 * 1024;
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/auth/login", post(login))
         .route("/api/rpc", post(rpc))
-        .route("/api/agent/image", post(agent_image))
+        .route(
+            "/api/agent/image",
+            post(agent_image).layer(DefaultBodyLimit::max(IMAGE_BODY_LIMIT)),
+        )
         .route("/api/desktop/ensure", post(desktop_ensure))
         .route("/api/terminal/viewport", post(terminal_viewport))
         .route("/api/fs/list", get(fs_list))
@@ -86,6 +92,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/git/status", get(git_status))
         .route("/api/git/diff", get(git_diff))
         .route("/api/events", get(events))
+        // nginx auth_request gates for the surfaces that bypass /api (not
+        // proxied externally — only nginx's internal subrequests reach them).
+        .route("/internal/ws-auth", get(ws_auth))
+        .route("/internal/preview-auth", get(preview_auth))
         .with_state(state)
 }
 
@@ -146,6 +156,11 @@ impl From<FsError> for ApiError {
     fn from(e: FsError) -> Self {
         match e {
             FsError::NotFound(p) => ApiError::not_found(format!("not found: {p}")),
+            FsError::Forbidden(p) => Self {
+                status: StatusCode::FORBIDDEN,
+                code: "path_outside_root".into(),
+                message: format!("path is outside the allowed root: {p}"),
+            },
             FsError::Io(m) => ApiError::internal(m),
         }
     }
@@ -191,10 +206,14 @@ struct LoginReq {
     pass: String,
 }
 
+/// Cookie carrying the JWT for `/preview/` (iframe subresources can't send a
+/// Bearer header; a path-scoped HttpOnly cookie flows automatically).
+const PREVIEW_COOKIE: &str = "herdr_preview";
+
 async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginReq>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let cfg = &state.cfg;
     let user_ok = req.user == cfg.user;
     let pass_ok = bcrypt::verify(&req.pass, &cfg.pass_hash).unwrap_or(false);
@@ -202,7 +221,54 @@ async fn login(
         return Err(ApiError::unauthorized());
     }
     let (token, expires_at) = auth::issue(cfg, &req.user)?;
-    Ok(Json(json!({ "token": token, "expiresAt": expires_at })))
+
+    let mut resp = Json(json!({ "token": token, "expiresAt": expires_at })).into_response();
+    // No `Secure` flag: the demo serves plaintext HTTP; a fronting TLS proxy is
+    // the documented deployment for anything beyond a trusted network.
+    let cookie = format!(
+        "{PREVIEW_COOKIE}={token}; Max-Age={}; Path=/preview; HttpOnly; SameSite=Strict",
+        cfg.token_ttl_secs
+    );
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    Ok(resp)
+}
+
+/* --------------------- nginx auth_request endpoints ---------------------- */
+
+/// Gate for `/websockify`: the browser appends `&auth=<jwt>` to the websocket
+/// URL (alongside websockify's own `?token=<display>`); nginx forwards the
+/// original URI in `X-Original-URI`.
+async fn ws_auth(State(state): State<AppState>, headers: HeaderMap) -> StatusCode {
+    let uri = headers
+        .get("x-original-uri")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let query = uri.split_once('?').map(|(_, q)| q).unwrap_or("");
+    match auth::query_param(query, "auth") {
+        Some(token) if auth::check(&state.cfg, &token) => StatusCode::NO_CONTENT,
+        _ => StatusCode::UNAUTHORIZED,
+    }
+}
+
+/// Gate for `/preview/`: validates the path-scoped cookie set at login.
+async fn preview_auth(State(state): State<AppState>, headers: HeaderMap) -> StatusCode {
+    let cookies = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    match cookie_value(cookies, PREVIEW_COOKIE) {
+        Some(token) if auth::check(&state.cfg, &token) => StatusCode::NO_CONTENT,
+        _ => StatusCode::UNAUTHORIZED,
+    }
+}
+
+fn cookie_value(header: &str, name: &str) -> Option<String> {
+    header.split(';').find_map(|kv| {
+        let (k, v) = kv.trim().split_once('=')?;
+        (k == name).then(|| v.to_string())
+    })
 }
 
 /* --------------------------------- rpc ---------------------------------- */
@@ -368,20 +434,38 @@ struct DirPathQ {
     path: String,
 }
 
-async fn fs_list(_auth: AuthUser, Query(q): Query<PathQ>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(files::list_dir(&q.path)?))
+async fn fs_list(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<PathQ>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(files::list_dir(&state.cfg.fs_root, &q.path)?))
 }
 
-async fn fs_read(_auth: AuthUser, Query(q): Query<PathQ>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(files::read_file(&q.path)?))
+async fn fs_read(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<PathQ>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(files::read_file(&state.cfg.fs_root, &q.path)?))
 }
 
-async fn git_status(_auth: AuthUser, Query(q): Query<DirQ>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(files::git_status(&q.dir).await?))
+async fn git_status(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<DirQ>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(files::git_status(&state.cfg.fs_root, &q.dir).await?))
 }
 
-async fn git_diff(_auth: AuthUser, Query(q): Query<DirPathQ>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(files::git_diff(&q.dir, &q.path).await?))
+async fn git_diff(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<DirPathQ>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        files::git_diff(&state.cfg.fs_root, &q.dir, &q.path).await?,
+    ))
 }
 
 fn sanitize_filename(name: Option<&str>) -> String {

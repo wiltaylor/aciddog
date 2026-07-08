@@ -39,6 +39,12 @@ pub fn issue(cfg: &Config, user: &str) -> Result<(String, u64), ApiError> {
     Ok((token, exp))
 }
 
+/// Validate a raw token string. Used by the nginx `auth_request` endpoints,
+/// which carry the token outside the usual Authorization header.
+pub fn check(cfg: &Config, token: &str) -> bool {
+    verify(cfg, token).is_ok()
+}
+
 fn verify(cfg: &Config, token: &str) -> Result<Claims, ApiError> {
     decode::<Claims>(
         token,
@@ -86,9 +92,13 @@ fn bearer_token(parts: &Parts) -> Option<String> {
 }
 
 fn query_token(parts: &Parts) -> Option<String> {
-    let query = parts.uri.query()?;
+    query_param(parts.uri.query()?, "token")
+}
+
+/// Extract one percent-decoded value from a raw query string.
+pub fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
-        if let Some(v) = pair.strip_prefix("token=") {
+        if let Some(v) = pair.strip_prefix(key).and_then(|r| r.strip_prefix('=')) {
             return Some(urldecode(v));
         }
     }

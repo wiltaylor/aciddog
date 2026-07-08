@@ -3,7 +3,7 @@ import { RefreshCw } from 'lucide-solid';
 import RFB from '@novnc/novnc';
 
 import { Button, StatusDot } from '../forge/ui';
-import { ensureDesktop } from '../api/client';
+import { ensureDesktop, getAuthToken } from '../api/client';
 
 // noVNC view of a workspace's isolated X desktop. Ensures the desktop is
 // running, then connects to the per-workspace VNC via the websockify token
@@ -31,7 +31,10 @@ export default function Desktop(props: { workspaceId: string }) {
       return;
     }
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const url = `${proto}://${location.host}/websockify?token=${token}`;
+    // `token` routes websockify to the right display; `auth` is the JWT nginx
+    // validates (auth_request) before letting the websocket through.
+    const auth = encodeURIComponent(getAuthToken() ?? '');
+    const url = `${proto}://${location.host}/websockify?token=${token}&auth=${auth}`;
     try {
       rfb = new RFB(host, url, {});
       rfb.scaleViewport = true;
