@@ -38,6 +38,10 @@ RUN curl -LsSf https://astral.sh/uv/install.sh \
 
 RUN useradd -m -s /bin/bash overseer
 
+# herdr picks the pane shell from $SHELL; without it, it falls back to /bin/sh
+# (bash in POSIX mode), which ignores ~/.bashrc. Make bash the default.
+ENV SHELL=/bin/bash
+
 # artifacts
 COPY --from=web /app/dist /var/www/web-herdr
 COPY --from=bridge /app/bridge/target/release/web-herdr-bridge /usr/local/bin/
