@@ -29,7 +29,7 @@ export default function Login() {
       <form class="login-card" onSubmit={submit}>
         <div class="login-brand">
           <SquareTerminal size={22} strokeWidth={1.5} />
-          <span>web-herdr</span>
+          <span>Terrarium</span>
         </div>
         <Card>
           <div class="login-fields">

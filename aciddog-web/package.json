@@ -1,5 +1,5 @@
 {
-  "name": "web-herdr",
+  "name": "terrarium",
   "version": "0.1.0",
   "description": "Browser UI for herdr — the terminal-native agent multiplexer",
   "type": "module",

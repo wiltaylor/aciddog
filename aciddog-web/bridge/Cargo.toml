@@ -1,12 +1,12 @@
 [package]
-name = "web-herdr-bridge"
+name = "terrarium-bridge"
 version = "0.1.0"
 edition = "2021"
-description = "HTTP/JWT bridge between the web-herdr Solid UI and the herdr unix-socket API"
-default-run = "web-herdr-bridge"
+description = "HTTP/JWT bridge between the Terrarium Solid UI and the herdr unix-socket API"
+default-run = "terrarium-bridge"
 
 [[bin]]
-name = "web-herdr-bridge"
+name = "terrarium-bridge"
 path = "src/main.rs"
 
 [[bin]]

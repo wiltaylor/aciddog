@@ -1,4 +1,4 @@
-# web-herdr
+# Terrarium
 
 A browser UI for [herdr](https://herdr.dev) — the terminal-native agent
 multiplexer. View and control workspaces, tabs, panes, and agents from a web
@@ -119,7 +119,7 @@ current tab's panes one at a time (each fills the screen).
 - **Cloudflare tunnel (public access):** by default the container opens a
   **temporary** [TryCloudflare](https://try.cloudflare.com/) quick tunnel — a
   new random `https://….trycloudflare.com` URL each start, no account needed.
-  The URL shows up in `docker logs web-herdr` and as a globe link in the UI
+  The URL shows up in `docker logs terrarium` and as a globe link in the UI
   topbar (with a copy button). Everything behind it still requires the web
   login, and the desktop (noVNC websocket) and preview tabs work through it.
   Controlled by env vars in `docker-compose.yml`:

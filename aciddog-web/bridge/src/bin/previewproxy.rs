@@ -117,7 +117,7 @@ async fn checked_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
 fn client_for(host: &str, addr: SocketAddr) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .redirect(Policy::none())
-        .user_agent("web-herdr-preview")
+        .user_agent("terrarium-preview")
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
         .resolve(host, addr)

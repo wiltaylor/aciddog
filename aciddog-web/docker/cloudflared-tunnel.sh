@@ -37,7 +37,7 @@ case "$mode" in
                         | grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' | head -n1)
                     if [ -n "$url" ]; then
                         printf '%s\n' "$url" > "$dir/url"
-                        echo "==> web-herdr public URL: $url"
+                        echo "==> terrarium public URL: $url"
                     fi
                 fi
               done

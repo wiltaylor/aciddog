@@ -4,7 +4,7 @@ Project context for Claude Code.
 
 ## What this is
 
-**web-herdr** is a browser UI for **herdr** — the terminal-native agent
+**Terrarium** is a browser UI for **herdr** — the terminal-native agent
 multiplexer (`herdr` binary; home `https://herdr.dev`). The goal is to view and
 drive herdr's workspaces, tabs, panes, and agents from a web page.
 

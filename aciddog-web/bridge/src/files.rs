@@ -388,7 +388,7 @@ mod tests {
     /// Fresh unique dir under the system temp dir (no tempfile dep needed).
     fn test_root(tag: &str) -> PathBuf {
         let root =
-            std::env::temp_dir().join(format!("web-herdr-test-{tag}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("terrarium-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::canonicalize(&root).unwrap()

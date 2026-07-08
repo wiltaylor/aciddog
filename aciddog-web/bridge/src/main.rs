@@ -1,4 +1,4 @@
-//! web-herdr bridge: exposes the local herdr unix-socket API as authenticated
+//! Terrarium bridge: exposes the local herdr unix-socket API as authenticated
 //! HTTP/JSON + SSE for the browser UI.
 
 mod agent;
@@ -29,7 +29,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("web_herdr_bridge=info,axum=warn")),
+                .unwrap_or_else(|_| EnvFilter::new("terrarium_bridge=info,axum=warn")),
         )
         .init();
 

@@ -145,7 +145,7 @@ function Dashboard() {
         </button>
         <div class="ftopbar-brand">
           <SquareTerminal size={18} strokeWidth={1.5} />
-          <span>web-herdr</span>
+          <span>Terrarium</span>
         </div>
         <div class="ftopbar-crumbs">
           <span>herdr</span>

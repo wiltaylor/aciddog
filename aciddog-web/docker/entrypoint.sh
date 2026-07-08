@@ -40,4 +40,4 @@ mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix || true
 mkdir -p /var/log/nginx /var/lib/nginx/tmp /run || true
 chown -R nginx:nginx /var/log/nginx /var/lib/nginx 2>/dev/null || true
 
-exec supervisord -n -c /etc/supervisor/web-herdr.conf
+exec supervisord -n -c /etc/supervisor/terrarium.conf
