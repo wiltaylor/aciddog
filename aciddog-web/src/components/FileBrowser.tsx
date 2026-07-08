@@ -4,8 +4,8 @@ import { EditorView, basicSetup } from 'codemirror';
 import { Compartment, EditorState } from '@codemirror/state';
 import { LanguageDescription } from '@codemirror/language';
 import { languages } from '@codemirror/language-data';
-import { oneDark } from '@codemirror/theme-one-dark';
 
+import { forgeTheme } from './codemirror-theme';
 import { fsList, fsRead, gitDiff, gitStatus } from '../api/client';
 import type { FsRead, GitStatus } from '../api/types';
 import { deviconClass, fallbackLanguageName } from './filetypes';
@@ -205,7 +205,7 @@ function CodeView(props: { content: string; filename: string }) {
       doc: props.content,
       extensions: [
         basicSetup,
-        oneDark,
+        ...forgeTheme,
         EditorView.editable.of(false),
         EditorState.readOnly.of(true),
         EditorView.lineWrapping,

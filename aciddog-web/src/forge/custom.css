@@ -1,6 +1,33 @@
 /* Project-owned styles for web-herdr. Imported after console.css so it can
    build on Forge tokens without editing the vendored design-system files. */
 
+/* Syntax-highlight palette for the code viewer (referenced by the Forge
+   CodeMirror theme). Dark by default; light override below. */
+:root {
+  --code-keyword: #c99bee;
+  --code-string: #6fd486;
+  --code-number: #f0be6a;
+  --code-constant: #f0be6a;
+  --code-comment: var(--fg-3);
+  --code-function: #6fb4ff;
+  --code-type: #67c9d9;
+  --code-variable: var(--fg-0);
+  --code-property: var(--fg-1);
+  --code-punct: var(--fg-2);
+  --code-tag: #ff5c60;
+  --code-attr: #f0be6a;
+}
+[data-theme='light'] {
+  --code-keyword: #8250df;
+  --code-string: #1a7f37;
+  --code-number: #9a6700;
+  --code-constant: #9a6700;
+  --code-function: #0969da;
+  --code-type: #0b7285;
+  --code-tag: #cf222e;
+  --code-attr: #9a6700;
+}
+
 /* ----- login ------------------------------------------------------------ */
 .login-wrap {
   min-height: 100vh;
