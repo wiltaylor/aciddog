@@ -3,17 +3,19 @@ import { RefreshCw } from 'lucide-solid';
 import RFB from '@novnc/novnc';
 
 import { Button, StatusDot } from '../forge/ui';
+import { ensureDesktop } from '../api/client';
 
-// noVNC view of the container's X session. Connects over the same-origin
-// /websockify endpoint (nginx proxies it to websockify → x11vnc).
-export default function Desktop() {
+// noVNC view of a workspace's isolated X desktop. Ensures the desktop is
+// running, then connects to the per-workspace VNC via the websockify token
+// (?token=<display number>).
+export default function Desktop(props: { workspaceId: string }) {
   let host: HTMLDivElement | undefined;
   let rfb: RFB | null = null;
   const [status, setStatus] = createSignal<'connecting' | 'connected' | 'disconnected'>(
     'connecting',
   );
 
-  const connect = () => {
+  const connect = async () => {
     if (!host) return;
     try {
       rfb?.disconnect();
@@ -22,8 +24,14 @@ export default function Desktop() {
     }
     host.innerHTML = '';
     setStatus('connecting');
+
+    const token = await ensureDesktop(props.workspaceId);
+    if (!token) {
+      setStatus('disconnected');
+      return;
+    }
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const url = `${proto}://${location.host}/websockify`;
+    const url = `${proto}://${location.host}/websockify?token=${token}`;
     try {
       rfb = new RFB(host, url, {});
       rfb.scaleViewport = true;
@@ -35,7 +43,7 @@ export default function Desktop() {
     }
   };
 
-  onMount(connect);
+  onMount(() => void connect());
   onCleanup(() => {
     try {
       rfb?.disconnect();
@@ -55,7 +63,7 @@ export default function Desktop() {
           {status()}
         </span>
         <Show when={status() === 'disconnected'}>
-          <Button variant="secondary" size="sm" icon={RefreshCw} onClick={connect}>
+          <Button variant="secondary" size="sm" icon={RefreshCw} onClick={() => void connect()}>
             Reconnect
           </Button>
         </Show>

@@ -150,7 +150,7 @@ function Dashboard() {
                       style={{ display: state.activeExtraTabId === id ? 'flex' : 'none' }}
                     >
                       {t().kind === 'desktop' ? (
-                        <Desktop />
+                        <Desktop workspaceId={state.activeWorkspaceId ?? ''} />
                       ) : t().kind === 'files' ? (
                         <FileBrowser dir={t().dir ?? '~'} />
                       ) : (

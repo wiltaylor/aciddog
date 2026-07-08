@@ -4,6 +4,7 @@
 mod agent;
 mod auth;
 mod config;
+mod desktop;
 mod files;
 mod herdr;
 mod routes;
@@ -35,11 +36,18 @@ async fn main() -> Result<()> {
 
     // UI-command bus: agent socket → broadcast → SSE clients.
     let (ui_tx, _) = broadcast::channel::<String>(256);
-    tokio::spawn(agent::serve(cfg.agent_socket.clone(), ui_tx.clone()));
+    let desktops = desktop::new_tracker();
+    tokio::spawn(agent::serve(
+        cfg.agent_socket.clone(),
+        ui_tx.clone(),
+        cfg.clone(),
+        desktops.clone(),
+    ));
 
     let app = routes::router(AppState {
         cfg: cfg.clone(),
         ui_tx,
+        desktops,
     });
     let listener = tokio::net::TcpListener::bind(&cfg.addr)
         .await

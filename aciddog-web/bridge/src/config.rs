@@ -34,6 +34,8 @@ pub struct Config {
     pub agent_socket: PathBuf,
     /// Directory pasted images are written to before being handed to a pane.
     pub pastes_dir: PathBuf,
+    /// websockify TokenFile source: `<n>: localhost:(5900+n)` per live desktop.
+    pub vnc_tokens: PathBuf,
 }
 
 impl Config {
@@ -91,6 +93,7 @@ impl Config {
             _ => webui_dir.join("agent.sock"),
         };
         let pastes_dir = webui_dir.join("pastes");
+        let vnc_tokens = webui_dir.join("vnc-tokens");
 
         Ok(Config {
             addr,
@@ -105,6 +108,7 @@ impl Config {
             preview_default_url: env_or("HERDR_WEB_PREVIEW_DEFAULT_URL", ""),
             agent_socket,
             pastes_dir,
+            vnc_tokens,
         })
     }
 }

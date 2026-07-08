@@ -54,11 +54,16 @@ glibc fine. `just demo-reset` wipes the home volume.
   (uv), cursor/droid/goose/plandex (scripts), + `HARNESS_EXTRA_NPM`. Env catalog
   is in `docker-compose.yml`.
 - herdr installed via `install.sh` (`HERDR_INSTALL_DIR=/usr/local/bin`); its
-  static binary needs no libs. `herdr server` headless + `xterm -e herdr` on the
-  X display (the `herdr-tui` supervisord program). `seed-herdr.sh` creates one
-  workspace on first run only (marker-guarded — later starts restore the volume).
-- X stack: Xvfb :0 → openbox → x11vnc :5900 → websockify :6080, viewed via
-  noVNC (`Desktop` tab).
+  static binary needs no libs. `herdr server` runs **headless** (no desktop —
+  the TUI is intentionally not shown). `seed-herdr.sh` creates one workspace on
+  first run only (marker-guarded — later starts restore the volume).
+- **Isolated per-workspace desktops:** each workspace gets its own X server —
+  `desktop-up <N>` starts `Xvfb :N` + openbox + `x11vnc :5900+N` (N = workspace
+  number), spawned lazily by the bridge (`bridge/src/desktop.rs`) when the
+  workspace is first used (a pane's shell runs `webui display`, which also sets
+  the pane's `DISPLAY=:N` so GUI apps land there) or its Desktop tab opens. One
+  websockify (TokenFile plugin, `~/.webui/vnc-tokens`) fans out to the right
+  x11vnc by `?token=N`; the Desktop tab connects with the workspace's number.
 - **Preview proxy** = `bridge/src/bin/previewproxy.rs` (separate binary, port
   8788): `/preview/<abs target>` → fetch with target's Host (app unaware) →
   strip `X-Frame-Options`/CSP, rewrite `Location` + HTML/CSS urls so links stay

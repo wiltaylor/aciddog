@@ -1,22 +1,33 @@
 //! Agent-facing control channel. A local unix socket that the in-container
-//! `webui` CLI connects to; commands it sends are turned into UI events and
-//! broadcast to the browser over the SSE stream. Local-only (not proxied by
-//! nginx), so it needs no auth.
+//! `webui` CLI connects to. Local-only (not proxied by nginx), so no auth.
+//!
+//! Two kinds of message:
+//!   * fire-and-forget commands (e.g. `open_url`) → broadcast as `ui.*` events
+//!     onto the SSE stream for the browser.
+//!   * request/response queries (e.g. `display`) → answered on the same
+//!     connection (used by shells to learn/ensure their workspace's X display).
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::broadcast;
 
-/// Listen forever, translating NDJSON agent commands into `ui.*` broadcast
-/// messages. Returns only if the socket can't be bound.
-pub async fn serve(socket: PathBuf, ui_tx: broadcast::Sender<String>) {
+use crate::config::Config;
+use crate::desktop::{self, Desktops};
+
+pub async fn serve(
+    socket: PathBuf,
+    ui_tx: broadcast::Sender<String>,
+    cfg: Arc<Config>,
+    desktops: Desktops,
+) {
     if let Some(parent) = socket.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::remove_file(&socket); // clear a stale socket
+    let _ = std::fs::remove_file(&socket);
 
     let listener = match UnixListener::bind(&socket) {
         Ok(l) => l,
@@ -30,16 +41,21 @@ pub async fn serve(socket: PathBuf, ui_tx: broadcast::Sender<String>) {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                let tx = ui_tx.clone();
-                tokio::spawn(handle(stream, tx));
+                tokio::spawn(handle(stream, ui_tx.clone(), cfg.clone(), desktops.clone()));
             }
             Err(e) => tracing::warn!("agent socket accept error: {e}"),
         }
     }
 }
 
-async fn handle(stream: tokio::net::UnixStream, ui_tx: broadcast::Sender<String>) {
-    let mut lines = BufReader::new(stream).lines();
+async fn handle(
+    stream: tokio::net::UnixStream,
+    ui_tx: broadcast::Sender<String>,
+    cfg: Arc<Config>,
+    desktops: Desktops,
+) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut lines = BufReader::new(read_half).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
             continue;
@@ -47,13 +63,28 @@ async fn handle(stream: tokio::net::UnixStream, ui_tx: broadcast::Sender<String>
         let Ok(cmd) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if let Some(event) = to_ui_event(&cmd) {
-            let _ = ui_tx.send(event.to_string());
+        match cmd.get("cmd").and_then(Value::as_str) {
+            // request/response: which X display for this workspace? (ensures it)
+            Some("display") => {
+                let ws = cmd.get("workspace_id").and_then(Value::as_str).unwrap_or("");
+                let reply = match desktop::ensure_for_workspace(&cfg, &desktops, ws).await {
+                    Some(n) => json!({ "display": format!(":{n}") }),
+                    None => json!({ "display": "" }),
+                };
+                let mut buf = reply.to_string();
+                buf.push('\n');
+                let _ = write_half.write_all(buf.as_bytes()).await;
+            }
+            // fire-and-forget UI command
+            _ => {
+                if let Some(event) = to_ui_event(&cmd) {
+                    let _ = ui_tx.send(event.to_string());
+                }
+            }
         }
     }
 }
 
-/// Map an agent command to the UI event the browser understands.
 fn to_ui_event(cmd: &Value) -> Option<Value> {
     match cmd.get("cmd").and_then(Value::as_str)? {
         "open_url" => {

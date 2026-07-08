@@ -17,8 +17,11 @@ if [ -n "${HERDR_WEB_PASS:-}" ]; then
     echo "overseer:${HERDR_WEB_PASS}" | chpasswd
 fi
 
-# web↔agent control channel + paste scratch dir (owned by overseer).
-mkdir -p /home/overseer/.webui/pastes && chown -R overseer:overseer /home/overseer/.webui || true
+# web↔agent control channel + paste scratch dir + websockify token file
+# (owned by overseer). The token file maps ?token=N → per-workspace x11vnc.
+mkdir -p /home/overseer/.webui/pastes || true
+touch /home/overseer/.webui/vnc-tokens || true
+chown -R overseer:overseer /home/overseer/.webui || true
 
 # X server socket dir.
 mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix || true

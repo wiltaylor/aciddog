@@ -36,9 +36,10 @@ Log in with the credentials from `docker-compose.yml` (default `overseer` /
 terminal** (a shell in the overseer home). In a workspace's tab strip, alongside
 the `+` that adds a herdr tab, two more buttons open **client-side tabs**:
 
-- **Desktop** (monitor icon) — a live [noVNC](https://novnc.com/) view of the
-  container's X session, including herdr's own TUI running in an xterm.
-  Interactive.
+- **Desktop** (monitor icon) — a live [noVNC](https://novnc.com/) view of that
+  workspace's **own isolated desktop** (its own Xvfb X server). GUI apps launched
+  from a terminal in that workspace appear only on its desktop; other workspaces
+  have separate ones. (herdr itself runs headless and isn't shown.)
 - **Web page** (globe icon) — an in-app browser (URL bar + back/forward/refresh)
   that previews web apps you run in the container through a transparent reverse
   proxy (the proxied app is unaware it's being framed). Starts blank — type any

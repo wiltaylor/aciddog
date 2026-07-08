@@ -198,6 +198,24 @@ export const gitStatus = (dir: string) => apiGet<GitStatus>('/api/git/status', {
 export const gitDiff = (dir: string, path: string) =>
   apiGet<{ diff: string }>('/api/git/diff', { dir, path });
 
+// Ensure a workspace's isolated desktop is running; returns its display number
+// (the websockify ?token). 0 on failure.
+export async function ensureDesktop(workspaceId: string): Promise<number> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (authToken) headers.authorization = `Bearer ${authToken}`;
+  const res = await fetch('/api/desktop/ensure', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ workspace_id: workspaceId }),
+  });
+  if (res.status === 401) {
+    onUnauthorized();
+    throw new Error('Session expired');
+  }
+  const data = await res.json().catch(() => ({}));
+  return typeof data?.number === 'number' ? data.number : 0;
+}
+
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();

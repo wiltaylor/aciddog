@@ -73,10 +73,16 @@ COPY docker/supervisord.conf /etc/supervisor/web-herdr.conf
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/seed-herdr.sh /usr/local/bin/seed-herdr.sh
 COPY docker/install-harnesses.sh /usr/local/bin/install-harnesses.sh
+COPY docker/desktop-up.sh /usr/local/bin/desktop-up
 
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/seed-herdr.sh \
-      /usr/local/bin/install-harnesses.sh \
+      /usr/local/bin/install-harnesses.sh /usr/local/bin/desktop-up \
     && chown -R overseer:overseer /home/overseer
+
+# In a herdr pane, point the shell at its workspace's isolated X display (and
+# spawn it) so GUI apps launched from that workspace's terminal land there.
+RUN printf '\n# per-workspace isolated desktop\nif [ -n "$HERDR_WORKSPACE_ID" ] && command -v webui >/dev/null 2>&1; then\n  __d="$(webui display 2>/dev/null)"; [ -n "$__d" ] && export DISPLAY="$__d"\nfi\n' \
+      >> /etc/bashrc
 
 EXPOSE 8080
 # Docker's built-in init (compose `init: true`) reaps zombies (replaces tini).

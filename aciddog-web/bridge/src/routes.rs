@@ -19,15 +19,17 @@ use tokio::sync::broadcast;
 
 use crate::auth::{self, AuthUser};
 use crate::config::Config;
+use crate::desktop::{self, Desktops};
 use crate::files::{self, FsError};
 use crate::herdr::{self, HerdrError};
 
-/// Shared axum state: config + a broadcast of UI commands (from the agent
-/// socket) that the SSE stream forwards to the browser.
+/// Shared axum state: config, a broadcast of UI commands (from the agent socket)
+/// forwarded to the browser over SSE, and the set of live per-workspace desktops.
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<Config>,
     pub ui_tx: broadcast::Sender<String>,
+    pub desktops: Desktops,
 }
 
 impl FromRef<AppState> for Arc<Config> {
@@ -42,6 +44,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/login", post(login))
         .route("/api/rpc", post(rpc))
         .route("/api/agent/image", post(agent_image))
+        .route("/api/desktop/ensure", post(desktop_ensure))
         .route("/api/fs/list", get(fs_list))
         .route("/api/fs/read", get(fs_read))
         .route("/api/git/status", get(git_status))
@@ -255,6 +258,26 @@ async fn agent_image(
     .await?;
 
     Ok(Json(json!({ "path": path_str })))
+}
+
+/* --------------------------- desktop: ensure ---------------------------- */
+
+#[derive(Deserialize)]
+struct EnsureReq {
+    workspace_id: String,
+}
+
+/// Ensure the isolated desktop for a workspace is running; returns the display
+/// number the browser uses as the websockify `?token`.
+async fn desktop_ensure(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<EnsureReq>,
+) -> Result<Json<Value>, ApiError> {
+    match desktop::ensure_for_workspace(&state.cfg, &state.desktops, &req.workspace_id).await {
+        Some(n) => Ok(Json(json!({ "number": n }))),
+        None => Err(ApiError::not_found("workspace not found")),
+    }
 }
 
 /* ---------------------------- files / git ------------------------------- */
