@@ -62,8 +62,10 @@ COPY docker/nginx.conf /etc/nginx/nginx.conf
 COPY docker/supervisord.conf /etc/supervisor/web-herdr.conf
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/seed-herdr.sh /usr/local/bin/seed-herdr.sh
+COPY docker/install-harnesses.sh /usr/local/bin/install-harnesses.sh
 
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/seed-herdr.sh \
+      /usr/local/bin/install-harnesses.sh \
     && chown -R overseer:overseer /home/overseer
 
 EXPOSE 8080

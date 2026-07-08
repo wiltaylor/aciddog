@@ -16,6 +16,34 @@ services:
       HERDR_WEB_PREVIEW: "1"
       # No bundled site — the web tab starts blank; type any URL you run inside.
       HERDR_WEB_PREVIEW_DEFAULT_URL: ""
+      # --- AI coding harnesses -------------------------------------------
+      # Set any to "1" to auto-install it into the (persistent) home on start;
+      # already-installed ones are skipped. Uncomment what you want.
+      #   npm-based:
+      # HARNESS_CLAUDE_CODE: "1"   # Claude Code            -> claude
+      # HARNESS_CODEX: "1"         # OpenAI Codex CLI       -> codex
+      # HARNESS_COPILOT: "1"       # GitHub Copilot CLI     -> copilot
+      # HARNESS_GEMINI: "1"        # Google Gemini CLI      -> gemini
+      # HARNESS_JULES: "1"         # Google Jules Tools     -> jules
+      # HARNESS_QWEN: "1"          # Qwen Code              -> qwen
+      # HARNESS_OPENCODE: "1"      # opencode               -> opencode
+      # HARNESS_AMP: "1"           # Sourcegraph Amp        -> amp
+      # HARNESS_CRUSH: "1"         # Charm Crush            -> crush
+      # HARNESS_CONTINUE: "1"      # Continue CLI           -> cn
+      # HARNESS_PI: "1"            # Pi coding agent        -> pi
+      #   uv (python) based:
+      # HARNESS_AIDER: "1"         # Aider                  -> aider
+      # HARNESS_OPENHANDS: "1"     # OpenHands              -> openhands
+      # HARNESS_LLM: "1"           # llm (simonw)           -> llm
+      # HARNESS_SGPT: "1"          # Shell-GPT              -> sgpt
+      # HARNESS_INTERPRETER: "1"   # Open Interpreter       -> interpreter
+      #   upstream install scripts:
+      # HARNESS_CURSOR: "1"        # Cursor CLI             -> cursor-agent
+      # HARNESS_DROID: "1"         # Factory Droid          -> droid
+      # HARNESS_GOOSE: "1"         # Block Goose            -> goose
+      # HARNESS_PLANDEX: "1"       # Plandex                -> plandex
+      #   escape hatch (space-separated extra npm globals):
+      # HARNESS_EXTRA_NPM: "some-cli another-cli"
     volumes:
       # Persist the overseer user's home (herdr session + your files/projects).
       - overseer-home:/home/overseer

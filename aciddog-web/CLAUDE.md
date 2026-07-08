@@ -43,8 +43,16 @@ glibc fine. `just demo-reset` wipes the home volume.
 
 - SPA + `/api`→bridge + `/websockify`→websockify + `/preview/`→preview proxy.
 - OS user **`overseer`**; `/home/overseer` is a **named volume** (persists the
-  herdr session + user files). Dev tools installed: `git ripgrep nodejs npm` (apt)
-  + `just`/`uv` (standalone installers to `/usr/local/bin`).
+  herdr session + user files). Dev tools (dnf): `git gh ripgrep nodejs npm golang
+  rust cargo fastfetch`; standalone installers to `/usr/local/bin`: `just`, `uv`,
+  `starship`. starship + fastfetch are wired into `/etc/bashrc`.
+- **AI harnesses:** `docker/install-harnesses.sh` (a supervisord one-shot, runs
+  as overseer each start) installs the tools whose `HARNESS_*` env var is set,
+  into `$HOME/.local` (so on PATH via Fedora's skel `.bashrc`, and persistent);
+  already-present ones are skipped. Covers claude-code/codex/copilot/gemini/jules/
+  qwen/opencode/amp/crush/continue/pi (npm), aider/openhands/llm/sgpt/interpreter
+  (uv), cursor/droid/goose/plandex (scripts), + `HARNESS_EXTRA_NPM`. Env catalog
+  is in `docker-compose.yml`.
 - herdr installed via `install.sh` (`HERDR_INSTALL_DIR=/usr/local/bin`); its
   static binary needs no libs. `herdr server` headless + `xterm -e herdr` on the
   X display (the `herdr-tui` supervisord program). `seed-herdr.sh` creates one
