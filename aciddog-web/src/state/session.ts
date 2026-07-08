@@ -24,6 +24,15 @@ import {
 import { connectEvents, type BridgeEvent, type EventConnection } from '../api/events';
 import type { Agent, Pane, PaneLayout, Tab, Workspace } from '../api/types';
 
+// Client-side tabs (a Desktop/VNC view or a web-page preview) that live in a
+// workspace's tab strip alongside herdr's own tabs. Not herdr entities.
+export interface ExtraTab {
+  id: string;
+  kind: 'desktop' | 'web';
+  title: string;
+  url?: string;
+}
+
 export interface SessionState {
   connected: boolean;
   loading: boolean;
@@ -38,6 +47,9 @@ export interface SessionState {
   highlightPaneId: string | null;
   features: { desktop: boolean; preview: boolean };
   previewDefaultUrl: string;
+  // Extra tabs keyed by workspace id, and the active one (null → herdr panes).
+  extraTabs: Record<string, ExtraTab[]>;
+  activeExtraTabId: string | null;
 }
 
 export function createSessionStore() {
@@ -55,12 +67,16 @@ export function createSessionStore() {
     highlightPaneId: null,
     features: { desktop: false, preview: false },
     previewDefaultUrl: '',
+    extraTabs: {},
+    activeExtraTabId: null,
   });
 
   let conn: EventConnection | null = null;
   let refreshTimer: number | undefined;
   let inFlight = false;
   let pending = false;
+  let extraCounter = 0;
+  const nextExtraId = () => `x${++extraCounter}`;
 
   function firstTabId(workspaceId: string | null): string | null {
     if (!workspaceId) return null;
@@ -165,6 +181,7 @@ export function createSessionStore() {
   function selectWorkspace(workspaceId: string) {
     setState('activeWorkspaceId', workspaceId);
     setState('highlightPaneId', null);
+    setState('activeExtraTabId', null);
     setState('activeTabId', firstTabId(workspaceId));
     void fetchLayout(state.activeTabId);
   }
@@ -172,6 +189,7 @@ export function createSessionStore() {
   function selectTab(tabId: string) {
     setState('activeTabId', tabId);
     setState('highlightPaneId', null);
+    setState('activeExtraTabId', null);
     void fetchLayout(tabId);
   }
 
@@ -179,7 +197,49 @@ export function createSessionStore() {
     setState('activeWorkspaceId', agent.workspace_id);
     setState('activeTabId', agent.tab_id);
     setState('highlightPaneId', agent.pane_id);
+    setState('activeExtraTabId', null);
     void fetchLayout(agent.tab_id);
+  }
+
+  // --- extra tabs (desktop / web preview) ---------------------------------
+
+  function openExtraTab(kind: 'desktop' | 'web', url?: string) {
+    const wsId = state.activeWorkspaceId;
+    if (!wsId) return;
+    const tab: ExtraTab = {
+      id: nextExtraId(),
+      kind,
+      title: kind === 'desktop' ? 'Desktop' : 'Web',
+      url: kind === 'web' ? url || state.previewDefaultUrl || 'http://localhost:8090' : undefined,
+    };
+    setState('extraTabs', wsId, (prev) => [...(prev ?? []), tab]);
+    setState('activeExtraTabId', tab.id);
+  }
+
+  function selectExtraTab(id: string) {
+    setState('activeExtraTabId', id);
+  }
+
+  function closeExtraTab(id: string) {
+    const wsId = state.activeWorkspaceId;
+    if (wsId) setState('extraTabs', wsId, (prev) => (prev ?? []).filter((t) => t.id !== id));
+    if (state.activeExtraTabId === id) setState('activeExtraTabId', null);
+  }
+
+  function renameExtraTab(id: string, title: string) {
+    const wsId = state.activeWorkspaceId;
+    if (!wsId) return;
+    setState('extraTabs', wsId, (prev) =>
+      (prev ?? []).map((t) => (t.id === id ? { ...t, title } : t)),
+    );
+  }
+
+  function setExtraTabUrl(id: string, url: string) {
+    const wsId = state.activeWorkspaceId;
+    if (!wsId) return;
+    setState('extraTabs', wsId, (prev) =>
+      (prev ?? []).map((t) => (t.id === id ? { ...t, url } : t)),
+    );
   }
 
   // --- mutations ----------------------------------------------------------
@@ -290,6 +350,11 @@ export function createSessionStore() {
     renameWorkspace: renameWorkspaceAction,
     renameTab: renameTabAction,
     renamePane: renamePaneAction,
+    openExtraTab,
+    selectExtraTab,
+    closeExtraTab,
+    renameExtraTab,
+    setExtraTabUrl,
   };
 }
 

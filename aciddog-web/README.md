@@ -32,16 +32,20 @@ just demo            # docker compose up --build  →  http://localhost:8080
 ```
 
 Log in with the credentials from `docker-compose.yml` (default `user` /
-`password`; both come from `HERDR_WEB_USER` / `HERDR_WEB_PASS` env). The topbar
-has three modes:
+`password`; both come from `HERDR_WEB_USER` / `HERDR_WEB_PASS` env). A few herdr
+workspaces are seeded on start. In a workspace's tab strip, alongside the `+`
+that adds a herdr tab, two more buttons open **client-side tabs**:
 
-- **Terminals** — the herdr workspaces/tabs/panes (a few are seeded on start).
-- **Desktop** — a live [noVNC](https://novnc.com/) view of the container's X
-  session, including herdr's own TUI running in an xterm. Interactive.
-- **Browser** — an in-app browser (URL bar + back/forward/refresh) that previews
-  web apps running in the container through a transparent reverse proxy. It
-  defaults to the bundled nginx test site (`http://localhost:8090`); the proxied
-  app is unaware it's being framed.
+- **Desktop** (monitor icon) — a live [noVNC](https://novnc.com/) view of the
+  container's X session, including herdr's own TUI running in an xterm.
+  Interactive.
+- **Web page** (globe icon) — an in-app browser (URL bar + back/forward/refresh)
+  that previews web apps running in the container through a transparent reverse
+  proxy. It defaults to the bundled nginx test site (`http://localhost:8090`);
+  the proxied app is unaware it's being framed.
+
+You can open multiple desktop/web tabs per workspace; they stay live in the
+background while you switch tabs, and can be renamed (double-click) and closed.
 
 Everything is behind one published port (8080, nginx); the bridge, preview proxy,
 websockify, and X stack stay internal. `just demo-down` stops it.

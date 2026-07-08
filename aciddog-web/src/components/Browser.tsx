@@ -4,8 +4,8 @@ import { ArrowLeft, ArrowRight, RotateCw, ArrowUpRight } from 'lucide-solid';
 // In-app browser that previews container-side web apps through the /preview
 // reverse proxy. The proxy serves the target under our own origin, so the
 // iframe is same-origin and we can read its location to sync the URL bar.
-export default function Browser(props: { defaultUrl?: string }) {
-  const start = normalize(props.defaultUrl || 'http://localhost:8090');
+export default function Browser(props: { url?: string; onUrlChange?: (u: string) => void }) {
+  const start = normalize(props.url || 'http://localhost:8090');
 
   let iframe: HTMLIFrameElement | undefined;
   // Suppress the history push triggered by our own programmatic navigations
@@ -25,6 +25,7 @@ export default function Browser(props: { defaultUrl?: string }) {
     suppressPush = true;
     setUrlInput(target);
     setSrc(toPreview(target));
+    props.onUrlChange?.(target);
   };
 
   const go = (raw: string) => {
@@ -70,6 +71,7 @@ export default function Browser(props: { defaultUrl?: string }) {
       return;
     }
     setUrlInput(actual);
+    props.onUrlChange?.(actual);
     if (suppressPush) {
       suppressPush = false;
       return;
