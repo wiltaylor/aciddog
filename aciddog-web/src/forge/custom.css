@@ -425,3 +425,166 @@
   border: 0;
   background: #fff;
 }
+
+/* ----- file browser --------------------------------------------------- */
+.files-view {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-0);
+}
+.files-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.files-modes {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 2px;
+}
+.files-modes button {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  padding: 3px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.files-modes button:hover {
+  color: var(--fg-0);
+}
+.files-modes button.is-active {
+  background: var(--bg-0);
+  color: var(--fg-0);
+}
+.files-root {
+  color: var(--fg-2);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.files-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(200px, 300px) 1fr;
+}
+.files-side {
+  border-right: 1px solid var(--border);
+  overflow: auto;
+  padding: 6px 0;
+}
+.files-main {
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.files-empty {
+  padding: 20px;
+  color: var(--fg-2);
+  font-size: 13px;
+}
+
+.tree-row,
+.git-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  font-size: 13px;
+  color: var(--fg-1);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tree-row:hover,
+.git-row:hover {
+  background: var(--bg-1);
+  color: var(--fg-0);
+}
+.tree-row.is-selected,
+.git-row.is-selected {
+  background: var(--accent-bg);
+  color: var(--fg-0);
+}
+.tree-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tree-chevron {
+  transition: transform 0.1s;
+  color: var(--fg-3);
+  flex: 0 0 auto;
+}
+.tree-chevron.open {
+  transform: rotate(90deg);
+}
+.tree-row.is-file {
+  padding-left: 24px;
+}
+.tree-row.is-file .tree-chevron {
+  display: none;
+}
+
+.git-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+}
+.git-modified { background: var(--warning-bg); color: var(--warning-fg); }
+.git-added, .git-untracked { background: var(--success-bg); color: var(--success-fg); }
+.git-deleted { background: var(--danger-bg); color: var(--danger-fg); }
+.git-renamed, .git-copied, .git-conflict { background: var(--info-bg); color: var(--info-fg); }
+
+/* CodeMirror host */
+.code-view {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.code-view .cm-editor {
+  height: 100%;
+}
+.code-view .cm-scroller {
+  overflow: auto;
+}
+
+/* unified diff */
+.diff-view {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--bg-0);
+}
+.diff-line {
+  padding: 0 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.diff-line.add { background: rgba(78, 186, 101, 0.12); color: #8fe0a4; }
+.diff-line.del { background: rgba(229, 72, 77, 0.12); color: #f19a9d; }
+.diff-line.hunk { color: var(--info-fg); background: var(--bg-1); }
+.diff-line.meta { color: var(--fg-3); }
+.diff-line.ctx { color: var(--fg-1); }

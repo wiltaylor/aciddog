@@ -69,6 +69,12 @@ glibc fine. `just demo-reset` wipes the home volume.
 - Credentials come from compose env (`HERDR_WEB_USER`/`HERDR_WEB_PASS`);
   `HERDR_WEB_DESKTOP`/`HERDR_WEB_PREVIEW` toggle the Desktop/Web tab buttons via
   `/api/health`.
+- **Files tab** (`src/components/FileBrowser.tsx`): read-only fs/git endpoints on
+  the bridge (`bridge/src/files.rs` → `/api/fs/{list,read}`, `/api/git/{status,
+  diff}`; `git` shelled out) back a lazy tree + a CodeMirror viewer (languages
+  lazy-loaded via `@codemirror/language-data`) with an All-files mode and a
+  Git-diff mode (unified colored diff). The tab's `dir` is the workspace's pane
+  cwd. Endpoints read any path the process can (single-user trust).
 - **web↔agent channel** (bridge is the daemon): `bridge/src/agent.rs` listens on
   a local unix socket (`~/.webui/agent.sock`); the **`webui` CLI**
   (`bridge/src/bin/webui.rs`, on PATH) sends commands — `webui open <url>` →

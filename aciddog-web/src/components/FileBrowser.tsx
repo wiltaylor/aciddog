@@ -1,0 +1,306 @@
+import { createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { ChevronRight, Folder, File as FileIcon } from 'lucide-solid';
+import { EditorView, basicSetup } from 'codemirror';
+import { Compartment, EditorState } from '@codemirror/state';
+import { LanguageDescription } from '@codemirror/language';
+import { languages } from '@codemirror/language-data';
+import { oneDark } from '@codemirror/theme-one-dark';
+
+import { fsList, fsRead, gitDiff, gitStatus } from '../api/client';
+import type { FsRead, GitStatus } from '../api/types';
+
+// A Files tab: expandable tree + read-only code viewer, with an all-files mode
+// and a git-diff mode. Starts in `dir` (the workspace's directory).
+export default function FileBrowser(props: { dir: string }) {
+  const [mode, setMode] = createSignal<'files' | 'git'>('files');
+  const [selected, setSelected] = createSignal<string | null>(null);
+  const [file, setFile] = createSignal<FsRead | null>(null);
+  const [git, setGit] = createSignal<GitStatus | null>(null);
+  const [diffPath, setDiffPath] = createSignal<string | null>(null);
+  const [diff, setDiff] = createSignal('');
+
+  const openFile = async (path: string) => {
+    setSelected(path);
+    try {
+      setFile(await fsRead(path));
+    } catch (e) {
+      setFile({ path, content: String(e), truncated: false, binary: false });
+    }
+  };
+  const loadGit = async () => {
+    try {
+      setGit(await gitStatus(props.dir));
+    } catch {
+      setGit({ is_repo: false, root: null, files: [] });
+    }
+  };
+  const openDiff = async (relPath: string) => {
+    setDiffPath(relPath);
+    try {
+      setDiff((await gitDiff(props.dir, relPath)).diff);
+    } catch (e) {
+      setDiff(String(e));
+    }
+  };
+
+  return (
+    <div class="files-view">
+      <div class="files-bar">
+        <div class="files-modes">
+          <button
+            classList={{ 'is-active': mode() === 'files' }}
+            onClick={() => setMode('files')}
+          >
+            All files
+          </button>
+          <button
+            classList={{ 'is-active': mode() === 'git' }}
+            onClick={() => {
+              setMode('git');
+              void loadGit();
+            }}
+          >
+            Git diff
+          </button>
+        </div>
+        <span class="files-root col-mono" title={props.dir}>
+          {props.dir}
+        </span>
+      </div>
+
+      <div class="files-body">
+        <div class="files-side">
+          <Show
+            when={mode() === 'files'}
+            fallback={<GitList git={git()} picked={diffPath} onPick={openDiff} />}
+          >
+            <TreeDir
+              path={props.dir}
+              name={basename(props.dir)}
+              depth={0}
+              defaultOpen
+              onSelect={openFile}
+              selected={selected}
+            />
+          </Show>
+        </div>
+
+        <div class="files-main">
+          <Show when={mode() === 'files'} fallback={<DiffView text={diff()} path={diffPath()} />}>
+            <Show when={file()} fallback={<div class="files-empty">Select a file to view.</div>}>
+              <Show
+                when={!file()!.binary}
+                fallback={<div class="files-empty">Binary file — not shown.</div>}
+              >
+                <CodeView content={file()!.content ?? ''} filename={file()!.path} />
+              </Show>
+            </Show>
+          </Show>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------- tree ---------------------------------- */
+
+function TreeDir(props: {
+  path: string;
+  name: string;
+  depth: number;
+  defaultOpen?: boolean;
+  onSelect: (p: string) => void;
+  selected: () => string | null;
+}) {
+  const [open, setOpen] = createSignal(false);
+  const [children, setChildren] = createSignal<{ name: string; type: 'dir' | 'file' }[] | null>(
+    null,
+  );
+
+  const load = async () => {
+    if (children() !== null) return;
+    try {
+      setChildren((await fsList(props.path)).entries);
+    } catch {
+      setChildren([]);
+    }
+  };
+  const toggle = async () => {
+    const next = !open();
+    setOpen(next);
+    if (next) await load();
+  };
+  onMount(() => {
+    if (props.defaultOpen) void toggle();
+  });
+
+  return (
+    <>
+      <div
+        class="tree-row"
+        style={{ 'padding-left': `${props.depth * 12 + 6}px` }}
+        onClick={toggle}
+      >
+        <ChevronRight
+          size={13}
+          strokeWidth={1.5}
+          class="tree-chevron"
+          classList={{ open: open() }}
+        />
+        <Folder size={14} strokeWidth={1.5} />
+        <span class="tree-name">{props.name}</span>
+      </div>
+      <Show when={open()}>
+        <For each={children() ?? []}>
+          {(e) =>
+            e.type === 'dir' ? (
+              <TreeDir
+                path={joinPath(props.path, e.name)}
+                name={e.name}
+                depth={props.depth + 1}
+                onSelect={props.onSelect}
+                selected={props.selected}
+              />
+            ) : (
+              <div
+                class="tree-row is-file"
+                classList={{ 'is-selected': props.selected() === joinPath(props.path, e.name) }}
+                style={{ 'padding-left': `${(props.depth + 1) * 12 + 6}px` }}
+                onClick={() => props.onSelect(joinPath(props.path, e.name))}
+              >
+                <FileIcon size={14} strokeWidth={1.5} />
+                <span class="tree-name">{e.name}</span>
+              </div>
+            )
+          }
+        </For>
+      </Show>
+    </>
+  );
+}
+
+/* ----------------------------- code viewer ------------------------------ */
+
+function CodeView(props: { content: string; filename: string }) {
+  let host: HTMLDivElement | undefined;
+  let view: EditorView | undefined;
+  const lang = new Compartment();
+
+  onMount(() => {
+    if (!host) return;
+    view = new EditorView({
+      parent: host,
+      doc: props.content,
+      extensions: [
+        basicSetup,
+        oneDark,
+        EditorView.editable.of(false),
+        EditorState.readOnly.of(true),
+        EditorView.lineWrapping,
+        lang.of([]),
+      ],
+    });
+  });
+  onCleanup(() => view?.destroy());
+
+  // Swap the document when a different file is selected.
+  createEffect(() => {
+    const content = props.content;
+    if (view) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: content } });
+  });
+
+  // Load + apply the language for the current filename (lazy, code-split).
+  createEffect(() => {
+    const name = props.filename;
+    const desc = LanguageDescription.matchFilename(languages, name);
+    if (!view) return;
+    if (desc) {
+      void desc.load().then((support) => {
+        view?.dispatch({ effects: lang.reconfigure(support) });
+      });
+    } else {
+      view.dispatch({ effects: lang.reconfigure([]) });
+    }
+  });
+
+  return <div class="code-view" ref={host} />;
+}
+
+/* ------------------------------ git views ------------------------------- */
+
+function GitList(props: {
+  git: GitStatus | null;
+  picked: () => string | null;
+  onPick: (p: string) => void;
+}) {
+  return (
+    <Show
+      when={props.git}
+      fallback={<div class="files-empty">Loading…</div>}
+    >
+      <Show
+        when={props.git!.is_repo}
+        fallback={<div class="files-empty">Not a git repository.</div>}
+      >
+        <Show
+          when={props.git!.files.length > 0}
+          fallback={<div class="files-empty">No changes.</div>}
+        >
+          <For each={props.git!.files}>
+            {(f) => (
+              <div
+                class="git-row"
+                classList={{ 'is-selected': props.picked() === f.path }}
+                onClick={() => props.onPick(f.path)}
+              >
+                <span class={`git-badge git-${f.status}`}>{f.status[0].toUpperCase()}</span>
+                <span class="tree-name">{f.path}</span>
+              </div>
+            )}
+          </For>
+        </Show>
+      </Show>
+    </Show>
+  );
+}
+
+function DiffView(props: { text: string; path: string | null }) {
+  const lines = () => (props.text ? props.text.split('\n') : []);
+  return (
+    <Show when={props.path} fallback={<div class="files-empty">Select a changed file.</div>}>
+      <pre class="diff-view">
+        <For each={lines()}>
+          {(l) => <div class={`diff-line ${diffClass(l)}`}>{l || ' '}</div>}
+        </For>
+      </pre>
+    </Show>
+  );
+}
+
+function diffClass(l: string): string {
+  if (l.startsWith('@@')) return 'hunk';
+  if (l.startsWith('+++') || l.startsWith('---')) return 'meta';
+  if (l.startsWith('+')) return 'add';
+  if (l.startsWith('-')) return 'del';
+  if (
+    l.startsWith('diff ') ||
+    l.startsWith('index ') ||
+    l.startsWith('new file') ||
+    l.startsWith('deleted file') ||
+    l.startsWith('rename ') ||
+    l.startsWith('similarity ')
+  ) {
+    return 'meta';
+  }
+  return 'ctx';
+}
+
+/* -------------------------------- utils --------------------------------- */
+
+function joinPath(dir: string, name: string): string {
+  return dir.endsWith('/') ? `${dir}${name}` : `${dir}/${name}`;
+}
+function basename(p: string): string {
+  const trimmed = p.replace(/\/+$/, '');
+  return trimmed.slice(trimmed.lastIndexOf('/') + 1) || p;
+}

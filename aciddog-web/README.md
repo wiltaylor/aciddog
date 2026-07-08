@@ -44,6 +44,9 @@ the `+` that adds a herdr tab, two more buttons open **client-side tabs**:
   proxy (the proxied app is unaware it's being framed). Starts blank — type any
   URL, e.g. a dev server you launch inside. Clicking a URL printed in a terminal
   also opens it in a web tab in the same workspace.
+- **Files** (folder icon) — a file browser rooted at the workspace's directory:
+  an expandable tree + a read-only code viewer (syntax-highlighted). Toggle
+  between **All files** and **Git diff** (changed files + unified colored diff).
 
 You can open multiple desktop/web tabs per workspace; they stay live in the
 background while you switch tabs, and can be renamed (double-click) and closed.

@@ -1,5 +1,5 @@
 import { For, Show } from 'solid-js';
-import { Plus, X, Monitor, Globe } from 'lucide-solid';
+import { Plus, X, Monitor, Globe, FolderTree } from 'lucide-solid';
 
 import type { SessionStore } from '../state/session';
 import InlineEdit from './InlineEdit';
@@ -49,6 +49,8 @@ export default function TabStrip(props: { session: SessionStore }) {
           >
             {t.kind === 'desktop' ? (
               <Monitor size={13} strokeWidth={1.5} />
+            ) : t.kind === 'files' ? (
+              <FolderTree size={13} strokeWidth={1.5} />
             ) : (
               <Globe size={13} strokeWidth={1.5} />
             )}
@@ -94,6 +96,13 @@ export default function TabStrip(props: { session: SessionStore }) {
               <Globe size={14} strokeWidth={1.5} />
             </button>
           </Show>
+          <button
+            class="tab-add"
+            title="New files tab"
+            onClick={() => props.session.openExtraTab('files')}
+          >
+            <FolderTree size={14} strokeWidth={1.5} />
+          </button>
         </div>
       </Show>
     </div>

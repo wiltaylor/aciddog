@@ -4,6 +4,7 @@
 mod agent;
 mod auth;
 mod config;
+mod files;
 mod herdr;
 mod routes;
 

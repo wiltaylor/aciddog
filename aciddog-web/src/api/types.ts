@@ -46,6 +46,36 @@ export interface Agent {
   cwd?: string;
 }
 
+export interface FsEntry {
+  name: string;
+  type: 'dir' | 'file';
+  size: number;
+}
+
+export interface FsList {
+  path: string;
+  entries: FsEntry[];
+}
+
+export interface FsRead {
+  path: string;
+  content: string | null;
+  truncated: boolean;
+  binary: boolean;
+}
+
+export interface GitFile {
+  path: string;
+  status: string;
+  staged: boolean;
+}
+
+export interface GitStatus {
+  is_repo: boolean;
+  root: string | null;
+  files: GitFile[];
+}
+
 export interface PaneRead {
   pane_id: string;
   source: string;

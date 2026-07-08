@@ -28,9 +28,10 @@ import type { Agent, Pane, PaneLayout, Tab, Workspace } from '../api/types';
 // workspace's tab strip alongside herdr's own tabs. Not herdr entities.
 export interface ExtraTab {
   id: string;
-  kind: 'desktop' | 'web';
+  kind: 'desktop' | 'web' | 'files';
   title: string;
   url?: string;
+  dir?: string;
 }
 
 export interface SessionState {
@@ -222,17 +223,27 @@ export function createSessionStore() {
 
   // --- extra tabs (desktop / web preview) ---------------------------------
 
-  function openExtraTab(kind: 'desktop' | 'web', url?: string) {
+  function openExtraTab(kind: 'desktop' | 'web' | 'files', url?: string) {
     const wsId = state.activeWorkspaceId;
     if (!wsId) return;
+    const title = kind === 'desktop' ? 'Desktop' : kind === 'web' ? 'Web' : 'Files';
     const tab: ExtraTab = {
       id: nextExtraId(),
       kind,
-      title: kind === 'desktop' ? 'Desktop' : 'Web',
+      title,
       url: kind === 'web' ? url || state.previewDefaultUrl || '' : undefined,
+      dir: kind === 'files' ? workspaceDir(wsId) : undefined,
     };
     setState('extraTabs', wsId, (prev) => [...(prev ?? []), tab]);
     setState('activeExtraTabId', tab.id);
+  }
+
+  // Best-guess directory for a workspace's Files tab: the active pane's cwd,
+  // else the first pane's, else home.
+  function workspaceDir(workspaceId: string): string {
+    const panes = state.panes.filter((p) => p.workspace_id === workspaceId);
+    const active = panes.find((p) => p.pane_id === state.activePaneId);
+    return active?.cwd ?? panes[0]?.cwd ?? '~';
   }
 
   function selectExtraTab(id: string) {

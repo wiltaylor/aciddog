@@ -12,6 +12,7 @@ import TabStrip from './components/TabStrip';
 import PaneCanvas from './components/PaneCanvas';
 import Desktop from './components/Desktop';
 import Browser from './components/Browser';
+import FileBrowser from './components/FileBrowser';
 
 export default function App() {
   return (
@@ -150,6 +151,8 @@ function Dashboard() {
                     >
                       {t().kind === 'desktop' ? (
                         <Desktop />
+                      ) : t().kind === 'files' ? (
+                        <FileBrowser dir={t().dir ?? '~'} />
                       ) : (
                         <Browser url={t().url} onUrlChange={(u) => session.setExtraTabUrl(id, u)} />
                       )}

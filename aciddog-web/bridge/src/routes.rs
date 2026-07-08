@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{FromRef, State};
+use axum::extract::{FromRef, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -19,6 +19,7 @@ use tokio::sync::broadcast;
 
 use crate::auth::{self, AuthUser};
 use crate::config::Config;
+use crate::files::{self, FsError};
 use crate::herdr::{self, HerdrError};
 
 /// Shared axum state: config + a broadcast of UI commands (from the agent
@@ -41,6 +42,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/login", post(login))
         .route("/api/rpc", post(rpc))
         .route("/api/agent/image", post(agent_image))
+        .route("/api/fs/list", get(fs_list))
+        .route("/api/fs/read", get(fs_read))
+        .route("/api/git/status", get(git_status))
+        .route("/api/git/diff", get(git_diff))
         .route("/api/events", get(events))
         .with_state(state)
 }
@@ -87,6 +92,22 @@ impl ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: "internal".into(),
             message: message.into(),
+        }
+    }
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code: "not_found".into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl From<FsError> for ApiError {
+    fn from(e: FsError) -> Self {
+        match e {
+            FsError::NotFound(p) => ApiError::not_found(format!("not found: {p}")),
+            FsError::Io(m) => ApiError::internal(m),
         }
     }
 }
@@ -234,6 +255,40 @@ async fn agent_image(
     .await?;
 
     Ok(Json(json!({ "path": path_str })))
+}
+
+/* ---------------------------- files / git ------------------------------- */
+
+#[derive(Deserialize)]
+struct PathQ {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct DirQ {
+    dir: String,
+}
+
+#[derive(Deserialize)]
+struct DirPathQ {
+    dir: String,
+    path: String,
+}
+
+async fn fs_list(_auth: AuthUser, Query(q): Query<PathQ>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(files::list_dir(&q.path)?))
+}
+
+async fn fs_read(_auth: AuthUser, Query(q): Query<PathQ>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(files::read_file(&q.path)?))
+}
+
+async fn git_status(_auth: AuthUser, Query(q): Query<DirQ>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(files::git_status(&q.dir).await?))
+}
+
+async fn git_diff(_auth: AuthUser, Query(q): Query<DirPathQ>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(files::git_diff(&q.dir, &q.path).await?))
 }
 
 fn sanitize_filename(name: Option<&str>) -> String {

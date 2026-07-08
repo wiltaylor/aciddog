@@ -1,7 +1,17 @@
 // HTTP client for the bridge. Holds the JWT, attaches it to every request, and
 // invokes a handler on 401 so the app can drop back to the login screen.
 
-import type { Agent, Pane, PaneLayout, PaneRead, Tab, Workspace } from './types';
+import type {
+  Agent,
+  FsList,
+  FsRead,
+  GitStatus,
+  Pane,
+  PaneLayout,
+  PaneRead,
+  Tab,
+  Workspace,
+} from './types';
 
 const TOKEN_KEY = 'herdr_jwt';
 
@@ -165,6 +175,28 @@ export async function sendImageToPane(
   if (!res.ok) throw new Error(data?.error?.message ?? 'image upload failed');
   return data as { path: string };
 }
+
+// --- filesystem / git (read-only, for the Files tab) ---------------------
+
+async function apiGet<T>(path: string, params: Record<string, string>): Promise<T> {
+  const qs = new URLSearchParams(params).toString();
+  const headers: Record<string, string> = {};
+  if (authToken) headers.authorization = `Bearer ${authToken}`;
+  const res = await fetch(`${path}?${qs}`, { headers });
+  if (res.status === 401) {
+    onUnauthorized();
+    throw new Error('Session expired');
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error?.message ?? `${path} failed`);
+  return data as T;
+}
+
+export const fsList = (path: string) => apiGet<FsList>('/api/fs/list', { path });
+export const fsRead = (path: string) => apiGet<FsRead>('/api/fs/read', { path });
+export const gitStatus = (dir: string) => apiGet<GitStatus>('/api/git/status', { dir });
+export const gitDiff = (dir: string, path: string) =>
+  apiGet<{ diff: string }>('/api/git/diff', { dir, path });
 
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
