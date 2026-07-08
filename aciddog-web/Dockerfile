@@ -20,7 +20,7 @@ FROM fedora:latest AS runtime
 RUN dnf -y install \
       nginx xorg-x11-server-Xvfb x11vnc python3-websockify openbox xterm \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
-      git ripgrep nodejs npm golang rust cargo \
+      git gh ripgrep nodejs npm golang rust cargo fastfetch \
       gawk tar gzip xz findutils \
     && dnf clean all
 
@@ -40,6 +40,10 @@ RUN curl -LsSf https://astral.sh/uv/install.sh \
 RUN curl -sS https://starship.rs/install.sh | sh -s -- -y -b /usr/local/bin \
     && starship --version
 RUN printf '\n# starship prompt\nif command -v starship >/dev/null 2>&1; then eval "$(starship init bash)"; fi\n' \
+      >> /etc/bashrc
+
+# Show a system-info banner when an interactive terminal starts.
+RUN printf '\n# fastfetch banner on interactive shell start\nif command -v fastfetch >/dev/null 2>&1; then fastfetch; fi\n' \
       >> /etc/bashrc
 
 RUN useradd -m -s /bin/bash overseer
