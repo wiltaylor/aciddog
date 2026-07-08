@@ -41,6 +41,9 @@ install HARNESS_CODEX       codex        npm @openai/codex
 install HARNESS_COPILOT     copilot      npm @github/copilot
 install HARNESS_PI          pi           npm --ignore-scripts @earendil-works/pi-coding-agent
 
+# --- upstream install script --- (installs the prebuilt binary to ~/.local/bin)
+install HARNESS_OMP         omp          sh 'curl -fsSL https://omp.sh/install | sh -s -- --binary'
+
 # --- escape hatch: arbitrary extra npm globals (space-separated) ---
 if [ -n "${HARNESS_EXTRA_NPM:-}" ]; then
     for pkg in $HARNESS_EXTRA_NPM; do

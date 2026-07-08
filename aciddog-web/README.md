@@ -70,7 +70,7 @@ current tab's panes one at a time (each fills the screen).
   `rust`/`cargo`, `starship`, and `fastfetch` are installed for real work.
 - **AI harnesses:** set `HARNESS_*` env vars in `docker-compose.yml`
   (`HARNESS_CLAUDE_CODE: "1"`, `HARNESS_CODEX`, `HARNESS_COPILOT`, `HARNESS_PI`,
-  or `HARNESS_EXTRA_NPM` for arbitrary npm globals) to auto-install those CLIs
+  `HARNESS_OMP`, or `HARNESS_EXTRA_NPM` for arbitrary npm globals) to auto-install those CLIs
   into the home on start. They install
   into the persistent home (`~/.local`), so it happens once for a new home and
   survives restarts.

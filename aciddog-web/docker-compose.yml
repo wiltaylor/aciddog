@@ -24,6 +24,8 @@ services:
       HARNESS_CODEX: "1"         # OpenAI Codex CLI       -> codex
       HARNESS_COPILOT: "1"       # GitHub Copilot CLI     -> copilot
       HARNESS_PI: "1"            # Pi coding agent        -> pi
+      #   upstream install script:
+      HARNESS_OMP: "1"           # Oh My Pi (omp)         -> omp
       #   escape hatch (space-separated extra npm globals):
       # HARNESS_EXTRA_NPM: "some-cli another-cli"
     volumes:

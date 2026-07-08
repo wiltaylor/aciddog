@@ -50,8 +50,8 @@ glibc fine. `just demo-reset` wipes the home volume.
   as overseer each start) installs the tools whose `HARNESS_*` env var is set,
   into `$HOME/.local` (so on PATH via Fedora's skel `.bashrc`, and persistent);
   already-present ones are skipped. Covers claude-code/codex/copilot/pi (npm),
-  + `HARNESS_EXTRA_NPM` for arbitrary extra npm globals. Env catalog is in
-  `docker-compose.yml`.
+  omp (Oh My Pi — prebuilt binary via `omp.sh/install`), + `HARNESS_EXTRA_NPM`
+  for arbitrary extra npm globals. Env catalog is in `docker-compose.yml`.
 - herdr installed via `install.sh` (`HERDR_INSTALL_DIR=/usr/local/bin`); its
   static binary needs no libs. `herdr server` runs **headless** (no desktop —
   the TUI is not shown). `seed-herdr.sh` creates one workspace on first run only
