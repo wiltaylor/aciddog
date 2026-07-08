@@ -1,0 +1,297 @@
+/* Project-owned styles for web-herdr. Imported after console.css so it can
+   build on Forge tokens without editing the vendored design-system files. */
+
+/* ----- login ------------------------------------------------------------ */
+.login-wrap {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--bg-0);
+}
+.login-card {
+  width: 100%;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.login-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--fg-0);
+  font-weight: 600;
+  font-size: 18px;
+  justify-content: center;
+}
+.login-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.login-submit {
+  width: 100%;
+  justify-content: center;
+}
+.login-hint {
+  margin: 0;
+  text-align: center;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.login-error {
+  color: var(--danger-fg);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+
+/* ----- connection indicator -------------------------------------------- */
+.conn-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+
+/* ----- inline rename ---------------------------------------------------- */
+.inline-edit-input {
+  font: inherit;
+  color: var(--fg-0);
+  background: var(--bg-0);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  padding: 1px 4px;
+  min-width: 60px;
+  width: 100%;
+  max-width: 160px;
+}
+
+/* ----- sidebar (workspaces + agents) ----------------------------------- */
+.side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  margin-top: 4px;
+}
+.side-head-agents {
+  margin-top: 18px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 12px;
+}
+.side-add,
+.side-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-2);
+  border-radius: 4px;
+  padding: 2px;
+}
+.side-add:hover,
+.side-x:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.side-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  margin: 1px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--fg-1);
+}
+.side-item:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.side-item.is-active {
+  background: var(--bg-2);
+  color: var(--fg-0);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.side-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.side-sub {
+  color: var(--fg-3);
+  font-size: 11px;
+}
+.side-count {
+  color: var(--fg-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.side-item .side-x {
+  opacity: 0;
+}
+.side-item:hover .side-x {
+  opacity: 1;
+}
+.side-empty {
+  padding: 6px 12px;
+  color: var(--fg-3);
+  font-size: 12px;
+}
+
+/* ----- main area: tab strip + pane canvas ------------------------------ */
+.app-main {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+  min-height: 0;
+}
+.main-error {
+  color: var(--danger-fg);
+  background: var(--danger-bg);
+  border-bottom: 1px solid var(--danger);
+  padding: 6px 14px;
+  font-size: 12px;
+}
+.tabstrip {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 6px 10px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  flex: 0 0 auto;
+}
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+.tab:hover {
+  background: var(--bg-1);
+  color: var(--fg-0);
+}
+.tab.is-active {
+  background: var(--bg-1);
+  color: var(--fg-0);
+  border-color: var(--border);
+}
+.tab-x {
+  display: inline-flex;
+  color: var(--fg-3);
+  border-radius: 3px;
+  opacity: 0;
+}
+.tab:hover .tab-x,
+.tab.is-active .tab-x {
+  opacity: 1;
+}
+.tab-x:hover {
+  background: var(--bg-3);
+  color: var(--fg-0);
+}
+.tab-add {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-2);
+  padding: 4px 8px;
+  border-radius: 4px;
+}
+.tab-add:hover {
+  background: var(--bg-1);
+  color: var(--fg-0);
+}
+
+/* ----- pane canvas (TUI split layout) ---------------------------------- */
+.pane-canvas {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  background: var(--bg-0);
+}
+.canvas-empty {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  color: var(--fg-2);
+  font-size: 13px;
+}
+.pane-box {
+  padding: 3px;
+  box-sizing: border-box;
+}
+.pane-frame {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-0);
+}
+.pane-frame.is-focused {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.pane-frame-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--fg-1);
+  flex: 0 0 auto;
+}
+.pane-frame-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+.pane-frame-actions {
+  display: inline-flex;
+  gap: 2px;
+}
+.pane-frame-actions button {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-3);
+  padding: 3px;
+  border-radius: 4px;
+}
+.pane-frame-actions button:hover {
+  background: var(--bg-3);
+  color: var(--fg-0);
+}
+.terminal-host {
+  flex: 1;
+  min-height: 0;
+  padding: 6px 8px;
+  background: var(--bg-0);
+  overflow: hidden;
+}
+.terminal-host .xterm,
+.terminal-host .xterm-viewport {
+  height: 100% !important;
+}
+.terminal-host .xterm-viewport {
+  background: transparent !important;
+}

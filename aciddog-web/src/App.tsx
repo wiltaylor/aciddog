@@ -1,33 +1,61 @@
-import { createSignal, For, Show } from 'solid-js';
-import {
-  LayoutGrid,
-  Columns3,
-  SquareTerminal,
-  Bot,
-  RefreshCw,
-  Sun,
-  Moon,
-} from 'lucide-solid';
-import { Button, Card, Badge, Stat } from './forge/ui';
+import { createMemo, onCleanup, onMount, Show } from 'solid-js';
+import { SquareTerminal, RefreshCw, LogOut, Sun, Moon } from 'lucide-solid';
+import { createSignal } from 'solid-js';
 
-type Nav = { id: string; label: string; icon: any; count?: number };
-
-const NAV: Nav[] = [
-  { id: 'workspaces', label: 'Workspaces', icon: LayoutGrid },
-  { id: 'tabs', label: 'Tabs', icon: Columns3 },
-  { id: 'panes', label: 'Panes', icon: SquareTerminal },
-  { id: 'agents', label: 'Agents', icon: Bot },
-];
+import { StatusDot } from './forge/ui';
+import { AuthProvider, useAuth } from './auth/AuthProvider';
+import { createSessionStore } from './state/session';
+import Login from './components/Login';
+import Sidebar from './components/Sidebar';
+import TabStrip from './components/TabStrip';
+import PaneCanvas from './components/PaneCanvas';
 
 export default function App() {
-  const [active, setActive] = createSignal('workspaces');
-  const [dark, setDark] = createSignal(true);
+  return (
+    <AuthProvider>
+      <Root />
+    </AuthProvider>
+  );
+}
 
+function Root() {
+  const auth = useAuth();
+  return (
+    <Show when={auth.token()} fallback={<Login />}>
+      <Dashboard />
+    </Show>
+  );
+}
+
+function Dashboard() {
+  const auth = useAuth();
+  const session = createSessionStore();
+  const state = session.state;
+
+  const [dark, setDark] = createSignal(true);
   const toggleTheme = () => {
     const next = !dark();
     setDark(next);
     document.documentElement.setAttribute('data-theme', next ? 'dark' : 'light');
   };
+
+  onMount(() => {
+    const token = auth.token();
+    if (token) session.start(token);
+  });
+  onCleanup(() => session.stop());
+
+  const logout = () => {
+    session.stop();
+    auth.logout();
+  };
+
+  const activeWorkspace = createMemo(() =>
+    state.workspaces.find((w) => w.workspace_id === state.activeWorkspaceId),
+  );
+  const activeTab = createMemo(() =>
+    state.tabs.find((t) => t.tab_id === state.activeTabId),
+  );
 
   return (
     <div class="app-shell">
@@ -38,86 +66,42 @@ export default function App() {
         </div>
         <div class="ftopbar-crumbs">
           <span>herdr</span>
-          <span class="sep">/</span>
-          <span>{NAV.find((n) => n.id === active())?.label}</span>
+          <Show when={activeWorkspace()}>
+            <span class="sep">/</span>
+            <span>{activeWorkspace()!.label}</span>
+          </Show>
+          <Show when={activeTab()}>
+            <span class="sep">/</span>
+            <span>{activeTab()!.label}</span>
+          </Show>
         </div>
-        <div style={{ 'margin-left': 'auto', display: 'flex', gap: 'var(--sp-2)' }}>
+        <div style={{ 'margin-left': 'auto', display: 'flex', 'align-items': 'center', gap: 'var(--sp-3)' }}>
+          <span class="conn-status">
+            <StatusDot tone={state.connected ? 'success' : 'danger'} />
+            {state.connected ? 'connected' : 'disconnected'}
+          </span>
+          <button class="ftopbar-icon-btn" onClick={() => void session.refresh()} title="Refresh">
+            <RefreshCw size={16} strokeWidth={1.5} />
+          </button>
           <button class="ftopbar-icon-btn" onClick={toggleTheme} title="Toggle theme">
             <Show when={dark()} fallback={<Sun size={16} strokeWidth={1.5} />}>
               <Moon size={16} strokeWidth={1.5} />
             </Show>
           </button>
+          <button class="ftopbar-icon-btn" onClick={logout} title="Sign out">
+            <LogOut size={16} strokeWidth={1.5} />
+          </button>
         </div>
       </header>
 
-      <nav class="fsidebar">
-        <div class="fsidebar-section">Control</div>
-        <For each={NAV}>
-          {(n) => (
-            <a
-              href="#"
-              classList={{ 'is-active': active() === n.id }}
-              onClick={(e) => {
-                e.preventDefault();
-                setActive(n.id);
-              }}
-            >
-              <n.icon size={16} strokeWidth={1.5} />
-              <span>{n.label}</span>
-              <Show when={n.count != null}>
-                <span class="count">{n.count}</span>
-              </Show>
-            </a>
-          )}
-        </For>
-      </nav>
+      <Sidebar session={session} />
 
       <main class="app-main">
-        <div class="page-head">
-          <div>
-            <h1>{NAV.find((n) => n.id === active())?.label}</h1>
-            <p class="sub">Not wired to the herdr socket yet — this is the scaffold.</p>
-          </div>
-          <div class="page-actions">
-            <Button variant="secondary" size="sm" icon={RefreshCw}>
-              Refresh
-            </Button>
-          </div>
-        </div>
-
-        <div
-          style={{
-            display: 'grid',
-            'grid-template-columns': 'repeat(auto-fit, minmax(180px, 1fr))',
-            gap: 'var(--sp-4)',
-            'margin-bottom': 'var(--sp-6)',
-          }}
-        >
-          <Card>
-            <Stat label="Workspaces" value="—" />
-          </Card>
-          <Card>
-            <Stat label="Tabs" value="—" />
-          </Card>
-          <Card>
-            <Stat label="Panes" value="—" />
-          </Card>
-          <Card>
-            <Stat label="Agents" value="—" />
-          </Card>
-        </div>
-
-        <Card
-          title="Getting started"
-          action={<Badge tone="info">scaffold</Badge>}
-        >
-          <p style={{ margin: 0, color: 'var(--text-2)', 'line-height': 1.6 }}>
-            Wire a small backend bridge to the herdr socket API
-            (<code>herdr.dev/docs/socket-api</code>), expose it under <code>/api</code>,
-            then replace these placeholders with live workspace, tab, pane, and agent
-            state.
-          </p>
-        </Card>
+        <Show when={state.error}>
+          <div class="main-error">{state.error}</div>
+        </Show>
+        <TabStrip session={session} />
+        <PaneCanvas session={session} />
       </main>
     </div>
   );

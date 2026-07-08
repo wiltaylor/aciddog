@@ -1,8 +1,10 @@
 /* @refresh reload */
 import { render } from 'solid-js/web';
 
+import '@xterm/xterm/css/xterm.css';
 import './forge/colors_and_type.css';
 import './forge/console.css';
+import './forge/custom.css';
 
 import App from './App';
 

@@ -1,0 +1,141 @@
+// HTTP client for the bridge. Holds the JWT, attaches it to every request, and
+// invokes a handler on 401 so the app can drop back to the login screen.
+
+import type { Agent, Pane, PaneLayout, PaneRead, Tab, Workspace } from './types';
+
+const TOKEN_KEY = 'herdr_jwt';
+
+let authToken: string | null = localStorage.getItem(TOKEN_KEY);
+let onUnauthorized: () => void = () => {};
+
+export function setAuthToken(token: string | null) {
+  authToken = token;
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+export function getAuthToken(): string | null {
+  return authToken;
+}
+
+export function setUnauthorizedHandler(fn: () => void) {
+  onUnauthorized = fn;
+}
+
+export interface LoginResult {
+  token: string;
+  expiresAt: number;
+}
+
+export async function login(user: string, pass: string): Promise<LoginResult> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ user, pass }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error?.message ?? 'Login failed');
+  }
+  return data as LoginResult;
+}
+
+export interface HealthResult {
+  herdr: 'connected' | 'down';
+}
+
+export async function health(): Promise<HealthResult> {
+  const res = await fetch('/api/health');
+  return res.json();
+}
+
+// Generic guarded passthrough to a herdr socket method. Returns the `result`
+// object the bridge forwards.
+export async function rpc<T = any>(
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<T> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  if (authToken) headers.authorization = `Bearer ${authToken}`;
+
+  const res = await fetch('/api/rpc', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ method, params }),
+  });
+
+  if (res.status === 401) {
+    onUnauthorized();
+    throw new Error('Session expired');
+  }
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error?.message ?? `${method} failed`);
+  }
+  return data as T;
+}
+
+export const listWorkspaces = () =>
+  rpc<{ workspaces: Workspace[] }>('workspace.list').then((r) => r.workspaces ?? []);
+
+export const listTabs = (workspaceId: string) =>
+  rpc<{ tabs: Tab[] }>('tab.list', { workspace_id: workspaceId }).then((r) => r.tabs ?? []);
+
+export const listPanes = (workspaceId?: string) =>
+  rpc<{ panes: Pane[] }>('pane.list', workspaceId ? { workspace_id: workspaceId } : {}).then(
+    (r) => r.panes ?? [],
+  );
+
+export const listAgents = () =>
+  rpc<{ agents: Agent[] }>('agent.list').then((r) => r.agents ?? []);
+
+export const readPane = (paneId: string, source = 'recent', lines = 200, format = 'text') =>
+  rpc<{ read: PaneRead }>('pane.read', { pane_id: paneId, source, lines, format }).then(
+    (r) => r.read,
+  );
+
+export const sendPaneText = (paneId: string, text: string) =>
+  rpc('pane.send_text', { pane_id: paneId, text });
+
+// herdr expects `keys` as an array of key names, e.g. ['enter'], ['ctrl+c'].
+export const sendPaneKeys = (paneId: string, keys: string[]) =>
+  rpc('pane.send_keys', { pane_id: paneId, keys });
+
+export const paneLayout = (paneId: string) =>
+  rpc<{ layout: PaneLayout }>('pane.layout', { pane_id: paneId }).then((r) => r.layout);
+
+// --- structural mutations -------------------------------------------------
+// Note the differing target-id field names, verified against the live socket:
+// pane.split uses `target_pane_id`; everything else uses `<entity>_id`.
+
+export const createWorkspace = (label?: string) =>
+  rpc<{ workspace: Workspace }>('workspace.create', label ? { label } : {}).then(
+    (r) => r.workspace,
+  );
+
+export const createTab = (workspaceId: string, label?: string) =>
+  rpc<{ tab: Tab }>('tab.create', label ? { workspace_id: workspaceId, label } : { workspace_id: workspaceId }).then(
+    (r) => r.tab,
+  );
+
+export const splitPane = (paneId: string, direction: 'right' | 'down', ratio = 0.5) =>
+  rpc<{ pane: Pane }>('pane.split', { target_pane_id: paneId, direction, ratio }).then(
+    (r) => r.pane,
+  );
+
+export const closeWorkspace = (workspaceId: string) =>
+  rpc('workspace.close', { workspace_id: workspaceId });
+
+export const closeTab = (tabId: string) => rpc('tab.close', { tab_id: tabId });
+
+export const closePane = (paneId: string) => rpc('pane.close', { pane_id: paneId });
+
+export const renameWorkspace = (workspaceId: string, label: string) =>
+  rpc('workspace.rename', { workspace_id: workspaceId, label });
+
+export const renameTab = (tabId: string, label: string) =>
+  rpc('tab.rename', { tab_id: tabId, label });
+
+export const renamePane = (paneId: string, label: string) =>
+  rpc('pane.rename', { pane_id: paneId, label });

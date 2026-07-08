@@ -1,0 +1,73 @@
+import { For, Show } from 'solid-js';
+import { Plus, X } from 'lucide-solid';
+
+import { StatusDot } from '../forge/ui';
+import type { SessionStore } from '../state/session';
+import { StatusBadge, statusTone } from './status';
+import InlineEdit from './InlineEdit';
+
+// Left nav: workspaces (primary) on top, agents below.
+export default function Sidebar(props: { session: SessionStore }) {
+  const state = props.session.state;
+
+  const wsLabel = (workspaceId: string) =>
+    state.workspaces.find((w) => w.workspace_id === workspaceId)?.label ?? workspaceId;
+
+  return (
+    <nav class="fsidebar">
+      <div class="side-head">
+        <span class="fsidebar-section">Workspaces</span>
+        <button class="side-add" title="New workspace" onClick={() => void props.session.addWorkspace()}>
+          <Plus size={14} strokeWidth={1.5} />
+        </button>
+      </div>
+
+      <For each={state.workspaces}>
+        {(w) => (
+          <div
+            class="side-item"
+            classList={{ 'is-active': state.activeWorkspaceId === w.workspace_id }}
+            onClick={() => props.session.selectWorkspace(w.workspace_id)}
+          >
+            <StatusDot tone={statusTone(w.agent_status)} />
+            <InlineEdit
+              class="side-label"
+              value={w.label}
+              onRename={(label) => void props.session.renameWorkspace(w.workspace_id, label)}
+            />
+            <span class="side-count">{w.pane_count}</span>
+            <button
+              class="side-x"
+              title="Close workspace"
+              onClick={(e) => {
+                e.stopPropagation();
+                void props.session.removeWorkspace(w.workspace_id);
+              }}
+            >
+              <X size={12} strokeWidth={1.5} />
+            </button>
+          </div>
+        )}
+      </For>
+
+      <div class="side-head side-head-agents">
+        <span class="fsidebar-section">Agents</span>
+      </div>
+
+      <Show
+        when={state.agents.length > 0}
+        fallback={<div class="side-empty">No agents.</div>}
+      >
+        <For each={state.agents}>
+          {(a) => (
+            <div class="side-item" onClick={() => props.session.jumpToAgent(a)}>
+              <StatusBadge status={a.agent_status} />
+              <span class="side-label">{a.agent}</span>
+              <span class="side-sub">{wsLabel(a.workspace_id)}</span>
+            </div>
+          )}
+        </For>
+      </Show>
+    </nav>
+  );
+}
