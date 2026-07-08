@@ -73,10 +73,12 @@ async fn ensure_display(
     ui_tx: &broadcast::Sender<String>,
     n: u32,
 ) {
+    // Hold the lock across desktop-up so ensures serialize (no two starts of the
+    // same display race). We run desktop-up every time — it's idempotent and
+    // self-heals a desktop whose X server/x11vnc died — but only spawn the
+    // window watcher (and log) the first time we see this display.
     let mut set = desktops.lock().await;
-    if set.contains(&n) {
-        return;
-    }
+    let already = set.contains(&n);
     match tokio::process::Command::new("desktop-up")
         .arg(n.to_string())
         .status()
@@ -85,8 +87,10 @@ async fn ensure_display(
         Ok(status) if status.success() => {
             set.insert(n);
             write_tokens(&cfg, &set);
-            tracing::info!("desktop up for display :{n}");
-            tokio::spawn(watch_display(cfg.clone(), ui_tx.clone(), n));
+            if !already {
+                tracing::info!("desktop up for display :{n}");
+                tokio::spawn(watch_display(cfg.clone(), ui_tx.clone(), n));
+            }
         }
         Ok(status) => tracing::warn!("desktop-up {n} exited: {status}"),
         Err(e) => tracing::error!("desktop-up {n} failed to run: {e}"),
