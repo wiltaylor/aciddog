@@ -39,27 +39,7 @@ install() {
 install HARNESS_CLAUDE_CODE claude       npm @anthropic-ai/claude-code
 install HARNESS_CODEX       codex        npm @openai/codex
 install HARNESS_COPILOT     copilot      npm @github/copilot
-install HARNESS_GEMINI      gemini       npm @google/gemini-cli
-install HARNESS_JULES       jules        npm @google/jules
-install HARNESS_QWEN        qwen         npm @qwen-code/qwen-code
-install HARNESS_OPENCODE    opencode     npm opencode-ai
-install HARNESS_AMP         amp          npm @sourcegraph/amp
-install HARNESS_CRUSH       crush        npm @charmland/crush
-install HARNESS_CONTINUE    cn           npm @continuedev/cli
 install HARNESS_PI          pi           npm --ignore-scripts @earendil-works/pi-coding-agent
-
-# --- uv (Python) based --- pin an older Python where the latest has no wheels
-# (e.g. aider/interpreter pull numpy, which won't build without a C toolchain).
-install HARNESS_AIDER       aider        uv --python 3.12 aider-chat
-install HARNESS_LLM         llm          uv llm
-install HARNESS_SGPT        sgpt         uv shell-gpt
-install HARNESS_INTERPRETER interpreter  uv --python 3.11 open-interpreter
-
-# --- upstream install scripts ---
-install HARNESS_ANTIGRAVITY agy       sh 'curl -fsSL https://antigravity.google/cli/install.sh | bash'
-install HARNESS_HERMES   hermes       sh 'curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash'
-install HARNESS_CURSOR   cursor-agent sh 'curl https://cursor.com/install -fsS | bash'
-install HARNESS_DROID    droid        sh 'curl -fsSL https://app.factory.ai/cli | sh'
 
 # --- escape hatch: arbitrary extra npm globals (space-separated) ---
 if [ -n "${HARNESS_EXTRA_NPM:-}" ]; then
