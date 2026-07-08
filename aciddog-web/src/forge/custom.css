@@ -1,6 +1,19 @@
 /* Project-owned styles for web-herdr. Imported after console.css so it can
    build on Forge tokens without editing the vendored design-system files. */
 
+/* Root reset: the Forge base doesn't zero the browser's default body margin, so
+   the 100vh .app-shell is pushed ~8px down and its bottom row falls below the
+   viewport (terminals looked "slightly too tall"). Pin the document to the
+   window exactly. */
+html,
+body {
+  margin: 0;
+}
+#root {
+  height: 100vh;
+  overflow: hidden;
+}
+
 /* Syntax-highlight palette for the code viewer (referenced by the Forge
    CodeMirror theme). Dark by default; light override below. */
 :root {
