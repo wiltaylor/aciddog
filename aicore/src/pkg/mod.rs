@@ -1,3 +1,4 @@
+pub mod deploy;
 pub mod model;
 pub mod vocab;
 pub mod wclout;
