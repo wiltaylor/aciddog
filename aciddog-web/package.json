@@ -1,7 +1,7 @@
 {
-  "name": "terrarium",
+  "name": "aciddog-web",
   "version": "0.1.0",
-  "description": "Terrarium — a browser workspace with PTY terminals, desktops, and web panes",
+  "description": "aciddog-web — a browser workspace with PTY terminals, desktops, and web panes",
   "type": "module",
   "scripts": {
     "dev": "vite",

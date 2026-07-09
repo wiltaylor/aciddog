@@ -1,12 +1,12 @@
 [package]
-name = "terrarium-bridge"
+name = "aciddog-bridge"
 version = "0.1.0"
 edition = "2021"
-description = "Terrarium's session host: PTY-backed workspaces/tabs/panes behind an HTTP/JWT + WebSocket API"
-default-run = "terrarium-bridge"
+description = "aciddog-web's session host: PTY-backed workspaces/tabs/panes behind an HTTP/JWT + WebSocket API"
+default-run = "aciddog-bridge"
 
 [[bin]]
-name = "terrarium-bridge"
+name = "aciddog-bridge"
 path = "src/main.rs"
 
 [[bin]]

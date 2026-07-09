@@ -132,10 +132,10 @@ function Dashboard() {
         </button>
         <div class="ftopbar-brand">
           <SquareTerminal size={18} strokeWidth={1.5} />
-          <span>Terrarium</span>
+          <span>aciddog</span>
         </div>
         <div class="ftopbar-crumbs">
-          <span>terrarium</span>
+          <span>aciddog</span>
           <Show when={activeWorkspace()}>
             <span class="sep">/</span>
             <span>{activeWorkspace()!.name}</span>

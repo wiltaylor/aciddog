@@ -1,8 +1,8 @@
 services:
-  terrarium:
+  aciddog-web:
     build: .
-    image: terrarium
-    container_name: terrarium
+    image: aciddog-web
+    container_name: aciddog-web
     ports:
       - "8080:8080"
     environment:
@@ -31,7 +31,7 @@ services:
       # temp | token | off. Exposes the (login-protected) web UI publicly.
       #   temp   TryCloudflare quick tunnel — a new random
       #          https://*.trycloudflare.com URL each start, no account needed.
-      #          The URL shows in `docker logs terrarium` and the UI topbar.
+      #          The URL shows in `docker logs aciddog-web` and the UI topbar.
       #   token  permanent named tunnel: create it in the Cloudflare Zero Trust
       #          dashboard (public hostname -> http://localhost:8080), paste the
       #          connector token below. The token is saved into the home volume

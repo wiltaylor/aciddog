@@ -1,4 +1,4 @@
-//! `webui` — a tiny CLI agents (and any program) use to drive the Terrarium UI.
+//! `webui` — a tiny CLI agents (and any program) use to drive the aciddog-web UI.
 //!
 //!   webui open <url>     open <url> as a web tab in the caller's workspace
 //!

@@ -1,4 +1,4 @@
-# Terrarium
+# aciddog-web
 
 A browser workspace for terminal-first work: PTY terminals, isolated Linux
 desktops, and web previews arranged side by side in tabbed, resizable grids —
@@ -125,7 +125,7 @@ the shipped default). Local dev via `.env` uses its own credentials
 - **Cloudflare tunnel (public access):** by default the container opens a
   **temporary** [TryCloudflare](https://try.cloudflare.com/) quick tunnel — a
   new random `https://….trycloudflare.com` URL each start, no account needed.
-  The URL shows up in `docker logs terrarium` and as a globe link in the UI
+  The URL shows up in `docker logs aciddog-web` and as a globe link in the UI
   topbar (with a copy button). Everything behind it still requires the web
   login, and the terminal, desktop (both WebSockets), and preview panes work
   through it. Controlled by env vars in `docker-compose.yml`:

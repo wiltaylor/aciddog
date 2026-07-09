@@ -1,4 +1,4 @@
-/* Project-owned styles for Terrarium. Imported after console.css so it can
+/* Project-owned styles for aciddog-web. Imported after console.css so it can
    build on Forge tokens without editing the vendored design-system files. */
 
 /* Root reset: the Forge base doesn't zero the browser's default body margin, so

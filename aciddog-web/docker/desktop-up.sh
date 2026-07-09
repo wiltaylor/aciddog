@@ -28,7 +28,7 @@ if ! pgrep -f "Xvnc $disp " >/dev/null 2>&1; then
     rm -f "/tmp/.X11-unix/X$N" "/tmp/.X$N-lock"
     Xvnc "$disp" -geometry 1600x900 -depth 24 -rfbport "$vncport" \
         -SecurityTypes None -AlwaysShared -AcceptSetDesktopSize \
-        -localhost -desktop "terrarium:$N" >/dev/null 2>&1 &
+        -localhost -desktop "aciddog:$N" >/dev/null 2>&1 &
     i=0
     while [ ! -S "/tmp/.X11-unix/X$N" ] && [ "$i" -lt 50 ]; do
         sleep 0.1

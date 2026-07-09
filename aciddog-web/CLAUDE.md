@@ -4,11 +4,13 @@ Project context for Claude Code.
 
 ## What this is
 
-**Terrarium** is a browser workspace for terminal-first work: PTY terminals,
-per-workspace Linux desktops, and web previews arranged side by side in tabbed
-resizable grids. The Rust bridge hosts everything itself — there is **no
-external multiplexer** (the project began as a web UI for herdr; herdr has
-been removed, and the `HERDR_WEB_*` env prefix is a legacy naming choice).
+**aciddog-web** (the `aciddog-web/` subproject of the aciddog monorepo,
+formerly the standalone Terrarium repo) is a browser workspace for
+terminal-first work: PTY terminals, per-workspace Linux desktops, and web
+previews arranged side by side in tabbed resizable grids. The Rust bridge
+hosts everything itself — there is **no external multiplexer** (the project
+began as a web UI for herdr; herdr has been removed, and the `HERDR_WEB_*`
+env prefix is a legacy naming choice).
 
 ## Architecture (built)
 

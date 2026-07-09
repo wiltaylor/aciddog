@@ -13,7 +13,7 @@ RUN npm run build            # -> /app/dist
 FROM rust:1-bookworm AS bridge
 WORKDIR /app/bridge
 COPY bridge/ .
-RUN cargo build --release --bin terrarium-bridge --bin previewproxy --bin webui
+RUN cargo build --release --bin aciddog-bridge --bin previewproxy --bin webui
 
 # ---- runtime ----
 # Pinned by release (not :latest) so rebuilds are reproducible-ish. The
@@ -81,8 +81,8 @@ RUN groupadd -f docker && usermod -aG docker overseer
 ENV SHELL=/bin/bash
 
 # artifacts
-COPY --from=web /app/dist /var/www/terrarium
-COPY --from=bridge /app/bridge/target/release/terrarium-bridge /usr/local/bin/
+COPY --from=web /app/dist /var/www/aciddog-web
+COPY --from=bridge /app/bridge/target/release/aciddog-bridge /usr/local/bin/
 COPY --from=bridge /app/bridge/target/release/previewproxy /usr/local/bin/
 COPY --from=bridge /app/bridge/target/release/webui /usr/local/bin/
 
@@ -97,7 +97,7 @@ ENV BROWSER=/usr/local/bin/xdg-open
 
 # configs + scripts
 COPY docker/nginx.conf /etc/nginx/nginx.conf
-COPY docker/supervisord.conf /etc/supervisor/terrarium.conf
+COPY docker/supervisord.conf /etc/supervisor/aciddog-web.conf
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/install-harnesses.sh /usr/local/bin/install-harnesses.sh
 COPY docker/docker-daemon.sh /usr/local/bin/docker-daemon

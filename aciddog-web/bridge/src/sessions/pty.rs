@@ -252,12 +252,12 @@ mod tests {
 
         let (_snap, mut rx, client) = session.attach();
         session
-            .write_input(b"printf terrarium_marker; exit\n")
+            .write_input(b"printf aciddog_marker; exit\n")
             .unwrap();
 
         let mut seen = Vec::new();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !String::from_utf8_lossy(&seen).contains("terrarium_marker") {
+        while !String::from_utf8_lossy(&seen).contains("aciddog_marker") {
             let chunk = tokio::time::timeout_at(deadline, rx.recv())
                 .await
                 .expect("timed out waiting for output");
@@ -267,7 +267,7 @@ mod tests {
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
-        assert!(String::from_utf8_lossy(&seen).contains("terrarium_marker"));
+        assert!(String::from_utf8_lossy(&seen).contains("aciddog_marker"));
 
         let exited = tokio::time::timeout(std::time::Duration::from_secs(10), exit_rx.recv())
             .await
@@ -276,7 +276,7 @@ mod tests {
 
         // Late attach still sees the output via the ring snapshot.
         let (snap, _rx, _c) = session.attach();
-        assert!(String::from_utf8_lossy(&snap).contains("terrarium_marker"));
+        assert!(String::from_utf8_lossy(&snap).contains("aciddog_marker"));
         session.detach(client);
     }
 }

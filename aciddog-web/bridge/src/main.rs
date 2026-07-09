@@ -1,4 +1,4 @@
-//! Terrarium bridge: hosts the workspace/tab/pane session model (terminal
+//! aciddog-web bridge: hosts the workspace/tab/pane session model (terminal
 //! panes are PTY-hosted shells) and exposes it as authenticated HTTP/JSON,
 //! per-pane terminal WebSockets, and SSE for the browser UI.
 
@@ -28,7 +28,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("terrarium_bridge=info,axum=warn")),
+                .unwrap_or_else(|_| EnvFilter::new("aciddog_bridge=info,axum=warn")),
         )
         .init();
 
