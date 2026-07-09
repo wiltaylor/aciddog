@@ -1,0 +1,415 @@
+// Live session state: workspaces, tabs, typed panes, and per-tab layouts —
+// fetched as one snapshot from the bridge (which owns the model) and kept
+// fresh by a debounced refetch on every `state_changed` SSE event.
+
+import { createStore } from 'solid-js/store';
+
+import {
+  closePane,
+  closeTab,
+  closeWorkspace,
+  createTab,
+  createWorkspace,
+  fetchState,
+  forceUnauthorized,
+  health,
+  openPane,
+  renamePane,
+  renameTab,
+  renameWorkspace,
+  setPaneUrl,
+  setSplitRatio,
+  tokenExpired,
+} from '../api/client';
+import { connectEvents, type BridgeEvent, type EventConnection } from '../api/events';
+import type { LayoutNode, Pane, PaneKind, SplitDir, Tab, Workspace } from '../api/types';
+import { layoutLeaves, withRatio } from './layout';
+
+export interface SessionState {
+  connected: boolean;
+  loading: boolean;
+  error: string | null;
+  workspaces: Workspace[];
+  tabs: Tab[];
+  panes: Pane[];
+  layouts: Record<string, LayoutNode>;
+  activeWorkspaceId: string | null;
+  activeTabId: string | null;
+  // The pane the user last clicked/focused (paste target + focus ring).
+  activePaneId: string | null;
+  highlightPaneId: string | null;
+  features: { desktop: boolean; preview: boolean };
+  previewDefaultUrl: string;
+  // Public Cloudflare tunnel URL from /api/health ('' → no tunnel).
+  tunnelUrl: string;
+}
+
+// Display title for a pane: its server title, else the tail of its id.
+export function paneTitle(state: SessionState, paneId: string): string {
+  const p = state.panes.find((pp) => pp.id === paneId);
+  return p?.title || paneId;
+}
+
+export function paneById(state: SessionState, paneId: string | null): Pane | undefined {
+  return paneId ? state.panes.find((p) => p.id === paneId) : undefined;
+}
+
+// The active tab's panes in layout order.
+export function tabPanes(state: SessionState, tabId: string | null): Pane[] {
+  if (!tabId) return [];
+  return layoutLeaves(state.layouts[tabId])
+    .map((id) => state.panes.find((p) => p.id === id))
+    .filter((p): p is Pane => !!p);
+}
+
+// The pane treated as "current" (mobile single-pane view + split target): the
+// user's selection if it's still in the active tab, else the server's focus
+// hint, else the first pane.
+export function displayPaneId(state: SessionState): string | null {
+  const tabId = state.activeTabId;
+  if (!tabId) return null;
+  const leaves = layoutLeaves(state.layouts[tabId]);
+  if (state.activePaneId && leaves.includes(state.activePaneId)) return state.activePaneId;
+  const hint = state.tabs.find((t) => t.id === tabId)?.focused_pane_id;
+  if (hint && leaves.includes(hint)) return hint;
+  return leaves[0] ?? null;
+}
+
+export function createSessionStore() {
+  const [state, setState] = createStore<SessionState>({
+    connected: false,
+    loading: false,
+    error: null,
+    workspaces: [],
+    tabs: [],
+    panes: [],
+    layouts: {},
+    activeWorkspaceId: null,
+    activeTabId: null,
+    activePaneId: null,
+    highlightPaneId: null,
+    features: { desktop: false, preview: false },
+    previewDefaultUrl: '',
+    tunnelUrl: '',
+  });
+
+  let conn: EventConnection | null = null;
+  let refreshTimer: number | undefined;
+  let inFlight = false;
+  let pending = false;
+  // Remember each workspace's last-selected tab across workspace switches.
+  const lastTabByWorkspace: Record<string, string> = {};
+
+  function firstTabId(workspaceId: string | null): string | null {
+    if (!workspaceId) return null;
+    const remembered = lastTabByWorkspace[workspaceId];
+    if (remembered && state.tabs.some((t) => t.id === remembered)) return remembered;
+    return state.tabs.find((t) => t.workspace_id === workspaceId)?.id ?? null;
+  }
+
+  async function doRefresh() {
+    if (inFlight) {
+      pending = true;
+      return;
+    }
+    inFlight = true;
+    try {
+      const snap = await fetchState();
+      setState({
+        workspaces: snap.workspaces,
+        tabs: snap.tabs,
+        panes: snap.panes,
+        layouts: snap.layouts,
+        error: null,
+      });
+
+      // Keep the selection valid; default to the first workspace/tab.
+      let wsId = state.activeWorkspaceId;
+      if (!wsId || !snap.workspaces.some((w) => w.id === wsId)) {
+        wsId = snap.workspaces[0]?.id ?? null;
+        setState('activeWorkspaceId', wsId);
+        setState('activeTabId', firstTabId(wsId));
+      } else {
+        const tab = snap.tabs.find((t) => t.id === state.activeTabId);
+        if (!tab || tab.workspace_id !== wsId) setState('activeTabId', firstTabId(wsId));
+      }
+      // A vanished pane selection falls back via displayPaneId(); just clear it.
+      if (state.activePaneId && !snap.panes.some((p) => p.id === state.activePaneId)) {
+        setState('activePaneId', null);
+      }
+    } catch (err) {
+      setState('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      inFlight = false;
+      if (pending) {
+        pending = false;
+        void doRefresh();
+      }
+    }
+  }
+
+  async function refresh() {
+    setState('loading', true);
+    // Health too: a quick tunnel's URL is written a few seconds after start,
+    // so the Refresh button picks it up if login beat cloudflared to it.
+    void loadHealth();
+    await doRefresh();
+    setState('loading', false);
+  }
+
+  function scheduleRefresh() {
+    if (refreshTimer != null) return;
+    refreshTimer = window.setTimeout(() => {
+      refreshTimer = undefined;
+      void doRefresh();
+    }, 500);
+  }
+
+  function handleEvent(ev: BridgeEvent) {
+    if (ev.type === 'bridge_connected') {
+      setState('connected', true);
+      void loadHealth();
+      void doRefresh();
+      return;
+    }
+    if (ev.type === 'bridge_disconnected') {
+      setState('connected', false);
+      return;
+    }
+    // Agent-driven reveals: the bridge already created/reused the pane (every
+    // browser gets this broadcast — creating panes here would duplicate them);
+    // we just select what it names.
+    if (ev.type === 'ui.open_url' || ev.type === 'ui.open_desktop') {
+      const wsId = typeof ev.workspace_id === 'string' ? ev.workspace_id : '';
+      const tabId = typeof ev.tab_id === 'string' ? ev.tab_id : '';
+      const paneId = typeof ev.pane_id === 'string' ? ev.pane_id : '';
+      void doRefresh().then(() => {
+        if (wsId && state.workspaces.some((w) => w.id === wsId)) {
+          setState('activeWorkspaceId', wsId);
+        }
+        if (tabId && state.tabs.some((t) => t.id === tabId)) selectTab(tabId);
+        if (paneId && state.panes.some((p) => p.id === paneId)) {
+          setState('activePaneId', paneId);
+          setState('highlightPaneId', paneId);
+        }
+      });
+      return;
+    }
+    // state_changed, pane_exited, anything new → converge via refetch.
+    scheduleRefresh();
+  }
+
+  function setActivePane(paneId: string | null) {
+    setState('activePaneId', paneId);
+  }
+
+  function clearError() {
+    setState('error', null);
+  }
+
+  // --- selection ----------------------------------------------------------
+
+  function selectWorkspace(workspaceId: string) {
+    setState('activeWorkspaceId', workspaceId);
+    setState('highlightPaneId', null);
+    setState('activePaneId', null);
+    setState('activeTabId', firstTabId(workspaceId));
+  }
+
+  function selectTab(tabId: string) {
+    setState('activeTabId', tabId);
+    setState('highlightPaneId', null);
+    setState('activePaneId', null);
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (tab) lastTabByWorkspace[tab.workspace_id] = tabId;
+  }
+
+  // --- mutations ----------------------------------------------------------
+
+  async function guard<T>(fn: () => Promise<T>): Promise<T | undefined> {
+    try {
+      return await fn();
+    } catch (err) {
+      setState('error', err instanceof Error ? err.message : String(err));
+      return undefined;
+    }
+  }
+
+  async function addWorkspace() {
+    const wsId = await guard(() => createWorkspace());
+    await doRefresh();
+    if (wsId) selectWorkspace(wsId);
+  }
+
+  async function addTab() {
+    const wsId = state.activeWorkspaceId;
+    if (!wsId) return;
+    const tabId = await guard(() => createTab(wsId));
+    await doRefresh();
+    if (tabId) selectTab(tabId);
+  }
+
+  // Open a pane in the active tab, splitting the current display pane.
+  async function addPane(kind: PaneKind, opts?: { url?: string; cwd?: string }) {
+    const tabId = state.activeTabId;
+    if (!tabId) return;
+    const target = displayPaneId(state);
+    const pane = await guard(() =>
+      openPane({
+        tab_id: tabId,
+        kind,
+        url: kind === 'web' ? (opts?.url ?? state.previewDefaultUrl ?? '') : undefined,
+        cwd: opts?.cwd ?? (kind === 'files' ? currentDir() : undefined),
+        target: target ? { pane_id: target, dir: 'row' } : undefined,
+      }),
+    );
+    await doRefresh();
+    if (pane) setState('activePaneId', pane.id);
+  }
+
+  // Best-guess directory for a new files pane: the display pane's cwd.
+  function currentDir(): string | undefined {
+    return paneById(state, displayPaneId(state))?.cwd;
+  }
+
+  async function split(paneId: string, dir: SplitDir) {
+    const pane = state.panes.find((p) => p.id === paneId);
+    if (!pane) return;
+    const opened = await guard(() =>
+      openPane({
+        tab_id: pane.tab_id,
+        kind: 'terminal',
+        cwd: pane.cwd,
+        target: { pane_id: paneId, dir },
+      }),
+    );
+    await doRefresh();
+    if (opened) setState('activePaneId', opened.id);
+  }
+
+  async function removePane(paneId: string) {
+    await guard(() => closePane(paneId));
+    await doRefresh();
+  }
+
+  async function removeTab(tabId: string) {
+    await guard(() => closeTab(tabId));
+    if (state.activeTabId === tabId) setState('activeTabId', null);
+    await doRefresh();
+  }
+
+  async function removeWorkspace(workspaceId: string) {
+    await guard(() => closeWorkspace(workspaceId));
+    if (state.activeWorkspaceId === workspaceId) setState('activeWorkspaceId', null);
+    await doRefresh();
+  }
+
+  async function renameWorkspaceAction(id: string, name: string) {
+    await guard(() => renameWorkspace(id, name));
+    await doRefresh();
+  }
+  async function renameTabAction(id: string, name: string) {
+    await guard(() => renameTab(id, name));
+    await doRefresh();
+  }
+  async function renamePaneAction(id: string, title: string) {
+    await guard(() => renamePane(id, title));
+    await doRefresh();
+  }
+
+  // Optimistic ratio update while dragging a divider; commit on pointer-up
+  // (the resulting state_changed refetch reconciles all browsers).
+  function previewRatio(tabId: string, splitId: number, ratio: number) {
+    const tree = state.layouts[tabId];
+    if (tree) setState('layouts', tabId, withRatio(tree, splitId, ratio));
+  }
+
+  async function commitRatio(tabId: string, splitId: number, ratio: number) {
+    await guard(() => setSplitRatio(tabId, splitId, ratio));
+  }
+
+  // Web pane navigations: reflect locally at once, debounce the server write
+  // (in-page navigation can fire often).
+  const urlTimers: Record<string, number> = {};
+  function updatePaneUrl(paneId: string, url: string) {
+    const idx = state.panes.findIndex((p) => p.id === paneId);
+    if (idx >= 0) setState('panes', idx, 'url', url);
+    if (urlTimers[paneId]) clearTimeout(urlTimers[paneId]);
+    urlTimers[paneId] = window.setTimeout(() => {
+      delete urlTimers[paneId];
+      void setPaneUrl(paneId, url).catch(() => {});
+    }, 500);
+  }
+
+  // --- lifecycle ----------------------------------------------------------
+
+  async function loadHealth() {
+    try {
+      const h = await health();
+      setState('features', {
+        desktop: !!h.features?.desktop,
+        preview: !!h.features?.preview,
+      });
+      setState('previewDefaultUrl', h.previewDefaultUrl ?? '');
+      setState('tunnelUrl', h.tunnelUrl ?? '');
+    } catch {
+      /* bridge unreachable; features stay off */
+    }
+  }
+
+  function start(token: string) {
+    setState('connected', true);
+    void loadHealth();
+    void refresh();
+    conn = connectEvents(
+      token,
+      handleEvent,
+      () => setState('connected', true),
+      () => {
+        // Connection dropped (or never opened). Show it — and if the token has
+        // expired, stop the event stream from retrying a dead token forever.
+        setState('connected', false);
+        if (tokenExpired()) {
+          conn?.close();
+          conn = null;
+          forceUnauthorized();
+        }
+      },
+    );
+  }
+
+  function stop() {
+    conn?.close();
+    conn = null;
+    if (refreshTimer != null) {
+      clearTimeout(refreshTimer);
+      refreshTimer = undefined;
+    }
+  }
+
+  return {
+    state,
+    refresh,
+    start,
+    stop,
+    selectWorkspace,
+    selectTab,
+    addWorkspace,
+    addTab,
+    addPane,
+    split,
+    removePane,
+    removeTab,
+    removeWorkspace,
+    renameWorkspace: renameWorkspaceAction,
+    renameTab: renameTabAction,
+    renamePane: renamePaneAction,
+    previewRatio,
+    commitRatio,
+    updatePaneUrl,
+    setActivePane,
+    clearError,
+  };
+}
+
+export type SessionStore = ReturnType<typeof createSessionStore>;

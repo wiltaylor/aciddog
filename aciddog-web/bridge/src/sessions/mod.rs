@@ -1,0 +1,908 @@
+//! The bridge-owned session model: workspaces → tabs → typed panes arranged in
+//! a per-tab split tree. All state is in-memory (a bridge restart starts fresh
+//! with one default workspace); terminal panes own a PTY-hosted shell.
+//!
+//! Locking: `state` and `ptys` are std mutexes held only for short sync
+//! sections, never across an await. PTY spawning happens between two lock
+//! sections with re-validation, so a slow spawn can't block other mutations.
+
+pub mod layout;
+pub mod pty;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc};
+
+use layout::{Direction, LayoutNode, Position};
+use pty::PtySession;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaneKind {
+    Terminal,
+    Desktop,
+    Web,
+    Files,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Workspace {
+    pub id: String,
+    /// Drives the workspace's X display `:N` / VNC port 5900+N; smallest free
+    /// positive integer, reused after close (desktop-up is idempotent).
+    pub number: u32,
+    pub name: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Tab {
+    pub id: String,
+    pub workspace_id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focused_pane_id: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Pane {
+    pub id: String,
+    pub workspace_id: String,
+    pub tab_id: String,
+    pub kind: PaneKind,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// The `GET /api/state` body (see `src/api/types.ts`).
+#[derive(Serialize)]
+pub struct StateSnapshot {
+    pub workspaces: Vec<Workspace>,
+    pub tabs: Vec<Tab>,
+    pub panes: Vec<Pane>,
+    pub layouts: HashMap<String, LayoutNode>,
+}
+
+#[derive(Debug)]
+pub enum SessionError {
+    NotFound(String),
+    BadRequest(String),
+    Spawn(String),
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SessionError::NotFound(m) => write!(f, "not found: {m}"),
+            SessionError::BadRequest(m) => write!(f, "bad request: {m}"),
+            SessionError::Spawn(m) => write!(f, "spawn failed: {m}"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionState {
+    workspaces: Vec<Workspace>,
+    tabs: Vec<Tab>,
+    panes: Vec<Pane>,
+    layouts: HashMap<String, LayoutNode>,
+    next_ws: u64,
+    next_tab: u64,
+    next_pane: u64,
+    next_split: u64,
+}
+
+/// Where to place a newly opened pane.
+#[derive(Deserialize)]
+pub struct SplitTarget {
+    pub pane_id: String,
+    pub dir: Direction,
+    #[serde(default = "default_position")]
+    pub position: Position,
+}
+
+fn default_position() -> Position {
+    Position::After
+}
+
+pub struct OpenPane {
+    pub tab_id: String,
+    pub kind: PaneKind,
+    pub cwd: Option<PathBuf>,
+    pub url: Option<String>,
+    pub target: Option<SplitTarget>,
+}
+
+pub struct Sessions {
+    state: Mutex<SessionState>,
+    ptys: Mutex<HashMap<String, Arc<PtySession>>>,
+    shell: String,
+    scrollback: usize,
+    home: PathBuf,
+    ui_tx: broadcast::Sender<String>,
+    exit_tx: mpsc::UnboundedSender<String>,
+}
+
+impl Sessions {
+    /// Returns the store plus the receiver the pane-exit reaper task drains.
+    pub fn new(
+        shell: String,
+        scrollback: usize,
+        home: PathBuf,
+        ui_tx: broadcast::Sender<String>,
+    ) -> (Arc<Sessions>, mpsc::UnboundedReceiver<String>) {
+        let (exit_tx, exit_rx) = mpsc::unbounded_channel();
+        (
+            Arc::new(Sessions {
+                state: Mutex::new(SessionState::default()),
+                ptys: Mutex::new(HashMap::new()),
+                shell,
+                scrollback,
+                home,
+                ui_tx,
+                exit_tx,
+            }),
+            exit_rx,
+        )
+    }
+
+    /// The fresh-boot state: one workspace with one tab and one shell.
+    pub fn bootstrap_default(&self) {
+        if let Err(e) = self.create_workspace(Some("main".into()), None) {
+            tracing::error!("bootstrap default workspace: {e}");
+        }
+    }
+
+    pub fn snapshot(&self) -> StateSnapshot {
+        let s = self.state.lock().unwrap();
+        StateSnapshot {
+            workspaces: s.workspaces.clone(),
+            tabs: s.tabs.clone(),
+            panes: s.panes.clone(),
+            layouts: s.layouts.clone(),
+        }
+    }
+
+    /* ---------------------------- workspaces ---------------------------- */
+
+    pub fn create_workspace(
+        &self,
+        name: Option<String>,
+        cwd: Option<PathBuf>,
+    ) -> Result<String, SessionError> {
+        let (ws_id, tab_id) = {
+            let mut s = self.state.lock().unwrap();
+            let number = (1..)
+                .find(|n| !s.workspaces.iter().any(|w| w.number == *n))
+                .unwrap();
+            s.next_ws += 1;
+            let ws_id = format!("ws{}", s.next_ws);
+            let name = name.unwrap_or_else(|| format!("workspace {number}"));
+            s.workspaces.push(Workspace {
+                id: ws_id.clone(),
+                number,
+                name,
+            });
+            s.next_tab += 1;
+            let tab_id = format!("t{}", s.next_tab);
+            s.tabs.push(Tab {
+                id: tab_id.clone(),
+                workspace_id: ws_id.clone(),
+                name: "shell".into(),
+                focused_pane_id: None,
+            });
+            (ws_id, tab_id)
+        };
+
+        // Seed the first terminal; a workspace whose shell fails to spawn is
+        // still usable (empty tab with an add-pane prompt).
+        if let Err(e) = self.open_pane(OpenPane {
+            tab_id,
+            kind: PaneKind::Terminal,
+            cwd,
+            url: None,
+            target: None,
+        }) {
+            tracing::warn!("seed terminal for {ws_id}: {e}");
+            self.emit_state_changed("workspace_created");
+        }
+        Ok(ws_id)
+    }
+
+    pub fn close_workspace(&self, id: &str) -> Result<(), SessionError> {
+        let (doomed, was_last) = {
+            let mut s = self.state.lock().unwrap();
+            if !s.workspaces.iter().any(|w| w.id == id) {
+                return Err(SessionError::NotFound(format!("workspace {id}")));
+            }
+            s.workspaces.retain(|w| w.id != id);
+            let tab_ids: Vec<String> = s
+                .tabs
+                .iter()
+                .filter(|t| t.workspace_id == id)
+                .map(|t| t.id.clone())
+                .collect();
+            s.tabs.retain(|t| t.workspace_id != id);
+            for tid in &tab_ids {
+                s.layouts.remove(tid);
+            }
+            let doomed: Vec<String> = s
+                .panes
+                .iter()
+                .filter(|p| p.workspace_id == id)
+                .map(|p| p.id.clone())
+                .collect();
+            s.panes.retain(|p| p.workspace_id != id);
+            (doomed, s.workspaces.is_empty())
+        };
+        self.kill_panes(&doomed);
+        if was_last {
+            self.bootstrap_default();
+        }
+        self.emit_state_changed("workspace_closed");
+        Ok(())
+    }
+
+    pub fn rename_workspace(&self, id: &str, name: String) -> Result<(), SessionError> {
+        {
+            let mut s = self.state.lock().unwrap();
+            let ws = s
+                .workspaces
+                .iter_mut()
+                .find(|w| w.id == id)
+                .ok_or_else(|| SessionError::NotFound(format!("workspace {id}")))?;
+            ws.name = name;
+        }
+        self.emit_state_changed("workspace_renamed");
+        Ok(())
+    }
+
+    /// Fallback target for agent commands that arrive without a workspace id
+    /// (e.g. `webui open` from a shell that isn't a pane).
+    pub fn first_workspace_id(&self) -> Option<String> {
+        let s = self.state.lock().unwrap();
+        s.workspaces.first().map(|w| w.id.clone())
+    }
+
+    pub fn workspace_number(&self, id: &str) -> Option<u32> {
+        let s = self.state.lock().unwrap();
+        s.workspaces.iter().find(|w| w.id == id).map(|w| w.number)
+    }
+
+    pub fn workspace_for_number(&self, n: u32) -> Option<String> {
+        let s = self.state.lock().unwrap();
+        s.workspaces
+            .iter()
+            .find(|w| w.number == n)
+            .map(|w| w.id.clone())
+    }
+
+    /* ------------------------------- tabs -------------------------------- */
+
+    pub fn create_tab(
+        &self,
+        workspace_id: &str,
+        name: Option<String>,
+    ) -> Result<String, SessionError> {
+        let tab_id = {
+            let mut s = self.state.lock().unwrap();
+            if !s.workspaces.iter().any(|w| w.id == workspace_id) {
+                return Err(SessionError::NotFound(format!("workspace {workspace_id}")));
+            }
+            s.next_tab += 1;
+            let tab_id = format!("t{}", s.next_tab);
+            let count = s
+                .tabs
+                .iter()
+                .filter(|t| t.workspace_id == workspace_id)
+                .count();
+            s.tabs.push(Tab {
+                id: tab_id.clone(),
+                workspace_id: workspace_id.to_string(),
+                name: name.unwrap_or_else(|| format!("tab {}", count + 1)),
+                focused_pane_id: None,
+            });
+            tab_id
+        };
+        self.emit_state_changed("tab_created");
+        Ok(tab_id)
+    }
+
+    pub fn close_tab(&self, tab_id: &str) -> Result<(), SessionError> {
+        let (doomed, ws_id, ws_now_empty) = {
+            let mut s = self.state.lock().unwrap();
+            let Some(tab) = s.tabs.iter().find(|t| t.id == tab_id) else {
+                return Err(SessionError::NotFound(format!("tab {tab_id}")));
+            };
+            let ws_id = tab.workspace_id.clone();
+            s.tabs.retain(|t| t.id != tab_id);
+            s.layouts.remove(tab_id);
+            let doomed: Vec<String> = s
+                .panes
+                .iter()
+                .filter(|p| p.tab_id == tab_id)
+                .map(|p| p.id.clone())
+                .collect();
+            s.panes.retain(|p| p.tab_id != tab_id);
+            let ws_now_empty = !s.tabs.iter().any(|t| t.workspace_id == ws_id);
+            (doomed, ws_id, ws_now_empty)
+        };
+        self.kill_panes(&doomed);
+        if ws_now_empty {
+            // The last tab going away closes the workspace too.
+            let _ = self.close_workspace(&ws_id);
+            return Ok(());
+        }
+        self.emit_state_changed("tab_closed");
+        Ok(())
+    }
+
+    pub fn rename_tab(&self, tab_id: &str, name: String) -> Result<(), SessionError> {
+        {
+            let mut s = self.state.lock().unwrap();
+            let tab = s
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == tab_id)
+                .ok_or_else(|| SessionError::NotFound(format!("tab {tab_id}")))?;
+            tab.name = name;
+        }
+        self.emit_state_changed("tab_renamed");
+        Ok(())
+    }
+
+    /* ------------------------------- panes ------------------------------- */
+
+    pub fn open_pane(&self, req: OpenPane) -> Result<Pane, SessionError> {
+        // Reserve the pane against the tab, but spawn the PTY outside the lock.
+        let pane = {
+            let mut s = self.state.lock().unwrap();
+            let tab = s
+                .tabs
+                .iter()
+                .find(|t| t.id == req.tab_id)
+                .ok_or_else(|| SessionError::NotFound(format!("tab {}", req.tab_id)))?;
+            let workspace_id = tab.workspace_id.clone();
+            s.next_pane += 1;
+            let id = format!("p{}", s.next_pane);
+            let cwd = match req.kind {
+                PaneKind::Terminal | PaneKind::Files => Some(
+                    req.cwd
+                        .clone()
+                        .unwrap_or_else(|| self.home.clone())
+                        .display()
+                        .to_string(),
+                ),
+                _ => None,
+            };
+            let url = match req.kind {
+                PaneKind::Web => Some(req.url.clone().unwrap_or_default()),
+                _ => None,
+            };
+            Pane {
+                id,
+                workspace_id,
+                tab_id: req.tab_id.clone(),
+                kind: req.kind,
+                title: default_title(req.kind, url.as_deref(), &self.shell),
+                cwd,
+                url,
+            }
+        };
+
+        let pty = if req.kind == PaneKind::Terminal {
+            let cwd = PathBuf::from(pane.cwd.as_deref().unwrap());
+            let cwd = if cwd.is_dir() { cwd } else { self.home.clone() };
+            match PtySession::spawn(
+                pane.id.clone(),
+                &pane.workspace_id,
+                &self.shell,
+                &cwd,
+                self.scrollback,
+                self.exit_tx.clone(),
+            ) {
+                Ok(p) => Some(Arc::new(p)),
+                Err(e) => return Err(SessionError::Spawn(e.to_string())),
+            }
+        } else {
+            None
+        };
+
+        // Re-validate under the lock: the tab may have closed mid-spawn.
+        {
+            let mut s = self.state.lock().unwrap();
+            if !s.tabs.iter().any(|t| t.id == req.tab_id) {
+                if let Some(pty) = &pty {
+                    pty.kill();
+                }
+                return Err(SessionError::NotFound(format!("tab {}", req.tab_id)));
+            }
+
+            let split_id = {
+                s.next_split += 1;
+                s.next_split
+            };
+            let new_layout = match s.layouts.remove(&req.tab_id) {
+                None => LayoutNode::leaf(&pane.id),
+                Some(tree) => {
+                    // Explicit target, else the tab's focused pane, else the
+                    // first leaf; fall back to splitting the first leaf
+                    // row-wise when the target has vanished.
+                    let (at, dir, pos) = match &req.target {
+                        Some(t) => (t.pane_id.clone(), t.dir, t.position),
+                        None => {
+                            let focused = s
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == req.tab_id)
+                                .and_then(|t| t.focused_pane_id.clone())
+                                .filter(|p| tree.contains(p));
+                            let at = focused.unwrap_or_else(|| tree.leaves()[0].to_string());
+                            (at, Direction::Row, Position::After)
+                        }
+                    };
+                    match tree.insert(&at, &pane.id, dir, pos, split_id) {
+                        Ok(t) => t,
+                        Err(tree) => {
+                            let at = tree.leaves()[0].to_string();
+                            tree.insert(&at, &pane.id, Direction::Row, Position::After, split_id)
+                                .unwrap_or_else(|t| t)
+                        }
+                    }
+                }
+            };
+            s.layouts.insert(req.tab_id.clone(), new_layout);
+            s.panes.push(pane.clone());
+            if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == req.tab_id) {
+                tab.focused_pane_id = Some(pane.id.clone());
+            }
+        }
+
+        if let Some(pty) = pty {
+            self.ptys.lock().unwrap().insert(pane.id.clone(), pty);
+        }
+        self.emit_state_changed("pane_opened");
+        Ok(pane)
+    }
+
+    pub fn close_pane(&self, pane_id: &str) -> Result<(), SessionError> {
+        if !self.remove_pane_from_state(pane_id) {
+            return Err(SessionError::NotFound(format!("pane {pane_id}")));
+        }
+        self.kill_panes(std::slice::from_ref(&pane_id.to_string()));
+        self.emit_state_changed("pane_closed");
+        Ok(())
+    }
+
+    pub fn rename_pane(&self, pane_id: &str, title: String) -> Result<(), SessionError> {
+        {
+            let mut s = self.state.lock().unwrap();
+            let pane = s
+                .panes
+                .iter_mut()
+                .find(|p| p.id == pane_id)
+                .ok_or_else(|| SessionError::NotFound(format!("pane {pane_id}")))?;
+            pane.title = title;
+        }
+        self.emit_state_changed("pane_renamed");
+        Ok(())
+    }
+
+    pub fn focus_pane(&self, pane_id: &str) -> Result<(), SessionError> {
+        {
+            let mut s = self.state.lock().unwrap();
+            let tab_id = s
+                .panes
+                .iter()
+                .find(|p| p.id == pane_id)
+                .map(|p| p.tab_id.clone())
+                .ok_or_else(|| SessionError::NotFound(format!("pane {pane_id}")))?;
+            if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.focused_pane_id = Some(pane_id.to_string());
+            }
+        }
+        self.emit_state_changed("pane_focused");
+        Ok(())
+    }
+
+    pub fn set_pane_url(&self, pane_id: &str, url: String) -> Result<(), SessionError> {
+        {
+            let mut s = self.state.lock().unwrap();
+            let pane = s
+                .panes
+                .iter_mut()
+                .find(|p| p.id == pane_id)
+                .ok_or_else(|| SessionError::NotFound(format!("pane {pane_id}")))?;
+            if pane.kind != PaneKind::Web {
+                return Err(SessionError::BadRequest(format!(
+                    "pane {pane_id} is not a web pane"
+                )));
+            }
+            pane.url = Some(url);
+        }
+        // URL changes are frequent (per navigation) and only matter to other
+        // browsers on reconnect/refresh; still broadcast so they converge.
+        self.emit_state_changed("pane_url");
+        Ok(())
+    }
+
+    pub fn set_ratio(&self, tab_id: &str, split_id: u64, ratio: f32) -> Result<(), SessionError> {
+        {
+            let mut s = self.state.lock().unwrap();
+            let layout = s
+                .layouts
+                .get_mut(tab_id)
+                .ok_or_else(|| SessionError::NotFound(format!("tab {tab_id}")))?;
+            if !layout.set_ratio(split_id, ratio) {
+                return Err(SessionError::NotFound(format!("split {split_id}")));
+            }
+        }
+        self.emit_state_changed("layout_ratio");
+        Ok(())
+    }
+
+    /* ---------------------------- PTY plumbing --------------------------- */
+
+    pub fn pty(&self, pane_id: &str) -> Option<Arc<PtySession>> {
+        self.ptys.lock().unwrap().get(pane_id).cloned()
+    }
+
+    pub fn write_to_pane(&self, pane_id: &str, data: &[u8]) -> Result<(), SessionError> {
+        let pty = self
+            .pty(pane_id)
+            .ok_or_else(|| SessionError::NotFound(format!("terminal pane {pane_id}")))?;
+        pty.write_input(data)
+            .map_err(|e| SessionError::BadRequest(format!("write to pane {pane_id}: {e}")))
+    }
+
+    /// Called by the reaper when a pane's shell exits — and also after an
+    /// explicit close (kill → exit), so it must tolerate the pane being gone.
+    pub fn handle_pane_exit(&self, pane_id: &str) {
+        self.ptys.lock().unwrap().remove(pane_id);
+        if self.remove_pane_from_state(pane_id) {
+            let _ = self
+                .ui_tx
+                .send(serde_json::json!({ "type": "pane_exited", "pane_id": pane_id }).to_string());
+            self.emit_state_changed("pane_exited");
+        }
+    }
+
+    /* ------------------------- agent-driven panes ------------------------ */
+
+    /// Reuse the workspace's web pane (updating its URL) or create a tab with
+    /// one. Returns (tab_id, pane_id) for the focus hint.
+    pub fn open_or_focus_web(
+        &self,
+        workspace_id: &str,
+        url: &str,
+    ) -> Result<(String, String), SessionError> {
+        if let Some((tab_id, pane_id)) = self.find_pane_of_kind(workspace_id, PaneKind::Web) {
+            {
+                let mut s = self.state.lock().unwrap();
+                if let Some(p) = s.panes.iter_mut().find(|p| p.id == pane_id) {
+                    p.url = Some(url.to_string());
+                }
+                if let Some(t) = s.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    t.focused_pane_id = Some(pane_id.clone());
+                }
+            }
+            self.emit_state_changed("web_pane_reused");
+            return Ok((tab_id, pane_id));
+        }
+        let name = url_host(url).unwrap_or_else(|| "web".into());
+        let tab_id = self.create_tab(workspace_id, Some(name))?;
+        let pane = self.open_pane(OpenPane {
+            tab_id: tab_id.clone(),
+            kind: PaneKind::Web,
+            cwd: None,
+            url: Some(url.to_string()),
+            target: None,
+        })?;
+        Ok((tab_id, pane.id))
+    }
+
+    /// Reuse the workspace's desktop pane or create a tab with one.
+    pub fn open_or_focus_desktop(
+        &self,
+        workspace_id: &str,
+    ) -> Result<(String, String), SessionError> {
+        if let Some((tab_id, pane_id)) = self.find_pane_of_kind(workspace_id, PaneKind::Desktop) {
+            {
+                let mut s = self.state.lock().unwrap();
+                if let Some(t) = s.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    t.focused_pane_id = Some(pane_id.clone());
+                }
+            }
+            self.emit_state_changed("desktop_pane_reused");
+            return Ok((tab_id, pane_id));
+        }
+        let tab_id = self.create_tab(workspace_id, Some("desktop".into()))?;
+        let pane = self.open_pane(OpenPane {
+            tab_id: tab_id.clone(),
+            kind: PaneKind::Desktop,
+            cwd: None,
+            url: None,
+            target: None,
+        })?;
+        Ok((tab_id, pane.id))
+    }
+
+    /* ------------------------------ helpers ------------------------------ */
+
+    fn find_pane_of_kind(&self, workspace_id: &str, kind: PaneKind) -> Option<(String, String)> {
+        let s = self.state.lock().unwrap();
+        s.panes
+            .iter()
+            .find(|p| p.workspace_id == workspace_id && p.kind == kind)
+            .map(|p| (p.tab_id.clone(), p.id.clone()))
+    }
+
+    /// Remove a pane from the model + its tab's layout; focus moves to the
+    /// layout neighbor. Returns false when the pane was already gone.
+    fn remove_pane_from_state(&self, pane_id: &str) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let Some(pane) = s.panes.iter().find(|p| p.id == pane_id) else {
+            return false;
+        };
+        let tab_id = pane.tab_id.clone();
+        s.panes.retain(|p| p.id != pane_id);
+
+        let neighbor = s
+            .layouts
+            .get(&tab_id)
+            .and_then(|l| l.neighbor_of(pane_id).map(String::from));
+        if let Some(tree) = s.layouts.remove(&tab_id) {
+            if let (Some(tree), _) = tree.remove(pane_id) {
+                s.layouts.insert(tab_id.clone(), tree);
+            }
+        }
+        if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tab_id) {
+            if tab.focused_pane_id.as_deref() == Some(pane_id) {
+                tab.focused_pane_id = neighbor;
+            }
+        }
+        true
+    }
+
+    /// Kill the PTYs behind closed panes (outside the state lock).
+    fn kill_panes(&self, pane_ids: &[String]) {
+        let mut ptys = self.ptys.lock().unwrap();
+        for id in pane_ids {
+            if let Some(pty) = ptys.remove(id) {
+                pty.kill();
+            }
+        }
+    }
+
+    /// Broadcast a `ui.*` focus hint (agent socket / desktop watcher) onto the
+    /// same bus the session events use.
+    pub fn emit_ui(&self, event: serde_json::Value) {
+        if self.ui_tx.send(event.to_string()).is_err() {
+            tracing::debug!("UI event dropped: no browser connected");
+        }
+    }
+
+    fn emit_state_changed(&self, reason: &str) {
+        // send() failing just means no SSE client is connected.
+        let _ = self
+            .ui_tx
+            .send(serde_json::json!({ "type": "state_changed", "reason": reason }).to_string());
+    }
+}
+
+fn default_title(kind: PaneKind, url: Option<&str>, shell: &str) -> String {
+    match kind {
+        PaneKind::Terminal => shell.rsplit('/').next().unwrap_or("shell").to_string(),
+        PaneKind::Desktop => "desktop".into(),
+        PaneKind::Files => "files".into(),
+        PaneKind::Web => url.and_then(url_host).unwrap_or_else(|| "web".into()),
+    }
+}
+
+/// Best-effort host extraction for tab/pane titles (no URL crate dependency).
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next()?.trim();
+    let host = host.split('@').next_back()?.split(':').next()?;
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make() -> Arc<Sessions> {
+        let (tx, _rx) = broadcast::channel(64);
+        let (sessions, _exit_rx) = Sessions::new("/bin/sh".into(), 4096, PathBuf::from("/"), tx);
+        sessions
+    }
+
+    fn web_pane(s: &Sessions, tab_id: &str) -> Pane {
+        s.open_pane(OpenPane {
+            tab_id: tab_id.into(),
+            kind: PaneKind::Web,
+            cwd: None,
+            url: Some("http://example.com/x".into()),
+            target: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn bootstrap_creates_ws_tab_and_terminal() {
+        let s = make();
+        s.bootstrap_default();
+        let snap = s.snapshot();
+        assert_eq!(snap.workspaces.len(), 1);
+        assert_eq!(snap.workspaces[0].number, 1);
+        assert_eq!(snap.tabs.len(), 1);
+        assert_eq!(snap.panes.len(), 1);
+        assert_eq!(snap.panes[0].kind, PaneKind::Terminal);
+        assert!(snap.layouts.contains_key(&snap.tabs[0].id));
+        assert!(s.pty(&snap.panes[0].id).is_some());
+    }
+
+    #[test]
+    fn workspace_numbers_reuse_the_smallest_free() {
+        let s = make();
+        let w1 = s.create_workspace(None, None).unwrap();
+        let w2 = s.create_workspace(None, None).unwrap();
+        let _w3 = s.create_workspace(None, None).unwrap();
+        assert_eq!(s.workspace_number(&w2), Some(2));
+        s.close_workspace(&w2).unwrap();
+        let w4 = s.create_workspace(None, None).unwrap();
+        assert_eq!(s.workspace_number(&w4), Some(2));
+        assert_eq!(s.workspace_for_number(1), Some(w1));
+    }
+
+    #[test]
+    fn closing_last_workspace_recreates_a_default() {
+        let s = make();
+        s.bootstrap_default();
+        let ws = s.snapshot().workspaces[0].id.clone();
+        s.close_workspace(&ws).unwrap();
+        let snap = s.snapshot();
+        assert_eq!(snap.workspaces.len(), 1);
+        assert_ne!(snap.workspaces[0].id, ws);
+        assert_eq!(snap.panes.len(), 1);
+    }
+
+    #[test]
+    fn closing_last_tab_closes_the_workspace() {
+        let s = make();
+        let _keep = s.create_workspace(None, None).unwrap();
+        let ws = s.create_workspace(None, None).unwrap();
+        let tab = s
+            .snapshot()
+            .tabs
+            .iter()
+            .find(|t| t.workspace_id == ws)
+            .unwrap()
+            .id
+            .clone();
+        s.close_tab(&tab).unwrap();
+        let snap = s.snapshot();
+        assert!(!snap.workspaces.iter().any(|w| w.id == ws));
+        assert_eq!(snap.workspaces.len(), 1);
+    }
+
+    #[test]
+    fn open_and_close_panes_maintain_layout_and_focus() {
+        let s = make();
+        let ws = s.create_workspace(None, None).unwrap();
+        let snap = s.snapshot();
+        let tab = snap.tabs[0].id.clone();
+        let p1 = snap.panes[0].id.clone();
+        assert_eq!(snap.workspaces[0].id, ws);
+
+        let p2 = web_pane(&s, &tab);
+        let snap = s.snapshot();
+        assert_eq!(
+            snap.layouts[&tab].leaves(),
+            vec![p1.as_str(), p2.id.as_str()]
+        );
+        assert_eq!(
+            snap.tabs[0].focused_pane_id.as_deref(),
+            Some(p2.id.as_str())
+        );
+
+        // Closing the focused pane hands focus to its layout neighbor.
+        s.close_pane(&p2.id).unwrap();
+        let snap = s.snapshot();
+        assert_eq!(snap.layouts[&tab].leaves(), vec![p1.as_str()]);
+        assert_eq!(snap.tabs[0].focused_pane_id.as_deref(), Some(p1.as_str()));
+
+        // Closing the last pane leaves an empty tab (add-pane prompt in UI).
+        s.close_pane(&p1).unwrap();
+        let snap = s.snapshot();
+        assert!(!snap.layouts.contains_key(&tab));
+        assert_eq!(snap.tabs.len(), 1);
+    }
+
+    #[test]
+    fn split_targets_are_honored() {
+        let s = make();
+        let _ws = s.create_workspace(None, None).unwrap();
+        let snap = s.snapshot();
+        let tab = snap.tabs[0].id.clone();
+        let p1 = snap.panes[0].id.clone();
+        let p2 = web_pane(&s, &tab);
+        let p3 = s
+            .open_pane(OpenPane {
+                tab_id: tab.clone(),
+                kind: PaneKind::Files,
+                cwd: None,
+                url: None,
+                target: Some(SplitTarget {
+                    pane_id: p1.clone(),
+                    dir: Direction::Col,
+                    position: Position::Before,
+                }),
+            })
+            .unwrap();
+        let snap = s.snapshot();
+        assert_eq!(
+            snap.layouts[&tab].leaves(),
+            vec![p3.id.as_str(), p1.as_str(), p2.id.as_str()]
+        );
+    }
+
+    #[test]
+    fn set_ratio_and_pane_url_validate_targets() {
+        let s = make();
+        let _ws = s.create_workspace(None, None).unwrap();
+        let snap = s.snapshot();
+        let tab = snap.tabs[0].id.clone();
+        let p2 = web_pane(&s, &tab);
+
+        let snap2 = s.snapshot();
+        let LayoutNode::Split { id: split_id, .. } = snap2.layouts[&tab] else {
+            panic!("root should be a split after the second pane");
+        };
+        assert!(s.set_ratio(&tab, split_id, 0.3).is_ok());
+        assert!(s.set_ratio(&tab, 99, 0.3).is_err());
+        assert!(s.set_ratio("nope", 1, 0.3).is_err());
+
+        assert!(s.set_pane_url(&p2.id, "http://x".into()).is_ok());
+        let term = snap.panes[0].id.clone();
+        assert!(s.set_pane_url(&term, "http://x".into()).is_err());
+    }
+
+    #[test]
+    fn open_or_focus_web_reuses_then_creates() {
+        let s = make();
+        let ws = s.create_workspace(None, None).unwrap();
+        let (tab_a, pane_a) = s.open_or_focus_web(&ws, "http://one.test").unwrap();
+        let (tab_b, pane_b) = s.open_or_focus_web(&ws, "http://two.test/page").unwrap();
+        assert_eq!((tab_a, pane_a.clone()), (tab_b, pane_b));
+        let snap = s.snapshot();
+        let pane = snap.panes.iter().find(|p| p.id == pane_a).unwrap();
+        assert_eq!(pane.url.as_deref(), Some("http://two.test/page"));
+        // The reused pane's tab was named from the first URL's host.
+        assert!(snap.tabs.iter().any(|t| t.name == "one.test"));
+    }
+
+    #[test]
+    fn handle_pane_exit_is_idempotent() {
+        let s = make();
+        let _ws = s.create_workspace(None, None).unwrap();
+        let pane = s.snapshot().panes[0].id.clone();
+        s.handle_pane_exit(&pane);
+        assert!(s.snapshot().panes.is_empty());
+        s.handle_pane_exit(&pane); // second exit report: no panic, no change
+        assert!(s.snapshot().panes.is_empty());
+    }
+
+    #[test]
+    fn url_host_extracts_names() {
+        assert_eq!(url_host("http://a.test/x?y#z"), Some("a.test".into()));
+        assert_eq!(url_host("https://u:p@h.test:8080/"), Some("h.test".into()));
+        assert_eq!(url_host("localhost:3000"), Some("localhost".into()));
+        assert_eq!(url_host("://"), None);
+    }
+}

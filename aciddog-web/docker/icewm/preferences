@@ -1,0 +1,13 @@
+# Terrarium: keep the taskbar minimal — window buttons, start menu, clock.
+TaskBarShowClock=1
+TaskBarClockLeds=0
+TaskBarShowMailboxStatus=0
+TaskBarShowCPUStatus=0
+TaskBarShowMEMStatus=0
+TaskBarShowNetStatus=0
+TaskBarShowAPMStatus=0
+# APMAuto would show a battery applet whenever the host's battery is visible
+# in the container — meaningless in a remote desktop, so force it off.
+TaskBarShowAPMAuto=0
+TaskBarShowWorkspaces=0
+TaskBarShowCollapseButton=0

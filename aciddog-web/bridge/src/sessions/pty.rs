@@ -1,0 +1,282 @@
+//! One PTY-hosted shell per terminal pane. Output fans out to any number of
+//! attached WebSocket clients through a broadcast channel, with a byte ring
+//! buffer replayed on attach so a (re)connecting browser gets recent history.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use tokio::sync::{broadcast, mpsc, watch};
+
+pub const DEFAULT_COLS: u16 = 120;
+pub const DEFAULT_ROWS: u16 = 40;
+pub const MIN_COLS: u16 = 20;
+pub const MAX_COLS: u16 = 500;
+pub const MIN_ROWS: u16 = 5;
+pub const MAX_ROWS: u16 = 200;
+/// Bounded fan-out: a slow client lags (and reconnects for a clean replay)
+/// rather than ever stalling the PTY reader.
+const OUTPUT_CHANNEL_CAP: usize = 512;
+
+pub struct PtySession {
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    /// Ring of recent output. The reader thread appends and broadcasts under
+    /// this lock, and `attach` snapshots + subscribes under it — which is what
+    /// makes the replay gap- and duplicate-free.
+    ring: Arc<Mutex<Ring>>,
+    out_tx: broadcast::Sender<Bytes>,
+    /// Attached clients' reported sizes; PTY size = min across them.
+    clients: Mutex<HashMap<u64, (u16, u16)>>,
+    size: Mutex<(u16, u16)>,
+    next_client: AtomicU64,
+    exited_rx: watch::Receiver<bool>,
+}
+
+struct Ring {
+    buf: VecDeque<u8>,
+    cap: usize,
+}
+
+impl Ring {
+    fn new(cap: usize) -> Ring {
+        Ring {
+            buf: VecDeque::new(),
+            cap: cap.max(1024),
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        if data.len() >= self.cap {
+            self.buf.clear();
+            self.buf.extend(&data[data.len() - self.cap..]);
+            return;
+        }
+        let overflow = (self.buf.len() + data.len()).saturating_sub(self.cap);
+        self.buf.drain(..overflow);
+        self.buf.extend(data);
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        self.buf.iter().copied().collect()
+    }
+}
+
+impl PtySession {
+    /// Spawn `shell` on a fresh PTY. The child inherits the bridge's env plus
+    /// TERM and HERDR_WORKSPACE_ID (which the container bashrc uses to attach
+    /// the shell to its workspace's X display via `webui display`).
+    pub fn spawn(
+        pane_id: String,
+        workspace_id: &str,
+        shell: &str,
+        cwd: &Path,
+        scrollback: usize,
+        exit_tx: mpsc::UnboundedSender<String>,
+    ) -> anyhow::Result<PtySession> {
+        let pair = native_pty_system().openpty(PtySize {
+            rows: DEFAULT_ROWS,
+            cols: DEFAULT_COLS,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+
+        let mut cmd = CommandBuilder::new(shell);
+        cmd.cwd(cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("HERDR_WORKSPACE_ID", workspace_id);
+
+        let mut child = pair.slave.spawn_command(cmd)?;
+        drop(pair.slave); // the parent must not hold the slave side
+
+        let killer = child.clone_killer();
+        let writer = pair.master.take_writer()?;
+        let mut reader = pair.master.try_clone_reader()?;
+
+        let ring = Arc::new(Mutex::new(Ring::new(scrollback)));
+        let (out_tx, _) = broadcast::channel(OUTPUT_CHANNEL_CAP);
+        let (exited_tx, exited_rx) = watch::channel(false);
+
+        // Reader: blocking PTY reads on a plain thread (portable-pty readers
+        // are not async). Append + broadcast under one lock (see `ring` doc).
+        {
+            let ring = ring.clone();
+            let out_tx = out_tx.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut ring = ring.lock().unwrap();
+                            ring.push(&buf[..n]);
+                            // No receivers is fine — the ring still records.
+                            let _ = out_tx.send(Bytes::copy_from_slice(&buf[..n]));
+                        }
+                    }
+                }
+            });
+        }
+
+        // Waiter: reaps the child (no zombies) however it dies — shell exit,
+        // explicit kill(), or SIGHUP from the master dropping — then reports.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            let _ = exited_tx.send(true);
+            let _ = exit_tx.send(pane_id);
+        });
+
+        Ok(PtySession {
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(writer),
+            killer: Mutex::new(killer),
+            ring,
+            out_tx,
+            clients: Mutex::new(HashMap::new()),
+            size: Mutex::new((DEFAULT_COLS, DEFAULT_ROWS)),
+            next_client: AtomicU64::new(1),
+            exited_rx,
+        })
+    }
+
+    /// Atomically snapshot the scrollback and subscribe to live output, and
+    /// register the client for size negotiation (it reports a size with its
+    /// first resize control frame).
+    pub fn attach(&self) -> (Vec<u8>, broadcast::Receiver<Bytes>, u64) {
+        let client_id = self.next_client.fetch_add(1, Ordering::Relaxed);
+        let ring = self.ring.lock().unwrap();
+        let rx = self.out_tx.subscribe();
+        let snapshot = ring.snapshot();
+        drop(ring);
+        (snapshot, rx, client_id)
+    }
+
+    pub fn detach(&self, client_id: u64) {
+        self.clients.lock().unwrap().remove(&client_id);
+        self.apply_size();
+    }
+
+    pub fn client_resize(&self, client_id: u64, cols: u16, rows: u16) {
+        if !(MIN_COLS..=MAX_COLS).contains(&cols) || !(MIN_ROWS..=MAX_ROWS).contains(&rows) {
+            return;
+        }
+        self.clients.lock().unwrap().insert(client_id, (cols, rows));
+        self.apply_size();
+    }
+
+    /// PTY size = min cols × min rows across attached clients (every client's
+    /// grid cell must fit the whole terminal). No sized clients → keep the
+    /// last size, so output doesn't reflow when the last browser detaches.
+    fn apply_size(&self) {
+        let clients = self.clients.lock().unwrap();
+        let Some(cols) = clients.values().map(|s| s.0).min() else {
+            return;
+        };
+        let rows = clients.values().map(|s| s.1).min().unwrap_or(DEFAULT_ROWS);
+        drop(clients);
+
+        let mut cur = self.size.lock().unwrap();
+        if *cur == (cols, rows) {
+            return;
+        }
+        *cur = (cols, rows);
+        drop(cur);
+
+        if let Ok(master) = self.master.lock() {
+            let _ = master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+    }
+
+    pub fn write_input(&self, data: &[u8]) -> std::io::Result<()> {
+        let mut w = self.writer.lock().unwrap();
+        w.write_all(data)?;
+        w.flush()
+    }
+
+    /// Terminate the child. The wait thread reaps it and reports the exit.
+    pub fn kill(&self) {
+        let _ = self.killer.lock().unwrap().kill();
+    }
+
+    /// Watch that flips to true when the child has exited.
+    pub fn exited(&self) -> watch::Receiver<bool> {
+        self.exited_rx.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_trims_from_the_front() {
+        let mut r = Ring::new(1024);
+        r.push(&[1u8; 1000]);
+        r.push(&[2u8; 100]);
+        let snap = r.snapshot();
+        assert_eq!(snap.len(), 1024);
+        assert_eq!(&snap[snap.len() - 100..], &[2u8; 100]);
+        assert_eq!(snap[0], 1);
+    }
+
+    #[test]
+    fn ring_handles_oversized_chunks() {
+        let mut r = Ring::new(1024);
+        let big: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
+        r.push(&big);
+        assert_eq!(r.snapshot(), &big[4000 - 1024..]);
+    }
+
+    #[tokio::test]
+    async fn pty_streams_output_and_reports_exit() {
+        let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+        let session = PtySession::spawn(
+            "p-test".into(),
+            "ws-test",
+            "/bin/sh",
+            Path::new("/"),
+            64 * 1024,
+            exit_tx,
+        )
+        .expect("spawn sh");
+
+        let (_snap, mut rx, client) = session.attach();
+        session
+            .write_input(b"printf terrarium_marker; exit\n")
+            .unwrap();
+
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !String::from_utf8_lossy(&seen).contains("terrarium_marker") {
+            let chunk = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out waiting for output");
+            match chunk {
+                Ok(b) => seen.extend_from_slice(&b),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        assert!(String::from_utf8_lossy(&seen).contains("terrarium_marker"));
+
+        let exited = tokio::time::timeout(std::time::Duration::from_secs(10), exit_rx.recv())
+            .await
+            .expect("timed out waiting for exit");
+        assert_eq!(exited.as_deref(), Some("p-test"));
+
+        // Late attach still sees the output via the ring snapshot.
+        let (snap, _rx, _c) = session.attach();
+        assert!(String::from_utf8_lossy(&snap).contains("terrarium_marker"));
+        session.detach(client);
+    }
+}

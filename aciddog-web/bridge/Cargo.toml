@@ -1,0 +1,43 @@
+[package]
+name = "terrarium-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "Terrarium's session host: PTY-backed workspaces/tabs/panes behind an HTTP/JWT + WebSocket API"
+default-run = "terrarium-bridge"
+
+[[bin]]
+name = "terrarium-bridge"
+path = "src/main.rs"
+
+[[bin]]
+name = "hash"
+path = "src/bin/hash.rs"
+
+[[bin]]
+name = "previewproxy"
+path = "src/bin/previewproxy.rs"
+
+[[bin]]
+name = "webui"
+path = "src/bin/webui.rs"
+
+[dependencies]
+axum = { version = "0.7", features = ["ws"] }
+bytes = "1"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jsonwebtoken = "9"
+bcrypt = "0.15"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-stream = "0.3"
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+regex = "1"
+base64 = "0.22"
+portable-pty = "0.8"
+
+[profile.release]
+opt-level = 2

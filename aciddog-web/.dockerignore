@@ -1,0 +1,7 @@
+node_modules
+dist
+bridge/target
+.env
+.git
+.github
+*.log

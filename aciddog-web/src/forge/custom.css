@@ -1,0 +1,1044 @@
+/* Project-owned styles for Terrarium. Imported after console.css so it can
+   build on Forge tokens without editing the vendored design-system files. */
+
+/* Root reset: the Forge base doesn't zero the browser's default body margin, so
+   the 100vh .app-shell is pushed ~8px down and its bottom row falls below the
+   viewport (terminals looked "slightly too tall"). Pin the document to the
+   window exactly. */
+html,
+body {
+  margin: 0;
+}
+#root {
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* Syntax-highlight palette for the code viewer (referenced by the Forge
+   CodeMirror theme). Dark by default; light override below. */
+:root {
+  --code-keyword: #c99bee;
+  --code-string: #6fd486;
+  --code-number: #f0be6a;
+  --code-constant: #f0be6a;
+  --code-comment: var(--fg-3);
+  --code-function: #6fb4ff;
+  --code-type: #67c9d9;
+  --code-variable: var(--fg-0);
+  --code-property: var(--fg-1);
+  --code-punct: var(--fg-2);
+  --code-tag: #ff5c60;
+  --code-attr: #f0be6a;
+}
+[data-theme='light'] {
+  --code-keyword: #8250df;
+  --code-string: #1a7f37;
+  --code-number: #9a6700;
+  --code-constant: #9a6700;
+  --code-function: #0969da;
+  --code-type: #0b7285;
+  --code-tag: #cf222e;
+  --code-attr: #9a6700;
+}
+
+/* ----- login ------------------------------------------------------------ */
+.login-wrap {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--bg-0);
+}
+.login-card {
+  width: 100%;
+  max-width: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.login-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--fg-0);
+  font-weight: 600;
+  font-size: 18px;
+  justify-content: center;
+}
+.login-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.login-submit {
+  width: 100%;
+  justify-content: center;
+}
+.login-hint {
+  margin: 0;
+  text-align: center;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.login-error {
+  color: var(--danger-fg);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+
+/* ----- connection indicator -------------------------------------------- */
+.conn-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+
+/* Public tunnel link (topbar; hidden entirely when no tunnel is running). */
+.tunnel-link {
+  text-decoration: none;
+}
+.tunnel-link:hover {
+  color: var(--fg-0);
+}
+
+/* Bare icon buttons — reset the UA chrome so they read as Forge ghost icons
+   (matches .ftopbar-icon-btn) rather than default grey boxes. */
+.side-add,
+.side-x,
+.tab-add,
+.tab-x,
+.pane-frame-actions button {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  border: 0;
+  margin: 0;
+  cursor: pointer;
+  font: inherit;
+  color: var(--fg-2);
+}
+
+/* ----- inline rename ---------------------------------------------------- */
+.inline-edit-input {
+  font: inherit;
+  color: var(--fg-0);
+  background: var(--bg-0);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  padding: 1px 4px;
+  min-width: 60px;
+  width: 100%;
+  max-width: 160px;
+}
+
+/* ----- sidebar (workspaces + agents) ----------------------------------- */
+.side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  margin-top: 4px;
+}
+.side-add,
+.side-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-2);
+  border-radius: 4px;
+  padding: 2px;
+}
+.side-add:hover,
+.side-x:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.side-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  margin: 1px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--fg-1);
+}
+.side-item:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.side-item.is-active {
+  background: var(--bg-2);
+  color: var(--fg-0);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.side-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.side-count {
+  color: var(--fg-3);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.side-item .side-x {
+  opacity: 0;
+}
+.side-item:hover .side-x {
+  opacity: 1;
+}
+/* ----- main area: tab strip + pane canvas ------------------------------ */
+.app-main {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+  min-height: 0;
+}
+.main-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--danger-fg);
+  background: var(--danger-bg);
+  border-bottom: 1px solid var(--danger);
+  padding: 6px 14px;
+  font-size: 12px;
+}
+.main-error span {
+  flex: 1;
+  min-width: 0;
+}
+.main-error-x {
+  display: inline-flex;
+  align-items: center;
+  background: none;
+  border: 0;
+  padding: 2px;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.7;
+}
+.main-error-x:hover {
+  opacity: 1;
+}
+
+/* Refresh button spins while a manual refresh is in flight. */
+.ftopbar-icon-btn.is-loading svg {
+  animation: spin 1s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.tabstrip {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 6px 10px 0;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  flex: 0 0 auto;
+}
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--fg-2);
+  white-space: nowrap;
+}
+.tab:hover {
+  background: var(--bg-1);
+  color: var(--fg-0);
+}
+.tab.is-active {
+  background: var(--bg-1);
+  color: var(--fg-0);
+  border-color: var(--border);
+}
+.tab-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  color: var(--fg-3);
+  border-radius: 4px;
+  opacity: 0;
+}
+.tab:hover .tab-x,
+.tab.is-active .tab-x {
+  opacity: 1;
+}
+.tab-x:hover {
+  background: var(--bg-3);
+  color: var(--fg-0);
+}
+.tab-add {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-2);
+  border-radius: 6px;
+}
+.tab-add:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+
+/* ----- pane canvas (split-tree grid of typed panes) --------------------- */
+.pane-canvas {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  background: var(--bg-0);
+}
+.canvas-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--fg-2);
+  font-size: 13px;
+}
+.canvas-empty-adds {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.canvas-empty-adds .tab-add {
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+}
+
+/* Draggable split-ratio dividers: a zero-size line given an 8px hit area. */
+.grid-divider {
+  position: absolute;
+  z-index: 5;
+  width: 8px;
+  margin-left: -4px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.grid-divider.is-col {
+  width: auto;
+  height: 8px;
+  margin-left: 0;
+  margin-top: -4px;
+  cursor: row-resize;
+}
+.grid-divider::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: transparent;
+}
+.grid-divider.is-col::after {
+  left: 0;
+  right: 0;
+  top: 50%;
+  bottom: auto;
+  width: auto;
+  height: 1px;
+}
+.grid-divider:hover::after,
+.grid-divider.is-dragging::after {
+  background: var(--accent);
+}
+.pane-box {
+  padding: 3px;
+  box-sizing: border-box;
+}
+.pane-frame {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-0);
+}
+.pane-frame.is-focused {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.pane-frame-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--fg-1);
+  flex: 0 0 auto;
+}
+.pane-frame-kind {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-3);
+  flex: 0 0 auto;
+}
+.pane-frame-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+.pane-frame-actions {
+  display: inline-flex;
+  gap: 2px;
+}
+.pane-frame-actions button {
+  display: inline-flex;
+  align-items: center;
+  color: var(--fg-3);
+  padding: 3px;
+  border-radius: 4px;
+}
+.pane-frame-actions button:hover {
+  background: var(--bg-3);
+  color: var(--fg-0);
+}
+.terminal-host {
+  flex: 1;
+  min-height: 0;
+  padding: 6px 8px;
+  background: var(--bg-0);
+  overflow: hidden;
+}
+.terminal-host .xterm,
+.terminal-host .xterm-viewport {
+  height: 100% !important;
+}
+.terminal-host .xterm-viewport {
+  background: transparent !important;
+}
+
+/* ----- main content swap (panes vs desktop/web tabs) ------------------- */
+.main-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.view-layer {
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+}
+.tab-adds {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  gap: 2px;
+  margin-left: 8px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border-subtle);
+  height: 18px;
+}
+
+/* ----- desktop (noVNC) ------------------------------------------------- */
+.desktop-view {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-0);
+}
+.desktop-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.desktop-host {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ----- browser (web preview) ------------------------------------------- */
+.browser-view {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-0);
+}
+.browser-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.browser-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  color: var(--fg-1);
+  border: 1px solid var(--border);
+  background: var(--bg-1);
+}
+.browser-btn:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.browser-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.browser-url {
+  flex: 1;
+}
+.browser-url input {
+  width: 100%;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 15px;
+  border: 1px solid var(--border);
+  background: var(--bg-0);
+  color: var(--fg-0);
+  font-size: 13px;
+  font-family: var(--font-mono);
+}
+.browser-url input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.browser-frame {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+  background: #fff;
+}
+
+/* ----- settings section ------------------------------------------------ */
+.settings-view {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 24px 32px;
+}
+.settings-topbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.settings-topbar h1 {
+  font-size: 18px;
+  margin: 0;
+}
+.settings-view .settings-layout {
+  max-width: 1100px;
+}
+.settings-nav a {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.settings-nav .eyebrow {
+  margin: 10px 8px 4px;
+}
+.settings-nav .eyebrow:first-child {
+  margin-top: 0;
+}
+.settings-content {
+  min-width: 0;
+}
+/* The embedded config editor needs a bounded height inside the scrolling page. */
+.settings-agent .cfg-editor {
+  height: min(64vh, 640px);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  overflow: hidden;
+}
+.cfg-file.is-dirty {
+  color: var(--warning, #d9a03f);
+}
+.cfg-file {
+  font-size: 12px;
+  color: var(--fg-1);
+  margin-left: auto;
+}
+.cfg-toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 60;
+}
+
+/* plugins / marketplaces panels */
+.plug-agent-tabs {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 2px;
+  margin-bottom: 14px;
+}
+.plug-agent-tabs button {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  padding: 3px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.plug-agent-tabs button:hover {
+  color: var(--fg-0);
+}
+.plug-agent-tabs button.is-active {
+  background: var(--bg-0);
+  color: var(--fg-0);
+}
+.plug-agent-tabs button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.plug-target {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  margin-bottom: 14px;
+}
+.plug-target label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fg-1);
+}
+.plug-target select,
+.plug-browse-bar select {
+  background: var(--bg-2);
+  color: var(--fg-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  max-width: 320px;
+}
+.plug-dir-input,
+.plug-search {
+  background: var(--bg-2);
+  color: var(--fg-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  flex: 1;
+  min-width: 160px;
+}
+.plug-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 2px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+.plug-row:last-child {
+  border-bottom: 0;
+}
+.plug-name {
+  color: var(--fg-0);
+}
+.plug-sub {
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.plug-desc {
+  color: var(--fg-1);
+  font-size: 12px;
+  flex: 1;
+  min-width: 140px;
+}
+.plug-actions {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 6px;
+}
+.plug-raw {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  font-size: 12px;
+  overflow: auto;
+  max-height: 300px;
+  white-space: pre-wrap;
+}
+.plug-browse-bar,
+.plug-source-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.plug-busy {
+  margin-top: 8px;
+}
+
+/* ----- file browser --------------------------------------------------- */
+.files-view {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-0);
+}
+.files-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.files-modes {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 2px;
+}
+.files-modes button {
+  appearance: none;
+  -webkit-appearance: none;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  padding: 3px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.files-modes button:hover {
+  color: var(--fg-0);
+}
+.files-modes button.is-active {
+  background: var(--bg-0);
+  color: var(--fg-0);
+}
+.files-root {
+  color: var(--fg-2);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.files-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(200px, 300px) 1fr;
+}
+.files-side {
+  border-right: 1px solid var(--border);
+  overflow: auto;
+  padding: 6px 0;
+}
+.files-main {
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.files-empty {
+  padding: 20px;
+  color: var(--fg-2);
+  font-size: 13px;
+}
+/* The tree/git-list drawer toggle + backdrop are mobile-only (see @media). */
+.files-side-toggle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-2);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 6px;
+}
+.files-side-toggle:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.files-backdrop { display: none; }
+
+.tree-row,
+.git-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  font-size: 13px;
+  color: var(--fg-1);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tree-row:hover,
+.git-row:hover {
+  background: var(--bg-1);
+  color: var(--fg-0);
+}
+.tree-row.is-selected,
+.git-row.is-selected {
+  background: var(--accent-bg);
+  color: var(--fg-0);
+}
+.tree-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tree-chevron {
+  transition: transform 0.1s;
+  color: var(--fg-3);
+  flex: 0 0 auto;
+}
+.tree-chevron.open {
+  transform: rotate(90deg);
+}
+.tree-row.is-file {
+  padding-left: 24px;
+}
+.tree-row.is-file .tree-chevron {
+  display: none;
+}
+.file-icon {
+  font-size: 15px;
+  line-height: 1;
+  width: 15px;
+  flex: 0 0 auto;
+  text-align: center;
+}
+/* devicons that render dark against a dark bg get a subtle brighten */
+.file-icon.devicon-git-plain,
+.file-icon.devicon-c-plain {
+  filter: brightness(1.15);
+}
+
+.git-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+}
+.git-modified { background: var(--warning-bg); color: var(--warning-fg); }
+.git-added, .git-untracked { background: var(--success-bg); color: var(--success-fg); }
+.git-deleted { background: var(--danger-bg); color: var(--danger-fg); }
+.git-renamed, .git-copied, .git-conflict { background: var(--info-bg); color: var(--info-fg); }
+
+/* CodeMirror host */
+.code-view {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.code-view .cm-editor {
+  height: 100%;
+}
+.code-view .cm-scroller {
+  overflow: auto;
+}
+
+/* unified diff */
+.diff-view {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--bg-0);
+}
+.diff-line {
+  padding: 0 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.diff-line.add { background: rgba(78, 186, 101, 0.12); color: #8fe0a4; }
+.diff-line.del { background: rgba(229, 72, 77, 0.12); color: #f19a9d; }
+.diff-line.hunk { color: var(--info-fg); background: var(--bg-1); }
+.diff-line.meta { color: var(--fg-3); }
+.diff-line.ctx { color: var(--fg-1); }
+
+/* ----- mobile / phone layout ------------------------------------------------
+   Below 768px the workspaces/agents sidebar collapses into a hamburger drawer
+   and panes are shown one at a time via a secondary pane-tab row. The Forge
+   base (console.css) is read-only, so the .app-shell grid is overridden here. */
+
+/* Hidden on desktop; revealed inside the media query. */
+.ftopbar-hamburger { display: none; }
+.app-backdrop { display: none; }
+
+/* Secondary per-pane tab row (only rendered on mobile). */
+.pane-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  flex: 0 0 auto;
+}
+.pane-tab {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 12px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+  white-space: nowrap;
+  color: var(--fg-2);
+}
+.pane-tab.is-active {
+  background: var(--bg-1);
+  color: var(--fg-0);
+  border-color: var(--border);
+}
+
+/* Drawer footer holding the topbar actions on mobile. */
+.fsidebar-footer {
+  display: none;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  gap: 8px;
+}
+
+@media (max-width: 768px) {
+  .app-shell {
+    grid-template-columns: 1fr;
+    grid-template-areas:
+      "topbar"
+      "main";
+  }
+  /* Lift the sidebar out of the grid into an off-canvas drawer. */
+  .fsidebar {
+    position: fixed;
+    top: 48px;
+    left: 0;
+    bottom: 0;
+    width: min(80vw, 280px);
+    z-index: 50;
+    background: var(--bg-0);
+    border-right: 1px solid var(--border);
+    overflow-y: auto;
+    transform: translateX(-100%);
+    transition: transform 0.2s ease;
+  }
+  .fsidebar.is-open { transform: translateX(0); }
+  .fsidebar-footer { display: flex; }
+
+  .app-backdrop {
+    display: block;
+    position: fixed;
+    inset: 48px 0 0 0;
+    background: rgba(0, 0, 0, 0.45);
+    z-index: 40;
+  }
+
+  .ftopbar-hamburger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ftopbar-crumbs { display: none; }
+  .conn-label { display: none; }
+  /* Tunnel link collapses to the tappable globe icon. */
+  .tunnel-host { display: none; }
+  /* One pane at a time on mobile — no split-ratio dragging. */
+  .grid-divider { display: none; }
+
+  /* File browser: the tree/git list becomes a drawer over the viewer, so a
+     picked file gets the full screen. */
+  .files-side-toggle { display: inline-flex; }
+  .files-body {
+    display: block;
+    position: relative;
+  }
+  .files-main { height: 100%; }
+  .files-side {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: min(80vw, 300px);
+    z-index: 30;
+    background: var(--bg-0);
+    transform: translateX(-100%);
+    transition: transform 0.2s ease;
+  }
+  .files-side.is-open { transform: translateX(0); }
+  .files-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.45);
+    z-index: 20;
+  }
+
+  /* Settings: single-column; the config editor stacks its tree above the
+     editor instead of using the Files tab's off-canvas drawer. */
+  .settings-view .settings-layout { grid-template-columns: 1fr; gap: 16px; }
+  .settings-nav { position: static; flex-direction: row; flex-wrap: wrap; }
+  .cfg-editor .files-body { display: flex; flex-direction: column; }
+  .cfg-editor .files-side {
+    position: static;
+    transform: none;
+    width: auto;
+    max-height: 30vh;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .cfg-editor .files-main { flex: 1; min-height: 0; }
+}
