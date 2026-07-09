@@ -1,4 +1,6 @@
+pub mod capability;
 pub mod deploy;
+pub mod harness;
 pub mod model;
 pub mod vocab;
 pub mod wclout;
