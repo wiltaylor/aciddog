@@ -1,0 +1,47 @@
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use tokio::sync::{broadcast, mpsc, watch};
+
+use super::emu::Emulator;
+use super::state::{StateChanged, StateSnapshot};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionMeta {
+    pub harness: String,
+    pub bin: String,
+    pub pid: u32,
+    pub child_pid: Option<u32>,
+    pub cwd: String,
+    pub started_at: String,
+    pub socket: String,
+    pub aicore_version: String,
+    pub interactive: bool,
+    pub capabilities: Capabilities,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Capabilities {
+    /// Native hook/plugin/extension state signals are wired up.
+    pub hooks: bool,
+    /// The harness can report the waiting-on-subagents state.
+    pub waiting_subagents: bool,
+}
+
+/// Everything the socket/RPC side shares with the PTY pumps and the state
+/// engine.
+#[derive(Clone)]
+pub struct SessionShared {
+    pub emu: Arc<Mutex<Emulator>>,
+    pub pty_writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    pub meta: Arc<SessionMeta>,
+    /// Latest state snapshot (state.get).
+    pub state_rx: watch::Receiver<StateSnapshot>,
+    /// State-change events (state.subscribe notifications).
+    pub events_tx: broadcast::Sender<StateChanged>,
+    /// Raw signals into the state engine (hooks via state.report, key sends).
+    pub signals_tx: mpsc::Sender<super::state::StateSignal>,
+    /// Notified once when the child exits; carries the exit code.
+    pub exited_rx: watch::Receiver<Option<i32>>,
+}

@@ -1,6 +1,13 @@
 pub mod client;
+pub mod emu;
 pub mod integrate;
+pub mod keys;
 pub mod pty;
+pub mod registry;
+pub mod rpc;
+pub mod session;
+pub mod socket;
+pub mod state;
 pub mod term;
 
 use std::io::{Read, Write};
@@ -27,18 +34,72 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
     };
 
     dirs.ensure_runtime().context("failed to create runtime dir")?;
+    let pid = std::process::id();
+    let socket_path = registry::socket_path(dirs, pid);
+    let _ = std::fs::remove_file(&socket_path);
 
     // Raw mode before spawn so the child never sees a cooked terminal.
     let guard = term::RawGuard::new();
     let (rows, cols) = term::size();
 
-    let envs = vec![("AICORE".to_string(), "1".to_string())];
-    let session = pty::spawn(&bin, args, pty::size(rows, cols), &envs)?;
+    let envs = vec![
+        ("AICORE".to_string(), "1".to_string()),
+        ("AICORE_SOCKET".to_string(), socket_path.display().to_string()),
+        ("AICORE_SESSION".to_string(), pid.to_string()),
+    ];
+    let pty_session = pty::spawn(&bin, args, pty::size(rows, cols), &envs)?;
 
-    let master = Arc::new(Mutex::new(session.master));
-    let pty_writer = Arc::new(Mutex::new(session.writer));
-    let mut child = session.child;
+    let master = Arc::new(Mutex::new(pty_session.master));
+    let pty_writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(pty_session.writer));
+    let emu = Arc::new(Mutex::new(emu::Emulator::new(rows, cols, config.runner.scrollback)));
+    let mut child = pty_session.child;
     let child_pid = child.process_id();
+
+    // Channels shared with the socket/state side.
+    let (state_tx, state_rx) = tokio::sync::watch::channel(state::StateSnapshot::initial());
+    let (events_tx, _) = tokio::sync::broadcast::channel(256);
+    let (signals_tx, signals_rx) = tokio::sync::mpsc::channel(256);
+    let (exited_tx, exited_rx) = tokio::sync::watch::channel(None::<i32>);
+
+    let started_at = chrono::Utc::now().to_rfc3339();
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let meta = Arc::new(session::SessionMeta {
+        harness: harness.to_string(),
+        bin: bin.clone(),
+        pid,
+        child_pid,
+        cwd: cwd.clone(),
+        started_at: started_at.clone(),
+        socket: socket_path.display().to_string(),
+        aicore_version: env!("CARGO_PKG_VERSION").to_string(),
+        interactive: guard.interactive(),
+        // Flips per-harness once adapters wire native hook signals.
+        capabilities: session::Capabilities { hooks: false, waiting_subagents: false },
+    });
+
+    let shared = session::SessionShared {
+        emu: Arc::clone(&emu),
+        pty_writer: Arc::clone(&pty_writer),
+        meta: Arc::clone(&meta),
+        state_rx: state_rx.clone(),
+        events_tx: events_tx.clone(),
+        signals_tx: signals_tx.clone(),
+        exited_rx: exited_rx.clone(),
+    };
+
+    registry::write(
+        dirs,
+        &registry::SessionEntry {
+            pid,
+            harness: harness.to_string(),
+            cwd,
+            socket: socket_path.display().to_string(),
+            started_at,
+            aicore_version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+    )?;
 
     // stdin -> pty. Detached: blocked on read(2) until process exit.
     {
@@ -61,10 +122,10 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         });
     }
 
-    // pty -> stdout. Real output first (latency), then the emulator feed
-    // (added with the screen model).
+    // pty -> stdout, then feed the emulator. Real output first for latency.
     let pump = {
-        let mut reader = session.reader;
+        let mut reader = pty_session.reader;
+        let emu = Arc::clone(&emu);
         std::thread::spawn(move || {
             let mut stdout = std::io::stdout().lock();
             let mut buf = [0u8; 16384];
@@ -76,6 +137,7 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
                             break;
                         }
                         let _ = stdout.flush();
+                        emu.lock().unwrap().feed(&buf[..n]);
                     }
                 }
             }
@@ -95,30 +157,42 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         .build()
         .context("failed to build tokio runtime")?;
 
-    let status = rt.block_on(async move {
+    let status = rt.block_on(async {
+        let listener = tokio::net::UnixListener::bind(&socket_path)
+            .with_context(|| format!("failed to bind {}", socket_path.display()))?;
+        tokio::spawn(socket::serve(listener, shared.clone()));
+        tokio::spawn(state::engine_loop(signals_rx, state_tx, events_tx.clone()));
+
         let mut winch = signal(SignalKind::window_change())?;
         let mut sigterm = signal(SignalKind::terminate())?;
         let mut sighup = signal(SignalKind::hangup())?;
         tokio::pin!(exit_rx);
-        loop {
+        let status = loop {
             tokio::select! {
                 _ = winch.recv() => {
                     let (rows, cols) = term::size();
                     if let Ok(m) = master.lock() {
                         let _ = m.resize(pty::size(rows, cols));
                     }
+                    emu.lock().unwrap().resize(rows, cols);
                 }
                 _ = sigterm.recv() => forward_sigterm(child_pid),
                 _ = sighup.recv() => forward_sigterm(child_pid),
                 status = &mut exit_rx => {
-                    return anyhow::Ok(status.context("child wait thread died")??);
+                    break status.context("child wait thread died")??;
                 }
             }
-        }
+        };
+
+        // Tell subscribers before tearing the runtime down.
+        let _ = exited_tx.send(Some(status.exit_code() as i32));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        anyhow::Ok(status)
     })?;
 
     // Drain remaining output before giving the terminal back.
     let _ = pump.join();
+    registry::cleanup(dirs, pid);
     drop(guard);
 
     Ok(status.exit_code() as i32)

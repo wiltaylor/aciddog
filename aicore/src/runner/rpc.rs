@@ -1,0 +1,112 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::session::SessionShared;
+use super::state::{AgentState, SignalClass, StateSignal};
+
+#[derive(Debug, Deserialize)]
+pub struct Request {
+    #[allow(dead_code)]
+    pub jsonrpc: Option<String>,
+    pub id: Option<Value>,
+    pub method: String,
+    pub params: Option<Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl RpcError {
+    pub fn method_not_found(method: &str) -> Self {
+        RpcError { code: -32601, message: format!("method not found: {method}") }
+    }
+    pub fn invalid_params(msg: impl Into<String>) -> Self {
+        RpcError { code: -32602, message: msg.into() }
+    }
+    pub fn internal(msg: impl Into<String>) -> Self {
+        RpcError { code: -32603, message: msg.into() }
+    }
+}
+
+pub fn response_ok(id: Option<Value>, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+pub fn response_err(id: Option<Value>, err: RpcError) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": err.code, "message": err.message}})
+}
+
+pub fn notification(method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "method": method, "params": params})
+}
+
+/// Dispatch a request. `state.subscribe` is intercepted by the socket loop
+/// (it owns the per-client subscription); everything else lands here.
+pub async fn dispatch(shared: &SessionShared, method: &str, params: Value) -> Result<Value, RpcError> {
+    match method {
+        "session.info" => {
+            let state = shared.state_rx.borrow().clone();
+            let mut info = serde_json::to_value(shared.meta.as_ref())
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            let (rows, cols) = {
+                let mut emu = shared.emu.lock().unwrap();
+                let snap = emu.snapshot(0, false);
+                (snap.rows, snap.cols)
+            };
+            info["size"] = json!({"rows": rows, "cols": cols});
+            info["state"] = json!(state.state);
+            Ok(info)
+        }
+        "screen.get" => {
+            let with_cells = params.get("format").and_then(Value::as_str) == Some("cells");
+            let scrollback = params.get("scrollback").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let snap = shared.emu.lock().unwrap().snapshot(scrollback, with_cells);
+            serde_json::to_value(&snap).map_err(|e| RpcError::internal(e.to_string()))
+        }
+        "scrollback.get" => {
+            let lines = params.get("lines").and_then(Value::as_u64).unwrap_or(200) as usize;
+            let offset = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if lines > 100_000 {
+                return Err(RpcError::invalid_params("lines must be <= 100000"));
+            }
+            let (lines, total) = shared.emu.lock().unwrap().scrollback_lines(lines, offset);
+            Ok(json!({"lines": lines, "total_available": total}))
+        }
+        "keys.send" => super::keys::handle_send(shared, params).await,
+        "state.get" => {
+            let snap = shared.state_rx.borrow().clone();
+            serde_json::to_value(&snap).map_err(|e| RpcError::internal(e.to_string()))
+        }
+        "state.report" => {
+            let source = params
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("hook:unknown")
+                .to_string();
+            let event = params.get("event").and_then(Value::as_str).map(str::to_owned);
+            let proposed = params
+                .get("state")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_value::<AgentState>(json!(s)).ok());
+            let signal = StateSignal {
+                source: match &event {
+                    Some(e) => format!("{source}:{e}"),
+                    None => source,
+                },
+                proposed,
+                class: SignalClass::Authoritative,
+                detail: params.get("detail").cloned(),
+            };
+            shared
+                .signals_tx
+                .send(signal)
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            Ok(json!({"ok": true}))
+        }
+        _ => Err(RpcError::method_not_found(method)),
+    }
+}
