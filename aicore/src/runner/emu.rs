@@ -53,7 +53,10 @@ pub struct CellInfo {
 
 impl Emulator {
     pub fn new(rows: u16, cols: u16, scrollback: usize) -> Self {
-        let config = Config { scrolling_history: scrollback, ..Default::default() };
+        let config = Config {
+            scrolling_history: scrollback,
+            ..Default::default()
+        };
         let size = TermSize::new(cols as usize, rows as usize);
         Emulator {
             term: Term::new(config, &size, VoidListener),
@@ -73,7 +76,8 @@ impl Emulator {
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        self.term.resize(TermSize::new(cols as usize, rows as usize));
+        self.term
+            .resize(TermSize::new(cols as usize, rows as usize));
     }
 
     /// True when the child has enabled application cursor keys (DECCKM).
@@ -87,7 +91,10 @@ impl Emulator {
         let mut out = String::with_capacity(cols);
         for col in 0..cols {
             let cell = &grid[line][Column(col)];
-            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
                 continue;
             }
             out.push(cell.c);
@@ -104,8 +111,9 @@ impl Emulator {
         let history = grid.history_size();
         let back = scrollback.min(history) as i32;
 
-        let lines: Vec<String> =
-            (0..rows).map(|r| self.line_text(Line(r as i32 - back))).collect();
+        let lines: Vec<String> = (0..rows)
+            .map(|r| self.line_text(Line(r as i32 - back)))
+            .collect();
         let cells = with_cells.then(|| {
             let grid = self.term.grid();
             (0..rows)
@@ -139,7 +147,9 @@ impl Emulator {
     pub fn bottom_rows(&self, n: u16) -> Vec<String> {
         let rows = self.term.grid().screen_lines();
         let start = rows.saturating_sub(n as usize);
-        (start..rows).map(|r| self.line_text(Line(r as i32))).collect()
+        (start..rows)
+            .map(|r| self.line_text(Line(r as i32)))
+            .collect()
     }
 
     /// Fetch `lines` history lines, skipping the newest `offset` lines.
@@ -171,7 +181,10 @@ fn cell_info(cell: &alacritty_terminal::term::cell::Cell) -> CellInfo {
         }
     };
     CellInfo {
-        c: if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+        c: if cell
+            .flags
+            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        {
             String::new()
         } else {
             cell.c.to_string()

@@ -115,7 +115,12 @@ impl World {
         git(&fixture, &["commit", "--quiet", "-m", "v1.2.0"]);
         git(&fixture, &["tag", "v1.2.0"]);
 
-        World { _tmp: tmp, home, fixture, cwd }
+        World {
+            _tmp: tmp,
+            home,
+            fixture,
+            cwd,
+        }
     }
 
     fn aicore(&self) -> Command {
@@ -143,7 +148,10 @@ fn full_package_lifecycle() {
     let w = World::new();
 
     // repo add + search + info
-    w.aicore().args(["repo", "add", &w.url()]).assert().success();
+    w.aicore()
+        .args(["repo", "add", &w.url()])
+        .assert()
+        .success();
     let out = w.aicore().args(["search", "rust"]).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("testrepo/rust-dev"));
     let out = w.aicore().args(["info", "rust-dev"]).output().unwrap();
@@ -153,7 +161,14 @@ fn full_package_lifecycle() {
     // install (deploys to claude+codex+pi)
     w.aicore()
         .args([
-            "install", "rust-dev", "--harness", "claude", "--harness", "codex", "--harness", "pi",
+            "install",
+            "rust-dev",
+            "--harness",
+            "claude",
+            "--harness",
+            "codex",
+            "--harness",
+            "pi",
         ])
         .assert()
         .success();
@@ -162,7 +177,11 @@ fn full_package_lifecycle() {
     assert!(w.home.join(".claude/skills/cargo-expert/SKILL.md").exists());
     assert!(w.home.join(".claude/agents/code-reviewer.md").exists());
     assert!(w.home.join(".agents/skills/cargo-expert/SKILL.md").exists());
-    assert!(w.home.join(".pi/agent/extensions/pi-subagents/index.ts").exists());
+    assert!(
+        w.home
+            .join(".pi/agent/extensions/pi-subagents/index.ts")
+            .exists()
+    );
     assert!(w.home.join(".pi/agent/agents/code-reviewer.md").exists());
     let toml = std::fs::read_to_string(w.home.join(".codex/config.toml")).unwrap();
     assert!(toml.contains("# precious comment"), "{toml}");
@@ -177,17 +196,26 @@ fn full_package_lifecycle() {
     // list shows the deployment.
     let out = w.aicore().args(["list"]).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("rust-dev") && stdout.contains("claude"), "{stdout}");
+    assert!(
+        stdout.contains("rust-dev") && stdout.contains("claude"),
+        "{stdout}"
+    );
 
     // Redeploy is clean (idempotent, no conflict warnings).
-    let out = w.aicore().args(["deploy", "rust-dev", "--harness", "claude"]).output().unwrap();
+    let out = w
+        .aicore()
+        .args(["deploy", "rust-dev", "--harness", "claude"])
+        .output()
+        .unwrap();
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("kept user-modified"), "{stderr}");
 
     // Upstream releases 1.3.0.
     let pkg_wcl = w.fixture.join("packages/rust-dev/package.wcl");
-    let src = std::fs::read_to_string(&pkg_wcl).unwrap().replace("1.2.0", "1.3.0");
+    let src = std::fs::read_to_string(&pkg_wcl)
+        .unwrap()
+        .replace("1.2.0", "1.3.0");
     std::fs::write(&pkg_wcl, src).unwrap();
     git(&w.fixture, &["commit", "--quiet", "-am", "v1.3.0"]);
     git(&w.fixture, &["tag", "v1.3.0"]);
@@ -224,7 +252,10 @@ fn full_package_lifecycle() {
 #[test]
 fn user_edit_guard_on_update() {
     let w = World::new();
-    w.aicore().args(["repo", "add", &w.url()]).assert().success();
+    w.aicore()
+        .args(["repo", "add", &w.url()])
+        .assert()
+        .success();
     w.aicore()
         .args(["install", "rust-dev", "--harness", "claude"])
         .assert()
@@ -236,7 +267,9 @@ fn user_edit_guard_on_update() {
 
     // Upstream bumps; update must keep the user's edit and warn.
     let pkg_wcl = w.fixture.join("packages/rust-dev/package.wcl");
-    let src = std::fs::read_to_string(&pkg_wcl).unwrap().replace("1.2.0", "1.2.1");
+    let src = std::fs::read_to_string(&pkg_wcl)
+        .unwrap()
+        .replace("1.2.0", "1.2.1");
     std::fs::write(&pkg_wcl, src).unwrap();
     git(&w.fixture, &["commit", "--quiet", "-am", "bump"]);
     git(&w.fixture, &["tag", "v1.2.1"]);
@@ -251,7 +284,10 @@ fn user_edit_guard_on_update() {
 #[test]
 fn profile_apply_and_remove() {
     let w = World::new();
-    w.aicore().args(["repo", "add", &w.url()]).assert().success();
+    w.aicore()
+        .args(["repo", "add", &w.url()])
+        .assert()
+        .success();
 
     let base = w.home.parent().unwrap();
     let profiles = base.join("xdg/config/profiles");
@@ -270,20 +306,36 @@ fn profile_apply_and_remove() {
     let out = w.aicore().args(["profile", "list"]).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("rust"));
 
-    w.aicore().args(["profile", "apply", "rust"]).assert().success();
+    w.aicore()
+        .args(["profile", "apply", "rust"])
+        .assert()
+        .success();
     assert!(w.home.join(".claude/skills/cargo-expert/SKILL.md").exists());
 
     // Removing the profile undeploys (nothing else requires the package).
-    w.aicore().args(["profile", "remove", "rust"]).assert().success();
+    w.aicore()
+        .args(["profile", "remove", "rust"])
+        .assert()
+        .success();
     assert!(!w.home.join(".claude/skills/cargo-expert").exists());
 }
 
 #[test]
 fn project_scope_deploys_into_project() {
     let w = World::new();
-    w.aicore().args(["repo", "add", &w.url()]).assert().success();
     w.aicore()
-        .args(["install", "rust-dev", "--scope", "project", "--harness", "claude"])
+        .args(["repo", "add", &w.url()])
+        .assert()
+        .success();
+    w.aicore()
+        .args([
+            "install",
+            "rust-dev",
+            "--scope",
+            "project",
+            "--harness",
+            "claude",
+        ])
         .assert()
         .success();
 
@@ -296,8 +348,19 @@ fn project_scope_deploys_into_project() {
 #[test]
 fn package_new_and_lint() {
     let w = World::new();
-    w.aicore().args(["package", "new", "my-pkg"]).assert().success();
-    let out = w.aicore().args(["package", "lint", "my-pkg"]).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    w.aicore()
+        .args(["package", "new", "my-pkg"])
+        .assert()
+        .success();
+    let out = w
+        .aicore()
+        .args(["package", "lint", "my-pkg"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains("ok: my-pkg 0.1.0"));
 }

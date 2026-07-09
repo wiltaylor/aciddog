@@ -102,6 +102,9 @@ mod tests {
         std::fs::write(&path, emit_repo_refs(&refs)).unwrap();
         let loaded = load::load_repo_refs(&path).unwrap();
         assert_eq!(loaded.repos.len(), 1);
-        assert_eq!(loaded.repos[0].url, "https://github.com/wiltaylor/core-packages");
+        assert_eq!(
+            loaded.repos[0].url,
+            "https://github.com/wiltaylor/core-packages"
+        );
     }
 }

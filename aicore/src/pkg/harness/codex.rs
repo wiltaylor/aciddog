@@ -41,7 +41,10 @@ impl PkgHarness for CodexPkg {
         t: &Targets,
     ) -> Result<Vec<Action>, PlanError> {
         if t.scope == Scope::Project {
-            return Err(unsupported("codex", "project-scope components (user scope only)"));
+            return Err(unsupported(
+                "codex",
+                "project-scope components (user scope only)",
+            ));
         }
         Ok(match comp {
             Component::Skill(s) => vec![Action::CopyDir {

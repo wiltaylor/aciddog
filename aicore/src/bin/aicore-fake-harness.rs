@@ -32,7 +32,9 @@ fn display(content: &str) {
 }
 
 fn report(state: &str) {
-    let Ok(socket) = std::env::var("AICORE_SOCKET") else { return };
+    let Ok(socket) = std::env::var("AICORE_SOCKET") else {
+        return;
+    };
     let request = format!(
         "{}\n",
         serde_json::json!({

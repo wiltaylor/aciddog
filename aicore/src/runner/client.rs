@@ -66,7 +66,10 @@ pub fn list_sessions(dirs: &Dirs) -> Result<()> {
     }
     println!("{:<8} {:<10} {:<28} CWD", "PID", "HARNESS", "STARTED");
     for s in sessions {
-        println!("{:<8} {:<10} {:<28} {}", s.pid, s.harness, s.started_at, s.cwd);
+        println!(
+            "{:<8} {:<10} {:<28} {}",
+            s.pid, s.harness, s.started_at, s.cwd
+        );
     }
     Ok(())
 }

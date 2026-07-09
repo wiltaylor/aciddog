@@ -7,8 +7,13 @@ use crate::runner::state::adapter::hook_command;
 const OPENCODE_PLUGIN: &str = include_str!("../../assets/opencode-state.js");
 
 /// Codex events wired to `aicore _hook codex <Event>`.
-const CODEX_EVENTS: &[&str] =
-    &["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "Stop"];
+const CODEX_EVENTS: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PermissionRequest",
+    "Stop",
+];
 
 pub fn integrate(harness: &str, remove: bool, dirs: &Dirs) -> Result<()> {
     match harness {
@@ -96,7 +101,9 @@ fn is_aicore_codex_hook(hook: &Value) -> bool {
 
 /// Install the env-gated state-reporting plugin for opencode.
 fn opencode(remove: bool, dirs: &Dirs) -> Result<()> {
-    let path = crate::runner::state::opencode::plugin_path(&dirs.home);
+    let path = dirs
+        .home
+        .join(".config/opencode/plugins/aicore-agent-state.js");
     if remove {
         match std::fs::remove_file(&path) {
             Ok(()) => println!("removed {}", path.display()),

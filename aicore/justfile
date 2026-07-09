@@ -22,6 +22,12 @@ crate-check:
 bin-install:
 	cargo install --path .
 
+# Install aicore into ~/.local/bin
+[group('build')]
+install: crate-build-release
+	install -d ~/.local/bin
+	install -m 0755 ./target/release/aicore ~/.local/bin/aicore
+
 # Run the unit tests (config, emulator, state engine, merge, manifests)
 [group('test')]
 crate-test:
@@ -60,9 +66,18 @@ crate-lint:
 crate-fmt-check:
 	cargo fmt --check
 
-# Full quality gate: format check, lint, tests
+# Type-check the embedded handler scripts against the aicore script API
 [group('quality')]
-check: crate-fmt-check crate-lint test
+handlers-check: crate-build
+	#!/usr/bin/env bash
+	set -euo pipefail
+	for f in assets/handlers/*.wscript; do
+		./target/debug/aicore script check --handler "$f"
+	done
+
+# Full quality gate: format check, lint, handler scripts, tests
+[group('quality')]
+check: crate-fmt-check crate-lint handlers-check test
 
 # Run a harness inside the AiCore runner (default: claude)
 [group('run')]

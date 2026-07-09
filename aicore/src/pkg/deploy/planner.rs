@@ -42,7 +42,10 @@ pub struct PlanRequest<'a> {
 }
 
 pub fn plan(req: &PlanRequest) -> Result<Plan> {
-    let mut plan = Plan { actions: vec![], skips: vec![] };
+    let mut plan = Plan {
+        actions: vec![],
+        skips: vec![],
+    };
 
     for comp in Component::all_of(req.manifest) {
         for &harness in req.harnesses {
@@ -69,18 +72,31 @@ pub fn plan(req: &PlanRequest) -> Result<Plan> {
                 ),
             };
             match outcome {
-                Ok(actions) => plan.actions.extend(actions.into_iter().map(|action| {
-                    PlannedAction { harness, what: what.clone(), action }
-                })),
+                Ok(actions) => {
+                    plan.actions
+                        .extend(actions.into_iter().map(|action| PlannedAction {
+                            harness,
+                            what: what.clone(),
+                            action,
+                        }))
+                }
                 Err(PlanError::Unsupported { reason }) => {
                     if req.strict || comp.on_unsupported() == OnUnsupported::Error {
                         bail!(
                             "cannot deploy {what} to {}: {reason}{}",
                             harness.name(),
-                            if req.strict { " (--strict)" } else { " (on_unsupported = \"error\")" }
+                            if req.strict {
+                                " (--strict)"
+                            } else {
+                                " (on_unsupported = \"error\")"
+                            }
                         );
                     }
-                    plan.skips.push(SkipNote { harness, what: what.clone(), reason });
+                    plan.skips.push(SkipNote {
+                        harness,
+                        what: what.clone(),
+                        reason,
+                    });
                 }
                 Err(PlanError::Other(e)) => return Err(e),
             }
@@ -90,7 +106,10 @@ pub fn plan(req: &PlanRequest) -> Result<Plan> {
     // Settings fragments.
     for decl in &req.manifest.settings {
         let Some(harness) = HarnessId::parse(&decl.harness) else {
-            bail!("settings block references unknown harness '{}'", decl.harness);
+            bail!(
+                "settings block references unknown harness '{}'",
+                decl.harness
+            );
         };
         if !req.harnesses.contains(&harness) {
             continue;
@@ -113,7 +132,11 @@ pub fn plan(req: &PlanRequest) -> Result<Plan> {
         plan.actions.push(PlannedAction {
             harness,
             what: "settings".to_string(),
-            action: Action::MergeSettings { file, fmt, fragment: decl.values.clone() },
+            action: Action::MergeSettings {
+                file,
+                fmt,
+                fragment: decl.values.clone(),
+            },
         });
     }
 

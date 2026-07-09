@@ -43,7 +43,7 @@ fn label0(b: &Block, what: &str) -> Result<String> {
 }
 
 fn str_field(b: &Block, name: &str) -> Option<String> {
-    b.field(name)?.value().ok().and_then(|v| value_as_string(&v))
+    b.field(name)?.value().ok().and_then(value_as_string)
 }
 
 fn req_str(b: &Block, name: &str, what: &str) -> Result<String> {
@@ -51,7 +51,7 @@ fn req_str(b: &Block, name: &str, what: &str) -> Result<String> {
 }
 
 fn u64_field(b: &Block, name: &str) -> Option<u64> {
-    b.field(name)?.value().ok().and_then(|v| value_as_u64(&v))
+    b.field(name)?.value().ok().and_then(value_as_u64)
 }
 
 fn str_list(b: &Block, name: &str) -> Option<Vec<String>> {
@@ -81,7 +81,7 @@ fn block_json(b: &Block) -> Result<serde_json::Value> {
             .map_err(|e| anyhow!("failed to evaluate field '{}': {e}", f.name()))?;
         map.insert(
             f.name().to_string(),
-            serde_json::to_value(&v).context("failed to convert WCL value to JSON")?,
+            serde_json::to_value(v).context("failed to convert WCL value to JSON")?,
         );
     }
     for c in b.blocks() {
@@ -161,8 +161,7 @@ pub fn load_package(dir: &Path) -> Result<PackageManifest> {
                     },
                     None => Default::default(),
                 };
-                let transport =
-                    str_field(&b, "transport").unwrap_or_else(|| "stdio".to_string());
+                let transport = str_field(&b, "transport").unwrap_or_else(|| "stdio".to_string());
                 let url = str_field(&b, "url");
                 let command = str_field(&b, "command");
                 if transport == "stdio" && command.is_none() {
@@ -249,9 +248,24 @@ pub fn load_package(dir: &Path) -> Result<PackageManifest> {
         .skills
         .iter()
         .map(|s| (format!("skill {}", s.name), &s.path))
-        .chain(manifest.agents.iter().map(|a| (format!("agent {}", a.name), &a.path)))
-        .chain(manifest.commands.iter().map(|c| (format!("command {}", c.name), &c.path)))
-        .chain(manifest.polyfills.iter().map(|p| (format!("polyfill {}", p.name), &p.extension)))
+        .chain(
+            manifest
+                .agents
+                .iter()
+                .map(|a| (format!("agent {}", a.name), &a.path)),
+        )
+        .chain(
+            manifest
+                .commands
+                .iter()
+                .map(|c| (format!("command {}", c.name), &c.path)),
+        )
+        .chain(
+            manifest
+                .polyfills
+                .iter()
+                .map(|p| (format!("polyfill {}", p.name), &p.extension)),
+        )
     {
         let p = dir.join(rel);
         if !p.exists() {
@@ -298,8 +312,16 @@ pub fn load_repo_manifest(dir: &Path) -> Result<RepoManifest> {
                     path: str_field(&b, "path"),
                     name,
                 };
-                if [&ext.tag, &ext.rev, &ext.branch].iter().filter(|o| o.is_some()).count() > 1 {
-                    bail!("external {}: tag, rev and branch are mutually exclusive", ext.name);
+                if [&ext.tag, &ext.rev, &ext.branch]
+                    .iter()
+                    .filter(|o| o.is_some())
+                    .count()
+                    > 1
+                {
+                    bail!(
+                        "external {}: tag, rev and branch are mutually exclusive",
+                        ext.name
+                    );
                 }
                 manifest.externals.push(ext);
             }
@@ -323,7 +345,10 @@ pub fn load_profile(path: &Path) -> Result<Profile> {
         harnesses: str_list(&p, "harnesses"),
         uses: child_blocks(&p, "use")
             .map(|u| {
-                Ok(ProfileUse { pkg: label0(&u, "use")?, harnesses: str_list(&u, "harnesses") })
+                Ok(ProfileUse {
+                    pkg: label0(&u, "use")?,
+                    harnesses: str_list(&u, "harnesses"),
+                })
             })
             .collect::<Result<Vec<_>>>()?,
     })
@@ -381,7 +406,9 @@ mod tests {
     use super::*;
 
     fn testdata(rel: &str) -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join(rel)
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata")
+            .join(rel)
     }
 
     #[test]
@@ -392,7 +419,10 @@ mod tests {
         assert_eq!(m.skills.len(), 1);
         assert_eq!(m.skills[0].name, "cargo-expert");
         assert_eq!(m.agents.len(), 1);
-        assert_eq!(m.commands[0].harnesses.as_deref(), Some(&["claude".to_string(), "codex".to_string()][..]));
+        assert_eq!(
+            m.commands[0].harnesses.as_deref(),
+            Some(&["claude".to_string(), "codex".to_string()][..])
+        );
         assert_eq!(m.mcps[0].on_unsupported, OnUnsupported::Error);
         assert_eq!(m.mcps[0].env["RUST_LOG"], "warn");
         assert_eq!(m.hooks[0].event, "stop");
@@ -406,7 +436,6 @@ mod tests {
         assert_eq!(m.polyfills[0].component_dirs[0].kind, "agent");
         assert_eq!(m.depends[0].pkg, "base-skills");
     }
-
 
     #[test]
     fn missing_required_field_fails() {
@@ -517,7 +546,10 @@ mod tests {
         assert_eq!(p.name, "rust");
         assert_eq!(p.scope, "project");
         assert_eq!(p.uses.len(), 2);
-        assert_eq!(p.uses[1].harnesses.as_deref(), Some(&["claude".to_string()][..]));
+        assert_eq!(
+            p.uses[1].harnesses.as_deref(),
+            Some(&["claude".to_string()][..])
+        );
     }
 
     #[test]

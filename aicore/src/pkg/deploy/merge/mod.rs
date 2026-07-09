@@ -78,7 +78,9 @@ pub fn remove_settings(
     written: &[Written],
     force: bool,
 ) -> Result<Option<MergeOutcome>> {
-    let Some(current) = current else { return Ok(None) };
+    let Some(current) = current else {
+        return Ok(None);
+    };
     let out = match fmt {
         Fmt::Json => json::remove(current, written, force)?,
         Fmt::Toml => toml::remove(current, written, force)?,
@@ -157,10 +159,12 @@ pub(crate) fn decide(
 }
 
 pub(crate) fn previous_replace<'a>(previous: &'a [Written], pointer: &str) -> Option<&'a Value> {
-    previous.iter().find_map(|w| match (&w.kind, w.pointer.as_str()) {
-        (WrittenKind::Replace { value }, p) if p == pointer => Some(value),
-        _ => None,
-    })
+    previous
+        .iter()
+        .find_map(|w| match (&w.kind, w.pointer.as_str()) {
+            (WrittenKind::Replace { value }, p) if p == pointer => Some(value),
+            _ => None,
+        })
 }
 
 #[cfg(test)]
@@ -194,34 +198,51 @@ mod tests {
     #[test]
     fn json_three_way_replace_own_value() {
         // First deploy writes model=sonnet into an empty file.
-        let out1 = merge_settings(Fmt::Json, None, &json!({"model": "sonnet"}), &[], false).unwrap();
+        let out1 =
+            merge_settings(Fmt::Json, None, &json!({"model": "sonnet"}), &[], false).unwrap();
         assert!(out1.conflicts.is_empty());
         // Redeploy with a new value: current == previous written -> replace.
-        let out2 =
-            merge_settings(Fmt::Json, Some(&out1.content), &json!({"model": "opus"}), &out1.written, false)
-                .unwrap();
+        let out2 = merge_settings(
+            Fmt::Json,
+            Some(&out1.content),
+            &json!({"model": "opus"}),
+            &out1.written,
+            false,
+        )
+        .unwrap();
         let v: Value = serde_json::from_str(&out2.content).unwrap();
         assert_eq!(v["model"], "opus");
         assert!(out2.conflicts.is_empty());
         // User edits the value; redeploy without force keeps theirs.
         let user_edited = out2.content.replace("opus", "haiku");
-        let out3 =
-            merge_settings(Fmt::Json, Some(&user_edited), &json!({"model": "opus"}), &out2.written, false)
-                .unwrap();
+        let out3 = merge_settings(
+            Fmt::Json,
+            Some(&user_edited),
+            &json!({"model": "opus"}),
+            &out2.written,
+            false,
+        )
+        .unwrap();
         let v: Value = serde_json::from_str(&out3.content).unwrap();
         assert_eq!(v["model"], "haiku");
         assert_eq!(out3.conflicts, vec!["/model"]);
         // --force wins.
-        let out4 =
-            merge_settings(Fmt::Json, Some(&user_edited), &json!({"model": "opus"}), &out2.written, true)
-                .unwrap();
+        let out4 = merge_settings(
+            Fmt::Json,
+            Some(&user_edited),
+            &json!({"model": "opus"}),
+            &out2.written,
+            true,
+        )
+        .unwrap();
         let v: Value = serde_json::from_str(&out4.content).unwrap();
         assert_eq!(v["model"], "opus");
     }
 
     #[test]
     fn json_remove_guards_user_edits() {
-        let out = merge_settings(Fmt::Json, None, &json!({"a": {"b": 1}, "c": 2}), &[], false).unwrap();
+        let out =
+            merge_settings(Fmt::Json, None, &json!({"a": {"b": 1}, "c": 2}), &[], false).unwrap();
         // Removing restores an empty object -> pruned to {}.
         let removed = remove_settings(Fmt::Json, Some(&out.content), &out.written, false)
             .unwrap()
@@ -253,7 +274,14 @@ mod tests {
         assert_eq!(stops.len(), 2, "user hook kept, ours appended");
 
         // Re-deploy: same marker replaces, no duplicates.
-        let out2 = merge_settings(Fmt::Json, Some(&out.content), &fragment, &out.written, false).unwrap();
+        let out2 = merge_settings(
+            Fmt::Json,
+            Some(&out.content),
+            &fragment,
+            &out.written,
+            false,
+        )
+        .unwrap();
         let v: Value = serde_json::from_str(&out2.content).unwrap();
         assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
 
@@ -272,7 +300,11 @@ mod tests {
         let current = "# my precious comment\nmodel = \"gpt-5\"\n\n[projects.\"/home/x\"]\ntrust_level = \"trusted\" # inline note\n";
         let fragment = json!({"sandbox_mode": "workspace-write", "tui": {"theme": "dark"}});
         let out = merge_settings(Fmt::Toml, Some(current), &fragment, &[], false).unwrap();
-        assert!(out.content.contains("# my precious comment"), "{}", out.content);
+        assert!(
+            out.content.contains("# my precious comment"),
+            "{}",
+            out.content
+        );
         assert!(out.content.contains("# inline note"), "{}", out.content);
         assert!(out.content.contains("sandbox_mode = \"workspace-write\""));
         assert!(out.content.contains("theme = \"dark\""));
@@ -290,8 +322,14 @@ mod tests {
     #[test]
     fn toml_conflict_keeps_user_value() {
         let current = "model = \"gpt-5\"\n";
-        let out =
-            merge_settings(Fmt::Toml, Some(current), &json!({"model": "o5"}), &[], false).unwrap();
+        let out = merge_settings(
+            Fmt::Toml,
+            Some(current),
+            &json!({"model": "o5"}),
+            &[],
+            false,
+        )
+        .unwrap();
         assert!(out.content.contains("gpt-5"));
         assert_eq!(out.conflicts, vec!["/model"]);
     }
@@ -299,7 +337,8 @@ mod tests {
     #[test]
     fn yaml_merge_round_trips() {
         let current = "theme:\n  dark: catppuccin\nsymbolPreset: nerd\n";
-        let fragment = json!({"mcpServers": {"rust": {"command": "ra-mcp"}}, "theme": {"light": "latte"}});
+        let fragment =
+            json!({"mcpServers": {"rust": {"command": "ra-mcp"}}, "theme": {"light": "latte"}});
         let out = merge_settings(Fmt::Yaml, Some(current), &fragment, &[], false).unwrap();
         let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&out.content).unwrap();
         assert_eq!(v["theme"]["dark"], "catppuccin");

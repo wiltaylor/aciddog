@@ -9,16 +9,11 @@ use super::rpc;
 use super::session::SessionShared;
 
 pub async fn serve(listener: UnixListener, shared: SessionShared) {
-    loop {
-        match listener.accept().await {
-            Ok((stream, _)) => {
-                let shared = shared.clone();
-                tokio::spawn(async move {
-                    let _ = handle_client(stream, shared).await;
-                });
-            }
-            Err(_) => break,
-        }
+    while let Ok((stream, _)) = listener.accept().await {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let _ = handle_client(stream, shared).await;
+        });
     }
 }
 
@@ -35,7 +30,10 @@ async fn handle_client(stream: UnixStream, shared: SessionShared) -> std::io::Re
         let response = match serde_json::from_str::<rpc::Request>(&line) {
             Err(e) => rpc::response_err(
                 None,
-                rpc::RpcError { code: -32700, message: format!("parse error: {e}") },
+                rpc::RpcError {
+                    code: -32700,
+                    message: format!("parse error: {e}"),
+                },
             ),
             Ok(req) => {
                 let params = req.params.unwrap_or(Value::Object(Default::default()));

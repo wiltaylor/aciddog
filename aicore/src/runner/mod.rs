@@ -5,6 +5,7 @@ pub mod keys;
 pub mod pty;
 pub mod registry;
 pub mod rpc;
+pub mod script;
 pub mod session;
 pub mod socket;
 pub mod state;
@@ -33,15 +34,17 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         ),
     };
 
-    dirs.ensure_runtime().context("failed to create runtime dir")?;
+    dirs.ensure_runtime()
+        .context("failed to create runtime dir")?;
     init_logging(dirs);
     let pid = std::process::id();
     let socket_path = registry::socket_path(dirs, pid);
     let _ = std::fs::remove_file(&socket_path);
 
-    // Per-harness launch injection (hook flags, extension assets).
+    // Per-harness handler script (launch injection, hook mapping, rules,
+    // optional automation).
     let adapter: Arc<dyn state::adapter::HarnessAdapter> =
-        Arc::from(state::adapter::adapter_for(harness));
+        Arc::from(script::loader::adapter_for(harness, dirs)?);
     let hooks_wanted = overrides.and_then(|h| h.hooks).unwrap_or(true);
     let launch_ctx = state::adapter::LaunchCtx {
         socket_path: &socket_path,
@@ -62,7 +65,10 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
 
     let mut envs = vec![
         ("AICORE".to_string(), "1".to_string()),
-        ("AICORE_SOCKET".to_string(), socket_path.display().to_string()),
+        (
+            "AICORE_SOCKET".to_string(),
+            socket_path.display().to_string(),
+        ),
         ("AICORE_SESSION".to_string(), pid.to_string()),
     ];
     envs.extend(plan.extra_env.iter().cloned());
@@ -70,7 +76,11 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
 
     let master = Arc::new(Mutex::new(pty_session.master));
     let pty_writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(pty_session.writer));
-    let emu = Arc::new(Mutex::new(emu::Emulator::new(rows, cols, config.runner.scrollback)));
+    let emu = Arc::new(Mutex::new(emu::Emulator::new(
+        rows,
+        cols,
+        config.runner.scrollback,
+    )));
     let mut child = pty_session.child;
     let child_pid = child.process_id();
 
@@ -108,6 +118,17 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         exited_rx: exited_rx.clone(),
         adapter: Arc::clone(&adapter),
     };
+
+    // Hand the handler script live session IO and start its automation
+    // thread (if the script defines `automate()`).
+    adapter.bind_session(script::host::SessionIoHost {
+        emu: Arc::clone(&emu),
+        pty_writer: Arc::clone(&pty_writer),
+        signals_tx: signals_tx.clone(),
+        state_rx: state_rx.clone(),
+        exited_rx: exited_rx.clone(),
+    });
+    let automation = adapter.spawn_automation();
 
     registry::write(
         dirs,
@@ -183,7 +204,7 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
             .with_context(|| format!("failed to bind {}", socket_path.display()))?;
         tokio::spawn(socket::serve(listener, shared.clone()));
         let engine_params = state::EngineParams {
-            rules: state::heuristics::ruleset_for(harness, overrides),
+            rules: adapter.ruleset(overrides),
             trust_blocked_from_hooks: plan.trust_blocked_from_hooks,
         };
         tokio::spawn(state::engine_loop(
@@ -234,6 +255,17 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
 
     // Drain remaining output before giving the terminal back.
     let _ = pump.join();
+    if let Some(handle) = automation {
+        // The automation script observes the exit through its wait loops and
+        // unwinds; give it a moment, but the process is exiting anyway.
+        let grace = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !handle.is_finished() && std::time::Instant::now() < grace {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        }
+    }
     registry::cleanup(dirs, pid);
     drop(guard);
 

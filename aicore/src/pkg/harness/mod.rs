@@ -118,7 +118,9 @@ pub struct AvailablePolyfill<'p> {
 pub enum PlanError {
     /// Capability genuinely unavailable on this harness (drives
     /// on_unsupported handling in the planner).
-    Unsupported { reason: String },
+    Unsupported {
+        reason: String,
+    },
     Other(anyhow::Error),
 }
 
@@ -168,12 +170,16 @@ pub fn detect_all(home: &Path) -> Vec<HarnessId> {
 // ---- shared helpers --------------------------------------------------------
 
 pub(crate) fn binary_on_path(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else { return false };
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
     std::env::split_paths(&path).any(|dir| dir.join(name).is_file())
 }
 
 pub(crate) fn unsupported(harness: &str, what: &str) -> PlanError {
-    PlanError::Unsupported { reason: format!("{harness} does not support {what}") }
+    PlanError::Unsupported {
+        reason: format!("{harness} does not support {what}"),
+    }
 }
 
 /// The `mcpServers`-style JSON entry shared by claude and omp; codex and
@@ -203,7 +209,10 @@ pub(crate) fn hook_command_action(
     if let Some(rel) = hook.command.strip_prefix("./") {
         let dst = hooks_dir.join(pkg.name.as_str()).join(rel);
         (
-            Some(Action::CopyFile { src: pkg.root.join(rel), dst: dst.clone() }),
+            Some(Action::CopyFile {
+                src: pkg.root.join(rel),
+                dst: dst.clone(),
+            }),
             dst.display().to_string(),
         )
     } else {

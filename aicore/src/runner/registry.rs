@@ -58,7 +58,9 @@ pub fn list(dirs: &Dirs) -> Result<Vec<SessionEntry>> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
         let Ok(entry) = serde_json::from_slice::<SessionEntry>(&bytes) else {
             continue;
         };

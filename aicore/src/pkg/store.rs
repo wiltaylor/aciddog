@@ -47,7 +47,9 @@ pub fn materialize(
 
 pub fn remove_store_entries(dirs: &Dirs, pkg: &str) -> Result<()> {
     let store = dirs.store();
-    let Ok(entries) = std::fs::read_dir(&store) else { return Ok(()) };
+    let Ok(entries) = std::fs::read_dir(&store) else {
+        return Ok(());
+    };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.starts_with(&format!("{pkg}@")) {

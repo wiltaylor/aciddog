@@ -30,7 +30,10 @@ impl PkgHarness for ClaudePkg {
     }
 
     fn settings_file(&self, t: &Targets) -> (std::path::PathBuf, Fmt) {
-        (t.scoped(".claude/settings.json", ".claude/settings.json"), Fmt::Json)
+        (
+            t.scoped(".claude/settings.json", ".claude/settings.json"),
+            Fmt::Json,
+        )
     }
 
     fn plan_component(

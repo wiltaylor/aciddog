@@ -36,66 +36,19 @@ impl RuleSet {
 }
 
 fn rx(pats: &[&str]) -> Vec<Regex> {
-    pats.iter().map(|p| Regex::new(p).expect("invalid built-in pattern")).collect()
+    pats.iter()
+        .map(|p| Regex::new(p).expect("invalid built-in pattern"))
+        .collect()
 }
 
-/// Built-in per-harness rules, extended by config overrides. Patterns were
-/// seeded from the TUIs as shipped in mid-2026; the config file can append
-/// to them without a rebuild.
-pub fn ruleset_for(harness: &str, overrides: Option<&HarnessOverrides>) -> RuleSet {
-    let (blocked, busy, idle): (Vec<&str>, Vec<&str>, Vec<&str>) = match harness {
-        "claude" => (
-            vec![
-                r"Do you want",
-                r"Would you like",
-                r"❯\s+1\.",
-                r"Allow .*\?",
-                r"\(esc to close\)",
-                r"Waiting for your input",
-            ],
-            vec![r"esc to interrupt", r"ctrl\+c to stop"],
-            vec![r"^\s*>\s*$", r"\? for shortcuts", r"bypass permissions"],
-        ),
-        "codex" => (
-            vec![r"Allow command\?", r"Yes.*No", r"press enter to approve", r"❯\s+1\."],
-            vec![r"[Ee]sc to interrupt", r"[Ww]orking"],
-            vec![r"⏎ send", r"^\s*›\s*$"],
-        ),
-        "copilot" => (
-            vec![r"Do you want", r"Allow .*\?", r"❯\s+1\.", r"\(y\)es"],
-            vec![r"[Ee]sc to cancel", r"Working on it"],
-            vec![r"^\s*>\s*$", r"how can I help"],
-        ),
-        "opencode" => (
-            vec![r"[Pp]ermission", r"❯\s+1\.", r"Yes.*No"],
-            vec![r"esc.*interrupt", r"working"],
-            vec![r"^\s*>\s*$"],
-        ),
-        "pi" | "omp" => (
-            vec![r"❯\s+1\.", r"Yes.*No", r"[Aa]llow"],
-            vec![r"esc.*interrupt"],
-            vec![r"^\s*›\s*$", r"^\s*>\s*$"],
-        ),
-        _ => (
-            vec![r"Do you want", r"\[y/N\]", r"\(y/n\)", r"❯\s+1\."],
-            vec![r"esc to interrupt"],
-            vec![r"[$❯>›]\s*$"],
-        ),
-    };
-
-    let mut set = RuleSet {
-        blocked: rx(&blocked),
-        busy: rx(&busy),
-        idle: rx(&idle),
-        scan_rows: 12,
-        idle_after_ms: 30_000,
-        debounce_ms: 400,
-    };
-
+/// Shared finishing pass: the spinner pattern all these TUIs use, then
+/// config-file overrides on top.
+fn finish(mut set: RuleSet, overrides: Option<&HarnessOverrides>) -> RuleSet {
     // Spinner glyphs shared by all of these TUIs (braille class + a few
     // others) — a spinner at the start of a bottom row means busy.
     const SPINNER: &str = "[⠁⠂⠄⡀⢀⠠⠐⠈⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒✢✳✶✻✽]";
-    set.busy.push(Regex::new(&format!(r"^\s*{SPINNER}\s*\S")).unwrap());
+    set.busy
+        .push(Regex::new(&format!(r"^\s*{SPINNER}\s*\S")).unwrap());
 
     if let Some(o) = overrides {
         if let Some(ms) = o.idle_after_ms {
@@ -119,9 +72,64 @@ pub fn ruleset_for(harness: &str, overrides: Option<&HarnessOverrides>) -> RuleS
     set
 }
 
+/// Compile the declarative rules a handler script exported. Zero timings
+/// mean "use the default"; invalid patterns are skipped with a warning,
+/// like config overrides.
+pub fn ruleset_from(
+    rules: &crate::runner::script::types::Rules,
+    overrides: Option<&HarnessOverrides>,
+) -> RuleSet {
+    let compile = |pats: &[String]| -> Vec<Regex> {
+        pats.iter()
+            .filter_map(|p| match crate::runner::script::modules::cached_regex(p) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    tracing::warn!("ignoring invalid handler pattern: {e}");
+                    None
+                }
+            })
+            .collect()
+    };
+    let set = RuleSet {
+        blocked: compile(&rules.blocked),
+        busy: compile(&rules.busy),
+        idle: compile(&rules.idle),
+        scan_rows: if rules.scan_rows > 0 {
+            rules.scan_rows.min(u16::MAX as i64) as u16
+        } else {
+            12
+        },
+        idle_after_ms: if rules.idle_after_ms > 0 {
+            rules.idle_after_ms as u64
+        } else {
+            30_000
+        },
+        debounce_ms: if rules.debounce_ms > 0 {
+            rules.debounce_ms as u64
+        } else {
+            400
+        },
+    };
+    finish(set, overrides)
+}
+
+/// Generic rules for harnesses without a handler script.
+pub fn fallback(overrides: Option<&HarnessOverrides>) -> RuleSet {
+    let set = RuleSet {
+        blocked: rx(&[r"Do you want", r"\[y/N\]", r"\(y/n\)", r"❯\s+1\."]),
+        busy: rx(&[r"esc to interrupt"]),
+        idle: rx(&[r"[$❯>›]\s*$"]),
+        scan_rows: 12,
+        idle_after_ms: 30_000,
+        debounce_ms: 400,
+    };
+    finish(set, overrides)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::script::types::Rules;
 
     fn rows(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|s| s.to_string()).collect()
@@ -129,30 +137,45 @@ mod tests {
 
     #[test]
     fn blocked_beats_busy() {
-        let set = ruleset_for("claude", None);
-        let screen = rows(&["✻ Thinking…", "Do you want to proceed?", "❯ 1. Yes"]);
+        let set = fallback(None);
+        let screen = rows(&["esc to interrupt", "Do you want to proceed?", "❯ 1. Yes"]);
         assert_eq!(set.classify(&screen), Some(AgentState::Blocked));
     }
 
     #[test]
     fn spinner_is_busy() {
-        let set = ruleset_for("claude", None);
+        let set = fallback(None);
         assert_eq!(
-            set.classify(&rows(&["⠹ Reticulating splines… (esc to interrupt)"])),
+            set.classify(&rows(&["⠹ Reticulating splines…"])),
             Some(AgentState::Working)
         );
     }
 
     #[test]
-    fn bare_prompt_is_idle() {
-        let set = ruleset_for("claude", None);
-        assert_eq!(set.classify(&rows(&["", " > ", "? for shortcuts"])), Some(AgentState::Idle));
+    fn nothing_matches_is_none() {
+        let set = fallback(None);
+        assert_eq!(set.classify(&rows(&["just some log output"])), None);
     }
 
     #[test]
-    fn nothing_matches_is_none() {
-        let set = ruleset_for("claude", None);
-        assert_eq!(set.classify(&rows(&["just some log output"])), None);
+    fn script_rules_compile_with_defaults() {
+        let rules = Rules {
+            blocked: vec!["BLOCKED".into()],
+            busy: vec!["(broken".into()], // skipped with a warning
+            idle: vec![r"^\s*>\s*$".into()],
+            ..Default::default()
+        };
+        let set = ruleset_from(&rules, None);
+        assert_eq!(set.scan_rows, 12);
+        assert_eq!(set.idle_after_ms, 30_000);
+        assert_eq!(set.debounce_ms, 400);
+        assert_eq!(set.classify(&rows(&["BLOCKED"])), Some(AgentState::Blocked));
+        assert_eq!(set.classify(&rows(&[" > "])), Some(AgentState::Idle));
+        // The shared spinner pattern still applies to script rules.
+        assert_eq!(
+            set.classify(&rows(&["⠹ working…"])),
+            Some(AgentState::Working)
+        );
     }
 
     #[test]
@@ -161,7 +184,10 @@ mod tests {
             blocked_patterns: vec!["CUSTOM DIALOG".into()],
             ..Default::default()
         };
-        let set = ruleset_for("claude", Some(&overrides));
-        assert_eq!(set.classify(&rows(&["CUSTOM DIALOG"])), Some(AgentState::Blocked));
+        let set = ruleset_from(&Rules::default(), Some(&overrides));
+        assert_eq!(
+            set.classify(&rows(&["CUSTOM DIALOG"])),
+            Some(AgentState::Blocked)
+        );
     }
 }

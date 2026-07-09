@@ -32,7 +32,10 @@ pub struct RunnerConfig {
 
 impl Default for RunnerConfig {
     fn default() -> Self {
-        RunnerConfig { scrollback: 10_000, harness: HashMap::new() }
+        RunnerConfig {
+            scrollback: 10_000,
+            harness: HashMap::new(),
+        }
     }
 }
 
@@ -69,7 +72,9 @@ impl Config {
 
     fn from_document(doc: &Document) -> Config {
         let mut cfg = Config::default();
-        let Some(runner) = doc.get("runner") else { return cfg };
+        let Some(runner) = doc.get("runner") else {
+            return cfg;
+        };
 
         if let Some(v) = runner.child("scrollback").and_then(|r| r.value().ok())
             && let Some(n) = value_as_u64(&v)
@@ -94,15 +99,15 @@ impl Config {
                 for f in sub.fields() {
                     let Ok(v) = f.value() else { continue };
                     match f.name() {
-                        "bin" => h.bin = value_as_string(&v),
-                        "hooks" => h.hooks = value_as_bool(&v),
-                        "idle_after_ms" => h.idle_after_ms = value_as_u64(&v),
-                        "debounce_ms" => h.debounce_ms = value_as_u64(&v),
-                        "idle_pattern" => h.idle_patterns.extend(value_as_string(&v)),
-                        "busy_pattern" => h.busy_patterns.extend(value_as_string(&v)),
-                        "blocked_pattern" => h.blocked_patterns.extend(value_as_string(&v)),
-                        "install_cmd" => h.install_cmd = value_as_string(&v),
-                        "update_cmd" => h.update_cmd = value_as_string(&v),
+                        "bin" => h.bin = value_as_string(v),
+                        "hooks" => h.hooks = value_as_bool(v),
+                        "idle_after_ms" => h.idle_after_ms = value_as_u64(v),
+                        "debounce_ms" => h.debounce_ms = value_as_u64(v),
+                        "idle_pattern" => h.idle_patterns.extend(value_as_string(v)),
+                        "busy_pattern" => h.busy_patterns.extend(value_as_string(v)),
+                        "blocked_pattern" => h.blocked_patterns.extend(value_as_string(v)),
+                        "install_cmd" => h.install_cmd = value_as_string(v),
+                        "update_cmd" => h.update_cmd = value_as_string(v),
                         _ => {}
                     }
                 }

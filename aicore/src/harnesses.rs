@@ -6,7 +6,7 @@
 //! config.wcl overrides it — the right tool when a harness came from a
 //! system package manager.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -62,20 +62,18 @@ fn parse_harness(name: &str) -> Result<HarnessId> {
 
 fn binary_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file())
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
 }
 
 /// A binary under /usr or /opt belongs to a system package manager —
 /// upstream installers/npm would fight it (or silently shadow it).
-fn system_managed(bin: &PathBuf) -> bool {
+fn system_managed(bin: &Path) -> bool {
     bin.starts_with("/usr") || bin.starts_with("/opt")
 }
 
-fn resolve_command(
-    id: HarnessId,
-    config: &Config,
-    install: bool,
-) -> Result<(String, bool)> {
+fn resolve_command(id: HarnessId, config: &Config, install: bool) -> Result<(String, bool)> {
     let overrides = config.runner.harness.get(id.name());
     let configured = if install {
         overrides.and_then(|o| o.install_cmd.clone())
@@ -103,7 +101,10 @@ fn resolve_command(
     }
 
     let d = defaults(id);
-    Ok(((if install { d.install } else { d.update }).to_string(), false))
+    Ok((
+        (if install { d.install } else { d.update }).to_string(),
+        false,
+    ))
 }
 
 fn run_shell(cmd: &str) -> Result<()> {
@@ -124,7 +125,11 @@ pub fn install(name: &str, config: &Config, dry_run: bool) -> Result<()> {
     println!(
         "installing {} via{}: {cmd}",
         id.name(),
-        if from_config { " (config override)" } else { "" }
+        if from_config {
+            " (config override)"
+        } else {
+            ""
+        }
     );
     if dry_run {
         return Ok(());
@@ -140,7 +145,12 @@ pub fn install(name: &str, config: &Config, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn update(names: &[String], config: &Config, dirs: &crate::dirs::Dirs, dry_run: bool) -> Result<()> {
+pub fn update(
+    names: &[String],
+    config: &Config,
+    dirs: &crate::dirs::Dirs,
+    dry_run: bool,
+) -> Result<()> {
     let ids: Vec<HarnessId> = if names.is_empty() {
         let detected = detect_all(&dirs.home);
         if detected.is_empty() {
@@ -148,7 +158,10 @@ pub fn update(names: &[String], config: &Config, dirs: &crate::dirs::Dirs, dry_r
         }
         detected
     } else {
-        names.iter().map(|n| parse_harness(n)).collect::<Result<_>>()?
+        names
+            .iter()
+            .map(|n| parse_harness(n))
+            .collect::<Result<_>>()?
     };
 
     let mut failures = Vec::new();
@@ -165,7 +178,11 @@ pub fn update(names: &[String], config: &Config, dirs: &crate::dirs::Dirs, dry_r
         println!(
             "updating {} via{}: {cmd}",
             id.name(),
-            if from_config { " (config override)" } else { "" }
+            if from_config {
+                " (config override)"
+            } else {
+                ""
+            }
         );
         if dry_run {
             continue;
@@ -190,11 +207,14 @@ pub fn update(names: &[String], config: &Config, dirs: &crate::dirs::Dirs, dry_r
 }
 
 pub fn list(dirs: &crate::dirs::Dirs) -> Result<()> {
-    println!("{:<10} {:<10} {:<50} VERSION", "HARNESS", "DETECTED", "BINARY");
+    println!(
+        "{:<10} {:<10} {:<50} VERSION",
+        "HARNESS", "DETECTED", "BINARY"
+    );
     for id in HarnessId::ALL {
         let detected = harness_impl(id).detect(&dirs.home);
         let bin = binary_path(id.name());
-        let managed = bin.as_ref().is_some_and(system_managed);
+        let managed = bin.as_deref().is_some_and(system_managed);
         println!(
             "{:<10} {:<10} {:<50} {}",
             id.name(),

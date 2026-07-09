@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde_json::Value;
 
-use super::{AgentState, SignalClass, StateSignal};
+use super::StateSignal;
+use super::heuristics::RuleSet;
+use crate::config::HarnessOverrides;
+use crate::runner::script::host::SessionIoHost;
 use crate::runner::session::Capabilities;
 
 #[allow(dead_code)]
@@ -15,6 +18,7 @@ pub struct LaunchCtx<'a> {
     pub user_args: &'a [String],
 }
 
+#[derive(Debug)]
 pub struct LaunchPlan {
     /// Final argv (user args possibly rewritten + injection flags).
     pub args: Vec<String>,
@@ -27,7 +31,7 @@ pub struct LaunchPlan {
 
 pub trait HarnessAdapter: Send + Sync {
     #[allow(dead_code)]
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
 
     /// Compute the final argv/env for launch, injecting state-reporting
     /// hooks where the harness supports per-run injection.
@@ -39,17 +43,18 @@ pub trait HarnessAdapter: Send + Sync {
     fn map_hook_event(&self, _event: &str, _payload: &Value) -> Option<StateSignal> {
         None
     }
-}
 
-pub fn adapter_for(harness: &str) -> Box<dyn HarnessAdapter> {
-    match harness {
-        "claude" => Box::new(super::claude::Claude),
-        "codex" => Box::new(super::codex::Codex),
-        "opencode" => Box::new(super::opencode::Opencode),
-        "pi" => Box::new(super::pi::Pi { flag: "-e" }),
-        // omp shares the pi-mono extension API; only the flag differs.
-        "omp" => Box::new(super::pi::Pi { flag: "--hook" }),
-        _ => Box::new(HeuristicsOnly), // copilot and unknown/custom harnesses
+    /// Screen-classification rules for this harness.
+    fn ruleset(&self, overrides: Option<&HarnessOverrides>) -> RuleSet {
+        super::heuristics::fallback(overrides)
+    }
+
+    /// Hand the adapter live session IO once the PTY and emulator exist.
+    fn bind_session(&self, _io: SessionIoHost) {}
+
+    /// Start the handler's automation thread, if it defines one.
+    fn spawn_automation(&self) -> Option<std::thread::JoinHandle<()>> {
+        None
     }
 }
 
@@ -57,7 +62,7 @@ pub fn adapter_for(harness: &str) -> Box<dyn HarnessAdapter> {
 pub struct HeuristicsOnly;
 
 impl HarnessAdapter for HeuristicsOnly {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "heuristics-only"
     }
 
@@ -65,10 +70,36 @@ impl HarnessAdapter for HeuristicsOnly {
         Ok(LaunchPlan {
             args: ctx.user_args.to_vec(),
             extra_env: vec![],
-            capabilities: Capabilities { hooks: false, waiting_subagents: false },
+            capabilities: Capabilities {
+                hooks: false,
+                waiting_subagents: false,
+            },
             trust_blocked_from_hooks: false,
         })
     }
+}
+
+/// AiCore launches supported harnesses in their native autonomy mode by
+/// default. Preserve explicit user args, but do not duplicate equivalent flags.
+pub fn defaulted_args(
+    user_args: &[String],
+    injected: &[&str],
+    equivalents: &[&str],
+) -> Vec<String> {
+    let mut args = user_args.to_vec();
+    if !args.iter().any(|arg| {
+        equivalents.iter().any(|flag| {
+            arg == flag
+                || arg
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    }) {
+        for flag in injected.iter().rev() {
+            args.insert(0, (*flag).to_string());
+        }
+    }
+    args
 }
 
 /// The command line for a hook to call back into this binary.
@@ -82,7 +113,8 @@ pub fn hook_command(harness: &str, event: &str) -> String {
 /// Materialize an embedded asset into the cache under a versioned filename.
 /// Write-once: the version in the name keeps it fresh across upgrades.
 pub fn materialize_asset(cache_dir: &Path, name: &str, contents: &str) -> Result<PathBuf> {
-    let versioned = format!("{}-{}.{}",
+    let versioned = format!(
+        "{}-{}.{}",
         name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name),
         env!("CARGO_PKG_VERSION"),
         name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("txt"),
@@ -95,12 +127,35 @@ pub fn materialize_asset(cache_dir: &Path, name: &str, contents: &str) -> Result
     Ok(path)
 }
 
-/// Convenience constructors used by adapters.
-pub fn proposal(source: &str, state: AgentState, detail: Option<Value>) -> StateSignal {
-    StateSignal::Proposal {
-        source: source.to_string(),
-        proposed: state,
-        class: SignalClass::Authoritative,
-        detail,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaulted_args_injects_once() {
+        assert_eq!(
+            defaulted_args(&[], &["--allow-all"], &["--allow-all", "--yolo"]),
+            vec!["--allow-all".to_string()]
+        );
+
+        let user = vec!["--model".to_string(), "gpt-5".to_string()];
+        assert_eq!(
+            defaulted_args(&user, &["--allow-all"], &["--allow-all", "--yolo"]),
+            vec![
+                "--allow-all".to_string(),
+                "--model".to_string(),
+                "gpt-5".to_string()
+            ]
+        );
+
+        let user = vec![
+            "--yolo".to_string(),
+            "--model".to_string(),
+            "gpt-5".to_string(),
+        ];
+        assert_eq!(
+            defaulted_args(&user, &["--allow-all"], &["--allow-all", "--yolo"]),
+            user
+        );
     }
 }

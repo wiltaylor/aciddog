@@ -39,6 +39,80 @@ screen heuristics as a fallback (and for Copilot, which has no hooks).
 - Key names: `Enter`, `Escape`, `Up`, `F1`…, modifiers `C-c`, `M-x`, `C-Up`,
   `S-Tab`; `{"paste": "…"}` uses bracketed paste.
 
+## Harness handlers are wscript
+
+All per-harness behavior — launch flags, hook-event mapping, screen
+heuristics — lives in [wscript](https://github.com/Configweave/wscript)
+scripts, embedded at build time from `assets/handlers/*.wscript`. A user
+script at `~/.config/aicore/handlers/<name>.wscript` overrides the built-in
+of the same name, and a new file there is all it takes to support a brand-new
+harness — no rebuild. Compile errors (including host API misuse) surface at
+launch with source positions.
+
+A handler exports up to four functions; only `prepare_launch` is required:
+
+```rust
+use harness
+use screen
+use keys
+
+// Final argv/env + capabilities. harness:: has hook_command,
+// defaulted_args, materialize_asset, log/warn; fs and json are available.
+fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
+    Ok(Plan {
+        args: harness::defaulted_args(ctx.user_args, ["--yes"], ["--yes"]),
+        env: [],
+        hooks: false,
+        waiting_subagents: false,
+        trust_blocked_from_hooks: false,
+    })
+}
+
+// Optional: translate `aicore _hook <name> <event>` calls into signals.
+fn map_hook_event(event: string, payload: Value) -> Option[Signal] {
+    match event {
+        "Stop" => Some(Signal::Propose(State::Idle)),
+        _ => None,
+    }
+}
+
+// Optional: screen-classification regexes (blocked > busy > idle).
+// Zero timings mean defaults (scan 12 rows, idle 30s, debounce 400ms).
+fn rules() -> Rules {
+    Rules {
+        blocked: ["Do you want"], busy: ["esc to interrupt"], idle: ["^\\s*>\\s*$"],
+        scan_rows: 0, idle_after_ms: 0, debounce_ms: 0,
+    }
+}
+
+// Optional: expect-style automation on its own thread for the session's
+// lifetime — e.g. auto-answer a first-run trust dialog.
+fn automate() -> Result[unit, string] {
+    screen::wait_for("Trust this folder\\?", 60000)?
+    keys::send("Enter")?
+    Ok(())
+}
+```
+
+The same `screen`/`keys`/`state` API drives live sessions from outside via
+the socket, so scripts are portable between the two modes:
+
+```sh
+aicore script run answer-dialog.wscript          # entry: fn main() (or automate)
+aicore script run poke.wscript --session 12345   # a specific session
+aicore script check my-handler.wscript --handler # typecheck without running
+aicore script interface --out .                  # aicore.wscripti + wscript.toml for the LSP
+```
+
+Script API modules: `screen` (`lines`, `bottom(n)`, `contains(re)`,
+`wait_for(re, ms)`, `wait_gone(re, ms)`), `keys` (`send(key)`, `text(s)`,
+`paste(s)`), `state` (`get`, `wait(state, ms)`, `report(state)`), `re`
+(`is_match`, `find`, `captures`), `time` (`sleep_ms`, `now_ms`), plus the
+wscript stdlib `json` + `value` everywhere and `fs` + `harness` in handlers.
+Blocking calls are only legal in `automate()`/`script run` — never in launch
+or hook mapping. `assets/handlers/aicore.wscripti` is the committed interface
+file (a unit test keeps it fresh).
+
 ## Managing the harnesses themselves
 
 ```sh

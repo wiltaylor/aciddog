@@ -30,11 +30,19 @@ pub fn merge(
 ) -> Result<MergeOutcome> {
     let mut root = to_json(current)?;
     let (written, conflicts) = super::json::merge_value(&mut root, fragment, previous, force)?;
-    Ok(MergeOutcome { content: to_yaml_string(&root)?, written, conflicts })
+    Ok(MergeOutcome {
+        content: to_yaml_string(&root)?,
+        written,
+        conflicts,
+    })
 }
 
 pub fn remove(current: &str, written: &[Written], force: bool) -> Result<MergeOutcome> {
     let mut root = to_json(Some(current))?;
     let conflicts = super::json::remove_value(&mut root, written, force);
-    Ok(MergeOutcome { content: to_yaml_string(&root)?, written: vec![], conflicts })
+    Ok(MergeOutcome {
+        content: to_yaml_string(&root)?,
+        written: vec![],
+        conflicts,
+    })
 }

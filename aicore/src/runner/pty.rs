@@ -11,7 +11,12 @@ pub struct PtySession {
 }
 
 pub fn size(rows: u16, cols: u16) -> PtySize {
-    PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }
+    PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
 }
 
 /// Spawn `bin args...` on a fresh PTY of the given size. The slave end is
@@ -40,8 +45,19 @@ pub fn spawn(
         .with_context(|| format!("failed to spawn {bin}"))?;
     drop(pair.slave);
 
-    let reader = pair.master.try_clone_reader().context("failed to clone pty reader")?;
-    let writer = pair.master.take_writer().context("failed to take pty writer")?;
+    let reader = pair
+        .master
+        .try_clone_reader()
+        .context("failed to clone pty reader")?;
+    let writer = pair
+        .master
+        .take_writer()
+        .context("failed to take pty writer")?;
 
-    Ok(PtySession { master: pair.master, child, reader, writer })
+    Ok(PtySession {
+        master: pair.master,
+        child,
+        reader,
+        writer,
+    })
 }

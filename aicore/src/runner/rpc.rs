@@ -21,13 +21,22 @@ pub struct RpcError {
 
 impl RpcError {
     pub fn method_not_found(method: &str) -> Self {
-        RpcError { code: -32601, message: format!("method not found: {method}") }
+        RpcError {
+            code: -32601,
+            message: format!("method not found: {method}"),
+        }
     }
     pub fn invalid_params(msg: impl Into<String>) -> Self {
-        RpcError { code: -32602, message: msg.into() }
+        RpcError {
+            code: -32602,
+            message: msg.into(),
+        }
     }
     pub fn internal(msg: impl Into<String>) -> Self {
-        RpcError { code: -32603, message: msg.into() }
+        RpcError {
+            code: -32603,
+            message: msg.into(),
+        }
     }
 }
 
@@ -45,7 +54,11 @@ pub fn notification(method: &str, params: Value) -> Value {
 
 /// Dispatch a request. `state.subscribe` is intercepted by the socket loop
 /// (it owns the per-client subscription); everything else lands here.
-pub async fn dispatch(shared: &SessionShared, method: &str, params: Value) -> Result<Value, RpcError> {
+pub async fn dispatch(
+    shared: &SessionShared,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
     match method {
         "session.info" => {
             let state = shared.state_rx.borrow().clone();
@@ -62,7 +75,10 @@ pub async fn dispatch(shared: &SessionShared, method: &str, params: Value) -> Re
         }
         "screen.get" => {
             let with_cells = params.get("format").and_then(Value::as_str) == Some("cells");
-            let scrollback = params.get("scrollback").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let scrollback = params
+                .get("scrollback")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
             let snap = shared.emu.lock().unwrap().snapshot(scrollback, with_cells);
             serde_json::to_value(&snap).map_err(|e| RpcError::internal(e.to_string()))
         }
@@ -101,14 +117,15 @@ pub async fn dispatch(shared: &SessionShared, method: &str, params: Value) -> Re
                 .and_then(Value::as_str)
                 .unwrap_or("hook:unknown")
                 .to_string();
-            let event = params.get("event").and_then(Value::as_str).map(str::to_owned);
+            let event = params
+                .get("event")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let source = match &event {
                 Some(e) => format!("{source}:{e}"),
                 None => source,
             };
-            let signal = if let Some(delta) =
-                params.get("subagent_delta").and_then(Value::as_i64)
-            {
+            let signal = if let Some(delta) = params.get("subagent_delta").and_then(Value::as_i64) {
                 StateSignal::SubagentDelta { source, delta }
             } else {
                 let proposed = params

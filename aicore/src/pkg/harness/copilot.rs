@@ -26,6 +26,9 @@ impl PkgHarness for CopilotPkg {
         _polyfills: &[AvailablePolyfill],
         _t: &Targets,
     ) -> Result<Vec<Action>, PlanError> {
-        Err(unsupported("copilot", &format!("{} components", comp.kind_str())))
+        Err(unsupported(
+            "copilot",
+            &format!("{} components", comp.kind_str()),
+        ))
     }
 }

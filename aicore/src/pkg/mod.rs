@@ -30,11 +30,19 @@ pub fn dispatch(cmd: Command, _config: &Config, dirs: &Dirs) -> Result<()> {
             let ctx = ops::Ctx::new(dirs, Scope::User)?;
             ops::list(&ctx, available)
         }
-        Command::Install { package, scope, harnesses, no_deploy } => {
+        Command::Install {
+            package,
+            scope,
+            harnesses,
+            no_deploy,
+        } => {
             let ctx = ops::Ctx::new(dirs, parse_scope(&scope))?;
             ops::install(&ctx, &package, &harnesses, no_deploy, "direct")
         }
-        Command::Remove { package, keep_files } => {
+        Command::Remove {
+            package,
+            keep_files,
+        } => {
             let ctx = ops::Ctx::new(dirs, Scope::User)?;
             ops::remove(&ctx, &package, keep_files)
         }
@@ -42,20 +50,33 @@ pub fn dispatch(cmd: Command, _config: &Config, dirs: &Dirs) -> Result<()> {
             let ctx = ops::Ctx::new(dirs, detect_scope())?;
             ops::update(&ctx, &packages, dry_run)
         }
-        Command::Deploy { packages, harnesses, scope, dry_run, strict, force } => {
+        Command::Deploy {
+            packages,
+            harnesses,
+            scope,
+            dry_run,
+            strict,
+            force,
+        } => {
             let ctx = ops::Ctx::new(dirs, parse_scope(&scope))?;
             ops::deploy_cmd(&ctx, &packages, &harnesses, dry_run, strict, force)
         }
-        Command::Undeploy { packages, harnesses, force } => {
+        Command::Undeploy {
+            packages,
+            harnesses,
+            force,
+        } => {
             let ctx = ops::Ctx::new(dirs, detect_scope())?;
             ops::undeploy_cmd(&ctx, &packages, &harnesses, force)
         }
         Command::Profile(profile) => match profile {
             ProfileCmd::List => ops::profile_list(dirs),
             ProfileCmd::Show { name } => ops::profile_show(dirs, &name),
-            ProfileCmd::Apply { name, scope, dry_run } => {
-                ops::profile_apply(dirs, &name, scope.as_deref(), dry_run)
-            }
+            ProfileCmd::Apply {
+                name,
+                scope,
+                dry_run,
+            } => ops::profile_apply(dirs, &name, scope.as_deref(), dry_run),
             ProfileCmd::Remove { name } => ops::profile_remove(dirs, &name),
         },
         Command::Doctor { matrix } => {

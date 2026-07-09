@@ -13,7 +13,9 @@ fn git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
         cmd.arg("-C").arg(dir);
     }
     cmd.args(args);
-    let out = cmd.output().context("failed to run git (is it installed?)")?;
+    let out = cmd
+        .output()
+        .context("failed to run git (is it installed?)")?;
     if !out.status.success() {
         bail!(
             "git {} failed: {}",
@@ -33,7 +35,10 @@ pub fn clone(url: &str, dst: &Path) -> Result<()> {
 }
 
 pub fn fetch(repo: &Path) -> Result<()> {
-    git(&["fetch", "--quiet", "--tags", "--force", "origin"], Some(repo))?;
+    git(
+        &["fetch", "--quiet", "--tags", "--force", "origin"],
+        Some(repo),
+    )?;
     Ok(())
 }
 
@@ -73,13 +78,19 @@ pub fn newest_semver_tag(repo: &Path) -> Result<Option<String>> {
 pub fn export(repo: &Path, rev: &str, subdir: Option<&str>, dst: &Path) -> Result<()> {
     std::fs::create_dir_all(dst)?;
     let mut archive = Command::new("git");
-    archive.arg("-C").arg(repo).args(["archive", "--format=tar", rev]);
+    archive
+        .arg("-C")
+        .arg(repo)
+        .args(["archive", "--format=tar", rev]);
     if let Some(sub) = subdir {
         archive.arg(sub);
     }
     let archive = archive.output().context("git archive failed to run")?;
     if !archive.status.success() {
-        bail!("git archive {rev} failed: {}", String::from_utf8_lossy(&archive.stderr).trim());
+        bail!(
+            "git archive {rev} failed: {}",
+            String::from_utf8_lossy(&archive.stderr).trim()
+        );
     }
 
     let mut tar = Command::new("tar");

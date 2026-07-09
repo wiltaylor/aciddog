@@ -1,9 +1,5 @@
 pub mod adapter;
-pub mod claude;
-pub mod codex;
 pub mod heuristics;
-pub mod opencode;
-pub mod pi;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -129,7 +125,11 @@ pub async fn engine_loop(
     let far_future = || Instant::now() + Duration::from_secs(3600);
 
     loop {
-        let quiescence_at = if quiesced { far_future() } else { last_activity + idle_after };
+        let quiescence_at = if quiesced {
+            far_future()
+        } else {
+            last_activity + idle_after
+        };
         let deadline = scan_at.unwrap_or_else(far_future).min(quiescence_at);
 
         tokio::select! {
@@ -305,10 +305,13 @@ mod tests {
         let (signals_tx, signals_rx) = mpsc::channel(16);
         let (activity_tx, activity_rx) = watch::channel(std::time::Instant::now());
 
-        let mut rules = heuristics::ruleset_for("claude", None);
+        let mut rules = heuristics::fallback(None);
         rules.debounce_ms = 50;
         tokio::spawn(engine_loop(
-            EngineParams { rules, trust_blocked_from_hooks: false },
+            EngineParams {
+                rules,
+                trust_blocked_from_hooks: false,
+            },
             Arc::clone(&emu),
             signals_rx,
             activity_rx,
@@ -317,16 +320,28 @@ mod tests {
         ));
 
         // Blocked dialog appears at the bottom of the screen.
-        emu.lock().unwrap().feed(b"\x1b[2J\x1b[20;1HDo you want to proceed?\r\n\xe2\x9d\xaf 1. Yes");
+        emu.lock()
+            .unwrap()
+            .feed(b"\x1b[2J\x1b[20;1HDo you want to proceed?\r\n\xe2\x9d\xaf 1. Yes");
         activity_tx.send(std::time::Instant::now()).unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(state_rx.borrow().state, AgentState::Blocked, "blocked dialog detected");
+        assert_eq!(
+            state_rx.borrow().state,
+            AgentState::Blocked,
+            "blocked dialog detected"
+        );
 
         // Idle prompt replaces it.
-        emu.lock().unwrap().feed(b"\x1b[2J\x1b[20;1H > \r\n? for shortcuts");
+        emu.lock()
+            .unwrap()
+            .feed(b"\x1b[2J\x1b[20;1H > \r\n? for shortcuts");
         activity_tx.send(std::time::Instant::now()).unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(state_rx.borrow().state, AgentState::Idle, "idle prompt detected");
+        assert_eq!(
+            state_rx.borrow().state,
+            AgentState::Idle,
+            "idle prompt detected"
+        );
 
         // Authoritative working beats heuristics.
         signals_tx
@@ -343,13 +358,19 @@ mod tests {
 
         // Subagent tracking overlays working.
         signals_tx
-            .send(StateSignal::SubagentDelta { source: "hook:test:Task".into(), delta: 1 })
+            .send(StateSignal::SubagentDelta {
+                source: "hook:test:Task".into(),
+                delta: 1,
+            })
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(state_rx.borrow().state, AgentState::WaitingSubagents);
         signals_tx
-            .send(StateSignal::SubagentDelta { source: "hook:test:SubagentStop".into(), delta: -1 })
+            .send(StateSignal::SubagentDelta {
+                source: "hook:test:SubagentStop".into(),
+                delta: -1,
+            })
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;

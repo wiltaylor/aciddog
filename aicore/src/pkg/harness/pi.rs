@@ -69,7 +69,10 @@ impl PkgHarness for PiPkg {
                     comp,
                     polyfills,
                     t,
-                    Action::WriteFile { dst: PathBuf::new(), contents: rendered },
+                    Action::WriteFile {
+                        dst: PathBuf::new(),
+                        contents: rendered,
+                    },
                     &format!("{}.json", m.name),
                 )
             }

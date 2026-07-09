@@ -31,7 +31,12 @@ impl PkgHarness for OpencodePkg {
         _polyfills: &[AvailablePolyfill],
         t: &Targets,
     ) -> Result<Vec<Action>, PlanError> {
-        let root = |sub: &str| t.scoped(format!(".config/opencode/{sub}"), format!(".opencode/{sub}"));
+        let root = |sub: &str| {
+            t.scoped(
+                format!(".config/opencode/{sub}"),
+                format!(".opencode/{sub}"),
+            )
+        };
         Ok(match comp {
             Component::Skill(s) => vec![Action::CopyDir {
                 src: pkg.root.join(&s.path),
@@ -65,7 +70,10 @@ impl PkgHarness for OpencodePkg {
                 }]
             }
             Component::Hook(_) => {
-                return Err(unsupported("opencode", "shell hooks (its plugins are JS modules)"));
+                return Err(unsupported(
+                    "opencode",
+                    "shell hooks (its plugins are JS modules)",
+                ));
             }
         })
     }

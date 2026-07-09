@@ -26,23 +26,38 @@ pub fn merge(
     for (path, new) in leaves(fragment) {
         let pointer = pointer_of(&path);
         let cur = get_path(&doc, &path);
-        match decide(cur.as_ref(), previous_replace(previous, &pointer), new, force) {
+        match decide(
+            cur.as_ref(),
+            previous_replace(previous, &pointer),
+            new,
+            force,
+        ) {
             Decision::Conflict => conflicts.push(pointer),
             Decision::Write => {
                 set_path(&mut doc, &path, new)?;
-                written.push(Written { pointer, kind: WrittenKind::Replace { value: new.clone() } });
+                written.push(Written {
+                    pointer,
+                    kind: WrittenKind::Replace { value: new.clone() },
+                });
             }
         }
     }
-    Ok(MergeOutcome { content: doc.to_string(), written, conflicts })
+    Ok(MergeOutcome {
+        content: doc.to_string(),
+        written,
+        conflicts,
+    })
 }
 
 pub fn remove(current: &str, written: &[Written], force: bool) -> Result<MergeOutcome> {
-    let mut doc: DocumentMut =
-        current.parse().context("target settings file is not valid TOML")?;
+    let mut doc: DocumentMut = current
+        .parse()
+        .context("target settings file is not valid TOML")?;
     let mut conflicts = Vec::new();
     for w in written {
-        let WrittenKind::Replace { value } = &w.kind else { continue };
+        let WrittenKind::Replace { value } = &w.kind else {
+            continue;
+        };
         let path = pointer_segments(&w.pointer);
         match get_path(&doc, &path) {
             None => {}
@@ -50,7 +65,11 @@ pub fn remove(current: &str, written: &[Written], force: bool) -> Result<MergeOu
             Some(_) => conflicts.push(w.pointer.clone()),
         }
     }
-    Ok(MergeOutcome { content: doc.to_string(), written: vec![], conflicts })
+    Ok(MergeOutcome {
+        content: doc.to_string(),
+        written: vec![],
+        conflicts,
+    })
 }
 
 fn pointer_segments(pointer: &str) -> Vec<String> {
@@ -152,7 +171,9 @@ fn set_path(doc: &mut DocumentMut, path: &[String], new: &Value) -> Result<()> {
 }
 
 fn remove_path(doc: &mut DocumentMut, path: &[String]) {
-    let Some((leaf, parents)) = path.split_last() else { return };
+    let Some((leaf, parents)) = path.split_last() else {
+        return;
+    };
     let mut item: &mut Item = doc.as_item_mut();
     for seg in parents {
         let Some(t) = item.as_table_mut() else { return };

@@ -136,10 +136,19 @@ mod tests {
 
     #[test]
     fn spot_checks() {
-        assert_eq!(support(HarnessId::Copilot, Capability::Skills), Support::Unsupported);
-        assert_eq!(support(HarnessId::Pi, Capability::Subagents), Support::Polyfill);
+        assert_eq!(
+            support(HarnessId::Copilot, Capability::Skills),
+            Support::Unsupported
+        );
+        assert_eq!(
+            support(HarnessId::Pi, Capability::Subagents),
+            Support::Polyfill
+        );
         assert_eq!(support(HarnessId::Pi, Capability::Skills), Support::Native);
         assert_eq!(support(HarnessId::Omp, Capability::Mcp), Support::Native);
-        assert_eq!(support(HarnessId::Claude, Capability::Hooks), Support::Native);
+        assert_eq!(
+            support(HarnessId::Claude, Capability::Hooks),
+            Support::Native
+        );
     }
 }

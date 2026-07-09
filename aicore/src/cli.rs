@@ -3,7 +3,11 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser, Debug)]
-#[command(name = "aicore", version, about = "AI agent harness runner and core package manager")]
+#[command(
+    name = "aicore",
+    version,
+    about = "AI agent harness runner and core package manager"
+)]
 pub struct Cli {
     /// Path to config file (default: ~/.config/aicore/config.wcl)
     #[arg(long, global = true)]
@@ -52,6 +56,10 @@ pub enum Command {
     /// Install, update or list the harness CLIs themselves
     #[command(subcommand)]
     Harness(HarnessCmd),
+
+    /// Run, check or get editor support for wscript automation/handler scripts
+    #[command(subcommand)]
+    Script(ScriptCmd),
 
     /// Manage package repositories
     #[command(subcommand)]
@@ -126,6 +134,32 @@ pub enum Command {
     /// Package authoring helpers
     #[command(subcommand)]
     Package(PackageCmd),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ScriptCmd {
+    /// Run an automation script against a live session (entry: fn main())
+    Run {
+        /// Path to the .wscript file
+        file: PathBuf,
+        /// Session pid (default: session in current directory, else newest)
+        #[arg(long)]
+        session: Option<u32>,
+    },
+    /// Type-check a script against the aicore API without running it
+    Check {
+        /// Path to the .wscript file
+        file: PathBuf,
+        /// Check as a harness handler (launch helpers + fs available)
+        #[arg(long)]
+        handler: bool,
+    },
+    /// Write aicore.wscripti (+ wscript.toml) for LSP/wscript-check support
+    Interface {
+        /// Directory to write into
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]

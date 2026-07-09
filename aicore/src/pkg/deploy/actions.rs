@@ -23,9 +23,22 @@ impl Scope {
 /// One planned filesystem effect. Plans are pure; apply executes them.
 #[derive(Debug, Clone)]
 pub enum Action {
-    CopyDir { src: PathBuf, dst: PathBuf },
-    CopyFile { src: PathBuf, dst: PathBuf },
+    CopyDir {
+        src: PathBuf,
+        dst: PathBuf,
+    },
+    CopyFile {
+        src: PathBuf,
+        dst: PathBuf,
+    },
     /// Generated content (e.g. an MCP decl rendered for a polyfill).
-    WriteFile { dst: PathBuf, contents: String },
-    MergeSettings { file: PathBuf, fmt: Fmt, fragment: serde_json::Value },
+    WriteFile {
+        dst: PathBuf,
+        contents: String,
+    },
+    MergeSettings {
+        file: PathBuf,
+        fmt: Fmt,
+        fragment: serde_json::Value,
+    },
 }

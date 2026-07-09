@@ -40,12 +40,30 @@ pub fn apply(
         let harness = planned.harness.name().to_string();
         match &planned.action {
             Action::CopyDir { src, dst } => {
-                copy_dir(src, dst, manifest, state, &harness, force, &mut report, &mut new_targets)?;
+                copy_dir(
+                    src,
+                    dst,
+                    manifest,
+                    state,
+                    &harness,
+                    force,
+                    &mut report,
+                    &mut new_targets,
+                )?;
             }
             Action::CopyFile { src, dst } => {
                 let bytes = std::fs::read(src)
                     .with_context(|| format!("failed to read {}", src.display()))?;
-                write_guarded(dst, &bytes, manifest, state, &harness, force, &mut report, &mut new_targets)?;
+                write_guarded(
+                    dst,
+                    &bytes,
+                    manifest,
+                    state,
+                    &harness,
+                    force,
+                    &mut report,
+                    &mut new_targets,
+                )?;
             }
             Action::WriteFile { dst, contents } => {
                 write_guarded(
@@ -59,7 +77,11 @@ pub fn apply(
                     &mut new_targets,
                 )?;
             }
-            Action::MergeSettings { file, fmt, fragment } => {
+            Action::MergeSettings {
+                file,
+                fmt,
+                fragment,
+            } => {
                 let current = match std::fs::read_to_string(file) {
                     Ok(s) => Some(s),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -73,10 +95,13 @@ pub fn apply(
                 }
                 let previous =
                     state.previous_written(&manifest.name, &harness, &file.display().to_string());
-                let out = merge::merge_settings(*fmt, current.as_deref(), fragment, &previous, force)?;
-                report
-                    .conflicts
-                    .extend(out.conflicts.iter().map(|p| format!("{}{}", file.display(), p)));
+                let out =
+                    merge::merge_settings(*fmt, current.as_deref(), fragment, &previous, force)?;
+                report.conflicts.extend(
+                    out.conflicts
+                        .iter()
+                        .map(|p| format!("{}{}", file.display(), p)),
+                );
                 if let Some(parent) = file.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -114,7 +139,16 @@ fn copy_dir(
         let rel = entry.strip_prefix(src).unwrap();
         let bytes =
             std::fs::read(&entry).with_context(|| format!("failed to read {}", entry.display()))?;
-        write_guarded(&dst.join(rel), &bytes, manifest, state, harness, force, report, new_targets)?;
+        write_guarded(
+            &dst.join(rel),
+            &bytes,
+            manifest,
+            state,
+            harness,
+            force,
+            report,
+            new_targets,
+        )?;
     }
     Ok(())
 }
@@ -123,8 +157,8 @@ fn walk_files(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for entry in std::fs::read_dir(&d)
-            .with_context(|| format!("failed to read dir {}", d.display()))?
+        for entry in
+            std::fs::read_dir(&d).with_context(|| format!("failed to read dir {}", d.display()))?
         {
             let path = entry?.path();
             if path.is_dir() {
@@ -167,7 +201,10 @@ fn write_guarded(
                         .entry(harness.to_string())
                         .or_default()
                         .files
-                        .push(FileRecord { path: dst_str, sha256: prev });
+                        .push(FileRecord {
+                            path: dst_str,
+                            sha256: prev,
+                        });
                 }
                 return Ok(());
             }
@@ -184,7 +221,10 @@ fn write_guarded(
         .entry(harness.to_string())
         .or_default()
         .files
-        .push(FileRecord { path: dst_str, sha256: new_hash });
+        .push(FileRecord {
+            path: dst_str,
+            sha256: new_hash,
+        });
     Ok(())
 }
 
@@ -251,9 +291,7 @@ pub fn undeploy(
         for s in &target.settings {
             let current = std::fs::read_to_string(&s.file).ok();
             let fmt = fmt_of(&s.file);
-            if let Some(out) =
-                merge::remove_settings(fmt, current.as_deref(), &s.written, force)?
-            {
+            if let Some(out) = merge::remove_settings(fmt, current.as_deref(), &s.written, force)? {
                 report
                     .conflicts
                     .extend(out.conflicts.iter().map(|p| format!("{}{}", s.file, p)));
@@ -312,16 +350,19 @@ mod tests {
         load_package(&dir).unwrap()
     }
 
-    fn plan_for(
-        manifest: &PackageManifest,
-        harnesses: &[HarnessId],
-        home: &Path,
-    ) -> Plan {
-        let targets = Targets { home, scope: Scope::User, project_root: home };
+    fn plan_for(manifest: &PackageManifest, harnesses: &[HarnessId], home: &Path) -> Plan {
+        let targets = Targets {
+            home,
+            scope: Scope::User,
+            project_root: home,
+        };
         let polyfills: Vec<AvailablePolyfill> = manifest
             .polyfills
             .iter()
-            .map(|decl| AvailablePolyfill { pkg_root: &manifest.root, decl })
+            .map(|decl| AvailablePolyfill {
+                pkg_root: &manifest.root,
+                decl,
+            })
             .collect();
         plan(&PlanRequest {
             manifest,
@@ -343,10 +384,18 @@ mod tests {
         let home = tmp.path();
         // Pre-existing codex config with a comment.
         std::fs::create_dir_all(home.join(".codex")).unwrap();
-        std::fs::write(home.join(".codex/config.toml"), "# precious\nmodel = \"gpt-5\"\n").unwrap();
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            "# precious\nmodel = \"gpt-5\"\n",
+        )
+        .unwrap();
 
         let manifest = sample();
-        let plan = plan_for(&manifest, &[HarnessId::Claude, HarnessId::Codex, HarnessId::Pi], home);
+        let plan = plan_for(
+            &manifest,
+            &[HarnessId::Claude, HarnessId::Codex, HarnessId::Pi],
+            home,
+        );
 
         // Every component either lands natively, is harness-restricted away,
         // or rides the pi polyfill — nothing should skip here.
@@ -354,29 +403,52 @@ mod tests {
 
         let mut state = DeployState::default();
         let report = apply(&plan, &manifest, &mut state, "direct", false).unwrap();
-        assert!(report.conflicts.is_empty(), "conflicts: {:?}", report.conflicts);
+        assert!(
+            report.conflicts.is_empty(),
+            "conflicts: {:?}",
+            report.conflicts
+        );
 
         // Files landed.
         assert!(home.join(".claude/skills/cargo-expert/SKILL.md").exists());
-        assert!(home.join(".claude/skills/cargo-expert/reference.md").exists());
+        assert!(
+            home.join(".claude/skills/cargo-expert/reference.md")
+                .exists()
+        );
         assert!(home.join(".claude/agents/code-reviewer.md").exists());
         assert!(home.join(".claude/commands/review.md").exists());
         assert!(home.join(".codex/skills/cargo-expert/SKILL.md").exists());
         // Shared skills dir used by pi.
         assert!(home.join(".agents/skills/cargo-expert/SKILL.md").exists());
         // pi polyfill extension + agent file in its component_dir.
-        assert!(home.join(".pi/agent/extensions/pi-subagents/index.ts").exists());
+        assert!(
+            home.join(".pi/agent/extensions/pi-subagents/index.ts")
+                .exists()
+        );
         assert!(home.join(".pi/agent/agents/code-reviewer.md").exists());
 
         // Settings merged.
-        let claude_settings: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(home.join(".claude/settings.json")).unwrap())
-                .unwrap();
-        assert_eq!(claude_settings["permissions"]["allow"][0], "Bash(cargo build:*)");
-        assert!(claude_settings["hooks"]["Stop"][0]["_aicore"].as_str().unwrap().contains("fmt-on-stop"));
+        let claude_settings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_settings["permissions"]["allow"][0],
+            "Bash(cargo build:*)"
+        );
+        assert!(
+            claude_settings["hooks"]["Stop"][0]["_aicore"]
+                .as_str()
+                .unwrap()
+                .contains("fmt-on-stop")
+        );
         let claude_json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
-        assert_eq!(claude_json["mcpServers"]["rust-analyzer"]["command"], "rust-analyzer-mcp");
+            serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            claude_json["mcpServers"]["rust-analyzer"]["command"],
+            "rust-analyzer-mcp"
+        );
         let codex_toml = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert!(codex_toml.contains("# precious"), "{codex_toml}");
         assert!(codex_toml.contains("sandbox_mode = \"workspace-write\""));
@@ -384,13 +456,28 @@ mod tests {
 
         // Idempotence: reapply -> byte-identical tree, no conflicts.
         let before = std::fs::read_to_string(home.join(".claude/settings.json")).unwrap();
-        let plan2 = plan_for(&manifest, &[HarnessId::Claude, HarnessId::Codex, HarnessId::Pi], home);
+        let plan2 = plan_for(
+            &manifest,
+            &[HarnessId::Claude, HarnessId::Codex, HarnessId::Pi],
+            home,
+        );
         let report2 = apply(&plan2, &manifest, &mut state, "direct", false).unwrap();
-        assert!(report2.conflicts.is_empty(), "conflicts: {:?}", report2.conflicts);
-        assert_eq!(before, std::fs::read_to_string(home.join(".claude/settings.json")).unwrap());
+        assert!(
+            report2.conflicts.is_empty(),
+            "conflicts: {:?}",
+            report2.conflicts
+        );
+        assert_eq!(
+            before,
+            std::fs::read_to_string(home.join(".claude/settings.json")).unwrap()
+        );
 
         // User edits a deployed skill file: redeploy without force keeps it.
-        std::fs::write(home.join(".claude/skills/cargo-expert/SKILL.md"), "user edit").unwrap();
+        std::fs::write(
+            home.join(".claude/skills/cargo-expert/SKILL.md"),
+            "user edit",
+        )
+        .unwrap();
         let plan3 = plan_for(&manifest, &[HarnessId::Claude], home);
         let report3 = apply(&plan3, &manifest, &mut state, "direct", false).unwrap();
         assert!(report3.conflicts.iter().any(|c| c.contains("SKILL.md")));
@@ -401,16 +488,21 @@ mod tests {
 
         // Undeploy everything (force to clear the user-edited skill).
         let report = undeploy(&manifest.name, None, &mut state, true).unwrap();
-        assert!(report.conflicts.is_empty(), "conflicts: {:?}", report.conflicts);
+        assert!(
+            report.conflicts.is_empty(),
+            "conflicts: {:?}",
+            report.conflicts
+        );
         assert!(!home.join(".claude/skills/cargo-expert").exists());
         assert!(!home.join(".agents/skills/cargo-expert").exists());
         assert!(!home.join(".pi/agent/extensions/pi-subagents").exists());
         let codex_toml = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert!(codex_toml.contains("# precious"));
         assert!(!codex_toml.contains("sandbox_mode"));
-        let claude_settings: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(home.join(".claude/settings.json")).unwrap())
-                .unwrap();
+        let claude_settings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(claude_settings, serde_json::json!({}));
         assert!(state.deployments.is_empty());
     }
@@ -435,7 +527,13 @@ mod tests {
         );
 
         // Undeploy omp too: now it goes.
-        undeploy(&manifest.name, Some(&["omp".to_string()]), &mut state, false).unwrap();
+        undeploy(
+            &manifest.name,
+            Some(&["omp".to_string()]),
+            &mut state,
+            false,
+        )
+        .unwrap();
         assert!(!home.join(".agents/skills/cargo-expert").exists());
         assert!(state.deployments.is_empty());
     }
@@ -470,7 +568,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         let manifest = sample();
-        let targets = Targets { home, scope: Scope::User, project_root: home };
+        let targets = Targets {
+            home,
+            scope: Scope::User,
+            project_root: home,
+        };
         let err = plan(&PlanRequest {
             manifest: &manifest,
             harnesses: &[HarnessId::Copilot],
@@ -488,7 +590,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
         let manifest = sample();
-        let targets = Targets { home, scope: Scope::User, project_root: home };
+        let targets = Targets {
+            home,
+            scope: Scope::User,
+            project_root: home,
+        };
         let err = plan(&PlanRequest {
             manifest: &manifest,
             harnesses: &[HarnessId::Copilot],

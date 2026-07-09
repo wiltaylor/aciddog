@@ -26,7 +26,11 @@ pub struct Ctx<'a> {
 impl<'a> Ctx<'a> {
     pub fn new(dirs: &'a Dirs, scope: Scope) -> Result<Self> {
         let project_root = std::env::current_dir().context("cannot determine cwd")?;
-        Ok(Ctx { dirs, scope, project_root })
+        Ok(Ctx {
+            dirs,
+            scope,
+            project_root,
+        })
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -44,7 +48,11 @@ impl<'a> Ctx<'a> {
     }
 
     fn targets(&self) -> Targets<'_> {
-        Targets { home: &self.dirs.home, scope: self.scope, project_root: &self.project_root }
+        Targets {
+            home: &self.dirs.home,
+            scope: self.scope,
+            project_root: &self.project_root,
+        }
     }
 
     fn harness_ids(&self, requested: &[String]) -> Result<Vec<HarnessId>> {
@@ -57,9 +65,7 @@ impl<'a> Ctx<'a> {
         }
         requested
             .iter()
-            .map(|h| {
-                HarnessId::parse(h).ok_or_else(|| anyhow::anyhow!("unknown harness '{h}'"))
-            })
+            .map(|h| HarnessId::parse(h).ok_or_else(|| anyhow::anyhow!("unknown harness '{h}'")))
             .collect()
     }
 }
@@ -78,7 +84,10 @@ pub fn repo_add(dirs: &Dirs, url: &str, name: Option<&str>) -> Result<()> {
     if let Some(existing) = refs.repos.iter_mut().find(|r| r.name == name) {
         existing.url = url.to_string();
     } else {
-        refs.repos.push(RepoRef { name: name.clone(), url: url.to_string() });
+        refs.repos.push(RepoRef {
+            name: name.clone(),
+            url: url.to_string(),
+        });
     }
     std::fs::create_dir_all(path.parent().unwrap())?;
     std::fs::write(&path, wclout::emit_repo_refs(&refs))?;
@@ -167,11 +176,20 @@ pub fn info(dirs: &Dirs, name: &str) -> Result<()> {
     };
     line("skills", m.skills.iter().map(|s| s.name.as_str()).collect());
     line("agents", m.agents.iter().map(|s| s.name.as_str()).collect());
-    line("commands", m.commands.iter().map(|s| s.name.as_str()).collect());
+    line(
+        "commands",
+        m.commands.iter().map(|s| s.name.as_str()).collect(),
+    );
     line("mcp", m.mcps.iter().map(|s| s.name.as_str()).collect());
     line("hooks", m.hooks.iter().map(|s| s.name.as_str()).collect());
-    line("settings", m.settings.iter().map(|s| s.harness.as_str()).collect());
-    line("polyfills", m.polyfills.iter().map(|s| s.name.as_str()).collect());
+    line(
+        "settings",
+        m.settings.iter().map(|s| s.harness.as_str()).collect(),
+    );
+    line(
+        "polyfills",
+        m.polyfills.iter().map(|s| s.name.as_str()).collect(),
+    );
     Ok(())
 }
 
@@ -200,7 +218,13 @@ pub fn list(ctx: &Ctx, available: bool) -> Result<()> {
             .get(&p.name)
             .map(|d| d.targets.keys().cloned().collect::<Vec<_>>().join(","))
             .unwrap_or_else(|| "not deployed".to_string());
-        println!("{:<24} {:<10} {:<14} {}", p.name, p.version, &p.rev[..12], targets);
+        println!(
+            "{:<24} {:<10} {:<14} {}",
+            p.name,
+            p.version,
+            &p.rev[..12],
+            targets
+        );
     }
     Ok(())
 }
@@ -259,7 +283,9 @@ pub fn install(
 }
 
 fn check_dep_version(lock: &LockFile, dep: &DependsDecl) -> Result<()> {
-    let Some(req) = &dep.version else { return Ok(()) };
+    let Some(req) = &dep.version else {
+        return Ok(());
+    };
     let entry = resolve::require_locked(lock, &dep.pkg)?;
     let req = semver::VersionReq::parse(req)
         .with_context(|| format!("bad version requirement '{req}' for {}", dep.pkg))?;
@@ -335,15 +361,17 @@ pub fn deploy_one(
     let mut polyfills: Vec<AvailablePolyfill> = manifest
         .polyfills
         .iter()
-        .map(|decl| AvailablePolyfill { pkg_root: &manifest.root, decl })
+        .map(|decl| AvailablePolyfill {
+            pkg_root: &manifest.root,
+            decl,
+        })
         .collect();
     for m in &dep_manifests {
         if m.name != manifest.name {
-            polyfills.extend(
-                m.polyfills
-                    .iter()
-                    .map(|decl| AvailablePolyfill { pkg_root: &m.root, decl }),
-            );
+            polyfills.extend(m.polyfills.iter().map(|decl| AvailablePolyfill {
+                pkg_root: &m.root,
+                decl,
+            }));
         }
     }
 
@@ -366,20 +394,46 @@ pub fn deploy_one(
     }
 
     if dry_run {
-        println!("plan for {} ({} actions):", manifest.name, plan.actions.len());
+        println!(
+            "plan for {} ({} actions):",
+            manifest.name,
+            plan.actions.len()
+        );
         for a in &plan.actions {
             match &a.action {
                 Action::CopyDir { src, dst } => {
-                    println!("  [{}] {} copy-dir {} -> {}", a.harness.name(), a.what, src.display(), dst.display())
+                    println!(
+                        "  [{}] {} copy-dir {} -> {}",
+                        a.harness.name(),
+                        a.what,
+                        src.display(),
+                        dst.display()
+                    )
                 }
                 Action::CopyFile { src, dst } => {
-                    println!("  [{}] {} copy {} -> {}", a.harness.name(), a.what, src.display(), dst.display())
+                    println!(
+                        "  [{}] {} copy {} -> {}",
+                        a.harness.name(),
+                        a.what,
+                        src.display(),
+                        dst.display()
+                    )
                 }
                 Action::WriteFile { dst, .. } => {
-                    println!("  [{}] {} write {}", a.harness.name(), a.what, dst.display())
+                    println!(
+                        "  [{}] {} write {}",
+                        a.harness.name(),
+                        a.what,
+                        dst.display()
+                    )
                 }
                 Action::MergeSettings { file, .. } => {
-                    println!("  [{}] {} merge into {}", a.harness.name(), a.what, file.display())
+                    println!(
+                        "  [{}] {} merge into {}",
+                        a.harness.name(),
+                        a.what,
+                        file.display()
+                    )
                 }
             }
         }
@@ -424,8 +478,11 @@ pub fn undeploy_cmd(
     } else {
         packages.to_vec()
     };
-    let harness_filter: Option<Vec<String>> =
-        if harnesses.is_empty() { None } else { Some(harnesses.to_vec()) };
+    let harness_filter: Option<Vec<String>> = if harnesses.is_empty() {
+        None
+    } else {
+        Some(harnesses.to_vec())
+    };
 
     for name in names {
         let report = undeploy_state(&name, harness_filter.as_deref(), &mut state, force)?;
@@ -493,7 +550,15 @@ pub fn update(ctx: &Ctx, packages: &[String], dry_run: bool) -> Result<()> {
             .map(|d| d.targets.keys().cloned().collect())
             .unwrap_or_default();
         if !deployed_harnesses.is_empty() {
-            deploy_one(ctx, &resolved.manifest, &deployed_harnesses, false, false, false, "direct")?;
+            deploy_one(
+                ctx,
+                &resolved.manifest,
+                &deployed_harnesses,
+                false,
+                false,
+                false,
+                "direct",
+            )?;
         }
 
         resolve::upsert_lock(
@@ -509,7 +574,10 @@ pub fn update(ctx: &Ctx, packages: &[String], dry_run: bool) -> Result<()> {
     if !dry_run && changed > 0 {
         resolve::write_lock(&lock_path, &lock)?;
     }
-    println!("{changed} package(s) updated{}", if dry_run { " (dry run)" } else { "" });
+    println!(
+        "{changed} package(s) updated{}",
+        if dry_run { " (dry run)" } else { "" }
+    );
     Ok(())
 }
 
@@ -546,7 +614,11 @@ pub fn doctor(ctx: &Ctx, matrix: bool) -> Result<()> {
     // Harnesses detected.
     let detected = detect_all(&ctx.dirs.home);
     for h in HarnessId::ALL {
-        let mark = if detected.contains(&h) { "detected" } else { "not found" };
+        let mark = if detected.contains(&h) {
+            "detected"
+        } else {
+            "not found"
+        };
         println!("harness {:<10} {mark}", h.name());
     }
     if detected.contains(&HarnessId::Pi) {
@@ -563,8 +635,7 @@ pub fn doctor(ctx: &Ctx, matrix: bool) -> Result<()> {
         for (harness, target) in &dep.targets {
             for f in &target.files {
                 match std::fs::read(&f.path) {
-                    Ok(bytes)
-                        if super::deploy::state::sha256_hex(&bytes) == f.sha256 => {}
+                    Ok(bytes) if super::deploy::state::sha256_hex(&bytes) == f.sha256 => {}
                     Ok(_) => {
                         println!("drift: {pkg}/{harness}: user-modified {}", f.path);
                         drift += 1;
@@ -732,7 +803,9 @@ pub fn profile_remove(dirs: &Dirs, name: &str) -> Result<()> {
     let via = format!("profile:{name}");
 
     for u in &profile.uses {
-        let Some(dep) = state.deployments.get_mut(&u.pkg) else { continue };
+        let Some(dep) = state.deployments.get_mut(&u.pkg) else {
+            continue;
+        };
         dep.via.retain(|v| v != &via);
         if dep.via.is_empty() {
             let report = undeploy_state(&u.pkg, None, &mut state, false)?;

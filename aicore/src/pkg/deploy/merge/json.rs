@@ -44,8 +44,7 @@ pub(crate) fn merge_value(
             match slot {
                 Value::Array(arr) => {
                     // Replace same-marker entries, append the rest.
-                    let markers: Vec<&str> =
-                        entries.iter().filter_map(marker_of).collect();
+                    let markers: Vec<&str> = entries.iter().filter_map(marker_of).collect();
                     arr.retain(|e| marker_of(e).is_none_or(|m| !markers.contains(&m)));
                     arr.extend(entries.iter().cloned());
                 }
@@ -54,8 +53,12 @@ pub(crate) fn merge_value(
                 }
                 other => {
                     // Existing non-array value: honour the guard.
-                    match decide(Some(other), previous_replace(previous, &pointer), new, force)
-                    {
+                    match decide(
+                        Some(other),
+                        previous_replace(previous, &pointer),
+                        new,
+                        force,
+                    ) {
                         Decision::Write => *other = Value::Array(entries.clone()),
                         Decision::Conflict => {
                             conflicts.push(pointer);
@@ -64,7 +67,10 @@ pub(crate) fn merge_value(
                     }
                 }
             }
-            written.push(Written { pointer, kind: WrittenKind::AppendMarked { entries } });
+            written.push(Written {
+                pointer,
+                kind: WrittenKind::AppendMarked { entries },
+            });
         } else {
             let cur = root.pointer(&pointer);
             match decide(cur, previous_replace(previous, &pointer), new, force) {
@@ -146,7 +152,9 @@ fn ensure_path<'a>(root: &'a mut Value, path: &[String]) -> Result<&'a mut Value
 }
 
 fn remove_pointer(root: &mut Value, pointer: &str) {
-    let Some((parent_ptr, key)) = pointer.rsplit_once('/') else { return };
+    let Some((parent_ptr, key)) = pointer.rsplit_once('/') else {
+        return;
+    };
     let key = key.replace("~1", "/").replace("~0", "~");
     let parent = if parent_ptr.is_empty() {
         Some(root)

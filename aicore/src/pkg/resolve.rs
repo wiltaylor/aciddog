@@ -35,15 +35,26 @@ pub fn load_known_repos(dirs: &Dirs, fetch: bool) -> Result<Vec<KnownRepo>> {
         }
         let manifest = load::load_repo_manifest(&cache)
             .with_context(|| format!("repo '{}' has an invalid repo.wcl", r.name))?;
-        out.push(KnownRepo { name: r.name, url: r.url, cache, manifest });
+        out.push(KnownRepo {
+            name: r.name,
+            url: r.url,
+            cache,
+            manifest,
+        });
     }
     Ok(out)
 }
 
 /// Where a resolvable package lives.
 pub enum PackageSource<'r> {
-    InRepo { repo: &'r KnownRepo, path: String },
-    External { repo: &'r KnownRepo, decl: &'r RepoExternalDecl },
+    InRepo {
+        repo: &'r KnownRepo,
+        path: String,
+    },
+    External {
+        repo: &'r KnownRepo,
+        decl: &'r RepoExternalDecl,
+    },
 }
 
 /// Find `name` (optionally "repo/name") across repo manifests.
@@ -62,13 +73,19 @@ pub fn find_package<'r>(repos: &'r [KnownRepo], name: &str) -> Result<(String, P
             if p.name == pkg_name {
                 found.push((
                     pkg_name.to_string(),
-                    PackageSource::InRepo { repo, path: p.path.clone() },
+                    PackageSource::InRepo {
+                        repo,
+                        path: p.path.clone(),
+                    },
                 ));
             }
         }
         for e in &repo.manifest.externals {
             if e.name == pkg_name {
-                found.push((pkg_name.to_string(), PackageSource::External { repo, decl: e }));
+                found.push((
+                    pkg_name.to_string(),
+                    PackageSource::External { repo, decl: e },
+                ));
             }
         }
     }
@@ -107,25 +124,35 @@ pub fn resolve(
     let (repo_name, cache, subdir) = match &source {
         PackageSource::InRepo { repo, path } => {
             let sub = path.trim_start_matches("./").trim_end_matches('/');
-            (repo.name.clone(), repo.cache.clone(), Some(sub.to_string()).filter(|s| !s.is_empty() && s != "."))
+            (
+                repo.name.clone(),
+                repo.cache.clone(),
+                Some(sub.to_string()).filter(|s| !s.is_empty() && s != "."),
+            )
         }
         PackageSource::External { repo, decl } => {
             let cache = store::ensure_cloned(dirs, &decl.git)
                 .with_context(|| format!("external '{}' ({})", decl.name, decl.git))?;
             gitio::fetch(&cache).ok();
-            let sub = decl.path.as_deref().map(|p| p.trim_start_matches("./").trim_end_matches('/').to_string());
-            (repo.name.clone(), cache, sub.filter(|s| !s.is_empty() && s != "."))
+            let sub = decl
+                .path
+                .as_deref()
+                .map(|p| p.trim_start_matches("./").trim_end_matches('/').to_string());
+            (
+                repo.name.clone(),
+                cache,
+                sub.filter(|s| !s.is_empty() && s != "."),
+            )
         }
     };
 
     let want_ref: Option<String> = match (&source, want) {
         (_, Some(w)) => Some(w.to_string()),
-        (PackageSource::External { decl, .. }, None) => {
-            decl.tag.clone().or(decl.rev.clone()).or(decl
-                .branch
-                .as_ref()
-                .map(|b| format!("origin/{b}")))
-        }
+        (PackageSource::External { decl, .. }, None) => decl
+            .tag
+            .clone()
+            .or(decl.rev.clone())
+            .or(decl.branch.as_ref().map(|b| format!("origin/{b}"))),
         (PackageSource::InRepo { .. }, None) => None,
     };
 
@@ -142,7 +169,13 @@ pub fn resolve(
     let manifest = load::load_package(&store_path)
         .with_context(|| format!("package '{pkg_name}' at {rev} has an invalid package.wcl"))?;
 
-    Ok(Resolved { name: pkg_name, repo: repo_name, rev, store_path, manifest })
+    Ok(Resolved {
+        name: pkg_name,
+        repo: repo_name,
+        rev,
+        store_path,
+        manifest,
+    })
 }
 
 // ---- lockfile helpers -------------------------------------------------------

@@ -23,18 +23,14 @@ impl Dirs {
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
 
-        let config = env_path("AICORE_CONFIG_DIR").unwrap_or_else(|| {
-            xdg_dir("XDG_CONFIG_HOME", &home, ".config").join("aicore")
-        });
-        let cache = env_path("AICORE_CACHE_DIR").unwrap_or_else(|| {
-            xdg_dir("XDG_CACHE_HOME", &home, ".cache").join("aicore")
-        });
-        let data = env_path("AICORE_DATA_DIR").unwrap_or_else(|| {
-            xdg_dir("XDG_DATA_HOME", &home, ".local/share").join("aicore")
-        });
-        let state = env_path("AICORE_STATE_DIR").unwrap_or_else(|| {
-            xdg_dir("XDG_STATE_HOME", &home, ".local/state").join("aicore")
-        });
+        let config = env_path("AICORE_CONFIG_DIR")
+            .unwrap_or_else(|| xdg_dir("XDG_CONFIG_HOME", &home, ".config").join("aicore"));
+        let cache = env_path("AICORE_CACHE_DIR")
+            .unwrap_or_else(|| xdg_dir("XDG_CACHE_HOME", &home, ".cache").join("aicore"));
+        let data = env_path("AICORE_DATA_DIR")
+            .unwrap_or_else(|| xdg_dir("XDG_DATA_HOME", &home, ".local/share").join("aicore"));
+        let state = env_path("AICORE_STATE_DIR")
+            .unwrap_or_else(|| xdg_dir("XDG_STATE_HOME", &home, ".local/state").join("aicore"));
         let runtime = env_path("AICORE_RUNTIME_DIR").unwrap_or_else(|| {
             match std::env::var_os("XDG_RUNTIME_DIR") {
                 Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("aicore"),
@@ -42,7 +38,14 @@ impl Dirs {
             }
         });
 
-        Dirs { home, config, runtime, cache, data, state }
+        Dirs {
+            home,
+            config,
+            runtime,
+            cache,
+            data,
+            state,
+        }
     }
 
     pub fn config_file(&self) -> PathBuf {
@@ -84,7 +87,9 @@ impl Dirs {
 }
 
 fn env_path(var: &str) -> Option<PathBuf> {
-    std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from)
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 fn xdg_dir(var: &str, home: &Path, fallback: &str) -> PathBuf {
@@ -96,7 +101,11 @@ fn xdg_dir(var: &str, home: &Path, fallback: &str) -> PathBuf {
 
 pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    match std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path) {
+    match std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+    {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
