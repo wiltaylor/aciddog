@@ -93,9 +93,11 @@ build stages stay on node/rust bookworm.
   into `$HOME/.local`. Covers claude-code/codex/copilot/pi (npm), omp, +
   `HARNESS_EXTRA_NPM`. Env catalog is in `docker-compose.yml`.
 - **Isolated per-workspace desktops:** each workspace gets its own X server —
-  `desktop-up <N>` starts `Xvfb :N` + icewm (dark IceAdwaita; config via
-  `docker/icewm/` → `/etc/icewm`) + `x11vnc :5900+N` (N = the workspace's
-  server-assigned number, smallest free), spawned lazily by the bridge
+  `desktop-up <N>` starts TigerVNC `Xvnc :N` (X server + VNC on 5900+N in one
+  process; `-AcceptSetDesktopSize` + noVNC `resizeSession` keep the X session
+  sized to its pane) + icewm (dark IceAdwaita; config via `docker/icewm/` →
+  `/etc/icewm`) (N = the workspace's server-assigned number, smallest free),
+  spawned lazily by the bridge
   (`bridge/src/desktop.rs`) when first used. A pane's shell runs
   `webui display` from `/etc/bashrc` (keyed on `HERDR_WORKSPACE_ID`, which the
   bridge sets in the PTY env) to set `DISPLAY`. One websockify (TokenFile

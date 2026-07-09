@@ -1,11 +1,15 @@
 #!/bin/sh
 # desktop-up <N> — ensure an isolated X desktop on display :N is fully up
-# (Xvfb + icewm + x11vnc on port 5900+N). Idempotent AND self-healing: it
-# checks that each component's actual PROCESS is running — not merely that a
-# socket file exists — so a desktop whose server died (leaving a stale
-# /tmp/.X11-unix socket behind, e.g. after a container/stack restart) is
+# (TigerVNC Xvnc serving VNC on port 5900+N, with icewm on top). Idempotent AND
+# self-healing: it checks that each component's actual PROCESS is running — not
+# merely that a socket file exists — so a desktop whose server died (leaving a
+# stale /tmp/.X11-unix socket behind, e.g. after a container/stack restart) is
 # restarted rather than falsely reported as up. Called by the bridge when a
 # workspace's desktop is first needed.
+#
+# Xvnc is both the X server and the VNC server in one process, and it accepts
+# the client's SetDesktopSize (RandR resize) — noVNC's resizeSession uses that
+# to keep the X session sized to its pane, like PTYs track their pane size.
 set -u
 
 N="${1:-}"
@@ -17,17 +21,20 @@ disp=":$N"
 vncport=$((5900 + N))
 export HOME=/home/overseer
 
-# Xvfb: (re)start if no server process is actually running for this display.
+# Xvnc: (re)start if no server process is actually running for this display.
 # A leftover socket/lock from a dead server would otherwise block a fresh start.
-if ! pgrep -f "Xvfb $disp " >/dev/null 2>&1; then
+# The -geometry is only the pre-connect default; connected viewers resize it.
+if ! pgrep -f "Xvnc $disp " >/dev/null 2>&1; then
     rm -f "/tmp/.X11-unix/X$N" "/tmp/.X$N-lock"
-    Xvfb "$disp" -screen 0 1600x900x24 -nolisten tcp -noreset >/dev/null 2>&1 &
+    Xvnc "$disp" -geometry 1600x900 -depth 24 -rfbport "$vncport" \
+        -SecurityTypes None -AlwaysShared -AcceptSetDesktopSize \
+        -localhost -desktop "terrarium:$N" >/dev/null 2>&1 &
     i=0
     while [ ! -S "/tmp/.X11-unix/X$N" ] && [ "$i" -lt 50 ]; do
         sleep 0.1
         i=$((i + 1))
     done
-    [ -S "/tmp/.X11-unix/X$N" ] || { echo "desktop-up: Xvfb :$N did not start" >&2; exit 1; }
+    [ -S "/tmp/.X11-unix/X$N" ] || { echo "desktop-up: Xvnc :$N did not start" >&2; exit 1; }
 fi
 
 # Window manager: start icewm (taskbar included; themed via /etc/icewm) if
@@ -35,12 +42,6 @@ fi
 if ! DISPLAY="$disp" wmctrl -m >/dev/null 2>&1; then
     DISPLAY="$disp" icewm >/dev/null 2>&1 &
     DISPLAY="$disp" xsetroot -solid "#0B0D10" >/dev/null 2>&1 || true
-fi
-
-# x11vnc: (re)start if none is serving this display's port.
-if ! pgrep -f "x11vnc -display $disp " >/dev/null 2>&1; then
-    x11vnc -display "$disp" -forever -shared -nopw -rfbport "$vncport" -quiet -bg \
-        -noxdamage >/dev/null 2>&1
 fi
 
 echo "desktop :$N up (vnc $vncport)"

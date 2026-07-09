@@ -40,10 +40,11 @@ panes — any mix of:
 
 - **Terminal** — a live shell (xterm.js over the PTY WebSocket).
 - **Desktop** — a live [noVNC](https://novnc.com/) view of the workspace's
-  **own isolated desktop** (its own Xvfb X server running
-  [IceWM](https://ice-wm.org/), dark-themed, with a taskbar). GUI apps launched
-  from a terminal in that workspace appear only on its desktop; launching one
-  auto-reveals a desktop pane.
+  **own isolated desktop** (its own TigerVNC Xvnc X server running
+  [IceWM](https://ice-wm.org/), dark-themed, with a taskbar). The desktop
+  resolution follows the pane's size, and GUI apps launched from a terminal in
+  that workspace appear only on its desktop; launching one auto-reveals a
+  desktop pane.
 - **Web** — an in-app browser (URL bar + back/forward/refresh) that previews
   web apps through a transparent reverse proxy. Clicking a URL printed in a
   terminal opens it in a web pane in the same workspace.

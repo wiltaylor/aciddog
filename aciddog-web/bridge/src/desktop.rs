@@ -1,9 +1,11 @@
 //! Per-workspace isolated desktops. Each workspace gets its own X server
-//! (`Xvfb :N` + icewm + `x11vnc :5900+N`, where N is the workspace number),
-//! spawned lazily via `desktop-up`. One websockify (TokenFile plugin) fans out
-//! to the right VNC by `?token=N`; we keep its token file in sync here. When a
-//! desktop comes up we also watch it for new windows and reveal the
-//! workspace's desktop pane (creating one if needed) via `ui.open_desktop`.
+//! (TigerVNC `Xvnc :N` serving VNC on 5900+N + icewm, where N is the workspace
+//! number), spawned lazily via `desktop-up`. Xvnc accepts SetDesktopSize, so
+//! the X session tracks the browser pane's size. One websockify (TokenFile
+//! plugin) fans out to the right VNC by `?token=N`; we keep its token file in
+//! sync here. When a desktop comes up we also watch it for new windows and
+//! reveal the workspace's desktop pane (creating one if needed) via
+//! `ui.open_desktop`.
 
 use std::collections::HashSet;
 use std::process::Stdio;

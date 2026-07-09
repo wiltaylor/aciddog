@@ -18,7 +18,7 @@ if [ -n "${HERDR_WEB_PASS:-}" ]; then
 fi
 
 # web↔agent control channel + paste scratch dir + websockify token file
-# (owned by overseer). The token file maps ?token=N → per-workspace x11vnc.
+# (owned by overseer). The token file maps ?token=N → per-workspace Xvnc.
 mkdir -p /home/overseer/.webui/pastes || true
 touch /home/overseer/.webui/vnc-tokens || true
 chown -R overseer:overseer /home/overseer/.webui || true

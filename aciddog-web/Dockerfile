@@ -22,7 +22,7 @@ RUN cargo build --release --bin terrarium-bridge --bin previewproxy --bin webui
 # scripts are unpinned/unchecksummed — pin versions if that matters to you.
 FROM fedora:42 AS runtime
 RUN dnf -y install \
-      nginx xorg-x11-server-Xvfb x11vnc python3-websockify icewm xterm wmctrl \
+      nginx tigervnc-server-minimal python3-websockify icewm xterm wmctrl xsetroot \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
       git gh ripgrep nodejs npm golang rust cargo fastfetch \
       gawk tar gzip xz findutils \
