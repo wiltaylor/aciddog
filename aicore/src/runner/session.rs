@@ -44,4 +44,6 @@ pub struct SessionShared {
     pub signals_tx: mpsc::Sender<super::state::StateSignal>,
     /// Notified once when the child exits; carries the exit code.
     pub exited_rx: watch::Receiver<Option<i32>>,
+    /// Maps raw hook.event calls into state signals.
+    pub adapter: Arc<dyn super::state::adapter::HarnessAdapter>,
 }

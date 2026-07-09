@@ -39,16 +39,34 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
     let socket_path = registry::socket_path(dirs, pid);
     let _ = std::fs::remove_file(&socket_path);
 
+    // Per-harness launch injection (hook flags, extension assets).
+    let adapter: Arc<dyn state::adapter::HarnessAdapter> =
+        Arc::from(state::adapter::adapter_for(harness));
+    let hooks_wanted = overrides.and_then(|h| h.hooks).unwrap_or(true);
+    let launch_ctx = state::adapter::LaunchCtx {
+        socket_path: &socket_path,
+        cache_dir: &dirs.ext_cache(),
+        home: &dirs.home,
+        user_args: args,
+    };
+    let plan = if hooks_wanted {
+        adapter.prepare_launch(&launch_ctx)?
+    } else {
+        use state::adapter::HarnessAdapter as _;
+        state::adapter::HeuristicsOnly.prepare_launch(&launch_ctx)?
+    };
+
     // Raw mode before spawn so the child never sees a cooked terminal.
     let guard = term::RawGuard::new();
     let (rows, cols) = term::size();
 
-    let envs = vec![
+    let mut envs = vec![
         ("AICORE".to_string(), "1".to_string()),
         ("AICORE_SOCKET".to_string(), socket_path.display().to_string()),
         ("AICORE_SESSION".to_string(), pid.to_string()),
     ];
-    let pty_session = pty::spawn(&bin, args, pty::size(rows, cols), &envs)?;
+    envs.extend(plan.extra_env.iter().cloned());
+    let pty_session = pty::spawn(&bin, &plan.args, pty::size(rows, cols), &envs)?;
 
     let master = Arc::new(Mutex::new(pty_session.master));
     let pty_writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(pty_session.writer));
@@ -77,8 +95,7 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         socket: socket_path.display().to_string(),
         aicore_version: env!("CARGO_PKG_VERSION").to_string(),
         interactive: guard.interactive(),
-        // Flips per-harness once adapters wire native hook signals.
-        capabilities: session::Capabilities { hooks: false, waiting_subagents: false },
+        capabilities: plan.capabilities,
     });
 
     let shared = session::SessionShared {
@@ -89,6 +106,7 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         events_tx: events_tx.clone(),
         signals_tx: signals_tx.clone(),
         exited_rx: exited_rx.clone(),
+        adapter: Arc::clone(&adapter),
     };
 
     registry::write(
@@ -166,8 +184,7 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         tokio::spawn(socket::serve(listener, shared.clone()));
         let engine_params = state::EngineParams {
             rules: state::heuristics::ruleset_for(harness, overrides),
-            // Flipped per-harness once adapters wire native blocked hooks.
-            trust_blocked_from_hooks: false,
+            trust_blocked_from_hooks: plan.trust_blocked_from_hooks,
         };
         tokio::spawn(state::engine_loop(
             engine_params,

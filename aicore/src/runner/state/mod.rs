@@ -1,4 +1,9 @@
+pub mod adapter;
+pub mod claude;
+pub mod codex;
 pub mod heuristics;
+pub mod opencode;
+pub mod pi;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

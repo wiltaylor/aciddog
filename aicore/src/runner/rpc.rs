@@ -80,6 +80,21 @@ pub async fn dispatch(shared: &SessionShared, method: &str, params: Value) -> Re
             let snap = shared.state_rx.borrow().clone();
             serde_json::to_value(&snap).map_err(|e| RpcError::internal(e.to_string()))
         }
+        "hook.event" => {
+            let event = params
+                .get("event")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("hook.event needs 'event'"))?;
+            let payload = params.get("payload").cloned().unwrap_or(Value::Null);
+            if let Some(signal) = shared.adapter.map_hook_event(event, &payload) {
+                shared
+                    .signals_tx
+                    .send(signal)
+                    .await
+                    .map_err(|e| RpcError::internal(e.to_string()))?;
+            }
+            Ok(json!({"ok": true}))
+        }
         "state.report" => {
             let source = params
                 .get("source")
