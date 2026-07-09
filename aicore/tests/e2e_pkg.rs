@@ -1,0 +1,303 @@
+//! End-to-end package-manager tests: a local git repo fixture (file:// URL),
+//! a fake $HOME with pre-seeded harness trees, and the real `aicore` binary
+//! driven through repo add -> install -> deploy -> update -> remove.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use assert_cmd::prelude::*;
+
+struct World {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+    fixture: PathBuf,
+    cwd: PathBuf,
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
+        ])
+        .args(args)
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+fn copy_tree(src: &Path, dst: &Path) {
+    for entry in walkdir(src) {
+        let rel = entry.strip_prefix(src).unwrap();
+        let to = dst.join(rel);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::copy(&entry, &to).unwrap();
+    }
+}
+
+fn walkdir(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+impl World {
+    fn new() -> World {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let home = base.join("home");
+        let fixture = base.join("fixture-repo");
+        let cwd = base.join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // Fake harness trees so detection and merges have targets.
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            "# precious comment\nmodel = \"gpt-5\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".pi/agent")).unwrap();
+
+        // Git repo fixture: repo.wcl + the sample package under packages/.
+        std::fs::create_dir_all(&fixture).unwrap();
+        std::fs::write(
+            fixture.join("repo.wcl"),
+            r#"repo "testrepo" {
+  description = "e2e fixture"
+  package "rust-dev" { path = "./packages/rust-dev" }
+  package "base-skills" { path = "./packages/base-skills" }
+}
+"#,
+        )
+        .unwrap();
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/sample-pkg");
+        copy_tree(&sample, &fixture.join("packages/rust-dev"));
+        // Minimal dependency package (rust-dev depends on it).
+        let base_pkg = fixture.join("packages/base-skills");
+        std::fs::create_dir_all(base_pkg.join("skills/basics")).unwrap();
+        std::fs::write(
+            base_pkg.join("skills/basics/SKILL.md"),
+            "---\nname: basics\ndescription: base skill\n---\nBasics.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base_pkg.join("package.wcl"),
+            r#"package "base-skills" {
+  version     = "1.0.0"
+  description = "Base skills"
+  skill "basics" { path = "./skills/basics" }
+}
+"#,
+        )
+        .unwrap();
+        git(&fixture, &["init", "--quiet", "--initial-branch=main"]);
+        git(&fixture, &["add", "."]);
+        git(&fixture, &["commit", "--quiet", "-m", "v1.2.0"]);
+        git(&fixture, &["tag", "v1.2.0"]);
+
+        World { _tmp: tmp, home, fixture, cwd }
+    }
+
+    fn aicore(&self) -> Command {
+        let mut cmd = Command::cargo_bin("aicore").unwrap();
+        let base = self.home.parent().unwrap();
+        cmd.current_dir(&self.cwd)
+            .env("AICORE_HOME_OVERRIDE", &self.home)
+            .env("AICORE_CONFIG_DIR", base.join("xdg/config"))
+            .env("AICORE_CACHE_DIR", base.join("xdg/cache"))
+            .env("AICORE_DATA_DIR", base.join("xdg/data"))
+            .env("AICORE_STATE_DIR", base.join("xdg/state"))
+            .env("AICORE_RUNTIME_DIR", base.join("xdg/runtime"))
+            // Keep detection off the real machine's PATH binaries.
+            .env("PATH", "/usr/bin:/bin");
+        cmd
+    }
+
+    fn url(&self) -> String {
+        format!("file://{}", self.fixture.display())
+    }
+}
+
+#[test]
+fn full_package_lifecycle() {
+    let w = World::new();
+
+    // repo add + search + info
+    w.aicore().args(["repo", "add", &w.url()]).assert().success();
+    let out = w.aicore().args(["search", "rust"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("testrepo/rust-dev"));
+    let out = w.aicore().args(["info", "rust-dev"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("rust-dev 1.2.0"), "{stdout}");
+
+    // install (deploys to claude+codex+pi)
+    w.aicore()
+        .args([
+            "install", "rust-dev", "--harness", "claude", "--harness", "codex", "--harness", "pi",
+        ])
+        .assert()
+        .success();
+
+    // Files landed in the fake home.
+    assert!(w.home.join(".claude/skills/cargo-expert/SKILL.md").exists());
+    assert!(w.home.join(".claude/agents/code-reviewer.md").exists());
+    assert!(w.home.join(".agents/skills/cargo-expert/SKILL.md").exists());
+    assert!(w.home.join(".pi/agent/extensions/pi-subagents/index.ts").exists());
+    assert!(w.home.join(".pi/agent/agents/code-reviewer.md").exists());
+    let toml = std::fs::read_to_string(w.home.join(".codex/config.toml")).unwrap();
+    assert!(toml.contains("# precious comment"), "{toml}");
+    assert!(toml.contains("rust-analyzer"), "{toml}");
+
+    // Lockfile is WCL and committed-readable.
+    let base = w.home.parent().unwrap();
+    let lock = std::fs::read_to_string(base.join("xdg/config/user.lock.wcl")).unwrap();
+    assert!(lock.contains("package \"rust-dev\""), "{lock}");
+    assert!(lock.contains("version = \"1.2.0\""), "{lock}");
+
+    // list shows the deployment.
+    let out = w.aicore().args(["list"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("rust-dev") && stdout.contains("claude"), "{stdout}");
+
+    // Redeploy is clean (idempotent, no conflict warnings).
+    let out = w.aicore().args(["deploy", "rust-dev", "--harness", "claude"]).output().unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("kept user-modified"), "{stderr}");
+
+    // Upstream releases 1.3.0.
+    let pkg_wcl = w.fixture.join("packages/rust-dev/package.wcl");
+    let src = std::fs::read_to_string(&pkg_wcl).unwrap().replace("1.2.0", "1.3.0");
+    std::fs::write(&pkg_wcl, src).unwrap();
+    git(&w.fixture, &["commit", "--quiet", "-am", "v1.3.0"]);
+    git(&w.fixture, &["tag", "v1.3.0"]);
+
+    // update --dry-run reports, changes nothing.
+    let out = w.aicore().args(["update", "--dry-run"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("1.3.0"), "{stdout}");
+    let lock = std::fs::read_to_string(base.join("xdg/config/user.lock.wcl")).unwrap();
+    assert!(lock.contains("1.2.0"), "dry run must not touch the lock");
+
+    // Real update: lock moves, redeploy happens to recorded targets.
+    w.aicore().args(["update"]).assert().success();
+    let lock = std::fs::read_to_string(base.join("xdg/config/user.lock.wcl")).unwrap();
+    assert!(lock.contains("version = \"1.3.0\""), "{lock}");
+
+    // doctor runs clean.
+    let out = w.aicore().args(["doctor"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("git: ok"), "{stdout}");
+    assert!(!stdout.contains("drift:"), "{stdout}");
+
+    // remove: undeploys and drops from the lock.
+    w.aicore().args(["remove", "rust-dev"]).assert().success();
+    assert!(!w.home.join(".claude/skills/cargo-expert").exists());
+    assert!(!w.home.join(".agents/skills/cargo-expert").exists());
+    let toml = std::fs::read_to_string(w.home.join(".codex/config.toml")).unwrap();
+    assert!(toml.contains("# precious comment"));
+    assert!(!toml.contains("rust-analyzer"), "{toml}");
+    let lock = std::fs::read_to_string(base.join("xdg/config/user.lock.wcl")).unwrap();
+    assert!(!lock.contains("rust-dev"), "{lock}");
+}
+
+#[test]
+fn user_edit_guard_on_update() {
+    let w = World::new();
+    w.aicore().args(["repo", "add", &w.url()]).assert().success();
+    w.aicore()
+        .args(["install", "rust-dev", "--harness", "claude"])
+        .assert()
+        .success();
+
+    // User customizes a deployed file.
+    let skill = w.home.join(".claude/skills/cargo-expert/SKILL.md");
+    std::fs::write(&skill, "my local tweaks").unwrap();
+
+    // Upstream bumps; update must keep the user's edit and warn.
+    let pkg_wcl = w.fixture.join("packages/rust-dev/package.wcl");
+    let src = std::fs::read_to_string(&pkg_wcl).unwrap().replace("1.2.0", "1.2.1");
+    std::fs::write(&pkg_wcl, src).unwrap();
+    git(&w.fixture, &["commit", "--quiet", "-am", "bump"]);
+    git(&w.fixture, &["tag", "v1.2.1"]);
+
+    let out = w.aicore().args(["update"]).output().unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("kept user-modified"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&skill).unwrap(), "my local tweaks");
+}
+
+#[test]
+fn profile_apply_and_remove() {
+    let w = World::new();
+    w.aicore().args(["repo", "add", &w.url()]).assert().success();
+
+    let base = w.home.parent().unwrap();
+    let profiles = base.join("xdg/config/profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    std::fs::write(
+        profiles.join("rust.wcl"),
+        r#"profile "rust" {
+  description = "rust work"
+  harnesses = ["claude"]
+  use "rust-dev" { }
+}
+"#,
+    )
+    .unwrap();
+
+    let out = w.aicore().args(["profile", "list"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("rust"));
+
+    w.aicore().args(["profile", "apply", "rust"]).assert().success();
+    assert!(w.home.join(".claude/skills/cargo-expert/SKILL.md").exists());
+
+    // Removing the profile undeploys (nothing else requires the package).
+    w.aicore().args(["profile", "remove", "rust"]).assert().success();
+    assert!(!w.home.join(".claude/skills/cargo-expert").exists());
+}
+
+#[test]
+fn project_scope_deploys_into_project() {
+    let w = World::new();
+    w.aicore().args(["repo", "add", &w.url()]).assert().success();
+    w.aicore()
+        .args(["install", "rust-dev", "--scope", "project", "--harness", "claude"])
+        .assert()
+        .success();
+
+    assert!(w.cwd.join(".claude/skills/cargo-expert/SKILL.md").exists());
+    assert!(w.cwd.join(".mcp.json").exists());
+    assert!(w.cwd.join(".aicore/project.lock.wcl").exists());
+    assert!(w.cwd.join(".aicore/state.json").exists());
+}
+
+#[test]
+fn package_new_and_lint() {
+    let w = World::new();
+    w.aicore().args(["package", "new", "my-pkg"]).assert().success();
+    let out = w.aicore().args(["package", "lint", "my-pkg"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ok: my-pkg 0.1.0"));
+}

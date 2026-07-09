@@ -67,6 +67,7 @@ impl Emulator {
         self.seq += 1;
     }
 
+    #[allow(dead_code)]
     pub fn seq(&self) -> u64 {
         self.seq
     }

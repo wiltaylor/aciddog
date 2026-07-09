@@ -10,7 +10,7 @@ use super::deploy::actions::{Action, Scope};
 use super::deploy::apply::{apply, undeploy as undeploy_state};
 use super::deploy::planner::{PlanRequest, plan};
 use super::deploy::state::DeployState;
-use super::harness::{AvailablePolyfill, Targets, detect_all, harness_impl};
+use super::harness::{AvailablePolyfill, Targets, detect_all};
 use super::model::load;
 use super::model::types::*;
 use super::{gitio, resolve, store, wclout};
@@ -160,7 +160,7 @@ pub fn info(dirs: &Dirs, name: &str) -> Result<()> {
     let m = &resolved.manifest;
     println!("{} {} — {}", m.name, m.version, m.description);
     println!("repo: {}  rev: {}", resolved.repo, &resolved.rev[..12]);
-    let mut line = |kind: &str, names: Vec<&str>| {
+    let line = |kind: &str, names: Vec<&str>| {
         if !names.is_empty() {
             println!("  {kind}: {}", names.join(", "));
         }

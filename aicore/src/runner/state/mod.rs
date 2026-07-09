@@ -62,6 +62,7 @@ pub struct StateChanged {
 
 /// How much weight a proposal carries when the engine reconciles conflicts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[allow(dead_code)]
 pub enum SignalClass {
     /// Screen heuristics.
     Weak,

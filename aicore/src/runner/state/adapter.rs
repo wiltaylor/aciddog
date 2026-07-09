@@ -6,6 +6,7 @@ use serde_json::Value;
 use super::{AgentState, SignalClass, StateSignal};
 use crate::runner::session::Capabilities;
 
+#[allow(dead_code)]
 pub struct LaunchCtx<'a> {
     pub socket_path: &'a Path,
     pub cache_dir: &'a Path,
@@ -25,6 +26,7 @@ pub struct LaunchPlan {
 }
 
 pub trait HarnessAdapter: Send + Sync {
+    #[allow(dead_code)]
     fn name(&self) -> &'static str;
 
     /// Compute the final argv/env for launch, injecting state-reporting

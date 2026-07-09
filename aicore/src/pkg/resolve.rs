@@ -12,6 +12,7 @@ use super::{gitio, store};
 use crate::dirs::Dirs;
 
 /// A repo we know about, with its refreshed manifest.
+#[allow(dead_code)]
 pub struct KnownRepo {
     pub name: String,
     pub url: String,
@@ -83,6 +84,7 @@ pub fn find_package<'r>(repos: &'r [KnownRepo], name: &str) -> Result<(String, P
 }
 
 /// A fully resolved package: exact rev + store path + loaded manifest.
+#[allow(dead_code)]
 pub struct Resolved {
     pub name: String,
     pub repo: String,

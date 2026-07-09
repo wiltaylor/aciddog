@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 
 use super::actions::{Action, Scope};
 use crate::pkg::capability::{HarnessId, Support, support};
-use crate::pkg::harness::{AvailablePolyfill, Component, PkgHarness, PlanError, Targets, harness_impl};
+use crate::pkg::harness::{AvailablePolyfill, Component, PlanError, Targets, harness_impl};
 use crate::pkg::model::types::{OnUnsupported, PackageManifest};
 
 #[derive(Debug)]

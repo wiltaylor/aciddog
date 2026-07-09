@@ -69,6 +69,7 @@ impl Capability {
         Capability::Settings,
     ];
 
+    #[allow(dead_code)]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "skills" => Some(Capability::Skills),
