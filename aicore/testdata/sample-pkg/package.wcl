@@ -20,6 +20,7 @@ package "rust-dev" {
   mcp "rust-analyzer" {
     command   = "rust-analyzer-mcp"
     args      = ["--stdio"]
+    harnesses = ["claude", "codex", "opencode", "omp", "copilot"]
     on_unsupported = "error"
     env {
       RUST_LOG = "warn"
