@@ -39,6 +39,29 @@ screen heuristics as a fallback (and for Copilot, which has no hooks).
 - Key names: `Enter`, `Escape`, `Up`, `F1`…, modifiers `C-c`, `M-x`, `C-Up`,
   `S-Tab`; `{"paste": "…"}` uses bracketed paste.
 
+## Managing the harnesses themselves
+
+```sh
+aicore harness list                # detection status, binary path, version
+aicore harness install pi          # install a harness CLI
+aicore harness update              # update every detected harness
+aicore harness update claude codex # or specific ones
+aicore harness update --dry-run    # show the commands without running them
+```
+
+Each harness has a built-in installer/updater (upstream install script or
+npm). Binaries under `/usr` or `/opt` are treated as system-managed and
+refused — set a per-harness override in `config.wcl` instead:
+
+```wcl
+runner {
+  harness "opencode" {
+    install_cmd = "paru -S opencode"
+    update_cmd  = "paru -S opencode"
+  }
+}
+```
+
 ## Core packages
 
 A package is a directory with a `package.wcl` manifest:

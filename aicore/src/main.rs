@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod dirs;
+mod harnesses;
 mod hookclient;
 mod pkg;
 mod runner;
@@ -41,6 +42,18 @@ fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Command::Hook { harness, event } => Ok(hookclient::run(&harness, &event)),
+        Command::Harness(cmd) => {
+            match cmd {
+                cli::HarnessCmd::Install { harness, dry_run } => {
+                    harnesses::install(&harness, &config, dry_run)?
+                }
+                cli::HarnessCmd::Update { harnesses: names, dry_run } => {
+                    harnesses::update(&names, &config, &dirs, dry_run)?
+                }
+                cli::HarnessCmd::List => harnesses::list(&dirs)?,
+            }
+            Ok(0)
+        }
         cmd => {
             pkg::dispatch(cmd, &config, &dirs)?;
             Ok(0)

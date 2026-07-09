@@ -49,6 +49,10 @@ pub enum Command {
     #[command(name = "_hook", hide = true)]
     Hook { harness: String, event: String },
 
+    /// Install, update or list the harness CLIs themselves
+    #[command(subcommand)]
+    Harness(HarnessCmd),
+
     /// Manage package repositories
     #[command(subcommand)]
     Repo(RepoCmd),
@@ -122,6 +126,26 @@ pub enum Command {
     /// Package authoring helpers
     #[command(subcommand)]
     Package(PackageCmd),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HarnessCmd {
+    /// Install a harness CLI (claude, codex, copilot, opencode, pi, omp)
+    Install {
+        harness: String,
+        /// Print the command without running it
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Update harness CLIs (default: every detected harness)
+    Update {
+        harnesses: Vec<String>,
+        /// Print the commands without running them
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List harnesses with detection status and versions
+    List,
 }
 
 #[derive(Subcommand, Debug)]

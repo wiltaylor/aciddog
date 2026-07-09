@@ -46,6 +46,10 @@ pub struct HarnessOverrides {
     pub idle_patterns: Vec<String>,
     pub busy_patterns: Vec<String>,
     pub blocked_patterns: Vec<String>,
+    /// Override how `aicore harness install/update` manages this harness
+    /// (e.g. a system package manager instead of the upstream installer).
+    pub install_cmd: Option<String>,
+    pub update_cmd: Option<String>,
 }
 
 impl Config {
@@ -97,6 +101,8 @@ impl Config {
                         "idle_pattern" => h.idle_patterns.extend(value_as_string(&v)),
                         "busy_pattern" => h.busy_patterns.extend(value_as_string(&v)),
                         "blocked_pattern" => h.blocked_patterns.extend(value_as_string(&v)),
+                        "install_cmd" => h.install_cmd = value_as_string(&v),
+                        "update_cmd" => h.update_cmd = value_as_string(&v),
                         _ => {}
                     }
                 }
