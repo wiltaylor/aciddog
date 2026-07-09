@@ -1,0 +1,164 @@
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "aciddog-pkg",
+    version,
+    about = "Core-package and harness manager for the aciddog agent tooling"
+)]
+pub struct Cli {
+    /// Path to config file (default: ~/.config/aciddog-pkg/config.wcl)
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Install, update or list the harness CLIs themselves
+    #[command(subcommand)]
+    Harness(HarnessCmd),
+
+    /// Manage package repositories
+    #[command(subcommand)]
+    Repo(RepoCmd),
+    /// Search packages across repositories
+    Search { term: String },
+    /// Show package details and per-harness deploy summary
+    Info { package: String },
+    /// List installed packages (or available with --available)
+    List {
+        #[arg(long)]
+        available: bool,
+    },
+    /// Install a package (and deploy it unless --no-deploy)
+    Install {
+        /// Package name, optionally repo-qualified and versioned: [repo/]name[@tag]
+        package: String,
+        #[arg(long, value_parser = ["user", "project"], default_value = "user")]
+        scope: String,
+        /// Restrict to specific harnesses
+        #[arg(long = "harness")]
+        harnesses: Vec<String>,
+        #[arg(long)]
+        no_deploy: bool,
+    },
+    /// Remove a package (undeploy + drop from store and lockfile)
+    Remove {
+        package: String,
+        /// Leave deployed files in place
+        #[arg(long)]
+        keep_files: bool,
+    },
+    /// Update installed packages to the newest matching versions
+    Update {
+        packages: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Deploy installed packages into harnesses
+    Deploy {
+        packages: Vec<String>,
+        #[arg(long = "harness")]
+        harnesses: Vec<String>,
+        #[arg(long, value_parser = ["user", "project"], default_value = "user")]
+        scope: String,
+        #[arg(long)]
+        dry_run: bool,
+        /// Treat skipped (unsupported) components as errors
+        #[arg(long)]
+        strict: bool,
+        /// Overwrite files/settings the user has edited since deploy
+        #[arg(long)]
+        force: bool,
+    },
+    /// Undeploy packages from harnesses
+    Undeploy {
+        packages: Vec<String>,
+        #[arg(long = "harness")]
+        harnesses: Vec<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Manage profiles (named sets of packages)
+    #[command(subcommand)]
+    Profile(ProfileCmd),
+    /// Check environment health: harnesses, git, deploy drift
+    Doctor {
+        /// Print the capability matrix
+        #[arg(long)]
+        matrix: bool,
+    },
+    /// Package authoring helpers
+    #[command(subcommand)]
+    Package(PackageCmd),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HarnessCmd {
+    /// Install a harness CLI (claude, codex, copilot, opencode, pi, omp)
+    Install {
+        harness: String,
+        /// Print the command without running it
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Update harness CLIs (default: every detected harness)
+    Update {
+        harnesses: Vec<String>,
+        /// Print the commands without running them
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List harnesses with detection status and versions
+    List,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RepoCmd {
+    /// Add a git-hosted package repository
+    Add {
+        url: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Remove a repository
+    Remove { name: String },
+    /// List configured repositories
+    List,
+    /// Fetch latest manifests for all repositories
+    Refresh,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProfileCmd {
+    /// List profiles
+    List,
+    /// Show a profile's packages and targets
+    Show { name: String },
+    /// Install + deploy every package in the profile
+    Apply {
+        name: String,
+        #[arg(long, value_parser = ["user", "project"])]
+        scope: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Undeploy the profile's packages (unless still required elsewhere)
+    Remove { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PackageCmd {
+    /// Scaffold a new package directory
+    New { name: String },
+    /// Validate a package manifest and referenced files
+    Lint {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+}

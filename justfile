@@ -1,8 +1,9 @@
-# Workspace root justfile. The two subprojects are loaded as modules, so their
-# recipes are reachable as `just aicore <recipe>` and `just aciddog-web <recipe>`
-# (e.g. `just aicore test`, `just aciddog-web check`).
+# Workspace root justfile. Each subproject is loaded as a module, so its
+# recipes are reachable as `just <project> <recipe>`
+# (e.g. `just aciddog-run test`, `just aciddog-pkg check`, `just aciddog-web check`).
 
-mod aicore
+mod aciddog-run
+mod aciddog-pkg
 mod aciddog-web
 
 [private]
@@ -13,10 +14,12 @@ default:
 
 # Run every project's full check gate
 check:
-	just aicore check
+	just aciddog-run check
+	just aciddog-pkg check
 	just aciddog-web check
 
 # Run every project's tests
 test:
-	just aicore test
+	just aciddog-run test
+	just aciddog-pkg test
 	just aciddog-web test

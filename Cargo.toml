@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["aicore", "aciddog-web/bridge"]
+members = ["aciddog-run", "aciddog-pkg", "aciddog-web/bridge"]
 
 [workspace.dependencies]
 # external crates, referenced by git (self-contained; lockfile pins the commit)

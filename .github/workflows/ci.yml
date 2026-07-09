@@ -44,12 +44,12 @@ jobs:
       - run: cargo clippy -p aciddog-bridge --all-targets -- -D warnings
       - run: cargo test -p aciddog-bridge
 
-  aicore:
-    name: aicore (fmt, clippy, cargo test)
+  aciddog-run:
+    name: aciddog-run (fmt, clippy, cargo test)
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: aicore
+        working-directory: aciddog-run
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -58,6 +58,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
-      - run: cargo fmt --check
-      - run: cargo clippy -p aicore --all-targets -- -D warnings
-      - run: cargo test -p aicore
+      - run: cargo fmt -p aciddog-run --check
+      - run: cargo clippy -p aciddog-run --all-targets -- -D warnings
+      - run: cargo test -p aciddog-run
+
+  aciddog-pkg:
+    name: aciddog-pkg (fmt, clippy, cargo test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aciddog-pkg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - run: cargo fmt -p aciddog-pkg --check
+      - run: cargo clippy -p aciddog-pkg --all-targets -- -D warnings
+      - run: cargo test -p aciddog-pkg

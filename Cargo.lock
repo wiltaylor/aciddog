@@ -25,6 +25,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "aciddog-pkg"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assert_cmd",
+ "clap",
+ "dirs",
+ "hex",
+ "predicates",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "tempfile",
+ "toml_edit",
+ "tracing",
+ "wcl_lang",
+]
+
+[[package]]
+name = "aciddog-run"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "anyhow",
+ "chrono",
+ "clap",
+ "crossterm",
+ "dirs",
+ "libc",
+ "portable-pty 0.9.0",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wcl_lang",
+ "wscript",
+]
+
+[[package]]
 name = "addr2line"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -46,38 +90,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddd31a130427c27518df266943a5308ed92d4b226cc639f5a8f1002816174301"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "aicore"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "anyhow",
- "assert_cmd",
- "chrono",
- "clap",
- "crossterm",
- "dirs",
- "hex",
- "libc",
- "miette",
- "portable-pty 0.9.0",
- "predicates",
- "regex",
- "semver",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "toml_edit",
- "tracing",
- "tracing-subscriber",
- "wcl_lang",
- "wscript",
 ]
 
 [[package]]
