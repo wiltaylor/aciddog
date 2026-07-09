@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use super::rpc::RpcError;
 use super::session::SessionShared;
-use super::state::{SignalClass, StateSignal};
+use super::state::StateSignal;
 
 /// Translate a key name (xterm conventions, emacs-ish modifier grammar) to
 /// the byte sequence a terminal would send. `app_cursor` selects the DECCKM
@@ -157,15 +157,7 @@ pub async fn handle_send(shared: &SessionShared, params: Value) -> Result<Value,
 
     // Nudge the state engine: input while blocked usually means the user (or
     // controller) answered the question.
-    let _ = shared
-        .signals_tx
-        .send(StateSignal {
-            source: "input".to_string(),
-            proposed: None,
-            class: SignalClass::Weak,
-            detail: None,
-        })
-        .await;
+    let _ = shared.signals_tx.send(StateSignal::Input).await;
 
     Ok(json!({"written": written}))
 }

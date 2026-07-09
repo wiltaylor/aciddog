@@ -87,18 +87,28 @@ pub async fn dispatch(shared: &SessionShared, method: &str, params: Value) -> Re
                 .unwrap_or("hook:unknown")
                 .to_string();
             let event = params.get("event").and_then(Value::as_str).map(str::to_owned);
-            let proposed = params
-                .get("state")
-                .and_then(Value::as_str)
-                .and_then(|s| serde_json::from_value::<AgentState>(json!(s)).ok());
-            let signal = StateSignal {
-                source: match &event {
-                    Some(e) => format!("{source}:{e}"),
-                    None => source,
-                },
-                proposed,
-                class: SignalClass::Authoritative,
-                detail: params.get("detail").cloned(),
+            let source = match &event {
+                Some(e) => format!("{source}:{e}"),
+                None => source,
+            };
+            let signal = if let Some(delta) =
+                params.get("subagent_delta").and_then(Value::as_i64)
+            {
+                StateSignal::SubagentDelta { source, delta }
+            } else {
+                let proposed = params
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::from_value::<AgentState>(json!(s)).ok())
+                    .ok_or_else(|| {
+                        RpcError::invalid_params("state.report needs 'state' or 'subagent_delta'")
+                    })?;
+                StateSignal::Proposal {
+                    source,
+                    proposed,
+                    class: SignalClass::Authoritative,
+                    detail: params.get("detail").cloned(),
+                }
             };
             shared
                 .signals_tx

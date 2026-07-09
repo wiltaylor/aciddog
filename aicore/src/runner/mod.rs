@@ -34,6 +34,7 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
     };
 
     dirs.ensure_runtime().context("failed to create runtime dir")?;
+    init_logging(dirs);
     let pid = std::process::id();
     let socket_path = registry::socket_path(dirs, pid);
     let _ = std::fs::remove_file(&socket_path);
@@ -60,6 +61,7 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
     let (events_tx, _) = tokio::sync::broadcast::channel(256);
     let (signals_tx, signals_rx) = tokio::sync::mpsc::channel(256);
     let (exited_tx, exited_rx) = tokio::sync::watch::channel(None::<i32>);
+    let (activity_tx, activity_rx) = tokio::sync::watch::channel(std::time::Instant::now());
 
     let started_at = chrono::Utc::now().to_rfc3339();
     let cwd = std::env::current_dir()
@@ -138,6 +140,7 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
                         }
                         let _ = stdout.flush();
                         emu.lock().unwrap().feed(&buf[..n]);
+                        let _ = activity_tx.send(std::time::Instant::now());
                     }
                 }
             }
@@ -161,7 +164,19 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         let listener = tokio::net::UnixListener::bind(&socket_path)
             .with_context(|| format!("failed to bind {}", socket_path.display()))?;
         tokio::spawn(socket::serve(listener, shared.clone()));
-        tokio::spawn(state::engine_loop(signals_rx, state_tx, events_tx.clone()));
+        let engine_params = state::EngineParams {
+            rules: state::heuristics::ruleset_for(harness, overrides),
+            // Flipped per-harness once adapters wire native blocked hooks.
+            trust_blocked_from_hooks: false,
+        };
+        tokio::spawn(state::engine_loop(
+            engine_params,
+            Arc::clone(&emu),
+            signals_rx,
+            activity_rx,
+            state_tx.clone(),
+            events_tx.clone(),
+        ));
 
         let mut winch = signal(SignalKind::window_change())?;
         let mut sigterm = signal(SignalKind::terminate())?;
@@ -185,7 +200,17 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         };
 
         // Tell subscribers before tearing the runtime down.
-        let _ = exited_tx.send(Some(status.exit_code() as i32));
+        let code = status.exit_code() as i32;
+        if code != 0 {
+            state::publish(
+                &state_tx,
+                &events_tx,
+                state::AgentState::Error,
+                "exit",
+                Some(serde_json::json!({"exit_code": code})),
+            );
+        }
+        let _ = exited_tx.send(Some(code));
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         anyhow::Ok(status)
     })?;
@@ -196,6 +221,25 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
     drop(guard);
 
     Ok(status.exit_code() as i32)
+}
+
+/// Log to a file — stdout/stderr belong to the child's screen.
+fn init_logging(dirs: &Dirs) {
+    let _ = std::fs::create_dir_all(&dirs.state);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dirs.log_file())
+    else {
+        return;
+    };
+    let filter = tracing_subscriber::EnvFilter::try_from_env("AICORE_LOG")
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(file)
+        .with_ansi(false)
+        .try_init();
 }
 
 fn forward_sigterm(pid: Option<u32>) {
