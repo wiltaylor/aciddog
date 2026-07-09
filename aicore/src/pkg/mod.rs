@@ -1,3 +1,7 @@
+pub mod model;
+pub mod vocab;
+pub mod wclout;
+
 use anyhow::Result;
 
 use crate::cli::Command;

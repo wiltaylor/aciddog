@@ -1,0 +1,26 @@
+// AiCore profile vocabulary. Used for ~/.config/aicore/profiles/*.wcl and
+// project .aicore/project.wcl (a project file is an anonymous profile).
+// Served as <aicore/profile.wcl>.
+
+@document
+type AiCoreProfileDoc {
+  @child("profile") profile: AiCoreProfile
+}
+
+@block("profile")
+type AiCoreProfile {
+  @inline(0) name: utf8
+  description: utf8?
+  // Default deploy scope: "user" or "project".
+  @default("user") scope: utf8
+  // Default target harnesses for every use; default = all detected.
+  harnesses: list<utf8>?
+  @children("use") uses: list<AiCoreProfileUseDecl>
+}
+
+@block("use")
+type AiCoreProfileUseDecl {
+  @inline(0) pkg: utf8
+  // Narrow this package to specific harnesses.
+  harnesses: list<utf8>?
+}

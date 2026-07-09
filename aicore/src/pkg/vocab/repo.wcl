@@ -1,0 +1,36 @@
+// AiCore repository vocabulary (`repo.wcl` schema, at the root of a
+// git-hosted package repository). Served as <aicore/repo.wcl>.
+
+@document
+type AiCoreRepoDoc {
+  @child("repo") repo: AiCoreRepo
+}
+
+@block("repo")
+type AiCoreRepo {
+  @inline(0) name: utf8
+  description: utf8?
+  @children("package")  packages:  list<AiCoreRepoPackageDecl>
+  @children("external") externals: list<AiCoreRepoExternalDecl>
+}
+
+// A package that lives inside this repository.
+@block("package")
+type AiCoreRepoPackageDecl {
+  @inline(0) name: utf8
+  path: utf8
+}
+
+// A reference to a package (or repo) hosted in another git repository.
+// Pin with tag or rev for reproducibility; branch (or nothing) floats.
+@block("external")
+type AiCoreRepoExternalDecl {
+  @inline(0) name: utf8
+  git: utf8
+  tag: utf8?
+  rev: utf8?
+  branch: utf8?
+  // Subdirectory within the external repo holding the package
+  // (default: repo root).
+  path: utf8?
+}

@@ -1,0 +1,135 @@
+// AiCore core-package vocabulary (`package.wcl` schema).
+// Served as the system import <aicore/package.wcl>; aicore appends the
+// import automatically when opening a manifest, so package authors never
+// write it and spans in their files stay untouched.
+
+@document
+type AiCorePackageDoc {
+  @child("package") package: AiCorePackage
+}
+
+@block("package")
+type AiCorePackage {
+  @inline(0) name: utf8
+  version: utf8
+  description: utf8
+  license: utf8?
+  @children("skill")    skills:    list<AiCoreSkillDecl>
+  @children("agent")    agents:    list<AiCoreAgentDecl>
+  @children("command")  commands:  list<AiCoreCommandDecl>
+  @children("mcp")      mcps:      list<AiCoreMcpDecl>
+  @children("hook")     hooks:     list<AiCoreHookDecl>
+  @children("settings") settings:  list<AiCoreSettingsDecl>
+  @children("polyfill") polyfills: list<AiCorePolyfillDecl>
+  @children("depends")  depends:   list<AiCoreDependsDecl>
+}
+
+// A skill directory containing SKILL.md (Claude-canonical format, shared by
+// Codex/pi/omp).
+@block("skill")
+type AiCoreSkillDecl {
+  @inline(0) name: utf8
+  path: utf8
+  description: utf8?
+  // Restrict deploy targets; default = all configured harnesses.
+  harnesses: list<utf8>?
+  // "skip" (warn and continue) or "error" (abort the deploy plan).
+  @default("skip") on_unsupported: utf8
+}
+
+// A subagent definition (.md with YAML frontmatter, Claude-canonical).
+@block("agent")
+type AiCoreAgentDecl {
+  @inline(0) name: utf8
+  path: utf8
+  description: utf8?
+  harnesses: list<utf8>?
+  @default("skip") on_unsupported: utf8
+}
+
+// A slash command / prompt template (.md).
+@block("command")
+type AiCoreCommandDecl {
+  @inline(0) name: utf8
+  path: utf8
+  description: utf8?
+  harnesses: list<utf8>?
+  @default("skip") on_unsupported: utf8
+}
+
+// An MCP server registration.
+@block("mcp")
+type AiCoreMcpDecl {
+  @inline(0) name: utf8
+  command: utf8?
+  args: list<utf8>?
+  // "stdio", "http" or "sse". url required for http/sse.
+  @default("stdio") transport: utf8
+  url: utf8?
+  @child("env") env: AiCoreMcpEnv?
+  harnesses: list<utf8>?
+  @default("skip") on_unsupported: utf8
+}
+
+@schemaless
+@block("env")
+type AiCoreMcpEnv {
+}
+
+// A lifecycle hook. Events use aicore's normalized names; adapters map to
+// each harness's native vocabulary:
+//   stop | user_prompt | pre_tool | post_tool | session_start | notification
+@block("hook")
+type AiCoreHookDecl {
+  @inline(0) name: utf8
+  event: utf8
+  command: utf8
+  matcher: utf8?
+  timeout: u32?
+  harnesses: list<utf8>?
+  @default("skip") on_unsupported: utf8
+}
+
+// A harness-specific settings fragment, merged into the harness's real
+// settings file on deploy. The values block is free-form and uses the
+// harness's native shape.
+@block("settings")
+type AiCoreSettingsDecl {
+  @inline(0) harness: utf8
+  // "user", "project" or "any" (deploys at whichever scope is active).
+  @default("any") scope: utf8
+  @child("values") values: AiCoreSettingsValues
+}
+
+@schemaless
+@block("values")
+type AiCoreSettingsValues {
+}
+
+// A capability polyfill: an extension for a minimal harness (pi today)
+// that provides a capability it lacks natively. component_dir entries tell
+// aicore where to place component files for the extension to consume.
+@block("polyfill")
+type AiCorePolyfillDecl {
+  @inline(0) name: utf8
+  harness: utf8
+  // Capability names: "subagents", "mcp", "hooks".
+  provides: list<utf8>
+  extension: utf8
+  @children("component_dir") component_dirs: list<AiCoreComponentDirDecl>
+}
+
+@block("component_dir")
+type AiCoreComponentDirDecl {
+  // Component kind this mapping applies to: "agent", "mcp" or "hook".
+  @inline(0) kind: utf8
+  // Directory relative to the harness config root where files land.
+  target: utf8
+}
+
+// A dependency on another aicore package (resolved across known repos).
+@block("depends")
+type AiCoreDependsDecl {
+  @inline(0) pkg: utf8
+  version: utf8?
+}
