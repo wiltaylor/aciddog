@@ -1,10 +1,11 @@
-//! HTTP surface: login, health, a guarded RPC passthrough, and the SSE event
-//! stream. Everything under `/api` except login and health requires a token.
+//! HTTP surface: login, health, the session/state API, per-pane terminal
+//! WebSockets, and the SSE event stream. Everything under `/api` except login
+//! and health requires a token.
 
-use std::collections::HashMap;
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, FromRef, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -23,51 +24,20 @@ use crate::config::Config;
 use crate::desktop::{self, Desktops};
 use crate::error::ApiError;
 use crate::files;
-use crate::herdr;
-use crate::herdrclient::HerdrClient;
 use crate::plugins;
+use crate::sessions::{OpenPane, PaneKind, Sessions, SplitTarget};
+use crate::term;
 
-/// Per-browser terminal viewport size (cols, rows, last-seen).
-pub type Viewports = Arc<tokio::sync::Mutex<HashMap<String, (u16, u16, Instant)>>>;
-
-// herdr's own chrome (sidebar/statusline) sits outside the pane area; add it so
-// the pane area ≈ the browser's reported canvas. Defaults when nobody's viewing.
-const CHROME_COLS: u16 = 26;
-const CHROME_ROWS: u16 = 1;
-pub const DEFAULT_COLS: u16 = 120;
-pub const DEFAULT_ROWS: u16 = 40;
-
-/// Shared axum state: config, a broadcast of UI commands (from the agent socket)
-/// forwarded to the browser over SSE, the live per-workspace desktops, and the
-/// headless herdr client + reported viewports that drive its size.
+/// Shared axum state: config, the event bus (session changes + UI commands,
+/// forwarded to browsers over SSE), the live per-workspace desktops, and the
+/// session store itself.
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<Config>,
     pub ui_tx: broadcast::Sender<String>,
     pub desktops: Desktops,
-    pub herdr_client: Option<Arc<HerdrClient>>,
-    pub viewports: Viewports,
+    pub sessions: Arc<Sessions>,
     pub plugin_locks: plugins::Locks,
-}
-
-/// Recompute the herdr client size from the (pruned) viewports: the min across
-/// live browsers, plus herdr's chrome. Returns the size it applied.
-pub async fn apply_viewport_size(state: &AppState) {
-    let now = Instant::now();
-    let (cols, rows) = {
-        let mut vp = state.viewports.lock().await;
-        vp.retain(|_, (_, _, ts)| now.duration_since(*ts) < Duration::from_secs(8));
-        if vp.is_empty() {
-            (DEFAULT_COLS, DEFAULT_ROWS)
-        } else {
-            let c = vp.values().map(|v| v.0).min().unwrap_or(DEFAULT_COLS);
-            let r = vp.values().map(|v| v.1).min().unwrap_or(DEFAULT_ROWS);
-            (c + CHROME_COLS, r + CHROME_ROWS)
-        }
-    };
-    if let Some(client) = &state.herdr_client {
-        client.resize(cols, rows);
-    }
 }
 
 impl FromRef<AppState> for Arc<Config> {
@@ -83,20 +53,33 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/auth/login", post(login))
-        .route("/api/rpc", post(rpc))
+        // Session state + mutations (the bridge owns the model).
+        .route("/api/state", get(state_snapshot))
+        .route("/api/workspace/create", post(workspace_create))
+        .route("/api/workspace/close", post(workspace_close))
+        .route("/api/workspace/rename", post(workspace_rename))
+        .route("/api/tab/create", post(tab_create))
+        .route("/api/tab/close", post(tab_close))
+        .route("/api/tab/rename", post(tab_rename))
+        .route("/api/pane/open", post(pane_open))
+        .route("/api/pane/close", post(pane_close))
+        .route("/api/pane/rename", post(pane_rename))
+        .route("/api/pane/focus", post(pane_focus))
+        .route("/api/pane/set_url", post(pane_set_url))
+        .route("/api/layout/ratio", post(layout_ratio))
+        // Terminal byte stream (auth handled inside: WS needs close codes).
+        .route("/api/term/:pane_id", get(term::term_ws))
         .route(
             "/api/agent/image",
             post(agent_image).layer(DefaultBodyLimit::max(IMAGE_BODY_LIMIT)),
         )
         .route("/api/desktop/ensure", post(desktop_ensure))
-        .route("/api/terminal/viewport", post(terminal_viewport))
         .route("/api/fs/list", get(files::list_handler))
         .route("/api/fs/read", get(files::read_handler))
         .route("/api/fs/write", post(files::write_handler))
         .route("/api/git/status", get(files::status_handler))
         .route("/api/git/diff", get(files::diff_handler))
-        // Settings: plugin/marketplace manager (shells out to agent CLIs; NOT
-        // /api/rpc, which deliberately denies herdr's own plugin methods).
+        // Settings: plugin/marketplace manager (shells out to agent CLIs).
         .route("/api/plugins/agents", get(plugins::agents_handler))
         .route(
             "/api/plugins/marketplaces",
@@ -135,7 +118,7 @@ pub fn router(state: AppState) -> Router {
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
     let cfg = &state.cfg;
-    let connected = herdr::is_up(&cfg.socket_path).await;
+    let snap = state.sessions.snapshot();
     // Public tunnel URL, written by the cloudflared launcher. Read per request
     // (health isn't polled — login + SSE reconnects only) so a restarted quick
     // tunnel's fresh URL shows up. Not a secret: it's the address visitors use
@@ -147,7 +130,9 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         .map(|s| s.trim().to_string())
         .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
     Json(json!({
-        "herdr": if connected { "connected" } else { "down" },
+        "status": "ok",
+        "workspaces": snap.workspaces.len(),
+        "panes": snap.panes.len(),
         "features": { "desktop": cfg.feature_desktop, "preview": cfg.feature_preview },
         "previewDefaultUrl": cfg.preview_default_url,
         "tunnelUrl": tunnel_url,
@@ -227,47 +212,200 @@ fn cookie_value(header: &str, name: &str) -> Option<String> {
     })
 }
 
-/* --------------------------------- rpc ---------------------------------- */
+/* ---------------------------- session state ------------------------------ */
 
-#[derive(Deserialize)]
-struct RpcReq {
-    method: String,
-    #[serde(default)]
-    params: Value,
-}
-
-/// Allow read + drive methods; deny anything that would reconfigure or stop the
-/// server or touch plugins/integrations.
-fn method_allowed(method: &str) -> bool {
-    if matches!(method, "ping" | "notification.show") {
-        return true;
-    }
-    const ALLOWED_PREFIXES: &[&str] = &[
-        "workspace.",
-        "tab.",
-        "pane.",
-        "agent.",
-        "layout.",
-        "worktree.",
-    ];
-    ALLOWED_PREFIXES.iter().any(|p| method.starts_with(p))
-}
-
-async fn rpc(
+async fn state_snapshot(
     _auth: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<RpcReq>,
+) -> Json<crate::sessions::StateSnapshot> {
+    Json(state.sessions.snapshot())
+}
+
+#[derive(Deserialize)]
+struct WorkspaceCreateReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+async fn workspace_create(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<WorkspaceCreateReq>,
 ) -> Result<Json<Value>, ApiError> {
-    if !method_allowed(&req.method) {
-        return Err(ApiError::forbidden(&req.method));
-    }
-    let params = if req.params.is_null() {
-        json!({})
-    } else {
-        req.params
-    };
-    let result = herdr::rpc(&state.cfg.socket_path, &req.method, params).await?;
-    Ok(Json(result))
+    let id = state
+        .sessions
+        .create_workspace(req.name, req.cwd.map(PathBuf::from))?;
+    Ok(Json(json!({ "workspace_id": id })))
+}
+
+#[derive(Deserialize)]
+struct WorkspaceIdReq {
+    workspace_id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn workspace_close(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<WorkspaceIdReq>,
+) -> Result<StatusCode, ApiError> {
+    state.sessions.close_workspace(&req.workspace_id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn workspace_rename(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<WorkspaceIdReq>,
+) -> Result<StatusCode, ApiError> {
+    let name = req
+        .name
+        .ok_or_else(|| ApiError::bad_request("missing 'name'"))?;
+    state.sessions.rename_workspace(&req.workspace_id, name)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct TabCreateReq {
+    workspace_id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn tab_create(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<TabCreateReq>,
+) -> Result<Json<Value>, ApiError> {
+    let id = state.sessions.create_tab(&req.workspace_id, req.name)?;
+    Ok(Json(json!({ "tab_id": id })))
+}
+
+#[derive(Deserialize)]
+struct TabIdReq {
+    tab_id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn tab_close(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<TabIdReq>,
+) -> Result<StatusCode, ApiError> {
+    state.sessions.close_tab(&req.tab_id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn tab_rename(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<TabIdReq>,
+) -> Result<StatusCode, ApiError> {
+    let name = req
+        .name
+        .ok_or_else(|| ApiError::bad_request("missing 'name'"))?;
+    state.sessions.rename_tab(&req.tab_id, name)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct PaneOpenReq {
+    tab_id: String,
+    kind: PaneKind,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    target: Option<SplitTarget>,
+}
+
+async fn pane_open(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<PaneOpenReq>,
+) -> Result<Json<crate::sessions::Pane>, ApiError> {
+    let pane = state.sessions.open_pane(OpenPane {
+        tab_id: req.tab_id,
+        kind: req.kind,
+        cwd: req.cwd.map(PathBuf::from),
+        url: req.url,
+        target: req.target,
+    })?;
+    Ok(Json(pane))
+}
+
+#[derive(Deserialize)]
+struct PaneIdReq {
+    pane_id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+async fn pane_close(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<PaneIdReq>,
+) -> Result<StatusCode, ApiError> {
+    state.sessions.close_pane(&req.pane_id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn pane_rename(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<PaneIdReq>,
+) -> Result<StatusCode, ApiError> {
+    let title = req
+        .title
+        .ok_or_else(|| ApiError::bad_request("missing 'title'"))?;
+    state.sessions.rename_pane(&req.pane_id, title)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn pane_focus(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<PaneIdReq>,
+) -> Result<StatusCode, ApiError> {
+    state.sessions.focus_pane(&req.pane_id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn pane_set_url(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<PaneIdReq>,
+) -> Result<StatusCode, ApiError> {
+    let url = req
+        .url
+        .ok_or_else(|| ApiError::bad_request("missing 'url'"))?;
+    state.sessions.set_pane_url(&req.pane_id, url)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct RatioReq {
+    tab_id: String,
+    split_id: u64,
+    ratio: f32,
+}
+
+async fn layout_ratio(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<RatioReq>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .sessions
+        .set_ratio(&req.tab_id, req.split_id, req.ratio)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /* ---------------------------- agent: image ------------------------------ */
@@ -280,8 +418,8 @@ struct ImageReq {
     data_base64: String,
 }
 
-/// Accept a pasted image from the browser, write it to the pastes dir, and hand
-/// its path to the pane (agents like Claude Code attach an image by path).
+/// Accept a pasted image from the browser, write it to the pastes dir, and
+/// type its path into the pane's shell (agents attach an image by path).
 async fn agent_image(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -295,7 +433,7 @@ async fn agent_image(
         .unwrap_or(&req.data_base64);
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
-        .map_err(|e| ApiError::internal(format!("bad image data: {e}")))?;
+        .map_err(|e| ApiError::bad_request(format!("bad image data: {e}")))?;
 
     let name = sanitize_filename(req.filename.as_deref());
     tokio::fs::create_dir_all(&state.cfg.pastes_dir)
@@ -311,12 +449,9 @@ async fn agent_image(
         .map_err(|e| ApiError::internal(format!("write image: {e}")))?;
 
     let path_str = path.display().to_string();
-    herdr::rpc(
-        &state.cfg.socket_path,
-        "pane.send_text",
-        json!({ "pane_id": req.pane_id, "text": format!("{path_str} ") }),
-    )
-    .await?;
+    state
+        .sessions
+        .write_to_pane(&req.pane_id, format!("{path_str} ").as_bytes())?;
 
     Ok(Json(json!({ "path": path_str })))
 }
@@ -338,7 +473,7 @@ async fn desktop_ensure(
     match desktop::ensure_for_workspace(
         state.cfg.clone(),
         &state.desktops,
-        &state.ui_tx,
+        &state.sessions,
         &req.workspace_id,
     )
     .await
@@ -346,37 +481,6 @@ async fn desktop_ensure(
         Some(n) => Ok(Json(json!({ "number": n }))),
         None => Err(ApiError::not_found("workspace not found")),
     }
-}
-
-/* ------------------------ terminal: viewport size ----------------------- */
-
-#[derive(Deserialize)]
-struct ViewportReq {
-    id: String,
-    cols: u16,
-    rows: u16,
-}
-
-// Sanity bounds for reported viewports — a rogue value would balloon the PTY.
-const MAX_COLS: u16 = 500;
-const MAX_ROWS: u16 = 200;
-
-/// A browser reports the character size of its terminals view; the herdr client
-/// is sized to the smallest across connected browsers.
-async fn terminal_viewport(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<ViewportReq>,
-) -> StatusCode {
-    if (20..=MAX_COLS).contains(&req.cols) && (5..=MAX_ROWS).contains(&req.rows) {
-        state
-            .viewports
-            .lock()
-            .await
-            .insert(req.id, (req.cols, req.rows, Instant::now()));
-    }
-    apply_viewport_size(&state).await;
-    StatusCode::NO_CONTENT
 }
 
 fn sanitize_filename(name: Option<&str>) -> String {
@@ -398,69 +502,27 @@ fn sanitize_filename(name: Option<&str>) -> String {
 
 /* -------------------------------- events -------------------------------- */
 
+/// Every event is bridge-generated now: session `state_changed`/`pane_exited`
+/// plus `ui.open_url`/`ui.open_desktop` focus hints, all on the one bus.
 async fn events(
     _auth: AuthUser,
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let sock = state.cfg.socket_path.clone();
     let mut ui_rx = state.ui_tx.subscribe();
 
     let stream = async_stream::stream! {
         // Tell the client we are up; it can reset any "disconnected" banner.
         yield Ok(Event::default().data(r#"{"type":"bridge_connected"}"#));
 
-        // Agent-status subscriptions need a pane_id each, and herdr resets the
-        // connection on a second events.subscribe — so when an unseen pane
-        // appears, reopen the stream with the full pane set. `known`
-        // accumulates every pane id seen on this SSE connection (herdr's
-        // replay-on-subscribe includes *historical* events, even for panes
-        // that no longer exist, so it must never be rebuilt from pane.list
-        // alone — each unseen pane triggers at most one reopen).
-        let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
-        'reopen: loop {
-            let pane_ids = herdr::all_pane_ids(&sock).await;
-            known.extend(pane_ids.iter().cloned());
-            let mut lines = match herdr::open_event_stream(&sock, &pane_ids).await {
-                Ok(l) => l,
-                Err(e) => {
-                    tracing::warn!("event stream open failed: {e}");
-                    break 'reopen;
+        loop {
+            match ui_rx.recv().await {
+                Ok(msg) => yield Ok(Event::default().data(msg)),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    // Coalescable events only — a refresh catches the client up.
+                    tracing::warn!("SSE client lagged; dropped {n} events");
+                    yield Ok(Event::default().data(r#"{"type":"state_changed","reason":"lagged"}"#));
                 }
-            };
-            loop {
-                tokio::select! {
-                    // herdr events (one JSON object per line, forwarded verbatim)
-                    line = lines.next_line() => match line {
-                        Ok(Some(l)) if l.trim().is_empty() => continue,
-                        Ok(Some(l)) => {
-                            let unseen = created_pane_id(&l).filter(|id| !known.contains(id));
-                            yield Ok(Event::default().data(l));
-                            if let Some(id) = unseen {
-                                known.insert(id.clone());
-                                // Replays include long-dead panes; only a pane
-                                // that exists right now warrants a resubscribe
-                                // (which replays the whole log again).
-                                if herdr::all_pane_ids(&sock).await.contains(&id) {
-                                    continue 'reopen;
-                                }
-                            }
-                        }
-                        Ok(None) => break 'reopen,
-                        Err(e) => {
-                            tracing::warn!("event stream read failed: {e}");
-                            break 'reopen;
-                        }
-                    },
-                    // UI commands from the agent socket
-                    ui = ui_rx.recv() => match ui {
-                        Ok(msg) => yield Ok(Event::default().data(msg)),
-                        Err(broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!("SSE client lagged; dropped {n} UI events");
-                            continue;
-                        }
-                        Err(broadcast::error::RecvError::Closed) => continue,
-                    },
-                }
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
 
@@ -474,58 +536,9 @@ async fn events(
     )
 }
 
-/// If `line` is a `pane_created` event, return the new pane's id. Envelope:
-/// `{"data":{"pane":{"pane_id":...},"type":"pane_created"},"event":"pane_created"}`.
-fn created_pane_id(line: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(line).ok()?;
-    let data = v.get("data")?;
-    if data.get("type").and_then(Value::as_str) != Some("pane_created") {
-        return None;
-    }
-    let id = data
-        .get("pane")
-        .and_then(|p| p.get("pane_id"))
-        .or_else(|| data.get("pane_id"))
-        .and_then(Value::as_str)?;
-    Some(id.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn method_allowlist_allows_reads_and_drives() {
-        for m in [
-            "ping",
-            "notification.show",
-            "workspace.list",
-            "workspace.create",
-            "tab.list",
-            "pane.read",
-            "pane.send_text",
-            "agent.list",
-            "layout.get",
-            "worktree.list",
-        ] {
-            assert!(method_allowed(m), "{m} should be allowed");
-        }
-    }
-
-    #[test]
-    fn method_allowlist_denies_admin_surface() {
-        for m in [
-            "server.shutdown",
-            "config.set",
-            "plugin.install",
-            "events.subscribe",
-            "panes", // prefix match must include the dot
-            "workspaces",
-            "",
-        ] {
-            assert!(!method_allowed(m), "{m} should be denied");
-        }
-    }
 
     #[test]
     fn sanitize_filename_defaults_and_strips_paths() {
@@ -553,18 +566,5 @@ mod tests {
         );
         assert_eq!(cookie_value("herdr_previewx=tok", "herdr_preview"), None);
         assert_eq!(cookie_value("", "herdr_preview"), None);
-    }
-
-    #[test]
-    fn created_pane_id_parses_the_event_envelope() {
-        let line =
-            r#"{"data":{"pane":{"pane_id":"w1:p2"},"type":"pane_created"},"event":"pane_created"}"#;
-        assert_eq!(created_pane_id(line), Some("w1:p2".to_string()));
-        // other events and non-JSON lines are ignored
-        assert_eq!(
-            created_pane_id(r#"{"data":{"type":"pane_closed","pane_id":"w1:p2"}}"#),
-            None
-        );
-        assert_eq!(created_pane_id("not json"), None);
     }
 }

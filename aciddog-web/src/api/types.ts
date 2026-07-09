@@ -1,49 +1,47 @@
-// Shapes returned by the herdr socket API (via the bridge). Only the fields the
-// UI reads are modelled; herdr may send more, which we ignore.
+// Shapes returned by the bridge's session API (GET /api/state and friends).
+// The bridge owns the model; these mirror bridge/src/sessions/mod.rs.
 
-export type AgentStatus = 'working' | 'blocked' | 'idle' | 'done' | 'unknown';
+export type PaneKind = 'terminal' | 'desktop' | 'web' | 'files';
 
 export interface Workspace {
-  workspace_id: string;
+  id: string;
+  // Drives the workspace's X display :N (websockify ?token).
   number: number;
-  label: string;
-  focused: boolean;
-  pane_count: number;
-  tab_count: number;
-  active_tab_id?: string;
-  agent_status?: AgentStatus;
+  name: string;
 }
 
 export interface Tab {
-  tab_id: string;
+  id: string;
   workspace_id: string;
-  number: number;
-  label: string;
-  focused: boolean;
-  pane_count: number;
-  agent_status?: AgentStatus;
+  name: string;
+  // Server-side focus hint; client selection (activePaneId) wins when set.
+  focused_pane_id?: string;
 }
 
 export interface Pane {
-  pane_id: string;
+  id: string;
   workspace_id: string;
   tab_id: string;
-  focused: boolean;
-  cwd?: string;
-  agent?: string;
-  agent_status?: AgentStatus;
-  terminal_id?: string;
-  label?: string;
+  kind: PaneKind;
+  title: string;
+  cwd?: string; // terminal/files
+  url?: string; // web
 }
 
-export interface Agent {
-  pane_id: string;
-  workspace_id: string;
-  tab_id: string;
-  agent: string;
-  agent_status?: AgentStatus;
-  focused: boolean;
-  cwd?: string;
+export type SplitDir = 'row' | 'col';
+export type SplitPosition = 'before' | 'after';
+
+// A tab's split tree. Split ids are server-assigned and stable, so ratio
+// updates address a split robustly while the tree changes around it.
+export type LayoutNode =
+  | { type: 'split'; id: number; dir: SplitDir; ratio: number; a: LayoutNode; b: LayoutNode }
+  | { type: 'leaf'; pane_id: string };
+
+export interface BridgeState {
+  workspaces: Workspace[];
+  tabs: Tab[];
+  panes: Pane[];
+  layouts: Record<string, LayoutNode>; // keyed by tab id
 }
 
 export interface FsEntry {
@@ -76,38 +74,4 @@ export interface GitStatus {
   is_repo: boolean;
   root: string | null;
   files: GitFile[];
-}
-
-export interface PaneRead {
-  pane_id: string;
-  source: string;
-  format: string;
-  text: string;
-  revision: number;
-  truncated: boolean;
-}
-
-export interface LayoutRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-export interface LayoutPane {
-  pane_id: string;
-  focused: boolean;
-  rect: LayoutRect;
-}
-
-// Snapshot of a tab's split arrangement (from pane.layout). Pane rects are in
-// terminal cells relative to `area`; positioning each pane by percentage of
-// `area` reproduces the TUI layout.
-export interface PaneLayout {
-  workspace_id: string;
-  tab_id: string;
-  zoomed: boolean;
-  area: LayoutRect;
-  focused_pane_id: string;
-  panes: LayoutPane[];
 }

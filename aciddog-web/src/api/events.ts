@@ -6,14 +6,13 @@
 // Authorization header instead of a query param. The frames are unchanged;
 // this parses `data:` lines itself and reconnects like EventSource did.
 //
-// Two message shapes arrive:
-//   { type: 'bridge_connected' | 'bridge_disconnected' }          — bridge status
-//   { data: { type: 'workspace_created', ... }, event: '...' }    — herdr event
+// Message shapes (all bridge-generated):
+//   { type: 'bridge_connected' | 'bridge_disconnected' }              — stream status
+//   { type: 'state_changed', reason } / { type: 'pane_exited', … }    — session changes
+//   { type: 'ui.open_url' | 'ui.open_desktop', workspace_id, tab_id, pane_id, … }
 
 export interface BridgeEvent {
   type?: string;
-  event?: string;
-  data?: { type?: string; [k: string]: unknown };
   [k: string]: unknown;
 }
 

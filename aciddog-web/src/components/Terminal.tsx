@@ -3,14 +3,19 @@ import { Terminal as XTerm, type ITheme } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 
-import { readPane, sendPaneKeys, sendPaneText } from '../api/client';
+import { forceUnauthorized, termSocketUrl, tokenExpired } from '../api/client';
 
-const POLL_MS = 400;
+// WS application close codes from the bridge (see bridge/src/term.rs): both
+// mean "stop reconnecting" — re-auth for 4401, pane gone for 4404.
+const CLOSE_UNAUTHORIZED = 4401;
+const CLOSE_NO_PANE = 4404;
+const BACKOFF_MIN_MS = 500;
+const BACKOFF_MAX_MS = 8000;
 
-// A live, interactive view of one herdr pane. herdr exposes the pane as a
-// full-screen ANSI *snapshot* (not a byte stream), so we poll `pane.read`
-// (visible/ansi) and repaint xterm only when the pane's revision changes, and
-// translate xterm keystrokes back into pane.send_text / pane.send_keys.
+// A live terminal attached to one pane's PTY byte stream: binary frames are
+// written straight into xterm, keystrokes go back as binary, and resize rides
+// a JSON text frame. On (re)connect the bridge replays its scrollback ring, so
+// the terminal is reset first to keep the replay idempotent.
 export default function Terminal(props: { paneId: string; onOpenUrl?: (uri: string) => void }) {
   let host: HTMLDivElement | undefined;
 
@@ -22,13 +27,13 @@ export default function Terminal(props: { paneId: string; onOpenUrl?: (uri: stri
       cursorBlink: true,
       fontFamily: "'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace",
       fontSize: 12,
-      scrollback: 1000,
+      scrollback: 5000,
       theme: buildTheme(),
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
-    // Clickable URLs — open them in an in-app web tab when the host provides a
-    // handler, otherwise fall back to a real new browser tab.
+    // Clickable URLs — open them in an in-app web pane when the host provides
+    // a handler, otherwise fall back to a real new browser tab.
     term.loadAddon(
       new WebLinksAddon((event, uri) => {
         event.preventDefault();
@@ -37,16 +42,85 @@ export default function Terminal(props: { paneId: string; onOpenUrl?: (uri: stri
       }),
     );
     term.open(host);
-    // Fit to the pane box and publish the resulting cell dimensions on the host
-    // so PaneCanvas can size herdr to what actually fits (see reportSize).
-    const stampSize = () => {
-      safeFit(fit);
-      if (host) {
-        host.dataset.cols = String(term.cols);
-        host.dataset.rows = String(term.rows);
+    safeFit(fit);
+
+    let ws: WebSocket | null = null;
+    let disposed = false;
+    let backoff = BACKOFF_MIN_MS;
+    let retryTimer: number | undefined;
+    const encoder = new TextEncoder();
+
+    const sendResize = () => {
+      if (ws?.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
       }
     };
-    stampSize();
+
+    const scheduleReconnect = () => {
+      if (disposed || retryTimer != null) return;
+      if (tokenExpired()) {
+        forceUnauthorized();
+        return;
+      }
+      retryTimer = window.setTimeout(() => {
+        retryTimer = undefined;
+        connect();
+      }, backoff);
+      backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      // Rebuild the URL each attempt so a refreshed token is picked up.
+      const socket = new WebSocket(termSocketUrl(props.paneId));
+      socket.binaryType = 'arraybuffer';
+      ws = socket;
+
+      socket.onopen = () => {
+        backoff = BACKOFF_MIN_MS;
+        // Clear before the bridge's scrollback replay lands (idempotent
+        // across reconnects — no doubled history).
+        term.reset();
+        safeFit(fit);
+        sendResize();
+      };
+      socket.onmessage = (ev) => {
+        if (typeof ev.data === 'string') {
+          // Control frame; the only one today is the exit notice, and the
+          // close frame that follows carries the stop signal. Ignore here.
+          return;
+        }
+        term.write(new Uint8Array(ev.data as ArrayBuffer));
+      };
+      socket.onclose = (ev) => {
+        if (ws === socket) ws = null;
+        if (disposed) return;
+        if (ev.code === CLOSE_UNAUTHORIZED) {
+          forceUnauthorized();
+          return;
+        }
+        if (ev.code === CLOSE_NO_PANE || ev.code === 1000) {
+          // Pane is gone / shell exited: the state refresh removes this pane.
+          return;
+        }
+        scheduleReconnect();
+      };
+      socket.onerror = () => socket.close();
+    };
+    connect();
+
+    // Keystrokes (and bracketed pastes) → PTY, verbatim bytes.
+    term.onData((data) => {
+      if (ws?.readyState === WebSocket.OPEN) ws.send(encoder.encode(data));
+    });
+    // Mouse reports etc. arrive as binary-in-a-string (latin1).
+    term.onBinary((data) => {
+      if (ws?.readyState !== WebSocket.OPEN) return;
+      const bytes = new Uint8Array(data.length);
+      for (let i = 0; i < data.length; i++) bytes[i] = data.charCodeAt(i) & 0xff;
+      ws.send(bytes);
+    });
+    term.onResize(() => sendResize());
 
     // Keep the theme in sync with the app's light/dark toggle.
     const themeObserver = new MutationObserver(() => (term.options.theme = buildTheme()));
@@ -55,49 +129,19 @@ export default function Terminal(props: { paneId: string; onOpenUrl?: (uri: stri
       attributeFilter: ['data-theme'],
     });
 
-    // Refit on container resize (display only — herdr owns the real pane size).
-    const resizeObserver = new ResizeObserver(() => stampSize());
+    // Refit when the grid cell resizes (fit() fires onResize → sendResize).
+    let fitTimer: number | undefined;
+    const resizeObserver = new ResizeObserver(() => {
+      if (fitTimer) clearTimeout(fitTimer);
+      fitTimer = window.setTimeout(() => safeFit(fit), 100);
+    });
     resizeObserver.observe(host);
 
-    // Forward keystrokes to the pane.
-    term.onData((data) => void forwardInput(props.paneId, data).then(() => void pull()));
-
-    // Poll the pane's visible screen; repaint only when the snapshot text
-    // actually changes. (herdr's `revision` field tracks agent/layout state, not
-    // terminal output, so it can't be used to gate repaints.) The in-flight
-    // guard stops slow round trips from stacking overlapping requests — a
-    // keystroke or tick during a pull coalesces into one trailing pull.
-    let lastText: string | null = null;
-    let inFlight = false;
-    let pending = false;
-    const pull = async () => {
-      if (document.hidden) return;
-      if (inFlight) {
-        pending = true;
-        return;
-      }
-      inFlight = true;
-      try {
-        const read = await readPane(props.paneId, 'visible', term.rows, 'ansi');
-        if (read && read.text !== lastText) {
-          lastText = read.text;
-          term.write('\x1b[2J\x1b[3J\x1b[H\x1b[0m' + read.text);
-        }
-      } catch {
-        /* transient read failure; next tick retries */
-      } finally {
-        inFlight = false;
-        if (pending) {
-          pending = false;
-          void pull();
-        }
-      }
-    };
-    void pull();
-    const timer = window.setInterval(() => void pull(), POLL_MS);
-
     onCleanup(() => {
-      clearInterval(timer);
+      disposed = true;
+      if (retryTimer != null) clearTimeout(retryTimer);
+      if (fitTimer != null) clearTimeout(fitTimer);
+      ws?.close();
       resizeObserver.disconnect();
       themeObserver.disconnect();
       term.dispose();
@@ -113,51 +157,6 @@ function safeFit(fit: FitAddon) {
   } catch {
     /* container not laid out yet */
   }
-}
-
-// Translate one chunk of xterm input into a herdr call.
-async function forwardInput(paneId: string, data: string): Promise<void> {
-  const keys = toKeys(data);
-  if (keys) {
-    await sendPaneKeys(paneId, keys);
-  } else {
-    await sendPaneText(paneId, data);
-  }
-}
-
-// Map a control byte / escape sequence to herdr key names (verified vocabulary).
-// Returns null for printable text / pastes, which go through send_text instead.
-function toKeys(data: string): string[] | null {
-  const single: Record<string, string> = {
-    '\r': 'enter',
-    '\n': 'enter',
-    '\x7f': 'backspace',
-    '\t': 'tab',
-    '\x1b': 'escape',
-  };
-  if (data in single) return [single[data]];
-
-  const esc: Record<string, string> = {
-    '\x1b[A': 'up',
-    '\x1b[B': 'down',
-    '\x1b[C': 'right',
-    '\x1b[D': 'left',
-    '\x1bOA': 'up',
-    '\x1bOB': 'down',
-    '\x1bOC': 'right',
-    '\x1bOD': 'left',
-  };
-  if (data in esc) return [esc[data]];
-
-  if (data.length === 1) {
-    const code = data.charCodeAt(0);
-    // Ctrl+A..Ctrl+Z (0x01..0x1a), excluding those already handled above.
-    if (code >= 1 && code <= 26) return [`ctrl+${String.fromCharCode(code + 96)}`];
-  }
-
-  // Unrecognized escape sequences (Delete, PageUp, …) aren't in herdr's key set;
-  // fall back to sending the raw bytes as text (best effort).
-  return null;
 }
 
 function cssVar(name: string, fallback: string): string {

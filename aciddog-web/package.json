@@ -1,7 +1,7 @@
 {
   "name": "terrarium",
   "version": "0.1.0",
-  "description": "Browser UI for herdr — the terminal-native agent multiplexer",
+  "description": "Terrarium — a browser workspace with PTY terminals, desktops, and web panes",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -63,7 +63,7 @@ export default function Login() {
             </Button>
           </div>
         </Card>
-        <p class="login-hint">Sign in to view and drive your herdr session.</p>
+        <p class="login-hint">Sign in to open your workspaces.</p>
       </form>
     </div>
   );

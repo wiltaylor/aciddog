@@ -17,16 +17,13 @@ import { createSignal } from 'solid-js';
 import { StatusDot } from './forge/ui';
 import { AuthProvider, useAuth } from './auth/AuthProvider';
 import { sendImageToPane } from './api/client';
-import { createSessionStore } from './state/session';
+import { createSessionStore, paneById, tabPanes } from './state/session';
 import { useIsMobile } from './state/mobile';
 import Login from './components/Login';
 import Sidebar from './components/Sidebar';
 import TabStrip from './components/TabStrip';
 import PaneTabs from './components/PaneTabs';
-import PaneCanvas from './components/PaneCanvas';
-import Desktop from './components/Desktop';
-import Browser from './components/Browser';
-import FileBrowser from './components/FileBrowser';
+import PaneGrid from './components/PaneGrid';
 import Settings from './components/Settings';
 
 export default function App() {
@@ -71,9 +68,9 @@ function Dashboard() {
   // Paste an image over an active terminal → send it to that pane's agent.
   // Capture phase so we see it even though xterm handles paste on its textarea.
   const onPaste = (e: ClipboardEvent) => {
-    if (state.activeExtraTabId) return; // a desktop/web tab is showing
     const paneId = state.activePaneId;
     if (!paneId || !e.clipboardData) return;
+    if (paneById(state, paneId)?.kind !== 'terminal') return;
     for (const item of e.clipboardData.items) {
       if (item.type.startsWith('image/')) {
         const blob = item.getAsFile();
@@ -94,27 +91,17 @@ function Dashboard() {
   };
 
   const activeWorkspace = createMemo(() =>
-    state.workspaces.find((w) => w.workspace_id === state.activeWorkspaceId),
+    state.workspaces.find((w) => w.id === state.activeWorkspaceId),
   );
-  const activeTab = createMemo(() => state.tabs.find((t) => t.tab_id === state.activeTabId));
-  const extras = createMemo(() =>
-    state.activeWorkspaceId ? (state.extraTabs[state.activeWorkspaceId] ?? []) : [],
+  const activeTab = createMemo(() => state.tabs.find((t) => t.id === state.activeTabId));
+  const workspaceTabs = createMemo(() =>
+    state.tabs.filter((t) => t.workspace_id === state.activeWorkspaceId),
   );
-  const activeExtra = createMemo(() => extras().find((t) => t.id === state.activeExtraTabId));
-  const crumbTail = createMemo(() => activeExtra()?.title ?? activeTab()?.label);
+  const crumbTail = createMemo(() => activeTab()?.name);
 
-  // Distinguish "the bridge is unreachable" from "the bridge is up but herdr
-  // behind it is down" (the latter is reported by /api/health).
-  const herdrDown = () => state.connected && state.herdr === 'down';
-  const connTone = () => (!state.connected ? 'danger' : herdrDown() ? 'warning' : 'success');
-  const connLabel = () =>
-    !state.connected ? 'disconnected' : herdrDown() ? 'herdr down' : 'connected';
-  const connTitle = () =>
-    !state.connected
-      ? 'Bridge unreachable'
-      : herdrDown()
-        ? 'Bridge up, but herdr is not responding'
-        : 'Connected to herdr';
+  const connTone = () => (state.connected ? 'success' : 'danger');
+  const connLabel = () => (state.connected ? 'connected' : 'disconnected');
+  const connTitle = () => (state.connected ? 'Connected to the bridge' : 'Bridge unreachable');
 
   // Public Cloudflare tunnel link (shown only when the container runs one).
   const tunnelHost = createMemo(() => {
@@ -148,10 +135,10 @@ function Dashboard() {
           <span>Terrarium</span>
         </div>
         <div class="ftopbar-crumbs">
-          <span>herdr</span>
+          <span>terrarium</span>
           <Show when={activeWorkspace()}>
             <span class="sep">/</span>
-            <span>{activeWorkspace()!.label}</span>
+            <span>{activeWorkspace()!.name}</span>
           </Show>
           <Show when={crumbTail()}>
             <span class="sep">/</span>
@@ -270,43 +257,23 @@ function Dashboard() {
           </Show>
           <TabStrip session={session} />
           {/* Mobile-only per-pane switcher (panes can't sit side-by-side). */}
-          <Show
-            when={isMobile() && !state.activeExtraTabId && (state.layout?.panes.length ?? 0) > 1}
-          >
+          <Show when={isMobile() && tabPanes(state, state.activeTabId).length > 1}>
             <PaneTabs session={session} />
           </Show>
           <div class="main-body">
-            {/* herdr panes — shown when no extra tab is active */}
-            <div class="view-layer" style={{ display: state.activeExtraTabId ? 'none' : 'flex' }}>
-              <PaneCanvas session={session} />
-            </div>
-            {/* desktop/web tabs — keyed by stable id and kept mounted so VNC/
-              iframe state survives renames, URL changes, and tab switches */}
-            <For each={extras().map((t) => t.id)}>
-              {(id) => {
-                const tab = () => extras().find((t) => t.id === id);
-                return (
-                  <Show when={tab()}>
-                    {(t) => (
-                      <div
-                        class="view-layer"
-                        style={{ display: state.activeExtraTabId === id ? 'flex' : 'none' }}
-                      >
-                        {t().kind === 'desktop' ? (
-                          <Desktop workspaceId={state.activeWorkspaceId ?? ''} />
-                        ) : t().kind === 'files' ? (
-                          <FileBrowser dir={t().dir ?? '~'} />
-                        ) : (
-                          <Browser
-                            url={t().url}
-                            onUrlChange={(u) => session.setExtraTabUrl(id, u)}
-                          />
-                        )}
-                      </div>
-                    )}
-                  </Show>
-                );
-              }}
+            {/* One grid per tab of the active workspace, keyed by stable tab
+                id and kept mounted so terminal WebSockets, VNC, and iframe
+                state survive tab switches. Switching workspaces unmounts the
+                previous workspace's grids. */}
+            <For each={workspaceTabs().map((t) => t.id)}>
+              {(tabId) => (
+                <div
+                  class="view-layer"
+                  style={{ display: state.activeTabId === tabId ? 'flex' : 'none' }}
+                >
+                  <PaneGrid session={session} tabId={tabId} />
+                </div>
+              )}
             </For>
           </div>
         </div>

@@ -1,16 +1,14 @@
 import { For, Show } from 'solid-js';
-import { Plus, X, Monitor, Globe, FolderTree } from 'lucide-solid';
+import { FolderTree, Globe, Monitor, Plus, SquareTerminal, X } from 'lucide-solid';
 
 import type { SessionStore } from '../state/session';
 import InlineEdit from './InlineEdit';
 
-// Tab bar across the top of the active workspace: herdr tabs, then client-side
-// desktop/web tabs, then buttons to add each.
+// Tab bar across the top of the active workspace: the workspace's tabs, then a
+// new-tab button and add-pane buttons (which split a pane into the active tab).
 export default function TabStrip(props: { session: SessionStore }) {
   const state = props.session.state;
   const tabs = () => state.tabs.filter((t) => t.workspace_id === state.activeWorkspaceId);
-  const extras = () =>
-    state.activeWorkspaceId ? (state.extraTabs[state.activeWorkspaceId] ?? []) : [];
 
   // Tabs contain nested buttons, so they can't be <button>s themselves; give
   // the divs button semantics + keyboard activation instead.
@@ -27,16 +25,16 @@ export default function TabStrip(props: { session: SessionStore }) {
         {(t) => (
           <div
             class="tab"
-            classList={{ 'is-active': !state.activeExtraTabId && state.activeTabId === t.tab_id }}
+            classList={{ 'is-active': state.activeTabId === t.id }}
             role="button"
             tabIndex={0}
-            onClick={() => props.session.selectTab(t.tab_id)}
-            onKeyDown={keyActivate(() => props.session.selectTab(t.tab_id))}
+            onClick={() => props.session.selectTab(t.id)}
+            onKeyDown={keyActivate(() => props.session.selectTab(t.id))}
           >
             <InlineEdit
               class="tab-label"
-              value={t.label}
-              onRename={(label) => void props.session.renameTab(t.tab_id, label)}
+              value={t.name}
+              onRename={(name) => void props.session.renameTab(t.id, name)}
             />
             <button
               class="tab-x"
@@ -44,44 +42,7 @@ export default function TabStrip(props: { session: SessionStore }) {
               aria-label="Close tab"
               onClick={(e) => {
                 e.stopPropagation();
-                void props.session.removeTab(t.tab_id);
-              }}
-            >
-              <X size={11} strokeWidth={1.5} />
-            </button>
-          </div>
-        )}
-      </For>
-
-      <For each={extras()}>
-        {(t) => (
-          <div
-            class="tab tab-extra"
-            classList={{ 'is-active': state.activeExtraTabId === t.id }}
-            role="button"
-            tabIndex={0}
-            onClick={() => props.session.selectExtraTab(t.id)}
-            onKeyDown={keyActivate(() => props.session.selectExtraTab(t.id))}
-          >
-            {t.kind === 'desktop' ? (
-              <Monitor size={13} strokeWidth={1.5} />
-            ) : t.kind === 'files' ? (
-              <FolderTree size={13} strokeWidth={1.5} />
-            ) : (
-              <Globe size={13} strokeWidth={1.5} />
-            )}
-            <InlineEdit
-              class="tab-label"
-              value={t.title}
-              onRename={(title) => props.session.renameExtraTab(t.id, title)}
-            />
-            <button
-              class="tab-x"
-              title="Close"
-              aria-label="Close tab"
-              onClick={(e) => {
-                e.stopPropagation();
-                props.session.closeExtraTab(t.id);
+                void props.session.removeTab(t.id);
               }}
             >
               <X size={11} strokeWidth={1.5} />
@@ -100,12 +61,20 @@ export default function TabStrip(props: { session: SessionStore }) {
           >
             <Plus size={14} strokeWidth={1.5} />
           </button>
+          <button
+            class="tab-add"
+            title="Add terminal pane"
+            aria-label="Add terminal pane"
+            onClick={() => void props.session.addPane('terminal')}
+          >
+            <SquareTerminal size={14} strokeWidth={1.5} />
+          </button>
           <Show when={state.features.desktop}>
             <button
               class="tab-add"
-              title="New desktop tab"
-              aria-label="New desktop tab"
-              onClick={() => props.session.openExtraTab('desktop')}
+              title="Add desktop pane"
+              aria-label="Add desktop pane"
+              onClick={() => void props.session.addPane('desktop')}
             >
               <Monitor size={14} strokeWidth={1.5} />
             </button>
@@ -113,18 +82,18 @@ export default function TabStrip(props: { session: SessionStore }) {
           <Show when={state.features.preview}>
             <button
               class="tab-add"
-              title="New web page tab"
-              aria-label="New web page tab"
-              onClick={() => props.session.openExtraTab('web')}
+              title="Add web pane"
+              aria-label="Add web pane"
+              onClick={() => void props.session.addPane('web')}
             >
               <Globe size={14} strokeWidth={1.5} />
             </button>
           </Show>
           <button
             class="tab-add"
-            title="New files tab"
-            aria-label="New files tab"
-            onClick={() => props.session.openExtraTab('files')}
+            title="Add files pane"
+            aria-label="Add files pane"
+            onClick={() => void props.session.addPane('files')}
           >
             <FolderTree size={14} strokeWidth={1.5} />
           </button>

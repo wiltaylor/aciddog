@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { getAuthToken, setAuthToken, setUnauthorizedHandler, tokenExpired, rpc } from './client';
+import {
+  fetchState,
+  getAuthToken,
+  openPane,
+  setAuthToken,
+  setUnauthorizedHandler,
+  termSocketUrl,
+  tokenExpired,
+} from './client';
 
 afterEach(() => {
   setAuthToken(null);
@@ -32,21 +40,51 @@ describe('token storage', () => {
   });
 });
 
-describe('rpc', () => {
-  it('sends the bearer token and unwraps the result', async () => {
+describe('session API', () => {
+  it('fetchState sends the bearer token', async () => {
     setAuthToken('tok123');
     const fetchMock = vi.fn(
       async (_input: RequestInfo | URL, _init?: RequestInit) =>
-        new Response(JSON.stringify({ workspaces: [] }), { status: 200 }),
+        new Response(JSON.stringify({ workspaces: [], tabs: [], panes: [], layouts: {} }), {
+          status: 200,
+        }),
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    const out = await rpc<{ workspaces: unknown[] }>('workspace.list');
+    const out = await fetchState();
     expect(out.workspaces).toEqual([]);
 
+    expect(String(fetchMock.mock.calls[0][0])).toBe('/api/state');
     const init = fetchMock.mock.calls[0][1] as RequestInit;
     expect(new Headers(init.headers).get('authorization')).toBe('Bearer tok123');
-    expect(JSON.parse(String(init.body))).toEqual({ method: 'workspace.list', params: {} });
+  });
+
+  it('openPane posts the pane spec and returns the pane', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(
+          JSON.stringify({ id: 'p9', workspace_id: 'ws1', tab_id: 't1', kind: 'web', title: 'w' }),
+          { status: 200 },
+        ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pane = await openPane({
+      tab_id: 't1',
+      kind: 'web',
+      url: 'http://x',
+      target: { pane_id: 'p1', dir: 'row' },
+    });
+    expect(pane.id).toBe('p9');
+
+    expect(String(fetchMock.mock.calls[0][0])).toBe('/api/pane/open');
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    expect(JSON.parse(String(init.body))).toEqual({
+      tab_id: 't1',
+      kind: 'web',
+      url: 'http://x',
+      target: { pane_id: 'p1', dir: 'row' },
+    });
   });
 
   it('funnels a 401 into the unauthorized handler', async () => {
@@ -57,7 +95,7 @@ describe('rpc', () => {
       vi.fn(async () => new Response('{}', { status: 401 })),
     );
 
-    await expect(rpc('workspace.list')).rejects.toThrow('Session expired');
+    await expect(fetchState()).rejects.toThrow('Session expired');
     expect(onUnauthorized).toHaveBeenCalledOnce();
     setUnauthorizedHandler(() => {});
   });
@@ -66,9 +104,18 @@ describe('rpc', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(
-        async () => new Response(JSON.stringify({ error: { message: 'nope' } }), { status: 403 }),
+        async () => new Response(JSON.stringify({ error: { message: 'nope' } }), { status: 404 }),
       ),
     );
-    await expect(rpc('server.shutdown')).rejects.toThrow('nope');
+    await expect(fetchState()).rejects.toThrow('nope');
+  });
+});
+
+describe('termSocketUrl', () => {
+  it('builds a ws URL with the pane id and token in the query', () => {
+    setAuthToken('se+cret');
+    const url = termSocketUrl('p1');
+    expect(url).toMatch(/^ws(s)?:\/\//);
+    expect(url).toContain('/api/term/p1?token=se%2Bcret');
   });
 });

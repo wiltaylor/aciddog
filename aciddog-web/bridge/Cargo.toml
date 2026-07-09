@@ -2,7 +2,7 @@
 name = "terrarium-bridge"
 version = "0.1.0"
 edition = "2021"
-description = "HTTP/JWT bridge between the Terrarium Solid UI and the herdr unix-socket API"
+description = "Terrarium's session host: PTY-backed workspaces/tabs/panes behind an HTTP/JWT + WebSocket API"
 default-run = "terrarium-bridge"
 
 [[bin]]
@@ -14,10 +14,6 @@ name = "hash"
 path = "src/bin/hash.rs"
 
 [[bin]]
-name = "mockherdr"
-path = "src/bin/mockherdr.rs"
-
-[[bin]]
 name = "previewproxy"
 path = "src/bin/previewproxy.rs"
 
@@ -26,7 +22,8 @@ name = "webui"
 path = "src/bin/webui.rs"
 
 [dependencies]
-axum = "0.7"
+axum = { version = "0.7", features = ["ws"] }
+bytes = "1"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

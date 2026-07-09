@@ -1,14 +1,12 @@
 import { For, Show } from 'solid-js';
 import { Plus, X, RefreshCw, Sun, Moon, LogOut, Settings as SettingsIcon } from 'lucide-solid';
 
-import { StatusDot } from '../forge/ui';
 import type { SessionStore } from '../state/session';
 import { useIsMobile } from '../state/mobile';
-import { StatusBadge, statusTone } from './status';
 import InlineEdit from './InlineEdit';
 
-// Left nav: workspaces (primary) on top, agents below. On mobile it becomes an
-// off-canvas drawer (open/onClose) and hosts the topbar actions in a footer.
+// Left nav: the workspace list. On mobile it becomes an off-canvas drawer
+// (open/onClose) and hosts the topbar actions in a footer.
 export default function Sidebar(props: {
   session: SessionStore;
   open?: boolean;
@@ -22,8 +20,8 @@ export default function Sidebar(props: {
   const state = props.session.state;
   const isMobile = useIsMobile();
 
-  const wsLabel = (workspaceId: string) =>
-    state.workspaces.find((w) => w.workspace_id === workspaceId)?.label ?? workspaceId;
+  const paneCount = (workspaceId: string) =>
+    state.panes.filter((p) => p.workspace_id === workspaceId).length;
 
   const selectWorkspace = (workspaceId: string) => {
     props.session.selectWorkspace(workspaceId);
@@ -57,26 +55,25 @@ export default function Sidebar(props: {
         {(w) => (
           <div
             class="side-item"
-            classList={{ 'is-active': state.activeWorkspaceId === w.workspace_id }}
+            classList={{ 'is-active': state.activeWorkspaceId === w.id }}
             role="button"
             tabIndex={0}
-            onClick={() => selectWorkspace(w.workspace_id)}
-            onKeyDown={keyActivate(() => selectWorkspace(w.workspace_id))}
+            onClick={() => selectWorkspace(w.id)}
+            onKeyDown={keyActivate(() => selectWorkspace(w.id))}
           >
-            <StatusDot tone={statusTone(w.agent_status)} />
             <InlineEdit
               class="side-label"
-              value={w.label}
-              onRename={(label) => void props.session.renameWorkspace(w.workspace_id, label)}
+              value={w.name}
+              onRename={(name) => void props.session.renameWorkspace(w.id, name)}
             />
-            <span class="side-count">{w.pane_count}</span>
+            <span class="side-count">{paneCount(w.id)}</span>
             <button
               class="side-x"
               title="Close workspace"
               aria-label="Close workspace"
               onClick={(e) => {
                 e.stopPropagation();
-                void props.session.removeWorkspace(w.workspace_id);
+                void props.session.removeWorkspace(w.id);
               }}
             >
               <X size={12} strokeWidth={1.5} />
@@ -84,34 +81,6 @@ export default function Sidebar(props: {
           </div>
         )}
       </For>
-
-      <div class="side-head side-head-agents">
-        <span class="fsidebar-section">Agents</span>
-      </div>
-
-      <Show when={state.agents.length > 0} fallback={<div class="side-empty">No agents.</div>}>
-        <For each={state.agents}>
-          {(a) => (
-            <div
-              class="side-item"
-              role="button"
-              tabIndex={0}
-              onClick={() => {
-                props.session.jumpToAgent(a);
-                props.onClose?.();
-              }}
-              onKeyDown={keyActivate(() => {
-                props.session.jumpToAgent(a);
-                props.onClose?.();
-              })}
-            >
-              <StatusBadge status={a.agent_status} />
-              <span class="side-label">{a.agent}</span>
-              <span class="side-sub">{wsLabel(a.workspace_id)}</span>
-            </div>
-          )}
-        </For>
-      </Show>
 
       {/* On mobile the topbar collapses, so its actions live here. */}
       <Show when={isMobile()}>

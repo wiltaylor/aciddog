@@ -7,8 +7,8 @@ use axum::Json;
 use serde_json::json;
 
 use crate::files::FsError;
-use crate::herdr::HerdrError;
 use crate::plugins::PluginError;
+use crate::sessions::SessionError;
 
 pub struct ApiError {
     status: StatusCode,
@@ -24,25 +24,11 @@ impl ApiError {
             message: "invalid credentials or token".into(),
         }
     }
-    pub fn forbidden(method: &str) -> Self {
+    pub fn bad_request(message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::FORBIDDEN,
-            code: "method_not_allowed".into(),
-            message: format!("method '{method}' is not permitted"),
-        }
-    }
-    pub fn unavailable(message: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "herdr_unavailable".into(),
+            status: StatusCode::BAD_REQUEST,
+            code: "bad_request".into(),
             message: message.into(),
-        }
-    }
-    pub fn herdr(code: String, message: String) -> Self {
-        Self {
-            status: StatusCode::BAD_GATEWAY,
-            code,
-            message,
         }
     }
     pub fn internal(message: impl Into<String>) -> Self {
@@ -109,12 +95,12 @@ impl From<PluginError> for ApiError {
     }
 }
 
-impl From<HerdrError> for ApiError {
-    fn from(e: HerdrError) -> Self {
+impl From<SessionError> for ApiError {
+    fn from(e: SessionError) -> Self {
         match e {
-            HerdrError::Unavailable(m) => ApiError::unavailable(m),
-            HerdrError::Herdr { code, message } => ApiError::herdr(code, message),
-            HerdrError::Protocol(m) => ApiError::internal(m),
+            SessionError::NotFound(m) => ApiError::not_found(m),
+            SessionError::BadRequest(m) => ApiError::bad_request(m),
+            SessionError::Spawn(m) => ApiError::internal(format!("spawn failed: {m}")),
         }
     }
 }

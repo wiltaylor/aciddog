@@ -1,8 +1,7 @@
 //! Startup configuration, read entirely from the environment.
 //!
-//! The bridge is the security boundary in front of herdr (herdr's own socket
-//! has no auth), so the credential + JWT settings live here and are validated
-//! at boot.
+//! The bridge hosts the PTY sessions and is the security boundary in front of
+//! them, so the credential + JWT settings live here and are validated at boot.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -12,10 +11,12 @@ use anyhow::{anyhow, Context, Result};
 pub struct Config {
     /// `host:port` the HTTP server binds to. Localhost only by default.
     pub addr: String,
-    /// Resolved path to the herdr unix socket.
-    pub socket_path: PathBuf,
-    /// Shell command used to start herdr when the socket is missing.
-    pub bootstrap_cmd: Option<String>,
+    /// Shell spawned in terminal panes.
+    pub shell: String,
+    /// Per-pane output ring buffer replayed to (re)connecting clients.
+    pub scrollback_bytes: usize,
+    /// Home directory: default pane cwd and the base for `~/.webui`.
+    pub home: PathBuf,
     /// The single allowed username.
     pub user: String,
     /// bcrypt hash of the allowed password.
@@ -49,14 +50,14 @@ impl Config {
     pub fn from_env() -> Result<Config> {
         let addr = env_or("HERDR_WEB_ADDR", "127.0.0.1:8787");
 
-        let socket_path = resolve_socket_path()?;
-
-        let bootstrap_cmd = match std::env::var("HERDR_WEB_BOOTSTRAP_CMD") {
-            Ok(v) if !v.trim().is_empty() => Some(v),
-            // herdr can run headless as `herdr server`; that is the natural way
-            // to bring the socket up without opening a TUI.
-            _ => Some("herdr server".to_string()),
+        let shell = match std::env::var("HERDR_WEB_SHELL") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into()),
         };
+
+        let scrollback_bytes = env_or("HERDR_WEB_SCROLLBACK_BYTES", "262144")
+            .parse()
+            .context("HERDR_WEB_SCROLLBACK_BYTES must be a byte count")?;
 
         let user = std::env::var("HERDR_WEB_USER")
             .context("HERDR_WEB_USER must be set (the login username)")?;
@@ -110,8 +111,8 @@ impl Config {
             .context("HERDR_WEB_TOKEN_TTL must be a number of seconds")?;
 
         // Agent control channel + paste scratch dir, under ~/.webui by default.
-        let webui_dir =
-            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".webui");
+        let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()));
+        let webui_dir = home.join(".webui");
         let agent_socket = crate::agentsock::agent_socket_path();
         let pastes_dir = webui_dir.join("pastes");
         let vnc_tokens = webui_dir.join("vnc-tokens");
@@ -131,8 +132,9 @@ impl Config {
 
         Ok(Config {
             addr,
-            socket_path,
-            bootstrap_cmd,
+            shell,
+            scrollback_bytes,
+            home,
             user,
             pass_hash,
             jwt_secret,
@@ -165,24 +167,6 @@ fn env_bool(key: &str) -> bool {
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
-}
-
-/// Resolution order mirrors herdr's own: explicit path, then named session,
-/// then the default socket under the herdr config dir.
-fn resolve_socket_path() -> Result<PathBuf> {
-    if let Ok(p) = std::env::var("HERDR_SOCKET_PATH") {
-        if !p.trim().is_empty() {
-            return Ok(PathBuf::from(p));
-        }
-    }
-    let home = std::env::var("HOME").context("HOME is not set")?;
-    let base = PathBuf::from(home).join(".config").join("herdr");
-    match std::env::var("HERDR_SESSION") {
-        Ok(name) if !name.trim().is_empty() => {
-            Ok(base.join("sessions").join(name).join("herdr.sock"))
-        }
-        _ => Ok(base.join("herdr.sock")),
-    }
 }
 
 fn random_secret() -> Result<Vec<u8>> {

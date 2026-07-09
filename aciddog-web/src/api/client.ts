@@ -2,15 +2,14 @@
 // invokes a handler on 401 so the app can drop back to the login screen.
 
 import type {
-  Agent,
+  BridgeState,
   FsList,
   FsRead,
   GitStatus,
   Pane,
-  PaneLayout,
-  PaneRead,
-  Tab,
-  Workspace,
+  PaneKind,
+  SplitDir,
+  SplitPosition,
 } from './types';
 
 const TOKEN_KEY = 'herdr_jwt';
@@ -72,7 +71,7 @@ export async function login(user: string, pass: string): Promise<LoginResult> {
 }
 
 export interface HealthResult {
-  herdr: 'connected' | 'down';
+  status?: string;
   features?: { desktop?: boolean; preview?: boolean };
   previewDefaultUrl?: string;
   // Public Cloudflare tunnel URL, when the container runs one.
@@ -119,75 +118,84 @@ function jsonInit(body: unknown): RequestInit {
   };
 }
 
-// Generic guarded passthrough to a herdr socket method. Returns the `result`
-// object the bridge forwards.
-export function rpc<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-  return authedJson<T>('/api/rpc', jsonInit({ method, params }), `${method} failed`);
-}
+// --- session state + mutations ---------------------------------------------
+// The bridge owns the workspace/tab/pane model; every mutation broadcasts a
+// `state_changed` SSE event, after which clients re-fetch the snapshot.
 
-export const listWorkspaces = () =>
-  rpc<{ workspaces: Workspace[] }>('workspace.list').then((r) => r.workspaces ?? []);
+export const fetchState = () => authedJson<BridgeState>('/api/state', {}, 'state fetch failed');
 
-export const listTabs = (workspaceId: string) =>
-  rpc<{ tabs: Tab[] }>('tab.list', { workspace_id: workspaceId }).then((r) => r.tabs ?? []);
-
-export const listPanes = (workspaceId?: string) =>
-  rpc<{ panes: Pane[] }>('pane.list', workspaceId ? { workspace_id: workspaceId } : {}).then(
-    (r) => r.panes ?? [],
-  );
-
-export const listAgents = () => rpc<{ agents: Agent[] }>('agent.list').then((r) => r.agents ?? []);
-
-export const readPane = (paneId: string, source = 'recent', lines = 200, format = 'text') =>
-  rpc<{ read: PaneRead }>('pane.read', { pane_id: paneId, source, lines, format }).then(
-    (r) => r.read,
-  );
-
-export const sendPaneText = (paneId: string, text: string) =>
-  rpc('pane.send_text', { pane_id: paneId, text });
-
-// herdr expects `keys` as an array of key names, e.g. ['enter'], ['ctrl+c'].
-export const sendPaneKeys = (paneId: string, keys: string[]) =>
-  rpc('pane.send_keys', { pane_id: paneId, keys });
-
-export const paneLayout = (paneId: string) =>
-  rpc<{ layout: PaneLayout }>('pane.layout', { pane_id: paneId }).then((r) => r.layout);
-
-// --- structural mutations -------------------------------------------------
-// Note the differing target-id field names, verified against the live socket:
-// pane.split uses `target_pane_id`; everything else uses `<entity>_id`.
-
-export const createWorkspace = (label?: string) =>
-  rpc<{ workspace: Workspace }>('workspace.create', label ? { label } : {}).then(
-    (r) => r.workspace,
-  );
-
-export const createTab = (workspaceId: string, label?: string) =>
-  rpc<{ tab: Tab }>(
-    'tab.create',
-    label ? { workspace_id: workspaceId, label } : { workspace_id: workspaceId },
-  ).then((r) => r.tab);
-
-export const splitPane = (paneId: string, direction: 'right' | 'down', ratio = 0.5) =>
-  rpc<{ pane: Pane }>('pane.split', { target_pane_id: paneId, direction, ratio }).then(
-    (r) => r.pane,
-  );
+export const createWorkspace = (name?: string) =>
+  authedJson<{ workspace_id: string }>(
+    '/api/workspace/create',
+    jsonInit(name ? { name } : {}),
+    'workspace create failed',
+  ).then((r) => r.workspace_id);
 
 export const closeWorkspace = (workspaceId: string) =>
-  rpc('workspace.close', { workspace_id: workspaceId });
+  authedJson<void>(
+    '/api/workspace/close',
+    jsonInit({ workspace_id: workspaceId }),
+    'workspace close failed',
+  );
 
-export const closeTab = (tabId: string) => rpc('tab.close', { tab_id: tabId });
+export const renameWorkspace = (workspaceId: string, name: string) =>
+  authedJson<void>(
+    '/api/workspace/rename',
+    jsonInit({ workspace_id: workspaceId, name }),
+    'workspace rename failed',
+  );
 
-export const closePane = (paneId: string) => rpc('pane.close', { pane_id: paneId });
+export const createTab = (workspaceId: string, name?: string) =>
+  authedJson<{ tab_id: string }>(
+    '/api/tab/create',
+    jsonInit(name ? { workspace_id: workspaceId, name } : { workspace_id: workspaceId }),
+    'tab create failed',
+  ).then((r) => r.tab_id);
 
-export const renameWorkspace = (workspaceId: string, label: string) =>
-  rpc('workspace.rename', { workspace_id: workspaceId, label });
+export const closeTab = (tabId: string) =>
+  authedJson<void>('/api/tab/close', jsonInit({ tab_id: tabId }), 'tab close failed');
 
-export const renameTab = (tabId: string, label: string) =>
-  rpc('tab.rename', { tab_id: tabId, label });
+export const renameTab = (tabId: string, name: string) =>
+  authedJson<void>('/api/tab/rename', jsonInit({ tab_id: tabId, name }), 'tab rename failed');
 
-export const renamePane = (paneId: string, label: string) =>
-  rpc('pane.rename', { pane_id: paneId, label });
+export interface OpenPaneArgs {
+  tab_id: string;
+  kind: PaneKind;
+  cwd?: string;
+  url?: string;
+  // Split this pane (default: the tab's focused pane, row-wise after).
+  target?: { pane_id: string; dir: SplitDir; position?: SplitPosition };
+}
+
+export const openPane = (args: OpenPaneArgs) =>
+  authedJson<Pane>('/api/pane/open', jsonInit(args), 'pane open failed');
+
+export const closePane = (paneId: string) =>
+  authedJson<void>('/api/pane/close', jsonInit({ pane_id: paneId }), 'pane close failed');
+
+export const renamePane = (paneId: string, title: string) =>
+  authedJson<void>('/api/pane/rename', jsonInit({ pane_id: paneId, title }), 'pane rename failed');
+
+export const focusPane = (paneId: string) =>
+  authedJson<void>('/api/pane/focus', jsonInit({ pane_id: paneId }), 'pane focus failed');
+
+export const setPaneUrl = (paneId: string, url: string) =>
+  authedJson<void>('/api/pane/set_url', jsonInit({ pane_id: paneId, url }), 'set url failed');
+
+export const setSplitRatio = (tabId: string, splitId: number, ratio: number) =>
+  authedJson<void>(
+    '/api/layout/ratio',
+    jsonInit({ tab_id: tabId, split_id: splitId, ratio }),
+    'ratio update failed',
+  );
+
+// WebSocket URL for a terminal pane's byte stream. The JWT rides in the query
+// (browsers can't set headers on WebSockets) like /websockify's `&auth=`.
+export function termSocketUrl(paneId: string): string {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const token = encodeURIComponent(getAuthToken() ?? '');
+  return `${proto}://${location.host}/api/term/${encodeURIComponent(paneId)}?token=${token}`;
+}
 
 // Send a pasted image to a pane's agent: the bridge writes it to a file and
 // injects the path into the pane. Returns { path }.
@@ -219,12 +227,6 @@ export const fsWrite = (path: string, content: string) =>
 export const gitStatus = (dir: string) => apiGet<GitStatus>('/api/git/status', { dir });
 export const gitDiff = (dir: string, path: string) =>
   apiGet<{ diff: string }>('/api/git/diff', { dir, path });
-
-// Report this browser's terminals-view size (in character cells); the bridge
-// sizes herdr to the smallest across connected browsers.
-export function reportViewport(id: string, cols: number, rows: number): void {
-  void authedFetch('/api/terminal/viewport', jsonInit({ id, cols, rows })).catch(() => {});
-}
 
 // Ensure a workspace's isolated desktop is running; returns its display number
 // (the websockify ?token). 0 on failure (callers show "disconnected").

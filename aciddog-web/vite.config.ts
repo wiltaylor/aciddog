@@ -15,10 +15,12 @@ export default defineConfig({
   optimizeDeps: { esbuildOptions: { target: 'esnext' } },
   server: {
     port: 5175,
-    // The herdr socket API is a local unix socket; the Rust bridge (see bridge/)
-    // proxies it under /api. SSE (/api/events) rides plain HTTP, so no ws flag is
-    // needed; disabling proxy buffering keeps the event stream flowing promptly.
+    // The Rust bridge (see bridge/) serves the session API under /api. The
+    // terminal byte streams are WebSockets (matched first — key order), while
+    // SSE (/api/events) rides plain HTTP with buffering disabled so the event
+    // stream flows promptly.
     proxy: {
+      '/api/term': { target: 'http://127.0.0.1:8787', changeOrigin: true, ws: true },
       '/api': {
         target: 'http://127.0.0.1:8787',
         changeOrigin: true,

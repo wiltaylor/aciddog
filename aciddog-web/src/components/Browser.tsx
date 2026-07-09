@@ -1,4 +1,4 @@
-import { createSignal } from 'solid-js';
+import { createEffect, createSignal } from 'solid-js';
 import { ArrowLeft, ArrowRight, RotateCw, ArrowUpRight } from 'lucide-solid';
 
 // In-app browser that previews container-side web apps through the /preview
@@ -37,6 +37,15 @@ export default function Browser(props: { url?: string; onUrlChange?: (u: string)
     setIdx(next.length - 1);
     loadTarget(target);
   };
+
+  // Server-pushed navigations (an agent ran `webui open <url>` and the bridge
+  // updated this pane's url): follow when it differs from where we are.
+  createEffect(() => {
+    const incoming = props.url?.trim() ? normalize(props.url) : '';
+    if (incoming && incoming !== urlInput() && incoming !== current()) {
+      go(incoming);
+    }
+  });
 
   const back = () => {
     if (!canBack()) return;

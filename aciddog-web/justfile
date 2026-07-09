@@ -36,11 +36,6 @@ dev-all:
 hash password:
 	@cd bridge && cargo run --quiet --bin hash -- "{{ password }}"
 
-# Run a stub herdr socket for testing without a real herdr
-[group('dev')]
-mock socket="/tmp/herdr-mock.sock":
-	cd bridge && cargo run --bin mockherdr -- "{{ socket }}"
-
 # --- build ----------------------------------------------------------------
 
 # Type-check and build the frontend for production

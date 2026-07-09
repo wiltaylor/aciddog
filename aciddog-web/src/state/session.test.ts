@@ -1,179 +1,160 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createSessionStore, displayPaneId, paneLabel, type SessionState } from './session';
-import type { Pane, PaneLayout } from '../api/types';
+import {
+  createSessionStore,
+  displayPaneId,
+  paneTitle,
+  tabPanes,
+  type SessionState,
+} from './session';
+import type { BridgeState, LayoutNode, Pane } from '../api/types';
 
 const pane = (id: string, over: Partial<Pane> = {}): Pane => ({
-  pane_id: id,
-  workspace_id: 'w1',
-  tab_id: 'w1:t1',
-  focused: false,
+  id,
+  workspace_id: 'ws1',
+  tab_id: 't1',
+  kind: 'terminal',
+  title: 'bash',
   ...over,
 });
 
-const layout = (paneIds: string[], focused: string): PaneLayout => ({
-  workspace_id: 'w1',
-  tab_id: 'w1:t1',
-  zoomed: false,
-  area: { x: 0, y: 0, width: 100, height: 40 },
-  focused_pane_id: focused,
-  panes: paneIds.map((id) => ({
-    pane_id: id,
-    focused: id === focused,
-    rect: { x: 0, y: 0, width: 50, height: 40 },
-  })),
+const row = (a: string, b: string, id = 1): LayoutNode => ({
+  type: 'split',
+  id,
+  dir: 'row',
+  ratio: 0.5,
+  a: { type: 'leaf', pane_id: a },
+  b: { type: 'leaf', pane_id: b },
 });
 
 const baseState = (over: Partial<SessionState> = {}): SessionState => ({
   connected: true,
-  herdr: 'connected',
   loading: false,
   error: null,
   workspaces: [],
   tabs: [],
   panes: [],
-  agents: [],
+  layouts: {},
   activeWorkspaceId: null,
   activeTabId: null,
-  layout: null,
+  activePaneId: null,
   highlightPaneId: null,
   features: { desktop: false, preview: false },
   previewDefaultUrl: '',
   tunnelUrl: '',
-  extraTabs: {},
-  activeExtraTabId: null,
-  activePaneId: null,
   ...over,
 });
 
+const twoPaneState = (over: Partial<SessionState> = {}): SessionState =>
+  baseState({
+    workspaces: [{ id: 'ws1', number: 1, name: 'main' }],
+    tabs: [{ id: 't1', workspace_id: 'ws1', name: 'shell', focused_pane_id: 'p1' }],
+    panes: [pane('p1'), pane('p2', { kind: 'web', title: 'docs', url: 'http://d' })],
+    layouts: { t1: row('p1', 'p2') },
+    activeWorkspaceId: 'ws1',
+    activeTabId: 't1',
+    ...over,
+  });
+
 describe('displayPaneId', () => {
-  it('prefers the web-selected pane when it is still in the layout', () => {
-    const state = baseState({
-      layout: layout(['w1:p1', 'w1:p2'], 'w1:p1'),
-      activePaneId: 'w1:p2',
-    });
-    expect(displayPaneId(state)).toBe('w1:p2');
+  it('prefers the selected pane when it is still in the active tab', () => {
+    expect(displayPaneId(twoPaneState({ activePaneId: 'p2' }))).toBe('p2');
   });
 
-  it('falls back to the focused pane when the selection left the layout', () => {
-    const state = baseState({
-      layout: layout(['w1:p1', 'w1:p2'], 'w1:p2'),
-      activePaneId: 'w1:p9',
-    });
-    expect(displayPaneId(state)).toBe('w1:p2');
+  it('falls back to the server focus hint when the selection left the tab', () => {
+    expect(displayPaneId(twoPaneState({ activePaneId: 'p9' }))).toBe('p1');
   });
 
-  it('falls back to the first pane, then null', () => {
-    const noFocus = baseState({ layout: layout(['w1:p1'], '') });
-    // focused_pane_id '' is falsy at runtime; ?? keeps it, so exercise the
-    // documented shape: a focused id that exists.
-    expect(displayPaneId(noFocus)).toBe('');
+  it('falls back to the first leaf, then null', () => {
+    const noHint = twoPaneState();
+    noHint.tabs = [{ id: 't1', workspace_id: 'ws1', name: 'shell' }];
+    expect(displayPaneId(noHint)).toBe('p1');
     expect(displayPaneId(baseState())).toBeNull();
   });
 });
 
-describe('paneLabel', () => {
-  it('prefers label, then agent, then the id tail', () => {
-    const state = baseState({
-      panes: [pane('w1:p1', { label: 'build' }), pane('w1:p2', { agent: 'claude' }), pane('w1:p3')],
-    });
-    expect(paneLabel(state, 'w1:p1')).toBe('build');
-    expect(paneLabel(state, 'w1:p2')).toBe('claude');
-    expect(paneLabel(state, 'w1:p3')).toBe('p3');
-    expect(paneLabel(state, 'unknown')).toBe('unknown');
+describe('pane selectors', () => {
+  it('paneTitle prefers the title, else the id', () => {
+    const state = twoPaneState();
+    state.panes = [pane('p1', { title: 'build' }), pane('p2', { title: '' })];
+    expect(paneTitle(state, 'p1')).toBe('build');
+    expect(paneTitle(state, 'p2')).toBe('p2');
+    expect(paneTitle(state, 'unknown')).toBe('unknown');
+  });
+
+  it('tabPanes returns the active tab leaves in layout order', () => {
+    const state = twoPaneState();
+    expect(tabPanes(state, 't1').map((p) => p.id)).toEqual(['p1', 'p2']);
+    expect(tabPanes(state, 'nope')).toEqual([]);
   });
 });
 
 describe('createSessionStore selection', () => {
-  // Canned bridge responses so doRefresh() can run without a network.
-  const rpcFixture = (method: string): unknown => {
-    switch (method) {
-      case 'workspace.list':
-        return {
-          workspaces: [
-            {
-              workspace_id: 'w1',
-              number: 1,
-              label: 'one',
-              focused: false,
-              pane_count: 1,
-              tab_count: 1,
-              active_tab_id: 'w1:t1',
-            },
-            {
-              workspace_id: 'w2',
-              number: 2,
-              label: 'two',
-              focused: true,
-              pane_count: 1,
-              tab_count: 1,
-              active_tab_id: 'w2:t1',
-            },
-          ],
-        };
-      case 'pane.list':
-        return { panes: [pane('w1:p1'), pane('w2:p1', { workspace_id: 'w2', tab_id: 'w2:t1' })] };
-      case 'agent.list':
-        return { agents: [] };
-      case 'tab.list':
-        return { tabs: [] };
-      case 'pane.layout':
-        return { layout: layout(['w2:p1'], 'w2:p1') };
-      default:
-        return {};
-    }
+  // Canned bridge snapshot so doRefresh() can run without a network.
+  const snapshot: BridgeState = {
+    workspaces: [
+      { id: 'ws1', number: 1, name: 'one' },
+      { id: 'ws2', number: 2, name: 'two' },
+    ],
+    tabs: [
+      { id: 't1', workspace_id: 'ws1', name: 'shell', focused_pane_id: 'p1' },
+      { id: 't2', workspace_id: 'ws2', name: 'shell', focused_pane_id: 'p2' },
+    ],
+    panes: [pane('p1'), pane('p2', { workspace_id: 'ws2', tab_id: 't2' })],
+    layouts: {
+      t1: { type: 'leaf', pane_id: 'p1' },
+      t2: { type: 'leaf', pane_id: 'p2' },
+    },
+  };
+
+  const fixture = (url: string): unknown => {
+    if (url === '/api/state') return snapshot;
+    if (url === '/api/health') return { status: 'ok' };
+    return {};
   };
 
   beforeEach(() => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (_url: unknown, init?: RequestInit) => {
-        const body = init?.body
-          ? (JSON.parse(String(init.body)) as { method: string })
-          : { method: '' };
-        return new Response(JSON.stringify(rpcFixture(body.method)), { status: 200 });
-      }),
+      vi.fn(
+        async (url: unknown) => new Response(JSON.stringify(fixture(String(url))), { status: 200 }),
+      ),
     );
   });
 
-  it('defaults the selection to the focused workspace after a refresh', async () => {
+  it('defaults the selection to the first workspace after a refresh', async () => {
     const store = createSessionStore();
     await store.refresh();
     expect(store.state.workspaces).toHaveLength(2);
-    expect(store.state.activeWorkspaceId).toBe('w2');
-    expect(store.state.activeTabId).toBe('w2:t1');
+    expect(store.state.activeWorkspaceId).toBe('ws1');
+    expect(store.state.activeTabId).toBe('t1');
     expect(store.state.error).toBeNull();
   });
 
-  it('opens and closes extra tabs on the active workspace', async () => {
+  it('repairs a stale tab selection and remembers per-workspace tabs', async () => {
     const store = createSessionStore();
     await store.refresh();
-
-    store.openExtraTab('web', 'http://localhost:3000');
-    const tabs = store.state.extraTabs['w2'] ?? [];
-    expect(tabs).toHaveLength(1);
-    expect(tabs[0].kind).toBe('web');
-    expect(store.state.activeExtraTabId).toBe(tabs[0].id);
-
-    store.closeExtraTab(tabs[0].id);
-    expect(store.state.extraTabs['w2']).toHaveLength(0);
-    expect(store.state.activeExtraTabId).toBeNull();
+    store.selectWorkspace('ws2');
+    expect(store.state.activeTabId).toBe('t2');
+    store.selectTab('t2');
+    store.selectWorkspace('ws1');
+    expect(store.state.activeTabId).toBe('t1');
+    // ws2's remembered tab comes back on return.
+    store.selectWorkspace('ws2');
+    expect(store.state.activeTabId).toBe('t2');
   });
 
   it('stores the tunnel URL from /api/health on refresh', async () => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (url: unknown, init?: RequestInit) => {
+      vi.fn(async (url: unknown) => {
         if (String(url) === '/api/health') {
           return new Response(
-            JSON.stringify({ herdr: 'connected', tunnelUrl: 'https://demo.trycloudflare.com' }),
+            JSON.stringify({ status: 'ok', tunnelUrl: 'https://demo.trycloudflare.com' }),
             { status: 200 },
           );
         }
-        const body = init?.body
-          ? (JSON.parse(String(init.body)) as { method: string })
-          : { method: '' };
-        return new Response(JSON.stringify(rpcFixture(body.method)), { status: 200 });
+        return new Response(JSON.stringify(fixture(String(url))), { status: 200 });
       }),
     );
     const store = createSessionStore();

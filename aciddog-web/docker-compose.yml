@@ -55,7 +55,7 @@ services:
       #   escape hatch (space-separated extra npm globals):
       # HARNESS_EXTRA_NPM: "some-cli another-cli"
     volumes:
-      # Persist the overseer user's home (herdr session + your files/projects).
+      # Persist the overseer user's home (your files/projects + agent configs).
       - overseer-home:/home/overseer
       # Docker images/containers for dind/sysbox (empty + unused in dood/off).
       - docker-data:/var/lib/docker

@@ -2,8 +2,8 @@
 //! `webui` CLI connects to. Local-only (not proxied by nginx), so no auth.
 //!
 //! Two kinds of message:
-//!   * fire-and-forget commands (e.g. `open_url`) → broadcast as `ui.*` events
-//!     onto the SSE stream for the browser.
+//!   * fire-and-forget commands (e.g. `open_url`) → the session store opens or
+//!     focuses a web pane, then a `ui.open_url` hint goes out over SSE.
 //!   * request/response queries (e.g. `display`) → answered on the same
 //!     connection (used by shells to learn/ensure their workspace's X display).
 
@@ -13,17 +13,12 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::sync::broadcast;
 
 use crate::config::Config;
 use crate::desktop::{self, Desktops};
+use crate::sessions::Sessions;
 
-pub async fn serve(
-    socket: PathBuf,
-    ui_tx: broadcast::Sender<String>,
-    cfg: Arc<Config>,
-    desktops: Desktops,
-) {
+pub async fn serve(socket: PathBuf, sessions: Arc<Sessions>, cfg: Arc<Config>, desktops: Desktops) {
     use std::os::unix::fs::PermissionsExt;
 
     if let Some(parent) = socket.parent() {
@@ -47,7 +42,12 @@ pub async fn serve(
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                tokio::spawn(handle(stream, ui_tx.clone(), cfg.clone(), desktops.clone()));
+                tokio::spawn(handle(
+                    stream,
+                    sessions.clone(),
+                    cfg.clone(),
+                    desktops.clone(),
+                ));
             }
             Err(e) => tracing::warn!("agent socket accept error: {e}"),
         }
@@ -56,7 +56,7 @@ pub async fn serve(
 
 async fn handle(
     stream: tokio::net::UnixStream,
-    ui_tx: broadcast::Sender<String>,
+    sessions: Arc<Sessions>,
     cfg: Arc<Config>,
     desktops: Desktops,
 ) {
@@ -76,40 +76,48 @@ async fn handle(
                     .get("workspace_id")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let reply =
-                    match desktop::ensure_for_workspace(cfg.clone(), &desktops, &ui_tx, ws).await {
-                        Some(n) => json!({ "display": format!(":{n}") }),
-                        None => json!({ "display": "" }),
-                    };
+                let reply = match desktop::ensure_for_workspace(
+                    cfg.clone(),
+                    &desktops,
+                    &sessions,
+                    ws,
+                )
+                .await
+                {
+                    Some(n) => json!({ "display": format!(":{n}") }),
+                    None => json!({ "display": "" }),
+                };
                 let mut buf = reply.to_string();
                 buf.push('\n');
                 if let Err(e) = write_half.write_all(buf.as_bytes()).await {
                     tracing::warn!("agent socket reply failed: {e}");
                 }
             }
-            // fire-and-forget UI command
-            _ => {
-                if let Some(event) = to_ui_event(&cmd) {
-                    // send() only fails with no SSE clients connected — normal.
-                    if ui_tx.send(event.to_string()).is_err() {
-                        tracing::debug!("UI command dropped: no browser connected");
-                    }
+            // fire-and-forget: open/reuse a web pane, then hint the browsers.
+            Some("open_url") => {
+                let Some(url) = cmd.get("url").and_then(Value::as_str) else {
+                    continue;
+                };
+                let ws = match cmd.get("workspace_id").and_then(Value::as_str) {
+                    Some(w) if !w.is_empty() => w.to_string(),
+                    _ => match sessions.first_workspace_id() {
+                        Some(w) => w,
+                        None => continue,
+                    },
+                };
+                let ws = ws.as_str();
+                match sessions.open_or_focus_web(ws, url) {
+                    Ok((tab_id, pane_id)) => sessions.emit_ui(json!({
+                        "type": "ui.open_url",
+                        "url": url,
+                        "workspace_id": ws,
+                        "tab_id": tab_id,
+                        "pane_id": pane_id,
+                    })),
+                    Err(e) => tracing::warn!("open_url for {ws}: {e}"),
                 }
             }
+            _ => {}
         }
-    }
-}
-
-fn to_ui_event(cmd: &Value) -> Option<Value> {
-    match cmd.get("cmd").and_then(Value::as_str)? {
-        "open_url" => {
-            let url = cmd.get("url").and_then(Value::as_str)?;
-            Some(json!({
-                "type": "ui.open_url",
-                "url": url,
-                "workspace_id": cmd.get("workspace_id").and_then(Value::as_str).unwrap_or(""),
-            }))
-        }
-        _ => None,
     }
 }

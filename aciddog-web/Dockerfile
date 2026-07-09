@@ -17,7 +17,7 @@ RUN cargo build --release --bin terrarium-bridge --bin previewproxy --bin webui
 
 # ---- runtime ----
 # Pinned by release (not :latest) so rebuilds are reproducible-ish. The
-# `curl | sh` installers below (herdr, just, uv, starship, compose) are an
+# `curl | sh` installers below (just, uv, starship, compose) are an
 # accepted risk for this demo image: upstream endpoints are HTTPS but the
 # scripts are unpinned/unchecksummed — pin versions if that matters to you.
 FROM fedora:42 AS runtime
@@ -39,10 +39,6 @@ RUN mkdir -p /usr/local/lib/docker/cli-plugins \
     && printf '#!/bin/sh\nexec docker compose "$@"\n' > /usr/local/bin/docker-compose \
     && chmod +x /usr/local/bin/docker-compose \
     && docker compose version
-
-# herdr (statically linked); install.sh honours HERDR_INSTALL_DIR.
-RUN curl -fsSL https://herdr.dev/install.sh | HERDR_INSTALL_DIR=/usr/local/bin sh \
-    && herdr --version
 
 # just + uv, installed globally.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://just.systems/install.sh \
@@ -66,10 +62,10 @@ RUN printf '\n# starship prompt\nif command -v starship >/dev/null 2>&1; then ev
       >> /etc/bashrc
 
 # Show a system-info banner when an interactive terminal starts. Kept narrow —
-# small logo stacked ON TOP of the info, not beside it: herdr panes are resized
-# to the browser viewport AFTER the first shell has started, and herdr truncates
-# already-printed lines when shrinking — so every banner line must stay narrower
-# than any realistic pane (~45 cols).
+# small logo stacked ON TOP of the info, not beside it: a pane's PTY is resized
+# to its grid cell AFTER the first shell output, and xterm reflow of a wide
+# banner across a shrink looks bad — so every banner line stays narrower than
+# any realistic pane (~45 cols).
 RUN printf '\n# fastfetch banner on interactive shell start (kept narrow: see Dockerfile)\nif command -v fastfetch >/dev/null 2>&1; then fastfetch --logo fedora_small --logo-position top --structure title:separator:os:kernel:uptime:packages:memory:disk; fi\n' \
       >> /etc/bashrc
 
@@ -80,8 +76,8 @@ RUN useradd -m -s /bin/bash overseer
 # case (host socket gid differs) is fixed up at runtime in entrypoint.sh.
 RUN groupadd -f docker && usermod -aG docker overseer
 
-# herdr picks the pane shell from $SHELL; without it, it falls back to /bin/sh
-# (bash in POSIX mode), which ignores ~/.bashrc. Make bash the default.
+# The bridge picks the pane shell from $SHELL; without it, it falls back to
+# /bin/bash anyway, but be explicit so ~/.bashrc (banner, PATH) always runs.
 ENV SHELL=/bin/bash
 
 # artifacts
@@ -103,7 +99,6 @@ ENV BROWSER=/usr/local/bin/xdg-open
 COPY docker/nginx.conf /etc/nginx/nginx.conf
 COPY docker/supervisord.conf /etc/supervisor/terrarium.conf
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
-COPY docker/seed-herdr.sh /usr/local/bin/seed-herdr.sh
 COPY docker/install-harnesses.sh /usr/local/bin/install-harnesses.sh
 COPY docker/docker-daemon.sh /usr/local/bin/docker-daemon
 COPY docker/desktop-up.sh /usr/local/bin/desktop-up
@@ -113,14 +108,15 @@ COPY docker/cloudflared-tunnel.sh /usr/local/bin/cloudflared-tunnel
 # persistent volume, so config must live outside it).
 COPY docker/icewm/ /etc/icewm/
 
-RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/seed-herdr.sh \
+RUN chmod +x /usr/local/bin/entrypoint.sh \
       /usr/local/bin/install-harnesses.sh /usr/local/bin/docker-daemon \
       /usr/local/bin/desktop-up /usr/local/bin/desktop-watch \
       /usr/local/bin/cloudflared-tunnel \
     && chown -R overseer:overseer /home/overseer
 
-# In a herdr pane, point the shell at its workspace's isolated X display (and
-# spawn it) so GUI apps launched from that workspace's terminal land there.
+# In a terminal pane (the bridge sets HERDR_WORKSPACE_ID in its PTY env), point
+# the shell at its workspace's isolated X display (and spawn it) so GUI apps
+# launched from that workspace's terminal land there.
 RUN printf '\n# per-workspace isolated desktop\nif [ -n "$HERDR_WORKSPACE_ID" ] && command -v webui >/dev/null 2>&1; then\n  __d="$(webui display 2>/dev/null)"; [ -n "$__d" ] && export DISPLAY="$__d"\nfi\n' \
       >> /etc/bashrc
 

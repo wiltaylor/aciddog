@@ -1,6 +1,6 @@
-// Live herdr session state: workspaces, tabs, panes, agents, plus the active
-// workspace/tab selection and the active tab's split layout. Populated by list
-// calls and kept fresh by a debounced refresh on every SSE event.
+// Live session state: workspaces, tabs, typed panes, and per-tab layouts —
+// fetched as one snapshot from the bridge (which owns the model) and kept
+// fresh by a debounced refetch on every `state_changed` SSE event.
 
 import { createStore } from 'solid-js/store';
 
@@ -10,128 +10,101 @@ import {
   closeWorkspace,
   createTab,
   createWorkspace,
+  fetchState,
   forceUnauthorized,
   health,
-  tokenExpired,
-  listAgents,
-  listPanes,
-  listTabs,
-  listWorkspaces,
-  paneLayout,
+  openPane,
   renamePane,
   renameTab,
   renameWorkspace,
-  splitPane,
+  setPaneUrl,
+  setSplitRatio,
+  tokenExpired,
 } from '../api/client';
 import { connectEvents, type BridgeEvent, type EventConnection } from '../api/events';
-import type { Agent, Pane, PaneLayout, Tab, Workspace } from '../api/types';
-
-// Client-side tabs (a Desktop/VNC view or a web-page preview) that live in a
-// workspace's tab strip alongside herdr's own tabs. Not herdr entities.
-export interface ExtraTab {
-  id: string;
-  kind: 'desktop' | 'web' | 'files';
-  title: string;
-  url?: string;
-  dir?: string;
-}
+import type { LayoutNode, Pane, PaneKind, SplitDir, Tab, Workspace } from '../api/types';
+import { layoutLeaves, withRatio } from './layout';
 
 export interface SessionState {
   connected: boolean;
-  // Whether herdr itself is reachable behind the bridge (from /api/health).
-  herdr: 'connected' | 'down' | 'unknown';
   loading: boolean;
   error: string | null;
   workspaces: Workspace[];
   tabs: Tab[];
   panes: Pane[];
-  agents: Agent[];
+  layouts: Record<string, LayoutNode>;
   activeWorkspaceId: string | null;
   activeTabId: string | null;
-  layout: PaneLayout | null;
+  // The pane the user last clicked/focused (paste target + focus ring).
+  activePaneId: string | null;
   highlightPaneId: string | null;
   features: { desktop: boolean; preview: boolean };
   previewDefaultUrl: string;
   // Public Cloudflare tunnel URL from /api/health ('' → no tunnel).
   tunnelUrl: string;
-  // Extra tabs keyed by workspace id, and the active one (null → herdr panes).
-  extraTabs: Record<string, ExtraTab[]>;
-  activeExtraTabId: string | null;
-  // The pane the user last clicked/focused (paste target + focus ring).
-  activePaneId: string | null;
 }
 
-// Display label for a pane: its explicit label, else its agent name, else the
-// short tail of its id.
-export function paneLabel(state: SessionState, paneId: string): string {
-  const p = state.panes.find((pp) => pp.pane_id === paneId);
-  return p?.label ?? p?.agent ?? paneId.split(':').pop() ?? paneId;
+// Display title for a pane: its server title, else the tail of its id.
+export function paneTitle(state: SessionState, paneId: string): string {
+  const p = state.panes.find((pp) => pp.id === paneId);
+  return p?.title || paneId;
 }
 
-// The pane shown on mobile (single-pane view): the web-selected pane if it's
-// still in the current layout, else herdr's focused pane, else the first.
+export function paneById(state: SessionState, paneId: string | null): Pane | undefined {
+  return paneId ? state.panes.find((p) => p.id === paneId) : undefined;
+}
+
+// The active tab's panes in layout order.
+export function tabPanes(state: SessionState, tabId: string | null): Pane[] {
+  if (!tabId) return [];
+  return layoutLeaves(state.layouts[tabId])
+    .map((id) => state.panes.find((p) => p.id === id))
+    .filter((p): p is Pane => !!p);
+}
+
+// The pane treated as "current" (mobile single-pane view + split target): the
+// user's selection if it's still in the active tab, else the server's focus
+// hint, else the first pane.
 export function displayPaneId(state: SessionState): string | null {
-  const panes = state.layout?.panes ?? [];
-  if (state.activePaneId && panes.some((p) => p.pane_id === state.activePaneId)) {
-    return state.activePaneId;
-  }
-  return state.layout?.focused_pane_id ?? panes[0]?.pane_id ?? null;
+  const tabId = state.activeTabId;
+  if (!tabId) return null;
+  const leaves = layoutLeaves(state.layouts[tabId]);
+  if (state.activePaneId && leaves.includes(state.activePaneId)) return state.activePaneId;
+  const hint = state.tabs.find((t) => t.id === tabId)?.focused_pane_id;
+  if (hint && leaves.includes(hint)) return hint;
+  return leaves[0] ?? null;
 }
 
 export function createSessionStore() {
   const [state, setState] = createStore<SessionState>({
     connected: false,
-    herdr: 'unknown',
     loading: false,
     error: null,
     workspaces: [],
     tabs: [],
     panes: [],
-    agents: [],
+    layouts: {},
     activeWorkspaceId: null,
     activeTabId: null,
-    layout: null,
+    activePaneId: null,
     highlightPaneId: null,
     features: { desktop: false, preview: false },
     previewDefaultUrl: '',
     tunnelUrl: '',
-    extraTabs: {},
-    activeExtraTabId: null,
-    activePaneId: null,
   });
 
   let conn: EventConnection | null = null;
   let refreshTimer: number | undefined;
   let inFlight = false;
   let pending = false;
-  let extraCounter = 0;
-  const nextExtraId = () => `x${++extraCounter}`;
+  // Remember each workspace's last-selected tab across workspace switches.
+  const lastTabByWorkspace: Record<string, string> = {};
 
   function firstTabId(workspaceId: string | null): string | null {
     if (!workspaceId) return null;
-    const ws = state.workspaces.find((w) => w.workspace_id === workspaceId);
-    if (ws?.active_tab_id) return ws.active_tab_id;
-    return state.tabs.find((t) => t.workspace_id === workspaceId)?.tab_id ?? null;
-  }
-
-  // Fetch the split layout for a tab (needs any pane in that tab). Guards
-  // against a stale write if the active tab changed while awaiting.
-  async function fetchLayout(tabId: string | null) {
-    if (!tabId) {
-      setState('layout', null);
-      return;
-    }
-    const pane = state.panes.find((p) => p.tab_id === tabId);
-    if (!pane) {
-      setState('layout', null);
-      return;
-    }
-    try {
-      const layout = await paneLayout(pane.pane_id);
-      if (state.activeTabId === tabId) setState('layout', layout);
-    } catch {
-      /* transient; next refresh retries */
-    }
+    const remembered = lastTabByWorkspace[workspaceId];
+    if (remembered && state.tabs.some((t) => t.id === remembered)) return remembered;
+    return state.tabs.find((t) => t.workspace_id === workspaceId)?.id ?? null;
   }
 
   async function doRefresh() {
@@ -141,31 +114,29 @@ export function createSessionStore() {
     }
     inFlight = true;
     try {
-      const [workspaces, panes, agents] = await Promise.all([
-        listWorkspaces(),
-        listPanes(),
-        listAgents(),
-      ]);
-      const tabLists = await Promise.all(
-        workspaces.map((w) => listTabs(w.workspace_id).catch(() => [] as Tab[])),
-      );
-      const tabs = tabLists.flat();
-      setState({ workspaces, panes, agents, tabs, error: null });
+      const snap = await fetchState();
+      setState({
+        workspaces: snap.workspaces,
+        tabs: snap.tabs,
+        panes: snap.panes,
+        layouts: snap.layouts,
+        error: null,
+      });
 
-      // Keep the active selection valid; default to the focused/first workspace.
+      // Keep the selection valid; default to the first workspace/tab.
       let wsId = state.activeWorkspaceId;
-      if (!wsId || !workspaces.some((w) => w.workspace_id === wsId)) {
-        const def = workspaces.find((w) => w.focused) ?? workspaces[0];
-        wsId = def?.workspace_id ?? null;
+      if (!wsId || !snap.workspaces.some((w) => w.id === wsId)) {
+        wsId = snap.workspaces[0]?.id ?? null;
         setState('activeWorkspaceId', wsId);
-        setState('activeTabId', def?.active_tab_id ?? firstTabId(wsId));
+        setState('activeTabId', firstTabId(wsId));
       } else {
-        // Active workspace still exists; ensure the active tab is still in it.
-        const tabValid = state.activeTabId && tabs.some((t) => t.tab_id === state.activeTabId);
-        if (!tabValid) setState('activeTabId', firstTabId(wsId));
+        const tab = snap.tabs.find((t) => t.id === state.activeTabId);
+        if (!tab || tab.workspace_id !== wsId) setState('activeTabId', firstTabId(wsId));
       }
-
-      await fetchLayout(state.activeTabId);
+      // A vanished pane selection falls back via displayPaneId(); just clear it.
+      if (state.activePaneId && !snap.panes.some((p) => p.id === state.activePaneId)) {
+        setState('activePaneId', null);
+      }
     } catch (err) {
       setState('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -202,35 +173,29 @@ export function createSessionStore() {
       return;
     }
     if (ev.type === 'bridge_disconnected') {
-      // The bridge is up but its herdr event stream ended — check which half
-      // is down so the status dot can say "herdr down" vs "disconnected".
       setState('connected', false);
-      void loadHealth();
       return;
     }
-    // Agent-driven UI command: open a URL as a web tab in its workspace.
-    if (ev.type === 'ui.open_url') {
-      const url = typeof ev.url === 'string' ? ev.url : '';
+    // Agent-driven reveals: the bridge already created/reused the pane (every
+    // browser gets this broadcast — creating panes here would duplicate them);
+    // we just select what it names.
+    if (ev.type === 'ui.open_url' || ev.type === 'ui.open_desktop') {
       const wsId = typeof ev.workspace_id === 'string' ? ev.workspace_id : '';
-      if (url) {
-        if (wsId && state.workspaces.some((w) => w.workspace_id === wsId)) {
-          selectWorkspace(wsId);
+      const tabId = typeof ev.tab_id === 'string' ? ev.tab_id : '';
+      const paneId = typeof ev.pane_id === 'string' ? ev.pane_id : '';
+      void doRefresh().then(() => {
+        if (wsId && state.workspaces.some((w) => w.id === wsId)) {
+          setState('activeWorkspaceId', wsId);
         }
-        openExtraTab('web', url);
-      }
+        if (tabId && state.tabs.some((t) => t.id === tabId)) selectTab(tabId);
+        if (paneId && state.panes.some((p) => p.id === paneId)) {
+          setState('activePaneId', paneId);
+          setState('highlightPaneId', paneId);
+        }
+      });
       return;
     }
-    // A GUI app opened on a workspace's desktop: reveal it (open/focus the tab).
-    if (ev.type === 'ui.open_desktop') {
-      const wsId = typeof ev.workspace_id === 'string' ? ev.workspace_id : '';
-      if (wsId && state.workspaces.some((w) => w.workspace_id === wsId)) {
-        selectWorkspace(wsId);
-        const existing = (state.extraTabs[wsId] ?? []).find((t) => t.kind === 'desktop');
-        if (existing) selectExtraTab(existing.id);
-        else openExtraTab('desktop');
-      }
-      return;
-    }
+    // state_changed, pane_exited, anything new → converge via refetch.
     scheduleRefresh();
   }
 
@@ -247,75 +212,16 @@ export function createSessionStore() {
   function selectWorkspace(workspaceId: string) {
     setState('activeWorkspaceId', workspaceId);
     setState('highlightPaneId', null);
-    setState('activeExtraTabId', null);
+    setState('activePaneId', null);
     setState('activeTabId', firstTabId(workspaceId));
-    void fetchLayout(state.activeTabId);
   }
 
   function selectTab(tabId: string) {
     setState('activeTabId', tabId);
     setState('highlightPaneId', null);
-    setState('activeExtraTabId', null);
-    void fetchLayout(tabId);
-  }
-
-  function jumpToAgent(agent: Agent) {
-    setState('activeWorkspaceId', agent.workspace_id);
-    setState('activeTabId', agent.tab_id);
-    setState('highlightPaneId', agent.pane_id);
-    setState('activeExtraTabId', null);
-    void fetchLayout(agent.tab_id);
-  }
-
-  // --- extra tabs (desktop / web preview) ---------------------------------
-
-  function openExtraTab(kind: 'desktop' | 'web' | 'files', url?: string) {
-    const wsId = state.activeWorkspaceId;
-    if (!wsId) return;
-    const title = kind === 'desktop' ? 'Desktop' : kind === 'web' ? 'Web' : 'Files';
-    const tab: ExtraTab = {
-      id: nextExtraId(),
-      kind,
-      title,
-      url: kind === 'web' ? url || state.previewDefaultUrl || '' : undefined,
-      dir: kind === 'files' ? workspaceDir(wsId) : undefined,
-    };
-    setState('extraTabs', wsId, (prev) => [...(prev ?? []), tab]);
-    setState('activeExtraTabId', tab.id);
-  }
-
-  // Best-guess directory for a workspace's Files tab: the active pane's cwd,
-  // else the first pane's, else home.
-  function workspaceDir(workspaceId: string): string {
-    const panes = state.panes.filter((p) => p.workspace_id === workspaceId);
-    const active = panes.find((p) => p.pane_id === state.activePaneId);
-    return active?.cwd ?? panes[0]?.cwd ?? '~';
-  }
-
-  function selectExtraTab(id: string) {
-    setState('activeExtraTabId', id);
-  }
-
-  function closeExtraTab(id: string) {
-    const wsId = state.activeWorkspaceId;
-    if (wsId) setState('extraTabs', wsId, (prev) => (prev ?? []).filter((t) => t.id !== id));
-    if (state.activeExtraTabId === id) setState('activeExtraTabId', null);
-  }
-
-  function renameExtraTab(id: string, title: string) {
-    const wsId = state.activeWorkspaceId;
-    if (!wsId) return;
-    setState('extraTabs', wsId, (prev) =>
-      (prev ?? []).map((t) => (t.id === id ? { ...t, title } : t)),
-    );
-  }
-
-  function setExtraTabUrl(id: string, url: string) {
-    const wsId = state.activeWorkspaceId;
-    if (!wsId) return;
-    setState('extraTabs', wsId, (prev) =>
-      (prev ?? []).map((t) => (t.id === id ? { ...t, url } : t)),
-    );
+    setState('activePaneId', null);
+    const tab = state.tabs.find((t) => t.id === tabId);
+    if (tab) lastTabByWorkspace[tab.workspace_id] = tabId;
   }
 
   // --- mutations ----------------------------------------------------------
@@ -330,22 +236,55 @@ export function createSessionStore() {
   }
 
   async function addWorkspace() {
-    const ws = await guard(() => createWorkspace());
+    const wsId = await guard(() => createWorkspace());
     await doRefresh();
-    if (ws) selectWorkspace(ws.workspace_id);
+    if (wsId) selectWorkspace(wsId);
   }
 
   async function addTab() {
     const wsId = state.activeWorkspaceId;
     if (!wsId) return;
-    const tab = await guard(() => createTab(wsId));
+    const tabId = await guard(() => createTab(wsId));
     await doRefresh();
-    if (tab) selectTab(tab.tab_id);
+    if (tabId) selectTab(tabId);
   }
 
-  async function split(paneId: string, direction: 'right' | 'down') {
-    await guard(() => splitPane(paneId, direction));
+  // Open a pane in the active tab, splitting the current display pane.
+  async function addPane(kind: PaneKind, opts?: { url?: string; cwd?: string }) {
+    const tabId = state.activeTabId;
+    if (!tabId) return;
+    const target = displayPaneId(state);
+    const pane = await guard(() =>
+      openPane({
+        tab_id: tabId,
+        kind,
+        url: kind === 'web' ? (opts?.url ?? state.previewDefaultUrl ?? '') : undefined,
+        cwd: opts?.cwd ?? (kind === 'files' ? currentDir() : undefined),
+        target: target ? { pane_id: target, dir: 'row' } : undefined,
+      }),
+    );
     await doRefresh();
+    if (pane) setState('activePaneId', pane.id);
+  }
+
+  // Best-guess directory for a new files pane: the display pane's cwd.
+  function currentDir(): string | undefined {
+    return paneById(state, displayPaneId(state))?.cwd;
+  }
+
+  async function split(paneId: string, dir: SplitDir) {
+    const pane = state.panes.find((p) => p.id === paneId);
+    if (!pane) return;
+    const opened = await guard(() =>
+      openPane({
+        tab_id: pane.tab_id,
+        kind: 'terminal',
+        cwd: pane.cwd,
+        target: { pane_id: paneId, dir },
+      }),
+    );
+    await doRefresh();
+    if (opened) setState('activePaneId', opened.id);
   }
 
   async function removePane(paneId: string) {
@@ -365,17 +304,41 @@ export function createSessionStore() {
     await doRefresh();
   }
 
-  async function renameWorkspaceAction(id: string, label: string) {
-    await guard(() => renameWorkspace(id, label));
+  async function renameWorkspaceAction(id: string, name: string) {
+    await guard(() => renameWorkspace(id, name));
     await doRefresh();
   }
-  async function renameTabAction(id: string, label: string) {
-    await guard(() => renameTab(id, label));
+  async function renameTabAction(id: string, name: string) {
+    await guard(() => renameTab(id, name));
     await doRefresh();
   }
-  async function renamePaneAction(id: string, label: string) {
-    await guard(() => renamePane(id, label));
+  async function renamePaneAction(id: string, title: string) {
+    await guard(() => renamePane(id, title));
     await doRefresh();
+  }
+
+  // Optimistic ratio update while dragging a divider; commit on pointer-up
+  // (the resulting state_changed refetch reconciles all browsers).
+  function previewRatio(tabId: string, splitId: number, ratio: number) {
+    const tree = state.layouts[tabId];
+    if (tree) setState('layouts', tabId, withRatio(tree, splitId, ratio));
+  }
+
+  async function commitRatio(tabId: string, splitId: number, ratio: number) {
+    await guard(() => setSplitRatio(tabId, splitId, ratio));
+  }
+
+  // Web pane navigations: reflect locally at once, debounce the server write
+  // (in-page navigation can fire often).
+  const urlTimers: Record<string, number> = {};
+  function updatePaneUrl(paneId: string, url: string) {
+    const idx = state.panes.findIndex((p) => p.id === paneId);
+    if (idx >= 0) setState('panes', idx, 'url', url);
+    if (urlTimers[paneId]) clearTimeout(urlTimers[paneId]);
+    urlTimers[paneId] = window.setTimeout(() => {
+      delete urlTimers[paneId];
+      void setPaneUrl(paneId, url).catch(() => {});
+    }, 500);
   }
 
   // --- lifecycle ----------------------------------------------------------
@@ -383,7 +346,6 @@ export function createSessionStore() {
   async function loadHealth() {
     try {
       const h = await health();
-      setState('herdr', h.herdr === 'connected' ? 'connected' : 'down');
       setState('features', {
         desktop: !!h.features?.desktop,
         preview: !!h.features?.preview,
@@ -391,7 +353,7 @@ export function createSessionStore() {
       setState('previewDefaultUrl', h.previewDefaultUrl ?? '');
       setState('tunnelUrl', h.tunnelUrl ?? '');
     } catch {
-      /* bridge unreachable; features stay off, herdr status unknown */
+      /* bridge unreachable; features stay off */
     }
   }
 
@@ -432,9 +394,9 @@ export function createSessionStore() {
     stop,
     selectWorkspace,
     selectTab,
-    jumpToAgent,
     addWorkspace,
     addTab,
+    addPane,
     split,
     removePane,
     removeTab,
@@ -442,11 +404,9 @@ export function createSessionStore() {
     renameWorkspace: renameWorkspaceAction,
     renameTab: renameTabAction,
     renamePane: renamePaneAction,
-    openExtraTab,
-    selectExtraTab,
-    closeExtraTab,
-    renameExtraTab,
-    setExtraTabUrl,
+    previewRatio,
+    commitRatio,
+    updatePaneUrl,
     setActivePane,
     clearError,
   };

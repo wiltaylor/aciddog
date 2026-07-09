@@ -1,20 +1,20 @@
-//! Per-workspace isolated desktops. Each herdr workspace gets its own X server
+//! Per-workspace isolated desktops. Each workspace gets its own X server
 //! (`Xvfb :N` + icewm + `x11vnc :5900+N`, where N is the workspace number),
 //! spawned lazily via `desktop-up`. One websockify (TokenFile plugin) fans out
 //! to the right VNC by `?token=N`; we keep its token file in sync here. When a
-//! desktop comes up we also watch it for new windows and broadcast
-//! `ui.open_desktop` so the browser reveals the app.
+//! desktop comes up we also watch it for new windows and reveal the
+//! workspace's desktop pane (creating one if needed) via `ui.open_desktop`.
 
 use std::collections::HashSet;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::Mutex;
 
 use crate::config::Config;
-use crate::herdr;
+use crate::sessions::Sessions;
 
 const VNC_BASE: u32 = 5900;
 
@@ -36,45 +36,12 @@ pub fn new_tracker() -> Desktops {
 pub async fn ensure_for_workspace(
     cfg: Arc<Config>,
     desktops: &Desktops,
-    ui_tx: &broadcast::Sender<String>,
+    sessions: &Arc<Sessions>,
     workspace_id: &str,
 ) -> Option<u32> {
-    let n = workspace_number(&cfg, workspace_id).await?;
-    ensure_display(cfg, desktops, ui_tx, n).await;
+    let n = sessions.workspace_number(workspace_id)?;
+    ensure_display(cfg, desktops, sessions, n).await;
     Some(n)
-}
-
-/// Fetch `workspace.list` and return the first workspace matching `pred`.
-async fn find_workspace(cfg: &Config, pred: impl Fn(&Value) -> bool) -> Option<Value> {
-    let result = herdr::rpc(&cfg.socket_path, "workspace.list", json!({}))
-        .await
-        .ok()?;
-    result
-        .get("workspaces")?
-        .as_array()?
-        .iter()
-        .find(|w| pred(w))
-        .cloned()
-}
-
-async fn workspace_number(cfg: &Config, workspace_id: &str) -> Option<u32> {
-    find_workspace(cfg, |w| {
-        w.get("workspace_id").and_then(Value::as_str) == Some(workspace_id)
-    })
-    .await?
-    .get("number")
-    .and_then(Value::as_u64)
-    .map(|n| n as u32)
-}
-
-async fn workspace_for_number(cfg: &Config, n: u32) -> Option<String> {
-    find_workspace(cfg, |w| {
-        w.get("number").and_then(Value::as_u64) == Some(n as u64)
-    })
-    .await?
-    .get("workspace_id")
-    .and_then(Value::as_str)
-    .map(String::from)
 }
 
 /// Spawn `desktop-up <n>` (idempotent) if we haven't already, refresh the
@@ -85,12 +52,7 @@ async fn workspace_for_number(cfg: &Config, n: u32) -> Option<String> {
 /// the first time we see this display. The subprocess runs *outside* the lock
 /// (a per-display `starting` marker prevents same-display races) so one slow
 /// start doesn't serialize every other workspace's desktop.
-async fn ensure_display(
-    cfg: Arc<Config>,
-    desktops: &Desktops,
-    ui_tx: &broadcast::Sender<String>,
-    n: u32,
-) {
+async fn ensure_display(cfg: Arc<Config>, desktops: &Desktops, sessions: &Arc<Sessions>, n: u32) {
     loop {
         let mut set = desktops.lock().await;
         if !set.starting.contains(&n) {
@@ -117,7 +79,7 @@ async fn ensure_display(
             write_tokens(&cfg, &set.live);
             if !already {
                 tracing::info!("desktop up for display :{n}");
-                tokio::spawn(watch_display(cfg.clone(), ui_tx.clone(), n));
+                tokio::spawn(watch_display(sessions.clone(), n));
             }
         }
         Ok(status) => tracing::warn!("desktop-up {n} exited: {status}"),
@@ -125,9 +87,9 @@ async fn ensure_display(
     }
 }
 
-/// Read `desktop-watch <n>` and, when a window appears, broadcast a request to
-/// open that workspace's Desktop tab.
-async fn watch_display(cfg: Arc<Config>, ui_tx: broadcast::Sender<String>, n: u32) {
+/// Read `desktop-watch <n>` and, when a window appears, reveal the workspace's
+/// desktop pane (creating a tab with one if needed) so the browser shows it.
+async fn watch_display(sessions: Arc<Sessions>, n: u32) {
     let mut child = match tokio::process::Command::new("desktop-watch")
         .arg(n.to_string())
         .stdout(Stdio::piped())
@@ -146,14 +108,18 @@ async fn watch_display(cfg: Arc<Config>, ui_tx: broadcast::Sender<String>, n: u3
     loop {
         match lines.next_line().await {
             Ok(Some(_)) => {
-                if let Some(ws) = workspace_for_number(&cfg, n).await {
-                    let ev = json!({ "type": "ui.open_desktop", "workspace_id": ws, "number": n });
-                    // send() only fails with no SSE clients connected — normal.
-                    if ui_tx.send(ev.to_string()).is_err() {
-                        tracing::debug!(
-                            "desktop-watch {n}: window event with no browser connected"
-                        );
-                    }
+                let Some(ws) = sessions.workspace_for_number(n) else {
+                    continue;
+                };
+                match sessions.open_or_focus_desktop(&ws) {
+                    Ok((tab_id, pane_id)) => sessions.emit_ui(json!({
+                        "type": "ui.open_desktop",
+                        "workspace_id": ws,
+                        "tab_id": tab_id,
+                        "pane_id": pane_id,
+                        "number": n,
+                    })),
+                    Err(e) => tracing::warn!("desktop-watch {n}: reveal failed: {e}"),
                 }
             }
             Ok(None) => break,
