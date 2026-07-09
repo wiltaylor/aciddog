@@ -1,0 +1,106 @@
+[default, private]
+main:
+	@just --list
+
+# Compile the workspace (aicore + fake harness)
+[group('build')]
+crate-build:
+	cargo build
+
+# Compile with release optimizations
+[group('build')]
+crate-build-release:
+	cargo build --release
+
+# Type-check without producing binaries
+[group('build')]
+crate-check:
+	cargo check --all-targets
+
+# Install aicore into ~/.cargo/bin
+[group('build')]
+bin-install:
+	cargo install --path .
+
+# Install aicore into ~/.local/bin
+[group('build')]
+install: crate-build-release
+	install -d ~/.local/bin
+	install -m 0755 ./target/release/aicore ~/.local/bin/aicore
+
+# Run the unit tests (config, emulator, state engine, merge, manifests)
+[group('test')]
+crate-test:
+	cargo test --bin aicore
+
+# Run the runner e2e tests (PTY session, socket API, state transitions)
+[group('test')]
+runner-e2e-test:
+	cargo test --test e2e_runner
+
+# Run the package-manager e2e tests (git fixture, install/update/profiles)
+[group('test')]
+pkg-e2e-test:
+	cargo test --test e2e_pkg
+
+# Run all end-to-end tests
+[group('test')]
+e2e: runner-e2e-test pkg-e2e-test
+
+# Run the full test suite (unit + e2e)
+[group('test')]
+test: crate-test e2e
+
+# Format all Rust sources
+[group('quality')]
+crate-fmt:
+	cargo fmt
+
+# Lint with clippy, denying warnings
+[group('quality')]
+crate-lint:
+	cargo clippy --all-targets -- -D warnings
+
+# Verify formatting without modifying files (CI)
+[group('quality')]
+crate-fmt-check:
+	cargo fmt --check
+
+# Type-check the embedded handler scripts against the aicore script API
+[group('quality')]
+handlers-check: crate-build
+	#!/usr/bin/env bash
+	set -euo pipefail
+	for f in assets/handlers/*.wscript; do
+		./target/debug/aicore script check --handler "$f"
+	done
+
+# Full quality gate: format check, lint, handler scripts, tests
+[group('quality')]
+check: crate-fmt-check crate-lint handlers-check test
+
+# Run a harness inside the AiCore runner (default: claude)
+[group('run')]
+harness-run harness='claude': crate-build
+	./target/debug/aicore run {{harness}}
+
+# Run the scriptable fake harness in the runner, for manual poking
+[group('run')]
+fake-run: crate-build
+	#!/usr/bin/env bash
+	set -euo pipefail
+	cfg="$(mktemp --suffix=.wcl)"
+	trap 'rm -f "$cfg"' EXIT
+	printf 'runner {\n  harness "fake" {\n    bin = "%s"\n  }\n}\n' \
+		"$PWD/target/debug/aicore-fake-harness" > "$cfg"
+	./target/debug/aicore --config "$cfg" run fake
+
+# List running AiCore sessions
+[group('run')]
+sessions-list: crate-build
+	./target/debug/aicore sessions
+
+# Show the harness capability matrix
+[group('run')]
+doctor-matrix: crate-build
+	./target/debug/aicore doctor --matrix

@@ -1,0 +1,161 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use serde_json::Value;
+
+use super::StateSignal;
+use super::heuristics::RuleSet;
+use crate::config::HarnessOverrides;
+use crate::runner::script::host::SessionIoHost;
+use crate::runner::session::Capabilities;
+
+#[allow(dead_code)]
+pub struct LaunchCtx<'a> {
+    pub socket_path: &'a Path,
+    pub cache_dir: &'a Path,
+    /// Config/state dirs of the harness's own installation (real $HOME).
+    pub home: &'a Path,
+    pub user_args: &'a [String],
+}
+
+#[derive(Debug)]
+pub struct LaunchPlan {
+    /// Final argv (user args possibly rewritten + injection flags).
+    pub args: Vec<String>,
+    pub extra_env: Vec<(String, String)>,
+    pub capabilities: Capabilities,
+    /// This harness's hooks reliably cover the blocked state, so the
+    /// heuristic blocked override should stay out of the way.
+    pub trust_blocked_from_hooks: bool,
+}
+
+pub trait HarnessAdapter: Send + Sync {
+    #[allow(dead_code)]
+    fn name(&self) -> &str;
+
+    /// Compute the final argv/env for launch, injecting state-reporting
+    /// hooks where the harness supports per-run injection.
+    fn prepare_launch(&self, ctx: &LaunchCtx) -> Result<LaunchPlan>;
+
+    /// Map a raw `hook.event` (event name + payload from `aicore _hook`)
+    /// into a state signal. Harness integrations that compute the state
+    /// themselves use `state.report` instead and skip this.
+    fn map_hook_event(&self, _event: &str, _payload: &Value) -> Option<StateSignal> {
+        None
+    }
+
+    /// Screen-classification rules for this harness.
+    fn ruleset(&self, overrides: Option<&HarnessOverrides>) -> RuleSet {
+        super::heuristics::fallback(overrides)
+    }
+
+    /// Hand the adapter live session IO once the PTY and emulator exist.
+    fn bind_session(&self, _io: SessionIoHost) {}
+
+    /// Start the handler's automation thread, if it defines one.
+    fn spawn_automation(&self) -> Option<std::thread::JoinHandle<()>> {
+        None
+    }
+}
+
+/// Fallback adapter: no native signals, screen heuristics only.
+pub struct HeuristicsOnly;
+
+impl HarnessAdapter for HeuristicsOnly {
+    fn name(&self) -> &str {
+        "heuristics-only"
+    }
+
+    fn prepare_launch(&self, ctx: &LaunchCtx) -> Result<LaunchPlan> {
+        Ok(LaunchPlan {
+            args: ctx.user_args.to_vec(),
+            extra_env: vec![],
+            capabilities: Capabilities {
+                hooks: false,
+                waiting_subagents: false,
+            },
+            trust_blocked_from_hooks: false,
+        })
+    }
+}
+
+/// AiCore launches supported harnesses in their native autonomy mode by
+/// default. Preserve explicit user args, but do not duplicate equivalent flags.
+pub fn defaulted_args(
+    user_args: &[String],
+    injected: &[&str],
+    equivalents: &[&str],
+) -> Vec<String> {
+    let mut args = user_args.to_vec();
+    if !args.iter().any(|arg| {
+        equivalents.iter().any(|flag| {
+            arg == flag
+                || arg
+                    .strip_prefix(flag)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    }) {
+        for flag in injected.iter().rev() {
+            args.insert(0, (*flag).to_string());
+        }
+    }
+    args
+}
+
+/// The command line for a hook to call back into this binary.
+pub fn hook_command(harness: &str, event: &str) -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "aicore".to_string());
+    format!("{exe} _hook {harness} {event}")
+}
+
+/// Materialize an embedded asset into the cache under a versioned filename.
+/// Write-once: the version in the name keeps it fresh across upgrades.
+pub fn materialize_asset(cache_dir: &Path, name: &str, contents: &str) -> Result<PathBuf> {
+    let versioned = format!(
+        "{}-{}.{}",
+        name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name),
+        env!("CARGO_PKG_VERSION"),
+        name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("txt"),
+    );
+    let path = cache_dir.join(versioned);
+    if !path.exists() {
+        std::fs::create_dir_all(cache_dir)?;
+        std::fs::write(&path, contents)?;
+    }
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaulted_args_injects_once() {
+        assert_eq!(
+            defaulted_args(&[], &["--allow-all"], &["--allow-all", "--yolo"]),
+            vec!["--allow-all".to_string()]
+        );
+
+        let user = vec!["--model".to_string(), "gpt-5".to_string()];
+        assert_eq!(
+            defaulted_args(&user, &["--allow-all"], &["--allow-all", "--yolo"]),
+            vec![
+                "--allow-all".to_string(),
+                "--model".to_string(),
+                "gpt-5".to_string()
+            ]
+        );
+
+        let user = vec![
+            "--yolo".to_string(),
+            "--model".to_string(),
+            "gpt-5".to_string(),
+        ];
+        assert_eq!(
+            defaulted_args(&user, &["--allow-all"], &["--allow-all", "--yolo"]),
+            user
+        );
+    }
+}

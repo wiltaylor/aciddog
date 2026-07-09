@@ -1,0 +1,379 @@
+pub mod adapter;
+pub mod heuristics;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::time::Instant;
+
+use super::emu::Emulator;
+use heuristics::RuleSet;
+
+/// The five externally visible agent states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    Idle,
+    Working,
+    Blocked,
+    WaitingSubagents,
+    Error,
+}
+
+/// Snapshot published on the session's watch channel and returned by
+/// `state.get`.
+#[derive(Debug, Clone, Serialize)]
+pub struct StateSnapshot {
+    pub state: AgentState,
+    pub since: String,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+}
+
+impl StateSnapshot {
+    pub fn initial() -> Self {
+        StateSnapshot {
+            // Harnesses boot busy: they only become idle once we see it.
+            state: AgentState::Working,
+            since: chrono::Utc::now().to_rfc3339(),
+            source: "startup".to_string(),
+            detail: None,
+        }
+    }
+}
+
+/// Notification payload broadcast to `state.subscribe` clients.
+#[derive(Debug, Clone, Serialize)]
+pub struct StateChanged {
+    pub state: AgentState,
+    pub prev: AgentState,
+    pub source: String,
+    pub ts: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+}
+
+/// How much weight a proposal carries when the engine reconciles conflicts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[allow(dead_code)]
+pub enum SignalClass {
+    /// Screen heuristics.
+    Weak,
+    /// Transcript tails and other near-authoritative observations.
+    Strong,
+    /// Native hooks/plugins/extensions.
+    Authoritative,
+}
+
+/// A raw observation flowing into the state engine.
+#[derive(Debug, Clone)]
+pub enum StateSignal {
+    Proposal {
+        /// e.g. "hook:claude:Stop", "heuristic:blocked"
+        source: String,
+        proposed: AgentState,
+        class: SignalClass,
+        detail: Option<serde_json::Value>,
+    },
+    /// A subagent was spawned (+1) or finished (-1). Claude only, today.
+    SubagentDelta { source: String, delta: i64 },
+    /// Bytes were sent to the PTY via keys.send or the user's keyboard was
+    /// active while blocked — optimistically unblocks.
+    Input,
+}
+
+pub struct EngineParams {
+    pub rules: RuleSet,
+    /// The harness's hooks reliably report blocked; suppress the heuristic
+    /// blocked override while authoritative signals are flowing.
+    pub trust_blocked_from_hooks: bool,
+}
+
+/// How stale the newest authoritative signal may be before a heuristic
+/// blocked detection is allowed to override a `working` state.
+const AUTH_FRESH: Duration = Duration::from_secs(2);
+
+/// Hybrid reconciliation engine.
+///
+/// Hook signals are edge-triggered facts; heuristics are level-triggered
+/// screen observations. While authoritative signals flow, they own the
+/// state, with two safety overrides: a high-confidence blocked dialog on
+/// screen (hooks missed a permission prompt), and quiescence + idle prompt
+/// (a lost Stop hook). If no authoritative signal has ever arrived, the
+/// debounced heuristic view drives the state entirely.
+pub async fn engine_loop(
+    params: EngineParams,
+    emu: Arc<Mutex<Emulator>>,
+    mut signals_rx: mpsc::Receiver<StateSignal>,
+    activity_rx: watch::Receiver<std::time::Instant>,
+    state_tx: watch::Sender<StateSnapshot>,
+    events_tx: broadcast::Sender<StateChanged>,
+) {
+    let mut activity_rx = activity_rx;
+    let debounce = Duration::from_millis(params.rules.debounce_ms.max(50));
+    let idle_after = Duration::from_millis(params.rules.idle_after_ms.max(1000));
+
+    let mut last_auth: Option<(AgentState, Instant)> = None;
+    let mut subagents: i64 = 0;
+    let mut last_activity = Instant::now();
+    let mut scan_at: Option<Instant> = None;
+    let mut quiesced = false;
+
+    let far_future = || Instant::now() + Duration::from_secs(3600);
+
+    loop {
+        let quiescence_at = if quiesced {
+            far_future()
+        } else {
+            last_activity + idle_after
+        };
+        let deadline = scan_at.unwrap_or_else(far_future).min(quiescence_at);
+
+        tokio::select! {
+            sig = signals_rx.recv() => {
+                let Some(sig) = sig else { break };
+                match sig {
+                    StateSignal::Proposal { source, proposed, class, detail } => {
+                        match class {
+                            SignalClass::Authoritative | SignalClass::Strong => {
+                                last_auth = Some((proposed, Instant::now()));
+                                let effective = overlay_subagents(proposed, subagents);
+                                publish(&state_tx, &events_tx, effective, &source, detail);
+                            }
+                            SignalClass::Weak => {
+                                apply_heuristic_view(
+                                    Some(proposed),
+                                    &source,
+                                    &params,
+                                    &last_auth,
+                                    subagents,
+                                    &state_tx,
+                                    &events_tx,
+                                );
+                            }
+                        }
+                    }
+                    StateSignal::SubagentDelta { source, delta } => {
+                        subagents = (subagents + delta).max(0);
+                        let base = last_auth
+                            .map(|(s, _)| s)
+                            .unwrap_or(state_tx.borrow().state);
+                        if matches!(base, AgentState::Working | AgentState::WaitingSubagents) {
+                            let effective = overlay_subagents(AgentState::Working, subagents);
+                            publish(&state_tx, &events_tx, effective, &source, None);
+                        }
+                    }
+                    StateSignal::Input => {
+                        if state_tx.borrow().state == AgentState::Blocked {
+                            // Optimistic: input while blocked usually answers
+                            // the question. The next signal corrects us.
+                            publish(&state_tx, &events_tx, AgentState::Working, "input", None);
+                        }
+                    }
+                }
+            }
+            changed = activity_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                last_activity = Instant::now();
+                quiesced = false;
+                scan_at = Some(last_activity + debounce);
+                tracing::trace!("activity; scan scheduled");
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                let now = Instant::now();
+                if scan_at.is_some_and(|at| now >= at) {
+                    scan_at = None;
+                    let view = scan(&emu, &params.rules);
+                    tracing::debug!(?view, "heuristic scan");
+                    apply_heuristic_view(
+                        view,
+                        "heuristic:screen",
+                        &params,
+                        &last_auth,
+                        subagents,
+                        &state_tx,
+                        &events_tx,
+                    );
+                }
+                if !quiesced && now >= quiescence_at {
+                    quiesced = true;
+                    // A lost Stop hook: output has been quiet for a long time
+                    // while we still claim "working". Trust the idle prompt.
+                    if state_tx.borrow().state == AgentState::Working
+                        && scan(&emu, &params.rules) == Some(AgentState::Idle)
+                    {
+                        last_auth = None;
+                        publish(
+                            &state_tx,
+                            &events_tx,
+                            AgentState::Idle,
+                            "heuristic:quiescence",
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scan(emu: &Arc<Mutex<Emulator>>, rules: &RuleSet) -> Option<AgentState> {
+    let rows = emu.lock().unwrap().bottom_rows(rules.scan_rows);
+    rules.classify(&rows)
+}
+
+fn overlay_subagents(base: AgentState, subagents: i64) -> AgentState {
+    if base == AgentState::Working && subagents > 0 {
+        AgentState::WaitingSubagents
+    } else {
+        base
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_heuristic_view(
+    view: Option<AgentState>,
+    source: &str,
+    params: &EngineParams,
+    last_auth: &Option<(AgentState, Instant)>,
+    subagents: i64,
+    state_tx: &watch::Sender<StateSnapshot>,
+    events_tx: &broadcast::Sender<StateChanged>,
+) {
+    let Some(view) = view else { return };
+    match last_auth {
+        // No hook has ever reported: heuristics own the state.
+        None => {
+            let effective = overlay_subagents(view, subagents);
+            publish(state_tx, events_tx, effective, source, None);
+        }
+        Some((auth_state, at)) => {
+            // Override 1: permission dialog the hooks did not report.
+            if view == AgentState::Blocked
+                && *auth_state == AgentState::Working
+                && !params.trust_blocked_from_hooks
+                && at.elapsed() > AUTH_FRESH
+            {
+                publish(state_tx, events_tx, AgentState::Blocked, source, None);
+            }
+            // (Override 2 — quiescence — runs on its own timer.)
+        }
+    }
+}
+
+pub fn publish(
+    state_tx: &watch::Sender<StateSnapshot>,
+    events_tx: &broadcast::Sender<StateChanged>,
+    next: AgentState,
+    source: &str,
+    detail: Option<serde_json::Value>,
+) {
+    let prev = state_tx.borrow().state;
+    if prev == next {
+        return;
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let _ = state_tx.send(StateSnapshot {
+        state: next,
+        since: now.clone(),
+        source: source.to_string(),
+        detail: detail.clone(),
+    });
+    let _ = events_tx.send(StateChanged {
+        state: next,
+        prev,
+        source: source.to_string(),
+        ts: now,
+        detail,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn heuristic_blocked_then_idle() {
+        let emu = Arc::new(Mutex::new(Emulator::new(24, 80, 0)));
+        let (state_tx, state_rx) = watch::channel(StateSnapshot::initial());
+        let (events_tx, _keep) = broadcast::channel(16);
+        let (signals_tx, signals_rx) = mpsc::channel(16);
+        let (activity_tx, activity_rx) = watch::channel(std::time::Instant::now());
+
+        let mut rules = heuristics::fallback(None);
+        rules.debounce_ms = 50;
+        tokio::spawn(engine_loop(
+            EngineParams {
+                rules,
+                trust_blocked_from_hooks: false,
+            },
+            Arc::clone(&emu),
+            signals_rx,
+            activity_rx,
+            state_tx,
+            events_tx,
+        ));
+
+        // Blocked dialog appears at the bottom of the screen.
+        emu.lock()
+            .unwrap()
+            .feed(b"\x1b[2J\x1b[20;1HDo you want to proceed?\r\n\xe2\x9d\xaf 1. Yes");
+        activity_tx.send(std::time::Instant::now()).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            state_rx.borrow().state,
+            AgentState::Blocked,
+            "blocked dialog detected"
+        );
+
+        // Idle prompt replaces it.
+        emu.lock()
+            .unwrap()
+            .feed(b"\x1b[2J\x1b[20;1H > \r\n? for shortcuts");
+        activity_tx.send(std::time::Instant::now()).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            state_rx.borrow().state,
+            AgentState::Idle,
+            "idle prompt detected"
+        );
+
+        // Authoritative working beats heuristics.
+        signals_tx
+            .send(StateSignal::Proposal {
+                source: "hook:test:UserPromptSubmit".into(),
+                proposed: AgentState::Working,
+                class: SignalClass::Authoritative,
+                detail: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(state_rx.borrow().state, AgentState::Working);
+
+        // Subagent tracking overlays working.
+        signals_tx
+            .send(StateSignal::SubagentDelta {
+                source: "hook:test:Task".into(),
+                delta: 1,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(state_rx.borrow().state, AgentState::WaitingSubagents);
+        signals_tx
+            .send(StateSignal::SubagentDelta {
+                source: "hook:test:SubagentStop".into(),
+                delta: -1,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(state_rx.borrow().state, AgentState::Working);
+    }
+}

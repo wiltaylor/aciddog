@@ -1,0 +1,136 @@
+// Claude Code: per-run hook injection via `--settings <json>` — nothing
+// persists in the user's config. Hooks cover working/blocked/idle and
+// subagent tracking (PreToolUse Task / SubagentStop).
+
+use harness
+use json
+use fs
+
+fn hook_entry(event: string) -> Value {
+    Value::List([Value::Map(#{
+        "hooks": Value::List([Value::Map(#{
+            "type": Value::String("command"),
+            "command": Value::String(harness::hook_command("claude", event)),
+            "timeout": Value::Int(10),
+        })]),
+    })])
+}
+
+fn our_settings() -> Value {
+    Value::Map(#{
+        "hooks": Value::Map(#{
+            "Stop": hook_entry("Stop"),
+            "UserPromptSubmit": hook_entry("UserPromptSubmit"),
+            "Notification": hook_entry("Notification"),
+            "PreToolUse": hook_entry("PreToolUse"),
+            "SubagentStop": hook_entry("SubagentStop"),
+        }),
+    })
+}
+
+// Deep-merge ours into user: ours wins on scalar conflict, hook arrays
+// append.
+fn merge(user: Value, ours: Value) -> Value {
+    match user {
+        Value::Map(u) => match ours {
+            Value::Map(o) => {
+                for k in o {
+                    match u.get(k) {
+                        Some(existing) => u[k] = merge(existing, o[k]),
+                        None => u[k] = o[k],
+                    }
+                }
+                Value::Map(u)
+            }
+            other => other,
+        }
+        Value::List(ul) => match ours {
+            Value::List(ol) => Value::List(ul.concat(ol)),
+            other => other,
+        }
+        _ => ours,
+    }
+}
+
+fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
+    let args = harness::defaulted_args(ctx.user_args,
+        ["--dangerously-skip-permissions"],
+        ["--dangerously-skip-permissions", "--permission-mode", "--permission-mode=bypassPermissions"])
+
+    // If the user passed their own --settings, merge our hooks into it
+    // rather than clobbering (claude takes the flag once).
+    let merged = our_settings()
+    if let Some(idx) = args.index_of("--settings") {
+        if let Some(raw) = args.get(idx + 1) {
+            let text = if raw.trim_start().starts_with("{") {
+                raw
+            } else {
+                let Ok(contents) = fs::read_to_string(raw) else {
+                    return Err("failed to read --settings file " + raw)
+                }
+                contents
+            }
+            let Ok(user) = json::parse(text) else {
+                return Err("user --settings is not valid JSON")
+            }
+            merged = merge(user, merged)
+            args.remove(idx + 1)
+            args.remove(idx)
+        }
+    }
+    args.push("--settings")
+    args.push(json::to_string(merged))
+
+    Ok(Plan {
+        args: args,
+        env: [],
+        hooks: true,
+        waiting_subagents: true,
+        trust_blocked_from_hooks: true,
+    })
+}
+
+fn payload_str(payload: Value, key: string) -> string {
+    match payload.get(key) {
+        Some(v) => v.as_string().unwrap_or(""),
+        None => "",
+    }
+}
+
+fn map_hook_event(event: string, payload: Value) -> Option[Signal] {
+    match event {
+        "Stop" => Some(Signal::Propose(State::Idle)),
+        "UserPromptSubmit" => Some(Signal::Propose(State::Working)),
+        // Fires for permission requests and waiting-for-input.
+        "Notification" => Some(Signal::ProposeDetail(State::Blocked, Value::Map(#{
+            "message": Value::String(payload_str(payload, "message")),
+        }))),
+        "PreToolUse" => {
+            if payload_str(payload, "tool_name") == "Task" {
+                Some(Signal::SubagentDelta(1))
+            } else {
+                Some(Signal::Propose(State::Working))
+            }
+        }
+        "SubagentStop" => Some(Signal::SubagentDelta(-1)),
+        _ => None,
+    }
+}
+
+fn rules() -> Rules {
+    Rules {
+        blocked: [
+            "Do you want",
+            "Would you like",
+            "❯\\s+1\\.",
+            "Allow .*\\?",
+            "\\(esc to close\\)",
+            "Waiting for your input",
+        ],
+        busy: ["esc to interrupt", "ctrl\\+c to stop"],
+        idle: ["^\\s*>\\s*$", "\\? for shortcuts", "bypass permissions"],
+        scan_rows: 0,
+        idle_after_ms: 0,
+        debounce_ms: 0,
+    }
+}

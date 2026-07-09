@@ -1,0 +1,62 @@
+package "rust-dev" {
+  version     = "1.2.0"
+  description = "Rust development helpers"
+  license     = "MIT"
+
+  skill "cargo-expert" {
+    path        = "./skills/cargo-expert"
+    description = "Deep cargo knowledge"
+  }
+
+  agent "code-reviewer" {
+    path = "./agents/code-reviewer.md"
+  }
+
+  command "review" {
+    path = "./commands/review.md"
+    harnesses = ["claude", "codex"]
+  }
+
+  mcp "rust-analyzer" {
+    command   = "rust-analyzer-mcp"
+    args      = ["--stdio"]
+    harnesses = ["claude", "codex", "opencode", "omp", "copilot"]
+    on_unsupported = "error"
+    env {
+      RUST_LOG = "warn"
+    }
+  }
+
+  hook "fmt-on-stop" {
+    event   = "stop"
+    command = "./hooks/fmt.sh"
+    harnesses = ["claude", "codex"]
+  }
+
+  settings "claude" {
+    values {
+      permissions {
+        allow = ["Bash(cargo build:*)", "Bash(cargo test:*)"]
+      }
+    }
+  }
+
+  settings "codex" {
+    values {
+      sandbox_mode = "workspace-write"
+    }
+  }
+
+  polyfill "pi-subagents" {
+    harness   = "pi"
+    provides  = ["subagents"]
+    extension = "./polyfills/pi-subagents"
+    component_dir "agent" {
+      target = "agents"
+    }
+  }
+
+  depends "base-skills" {
+    version = "^1"
+  }
+}

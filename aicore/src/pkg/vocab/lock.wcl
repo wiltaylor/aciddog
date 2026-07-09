@@ -1,0 +1,21 @@
+// AiCore lockfile vocabulary (user.lock.wcl / .aicore/project.lock.wcl).
+// Machine-emitted, human-readable, committed for projects.
+// Served as <aicore/lock.wcl>.
+
+@document
+type AiCoreLockDoc {
+  @child("lock") lock: AiCoreLock
+}
+
+@block("lock")
+type AiCoreLock {
+  @children("package") packages: list<AiCoreLockPackageDecl>
+}
+
+@block("package")
+type AiCoreLockPackageDecl {
+  @inline(0) name: utf8
+  repo: utf8
+  rev: utf8
+  version: utf8
+}

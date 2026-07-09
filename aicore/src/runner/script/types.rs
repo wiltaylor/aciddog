@@ -1,0 +1,128 @@
+//! Boundary types crossing between Rust and handler scripts. All are
+//! `#[derive(Script)]` data types: scripts construct and match them by
+//! value.
+
+use wscript::Script;
+use wscript::std_modules::DynValue;
+
+use crate::runner::session::Capabilities;
+use crate::runner::state::adapter::{LaunchCtx, LaunchPlan};
+use crate::runner::state::{AgentState, SignalClass, StateSignal};
+
+use super::jsonconv;
+
+/// Script-side view of [`LaunchCtx`].
+#[derive(Script, Clone, Debug)]
+pub struct Launch {
+    pub socket_path: String,
+    pub cache_dir: String,
+    pub home: String,
+    pub user_args: Vec<String>,
+}
+
+impl From<&LaunchCtx<'_>> for Launch {
+    fn from(ctx: &LaunchCtx<'_>) -> Self {
+        Launch {
+            socket_path: ctx.socket_path.display().to_string(),
+            cache_dir: ctx.cache_dir.display().to_string(),
+            home: ctx.home.display().to_string(),
+            user_args: ctx.user_args.to_vec(),
+        }
+    }
+}
+
+/// Tuples do not cross the script boundary; env entries do.
+#[derive(Script, Clone, Debug)]
+pub struct EnvVar {
+    pub name: String,
+    pub value: String,
+}
+
+/// Script-side view of [`LaunchPlan`] with capabilities flattened.
+#[derive(Script, Clone, Debug)]
+pub struct Plan {
+    pub args: Vec<String>,
+    pub env: Vec<EnvVar>,
+    pub hooks: bool,
+    pub waiting_subagents: bool,
+    pub trust_blocked_from_hooks: bool,
+}
+
+impl From<Plan> for LaunchPlan {
+    fn from(p: Plan) -> Self {
+        LaunchPlan {
+            args: p.args,
+            extra_env: p.env.into_iter().map(|e| (e.name, e.value)).collect(),
+            capabilities: Capabilities {
+                hooks: p.hooks,
+                waiting_subagents: p.waiting_subagents,
+            },
+            trust_blocked_from_hooks: p.trust_blocked_from_hooks,
+        }
+    }
+}
+
+/// The five agent states, mirrored for scripts.
+#[derive(Script, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Idle,
+    Working,
+    Blocked,
+    WaitingSubagents,
+    Error,
+}
+
+impl From<State> for AgentState {
+    fn from(s: State) -> Self {
+        match s {
+            State::Idle => AgentState::Idle,
+            State::Working => AgentState::Working,
+            State::Blocked => AgentState::Blocked,
+            State::WaitingSubagents => AgentState::WaitingSubagents,
+            State::Error => AgentState::Error,
+        }
+    }
+}
+
+/// What a handler's `map_hook_event` returns. The host wraps it with the
+/// signal source and class.
+#[derive(Script, Clone, Debug)]
+pub enum Signal {
+    Propose(State),
+    ProposeDetail(State, DynValue),
+    SubagentDelta(i64),
+}
+
+impl Signal {
+    /// Attach the source and authoritative class the Rust adapters used.
+    pub fn into_state_signal(self, source: String) -> StateSignal {
+        match self {
+            Signal::Propose(state) => StateSignal::Proposal {
+                source,
+                proposed: state.into(),
+                class: SignalClass::Authoritative,
+                detail: None,
+            },
+            Signal::ProposeDetail(state, detail) => StateSignal::Proposal {
+                source,
+                proposed: state.into(),
+                class: SignalClass::Authoritative,
+                detail: Some(jsonconv::to_serde(&detail)),
+            },
+            Signal::SubagentDelta(delta) => StateSignal::SubagentDelta { source, delta },
+        }
+    }
+}
+
+/// Declarative screen-classification rules a handler exports once at
+/// startup. Pattern strings are compiled into the Rust `RuleSet`; zero
+/// timings mean "use the built-in default".
+#[derive(Script, Clone, Debug, Default)]
+pub struct Rules {
+    pub blocked: Vec<String>,
+    pub busy: Vec<String>,
+    pub idle: Vec<String>,
+    pub scan_rows: i64,
+    pub idle_after_ms: i64,
+    pub debounce_ms: i64,
+}
