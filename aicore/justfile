@@ -1,3 +1,7 @@
+# source_directory() (not justfile_directory()) so the path stays correct whether
+# this justfile is run directly or loaded as a module from the workspace root.
+target := source_directory() / ".." / "target"
+
 [default, private]
 main:
 	@just --list
@@ -26,7 +30,7 @@ bin-install:
 [group('build')]
 install: crate-build-release
 	install -d ~/.local/bin
-	install -m 0755 ./target/release/aicore ~/.local/bin/aicore
+	install -m 0755 {{target}}/release/aicore ~/.local/bin/aicore
 
 # Run the unit tests (config, emulator, state engine, merge, manifests)
 [group('test')]
@@ -72,7 +76,7 @@ handlers-check: crate-build
 	#!/usr/bin/env bash
 	set -euo pipefail
 	for f in assets/handlers/*.wscript; do
-		./target/debug/aicore script check --handler "$f"
+		{{target}}/debug/aicore script check --handler "$f"
 	done
 
 # Full quality gate: format check, lint, handler scripts, tests
@@ -82,7 +86,7 @@ check: crate-fmt-check crate-lint handlers-check test
 # Run a harness inside the AiCore runner (default: claude)
 [group('run')]
 harness-run harness='claude': crate-build
-	./target/debug/aicore run {{harness}}
+	{{target}}/debug/aicore run {{harness}}
 
 # Run the scriptable fake harness in the runner, for manual poking
 [group('run')]
@@ -92,15 +96,15 @@ fake-run: crate-build
 	cfg="$(mktemp --suffix=.wcl)"
 	trap 'rm -f "$cfg"' EXIT
 	printf 'runner {\n  harness "fake" {\n    bin = "%s"\n  }\n}\n' \
-		"$PWD/target/debug/aicore-fake-harness" > "$cfg"
-	./target/debug/aicore --config "$cfg" run fake
+		"{{target}}/debug/aicore-fake-harness" > "$cfg"
+	{{target}}/debug/aicore --config "$cfg" run fake
 
 # List running AiCore sessions
 [group('run')]
 sessions-list: crate-build
-	./target/debug/aicore sessions
+	{{target}}/debug/aicore sessions
 
 # Show the harness capability matrix
 [group('run')]
 doctor-matrix: crate-build
-	./target/debug/aicore doctor --matrix
+	{{target}}/debug/aicore doctor --matrix

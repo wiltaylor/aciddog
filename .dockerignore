@@ -1,0 +1,7 @@
+**/target
+aciddog-web/node_modules
+aciddog-web/dist
+.env
+.git
+.github
+*.log

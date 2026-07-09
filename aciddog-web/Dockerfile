@@ -1,19 +1,27 @@
 # syntax=docker/dockerfile:1
 
 # ---- build the SPA ----
+# Build context is the repo root (see docker-compose.yml), so frontend sources
+# are under aciddog-web/.
 FROM node:22-bookworm-slim AS web
 WORKDIR /app
-COPY package.json package-lock.json ./
+COPY aciddog-web/package.json aciddog-web/package-lock.json ./
 RUN npm ci
-COPY tsconfig.json vite.config.ts index.html ./
-COPY src ./src
+COPY aciddog-web/tsconfig.json aciddog-web/vite.config.ts aciddog-web/index.html ./
+COPY aciddog-web/src ./src
 RUN npm run build            # -> /app/dist
 
 # ---- build the Rust bridge + preview proxy ----
+# The bridge is a Cargo workspace member, so it can't build standalone: copy the
+# workspace root + members and build scoped to the bridge (`-p aciddog-bridge`),
+# which resolves aicore's manifest but does not compile it.
 FROM rust:1-bookworm AS bridge
-WORKDIR /app/bridge
-COPY bridge/ .
-RUN cargo build --release --bin aciddog-bridge --bin previewproxy --bin webui
+WORKDIR /app
+COPY Cargo.toml Cargo.lock ./
+COPY aicore/ ./aicore/
+COPY aciddog-web/bridge/ ./aciddog-web/bridge/
+RUN cargo build --release -p aciddog-bridge \
+      --bin aciddog-bridge --bin previewproxy --bin webui
 
 # ---- runtime ----
 # Pinned by release (not :latest) so rebuilds are reproducible-ish. The
@@ -82,9 +90,9 @@ ENV SHELL=/bin/bash
 
 # artifacts
 COPY --from=web /app/dist /var/www/aciddog-web
-COPY --from=bridge /app/bridge/target/release/aciddog-bridge /usr/local/bin/
-COPY --from=bridge /app/bridge/target/release/previewproxy /usr/local/bin/
-COPY --from=bridge /app/bridge/target/release/webui /usr/local/bin/
+COPY --from=bridge /app/target/release/aciddog-bridge /usr/local/bin/
+COPY --from=bridge /app/target/release/previewproxy /usr/local/bin/
+COPY --from=bridge /app/target/release/webui /usr/local/bin/
 
 # Make `webui open` the default browser: anything that shells out to xdg-open /
 # $BROWSER / www-browser to open a URL lands in a web tab. /usr/local/bin is
@@ -96,17 +104,17 @@ RUN for n in xdg-open www-browser x-www-browser sensible-browser; do \
 ENV BROWSER=/usr/local/bin/xdg-open
 
 # configs + scripts
-COPY docker/nginx.conf /etc/nginx/nginx.conf
-COPY docker/supervisord.conf /etc/supervisor/aciddog-web.conf
-COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
-COPY docker/install-harnesses.sh /usr/local/bin/install-harnesses.sh
-COPY docker/docker-daemon.sh /usr/local/bin/docker-daemon
-COPY docker/desktop-up.sh /usr/local/bin/desktop-up
-COPY docker/desktop-watch.sh /usr/local/bin/desktop-watch
-COPY docker/cloudflared-tunnel.sh /usr/local/bin/cloudflared-tunnel
+COPY aciddog-web/docker/nginx.conf /etc/nginx/nginx.conf
+COPY aciddog-web/docker/supervisord.conf /etc/supervisor/aciddog-web.conf
+COPY aciddog-web/docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY aciddog-web/docker/install-harnesses.sh /usr/local/bin/install-harnesses.sh
+COPY aciddog-web/docker/docker-daemon.sh /usr/local/bin/docker-daemon
+COPY aciddog-web/docker/desktop-up.sh /usr/local/bin/desktop-up
+COPY aciddog-web/docker/desktop-watch.sh /usr/local/bin/desktop-watch
+COPY aciddog-web/docker/cloudflared-tunnel.sh /usr/local/bin/cloudflared-tunnel
 # IceWM system-wide config: dark theme + minimal taskbar (users' $HOME is a
 # persistent volume, so config must live outside it).
-COPY docker/icewm/ /etc/icewm/
+COPY aciddog-web/docker/icewm/ /etc/icewm/
 
 RUN chmod +x /usr/local/bin/entrypoint.sh \
       /usr/local/bin/install-harnesses.sh /usr/local/bin/docker-daemon \

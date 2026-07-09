@@ -1,15 +1,9 @@
-name: aciddog-web CI
+name: CI
 
 on:
   push:
     branches: [main]
-    paths:
-      - 'aciddog-web/**'
-      - '.github/workflows/aciddog-web-ci.yml'
   pull_request:
-    paths:
-      - 'aciddog-web/**'
-      - '.github/workflows/aciddog-web-ci.yml'
 
 jobs:
   web:
@@ -45,7 +39,25 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: aciddog-web/bridge
+          workspaces: .
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      - run: cargo clippy -p aciddog-bridge --all-targets -- -D warnings
+      - run: cargo test -p aciddog-bridge
+
+  aicore:
+    name: aicore (fmt, clippy, cargo test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aicore
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - run: cargo fmt --check
+      - run: cargo clippy -p aicore --all-targets -- -D warnings
+      - run: cargo test -p aicore

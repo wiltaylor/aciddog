@@ -1,6 +1,8 @@
 services:
   aciddog-web:
-    build: .
+    build:
+      context: ..
+      dockerfile: aciddog-web/Dockerfile
     image: aciddog-web
     container_name: aciddog-web
     ports:
