@@ -1,0 +1,363 @@
+import { createEffect, createMemo, createSignal, For, onMount, Show } from 'solid-js';
+import { Download, Plus, RefreshCw, Trash2 } from 'lucide-solid';
+
+import { Badge, Button, Card, Input } from '@forge/ui';
+import {
+  submanAccounts,
+  submanImport,
+  submanLoginKey,
+  submanRemove,
+  submanSwitch,
+} from '../../api/client';
+import { SUBMAN_PROVIDERS, SUBMAN_LOGIN_PROVIDERS } from '../../api/types';
+import type { SubmanAccount, SubmanProvider, SubmanUsageReport } from '../../api/types';
+import { loadUsage, usageLoading, usageReports } from '../../state/subman';
+import type { createSessionStore } from '../../state/session';
+
+type Session = ReturnType<typeof createSessionStore>;
+
+const PROVIDER_LABELS: Record<SubmanProvider, string> = {
+  claude: 'Claude',
+  copilot: 'GitHub Copilot',
+  openai: 'OpenAI (Codex)',
+  zai: 'Z.ai GLM',
+};
+
+// Settings → Accounts → Subscriptions: multiple named accounts per provider,
+// backed by aciddog-subman through the bridge. Switching swaps the harness's
+// credential files; interactive logins open a terminal pane running
+// `aciddog-subman login <provider>` (zai takes an API key inline instead).
+export default function SubscriptionsPanel(props: {
+  session: Session;
+  notify: (tone: 'success' | 'danger', text: string) => void;
+  onClose: () => void;
+}) {
+  const [accounts, setAccounts] = createSignal<SubmanAccount[]>([]);
+  const [loading, setLoading] = createSignal(true);
+  const [busy, setBusy] = createSignal<string | null>(null);
+  // Which provider's add-account form is open.
+  const [adding, setAdding] = createSignal<SubmanProvider | null>(null);
+
+  async function load() {
+    setLoading(true);
+    try {
+      setAccounts(await submanAccounts());
+    } catch (e) {
+      props.notify('danger', e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+  onMount(() => {
+    void load();
+    void loadUsage();
+  });
+
+  // A finished login pane (title "login: <provider>") means new credentials:
+  // reload accounts + usage when one disappears.
+  const loginPaneCount = createMemo(
+    () => props.session.state.panes.filter((p) => p.title.startsWith('login: ')).length,
+  );
+  let prevLoginPanes = 0;
+  createEffect(() => {
+    const count = loginPaneCount();
+    if (count < prevLoginPanes) {
+      void load();
+      void loadUsage(true);
+    }
+    prevLoginPanes = count;
+  });
+
+  async function run(label: string, fn: () => Promise<unknown>, ok: string) {
+    setBusy(label);
+    try {
+      await fn();
+      props.notify('success', ok);
+      await load();
+      void loadUsage(true);
+    } catch (e) {
+      props.notify('danger', e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  // Open a terminal pane running the interactive login and leave Settings so
+  // the user lands on it.
+  async function openLoginPane(provider: SubmanProvider, name: string) {
+    await props.session.addPane('terminal', { submanLogin: { provider, name } });
+    props.onClose();
+  }
+
+  const byProvider = (provider: SubmanProvider) =>
+    accounts().filter((a) => a.provider === provider);
+  const usageFor = (provider: SubmanProvider, name: string): SubmanUsageReport | undefined =>
+    usageReports().find((r) => r.provider === provider && r.name === name);
+
+  return (
+    <div class="settings-section">
+      <h2>Subscriptions</h2>
+      <p class="sub">
+        AI subscriptions managed by aciddog-subman. Switching an account swaps the harness's
+        credential files in place; agents launched afterwards use the active account.
+      </p>
+      <div class="sub-toolbar">
+        <Button
+          variant="ghost"
+          size="sm"
+          icon={RefreshCw}
+          disabled={usageLoading()}
+          onClick={() => void loadUsage(true)}
+        >
+          {usageLoading() ? 'Refreshing usage…' : 'Refresh usage'}
+        </Button>
+      </div>
+      <Show when={!loading()} fallback={<p class="sub plug-busy">Loading accounts…</p>}>
+        <For each={SUBMAN_PROVIDERS}>
+          {(provider) => (
+            <Card
+              title={PROVIDER_LABELS[provider]}
+              padded={byProvider(provider).length === 0}
+              action={
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={Plus}
+                  disabled={busy() !== null}
+                  onClick={() => setAdding(adding() === provider ? null : provider)}
+                >
+                  Add subscription
+                </Button>
+              }
+            >
+              <Show when={adding() === provider}>
+                <AddAccountForm
+                  provider={provider}
+                  busy={busy() !== null}
+                  onLogin={(name) => void openLoginPane(provider, name)}
+                  onSaveKey={(name, key) =>
+                    void run(
+                      `key-${provider}`,
+                      () => submanLoginKey(name, key),
+                      `${PROVIDER_LABELS[provider]} key stored as '${name}'`,
+                    ).then(() => setAdding(null))
+                  }
+                  onImport={(name) =>
+                    void run(
+                      `import-${provider}`,
+                      () => submanImport(provider, name),
+                      `Imported current login as '${name}'`,
+                    ).then(() => setAdding(null))
+                  }
+                />
+              </Show>
+              <Show
+                when={byProvider(provider).length > 0}
+                fallback={
+                  <div class="empty">
+                    <span>No accounts yet.</span>
+                    <Show when={SUBMAN_LOGIN_PROVIDERS.includes(provider)}>
+                      <Button
+                        size="sm"
+                        icon={Download}
+                        disabled={busy() !== null}
+                        title="Adopt the harness's current login as an account"
+                        onClick={() =>
+                          void run(
+                            `import-${provider}`,
+                            () => submanImport(provider, 'main'),
+                            "Imported current login as 'main'",
+                          )
+                        }
+                      >
+                        Import current login
+                      </Button>
+                    </Show>
+                  </div>
+                }
+              >
+                <table class="ftable">
+                  <thead>
+                    <tr>
+                      <th>Account</th>
+                      <th>Plan</th>
+                      <th>Usage</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <For each={byProvider(provider)}>
+                      {(a) => (
+                        <tr>
+                          <td>
+                            <div class="sub-account">
+                              <span>{a.name}</span>
+                              <Show when={a.active}>
+                                <Badge tone="success" dot>
+                                  active
+                                </Badge>
+                              </Show>
+                            </div>
+                            <Show when={a.label}>
+                              <div class="sub-label col-mono">{a.label}</div>
+                            </Show>
+                          </td>
+                          <td>{a.plan ?? '—'}</td>
+                          <td class="sub-usage-cell">
+                            <UsageBars report={usageFor(provider, a.name)} active={a.active} />
+                          </td>
+                          <td>
+                            <span class="plug-actions">
+                              <Show when={!a.active}>
+                                <Button
+                                  size="sm"
+                                  disabled={busy() !== null}
+                                  onClick={() =>
+                                    void run(
+                                      `switch-${provider}-${a.name}`,
+                                      () => submanSwitch(provider, a.name),
+                                      `Switched ${provider} to '${a.name}'`,
+                                    )
+                                  }
+                                >
+                                  Make active
+                                </Button>
+                              </Show>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={Trash2}
+                                disabled={busy() !== null}
+                                title="Delete the stored account snapshot"
+                                onClick={() =>
+                                  void run(
+                                    `remove-${provider}-${a.name}`,
+                                    () => submanRemove(provider, a.name),
+                                    `Removed ${provider}/${a.name}`,
+                                  )
+                                }
+                              >
+                                Remove
+                              </Button>
+                            </span>
+                          </td>
+                        </tr>
+                      )}
+                    </For>
+                  </tbody>
+                </table>
+              </Show>
+            </Card>
+          )}
+        </For>
+      </Show>
+    </div>
+  );
+}
+
+// Per-window usage bars for the account's usage report. Only the active
+// account is fetched (parked snapshots may hold stale tokens).
+function UsageBars(props: { report?: SubmanUsageReport; active: boolean }) {
+  return (
+    <Show when={props.active} fallback={<span class="sub-muted">—</span>}>
+      <Show when={props.report} fallback={<span class="sub-muted">…</span>}>
+        {(report) => (
+          <Show
+            when={report().ok}
+            fallback={
+              <span class="sub-usage-error" title={report().error ?? undefined}>
+                unavailable
+              </span>
+            }
+          >
+            <div class="sub-usage">
+              <For each={report().windows}>
+                {(w) => (
+                  <div
+                    class="sub-usage-row"
+                    title={
+                      w.resets_at ? `Resets ${new Date(w.resets_at).toLocaleString()}` : undefined
+                    }
+                  >
+                    <span class="sub-usage-label">{w.label}</span>
+                    <div class="sub-usage-bar">
+                      <div
+                        class="sub-usage-fill"
+                        classList={{
+                          'is-warning': w.used_pct >= 70 && w.used_pct < 90,
+                          'is-danger': w.used_pct >= 90,
+                        }}
+                        style={{ width: `${Math.min(100, Math.max(0, w.used_pct))}%` }}
+                      />
+                    </div>
+                    <span class="sub-usage-pct col-mono">{Math.round(w.used_pct)} %</span>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+        )}
+      </Show>
+    </Show>
+  );
+}
+
+// Inline add-account form: name (+ API key for zai), then either an
+// interactive login pane or the key mutation.
+function AddAccountForm(props: {
+  provider: SubmanProvider;
+  busy: boolean;
+  onLogin: (name: string) => void;
+  onSaveKey: (name: string, key: string) => void;
+  onImport: (name: string) => void;
+}) {
+  const [name, setName] = createSignal('default');
+  const [key, setKey] = createSignal('');
+  const interactive = () => SUBMAN_LOGIN_PROVIDERS.includes(props.provider);
+  const nameOk = () => /^[a-z0-9]+(-[a-z0-9]+)*$/.test(name()) && name().length <= 64;
+
+  return (
+    <div class="sub-add-form">
+      <Input
+        label="Account name"
+        value={name()}
+        error={!nameOk()}
+        help={nameOk() ? undefined : 'lowercase kebab-case, e.g. work or personal-2'}
+        onInput={(e: InputEvent) => setName((e.currentTarget as HTMLInputElement).value)}
+      />
+      <Show
+        when={interactive()}
+        fallback={
+          <>
+            <Input
+              label="API key"
+              type="password"
+              value={key()}
+              onInput={(e: InputEvent) => setKey((e.currentTarget as HTMLInputElement).value)}
+            />
+            <Button
+              disabled={props.busy || !nameOk() || !key().trim()}
+              onClick={() => props.onSaveKey(name(), key().trim())}
+            >
+              Save key
+            </Button>
+          </>
+        }
+      >
+        <span class="plug-actions">
+          <Button disabled={props.busy || !nameOk()} onClick={() => props.onLogin(name())}>
+            Log in
+          </Button>
+          <Button
+            variant="ghost"
+            disabled={props.busy || !nameOk()}
+            title="Adopt the harness's current login instead of a fresh one"
+            onClick={() => props.onImport(name())}
+          >
+            Import current login
+          </Button>
+        </span>
+      </Show>
+    </div>
+  );
+}

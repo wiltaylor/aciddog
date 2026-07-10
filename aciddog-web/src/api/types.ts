@@ -129,6 +129,42 @@ export interface PackageInfo {
   depends: { pkg: string; version: string | null }[];
 }
 
+// --- aciddog-subman (Settings → Subscriptions) -------------------------------
+// Shapes mirror aciddog-subman's `--json` output, passed through by the bridge.
+
+export type SubmanProvider = 'claude' | 'copilot' | 'openai' | 'zai';
+
+export const SUBMAN_PROVIDERS: SubmanProvider[] = ['claude', 'copilot', 'openai', 'zai'];
+
+// Providers whose login is an interactive terminal flow (zai takes an API key).
+export const SUBMAN_LOGIN_PROVIDERS: SubmanProvider[] = ['claude', 'copilot', 'openai'];
+
+export interface SubmanAccount {
+  provider: SubmanProvider;
+  name: string;
+  active: boolean;
+  label: string | null;
+  plan: string | null;
+  created_at: string;
+  last_used_at: string;
+}
+
+export interface SubmanUsageWindow {
+  label: string;
+  used_pct: number;
+  resets_at: string | null;
+}
+
+export interface SubmanUsageReport {
+  provider: SubmanProvider;
+  name: string;
+  ok: boolean;
+  plan: string | null;
+  windows: SubmanUsageWindow[];
+  error: string | null;
+  fetched_at: string;
+}
+
 export type PkgScope = 'user' | 'project';
 
 // user = "Global" in the UI; project = "Workspace" (deploys into workspace_root).

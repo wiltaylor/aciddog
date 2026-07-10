@@ -196,10 +196,22 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   return a sanitized text tail). Panels: Packages
   (`src/components/pkg/PackagesPanel.tsx`, Global = `--scope user` vs
   Workspace = `--scope project` with cwd = the workspace root), Harnesses
-  (install/update the agent CLIs), Repositories. Safety: allowlisted
-  harness names, kebab-case/spec regexes (no leading `-`), https-only or
-  fs_root-confined repo urls, one global `pkg_lock` mutex serializing
-  mutations, timeout `HERDR_WEB_PKG_TIMEOUT_SECS` (default 300s).
+  (install/update the agent CLIs), Repositories, and Subscriptions. Safety:
+  allowlisted harness names, kebab-case/spec regexes (no leading `-`),
+  https-only or fs_root-confined repo urls, one global `pkg_lock` mutex
+  serializing mutations, timeout `HERDR_WEB_PKG_TIMEOUT_SECS` (default 300s).
+- **Subscriptions** (Settings → Accounts): AI subscription accounts, backed by
+  `aciddog-subman` (`bridge/src/subman.rs` → `/api/subman/*`; same
+  shell-out/validator/lock pattern as pkg.rs, `HERDR_WEB_SUBMAN_BIN`
+  override, own `subman_lock`). Providers claude/copilot/openai/zai;
+  switching swaps the harness's credential files in place. Interactive OAuth
+  logins open a terminal pane running `aciddog-subman login <provider>`
+  (`OpenPane.subman_login`; the panel refetches when a `login: <provider>`
+  pane exits); zai's API key goes over `POST /api/subman/login_key`, piped to
+  the CLI's stdin. Usage (per-window used-% from the providers' unofficial
+  endpoints) renders as bars in the panel and as the topbar **usage pill**
+  (`src/components/subman/UsagePill.tsx`, fed by the shared
+  `src/state/subman.ts` store — one fetch, 5-minute client-side interval).
 - **web↔agent channel** (bridge is the daemon): `bridge/src/agent.rs` listens
   on `~/.webui/agent.sock`; the **`webui` CLI** (`bridge/src/bin/webui.rs`)
   sends commands — `webui open <url>` → the bridge opens/reuses a web pane in

@@ -1124,3 +1124,101 @@ body.pane-dragging .pane-frame-head {
   .settings-view .settings-layout { grid-template-columns: 1fr; gap: 16px; }
   .settings-nav { position: static; flex-direction: row; flex-wrap: wrap; }
 }
+
+/* ----- Settings: Subscriptions (aciddog-subman) -------------------------- */
+.sub-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: var(--sp-3, 8px);
+}
+.sub-account {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.sub-label {
+  color: var(--fg-2);
+  font-size: 11px;
+  margin-top: 2px;
+}
+.sub-muted {
+  color: var(--fg-3);
+}
+.sub-usage-cell {
+  min-width: 220px;
+}
+.sub-usage {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 0;
+}
+.sub-usage-row {
+  display: grid;
+  grid-template-columns: 84px 1fr 44px;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.sub-usage-label {
+  color: var(--fg-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sub-usage-bar {
+  height: 6px;
+  border-radius: var(--r-sm, 4px);
+  background: var(--bg-2);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+}
+.sub-usage-fill {
+  height: 100%;
+  background: var(--success-fg);
+}
+.sub-usage-fill.is-warning {
+  background: var(--warning-fg);
+}
+.sub-usage-fill.is-danger {
+  background: var(--danger-fg);
+}
+.sub-usage-pct {
+  text-align: right;
+  color: var(--fg-1);
+}
+.sub-usage-error {
+  color: var(--warning-fg);
+  font-size: 12px;
+}
+.sub-add-form {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+/* Topbar usage pill: same quiet chrome as .conn-status, but clickable. */
+.usage-pill {
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  font: inherit;
+}
+.usage-pill:hover {
+  color: var(--fg-0);
+}
+.usage-pill-seg {
+  font-size: 12px;
+  white-space: nowrap;
+}
+.usage-pill-seg.is-warning {
+  color: var(--warning-fg);
+}
+.usage-pill-seg.is-danger {
+  color: var(--danger-fg);
+}

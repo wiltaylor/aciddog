@@ -68,8 +68,9 @@ fn validate_harness(s: &str) -> Result<&str, PkgError> {
 }
 
 /// Repo names: strict kebab-case. The first-character class structurally
-/// precludes a leading `-` reaching the CLI as an option.
-fn validate_name(s: &str) -> Result<&str, PkgError> {
+/// precludes a leading `-` reaching the CLI as an option. (Also reused by
+/// subman.rs for account names — same grammar.)
+pub(crate) fn validate_name(s: &str) -> Result<&str, PkgError> {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| regex::Regex::new(r"^[a-z0-9]+(-[a-z0-9]+)*$").unwrap());
     if s.len() <= 64 && re.is_match(s) {
@@ -185,7 +186,7 @@ fn resolve_scope_dir(
 
 /// Failure output back to the UI: ANSI-stripped, credentials redacted, tail
 /// only (git and npm put the useful line last).
-fn sanitize_cli_output(raw: &[u8]) -> String {
+pub(crate) fn sanitize_cli_output(raw: &[u8]) -> String {
     static ANSI: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static CRED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let ansi = ANSI.get_or_init(|| regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").unwrap());
@@ -273,7 +274,7 @@ async fn run_pkg(
 
 /// Read command: success ⇒ stdout parsed as JSON (the `--json` contract),
 /// failure ⇒ CliFailed with sanitized output.
-fn json_result(out: std::process::Output) -> Result<Value, PkgError> {
+pub(crate) fn json_result(out: std::process::Output) -> Result<Value, PkgError> {
     if !out.status.success() {
         return Err(cli_failure(out));
     }
@@ -284,14 +285,14 @@ fn json_result(out: std::process::Output) -> Result<Value, PkgError> {
 }
 
 /// Mutation: success ⇒ sanitized stdout tail (progress lines for the UI).
-fn text_result(out: std::process::Output) -> Result<String, PkgError> {
+pub(crate) fn text_result(out: std::process::Output) -> Result<String, PkgError> {
     if !out.status.success() {
         return Err(cli_failure(out));
     }
     Ok(sanitize_cli_output(&out.stdout))
 }
 
-fn cli_failure(out: std::process::Output) -> PkgError {
+pub(crate) fn cli_failure(out: std::process::Output) -> PkgError {
     let text = if out.stderr.is_empty() {
         &out.stdout
     } else {

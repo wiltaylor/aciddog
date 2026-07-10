@@ -45,6 +45,9 @@ pub struct Config {
     /// Program spawned for agent panes (`HERDR_WEB_ACIDDOG_RUN_BIN`, default
     /// `aciddog-run` from PATH).
     pub aciddog_run_bin: String,
+    /// aciddog-subman binary override for dev (`HERDR_WEB_SUBMAN_BIN`);
+    /// default is a locate/PATH lookup like the other helpers.
+    pub subman_bin: Option<PathBuf>,
 }
 
 impl Config {
@@ -133,6 +136,10 @@ impl Config {
                 _ => locate_helper("aciddog-run")
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "aciddog-run".into()),
+            },
+            subman_bin: match std::env::var("HERDR_WEB_SUBMAN_BIN") {
+                Ok(p) if !p.trim().is_empty() => Some(PathBuf::from(p)),
+                _ => locate_helper("aciddog-subman"),
             },
         })
     }

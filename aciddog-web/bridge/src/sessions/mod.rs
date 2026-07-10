@@ -24,6 +24,23 @@ use pty::PtySession;
 /// element of the spawned runner, so it is allowlisted, never sanitized.
 pub const HARNESSES: &[&str] = &["claude", "codex", "copilot", "opencode", "pi", "omp"];
 
+/// Subscription providers with an interactive (terminal-hosted) login flow.
+/// Must stay a subset of aciddog-subman's providers; zai (API key) is
+/// handled over HTTP by subman.rs instead.
+pub const LOGIN_PROVIDERS: &[&str] = &["claude", "copilot", "openai"];
+
+/// Same account-name grammar as aciddog-subman and pkg.rs: kebab-case,
+/// ≤64 chars, structurally excluding a leading `-` and path separators.
+fn is_kebab_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && !s.contains("--")
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PaneKind {
@@ -133,6 +150,16 @@ pub struct OpenPane {
     pub target: Option<SplitTarget>,
     /// Launch `aciddog-run run <harness>` instead of the shell.
     pub agent: Option<String>,
+    /// Launch `aciddog-subman login <provider> --name <name>` instead of the
+    /// shell — subscription logins are interactive OAuth flows that need a
+    /// real terminal. Mutually exclusive with `agent`.
+    pub subman_login: Option<SubmanLogin>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SubmanLogin {
+    pub provider: String,
+    pub name: String,
 }
 
 pub struct Sessions {
@@ -146,6 +173,8 @@ pub struct Sessions {
     fs_root: PathBuf,
     /// Program spawned for agent panes (`aciddog-run`, PATH or override).
     aciddog_run_bin: String,
+    /// Program spawned for subscription-login panes (`aciddog-subman`).
+    subman_bin: String,
     /// Self-handle for spawning per-agent-pane monitor tasks from `&self`.
     self_ref: Weak<Sessions>,
     bus: EventBus,
@@ -162,6 +191,7 @@ impl Sessions {
         home: PathBuf,
         fs_root: PathBuf,
         aciddog_run_bin: String,
+        subman_bin: String,
         bus: EventBus,
     ) -> (Arc<Sessions>, mpsc::UnboundedReceiver<String>) {
         let (exit_tx, exit_rx) = mpsc::unbounded_channel();
@@ -174,6 +204,7 @@ impl Sessions {
                 home,
                 fs_root,
                 aciddog_run_bin,
+                subman_bin,
                 self_ref: self_ref.clone(),
                 bus,
                 exit_tx,
@@ -245,6 +276,7 @@ impl Sessions {
             url: None,
             target: None,
             agent: None,
+            subman_login: None,
         }) {
             tracing::warn!("seed terminal for {ws_id}: {e}");
             self.emit_state_changed("workspace_created");
@@ -431,6 +463,27 @@ impl Sessions {
                 ));
             }
         }
+        if let Some(login) = &req.subman_login {
+            // zai is deliberately absent: its "login" is an API key, handled
+            // by the HTTP route — there is no interactive flow to host.
+            if !LOGIN_PROVIDERS.contains(&login.provider.as_str()) {
+                return Err(SessionError::BadRequest(format!(
+                    "unknown login provider '{}'",
+                    login.provider
+                )));
+            }
+            if !is_kebab_name(&login.name) {
+                return Err(SessionError::BadRequest(format!(
+                    "invalid account name '{}'",
+                    login.name
+                )));
+            }
+            if req.agent.is_some() || req.kind != PaneKind::Terminal {
+                return Err(SessionError::BadRequest(
+                    "login panes must be plain terminals".into(),
+                ));
+            }
+        }
 
         // Reserve the pane against the tab, but spawn the PTY outside the lock.
         let pane = {
@@ -463,9 +516,10 @@ impl Sessions {
                 PaneKind::Web => Some(req.url.clone().unwrap_or_default()),
                 _ => None,
             };
-            let title = match &req.agent {
-                Some(agent) => agent.clone(),
-                None => default_title(req.kind, url.as_deref(), &self.shell),
+            let title = match (&req.agent, &req.subman_login) {
+                (Some(agent), _) => agent.clone(),
+                (None, Some(login)) => format!("login: {}", login.provider),
+                (None, None) => default_title(req.kind, url.as_deref(), &self.shell),
             };
             Pane {
                 id,
@@ -485,12 +539,21 @@ impl Sessions {
         let pty = if req.kind == PaneKind::Terminal {
             let cwd = PathBuf::from(pane.cwd.as_deref().unwrap());
             let cwd = if cwd.is_dir() { cwd } else { self.home.clone() };
-            let (program, args) = match &req.agent {
-                Some(harness) => (
+            let (program, args) = match (&req.agent, &req.subman_login) {
+                (Some(harness), _) => (
                     self.aciddog_run_bin.as_str(),
                     vec!["run".to_string(), harness.clone()],
                 ),
-                None => (self.shell.as_str(), Vec::new()),
+                (None, Some(login)) => (
+                    self.subman_bin.as_str(),
+                    vec![
+                        "login".to_string(),
+                        login.provider.clone(),
+                        "--name".to_string(),
+                        login.name.clone(),
+                    ],
+                ),
+                (None, None) => (self.shell.as_str(), Vec::new()),
             };
             match PtySession::spawn(
                 pane.id.clone(),
@@ -875,6 +938,7 @@ impl Sessions {
             url: Some(url.to_string()),
             target: None,
             agent: None,
+            subman_login: None,
         })?;
         Ok((tab_id, pane.id))
     }
@@ -902,6 +966,7 @@ impl Sessions {
             url: None,
             target: None,
             agent: None,
+            subman_login: None,
         })?;
         Ok((tab_id, pane.id))
     }
@@ -1010,6 +1075,7 @@ mod tests {
             PathBuf::from("/"),
             PathBuf::from("/"),
             "aciddog-run".into(),
+            "aciddog-subman".into(),
             EventBus::new(),
         );
         sessions
@@ -1023,6 +1089,7 @@ mod tests {
             url: Some("http://example.com/x".into()),
             target: None,
             agent: None,
+            subman_login: None,
         })
         .unwrap()
     }
@@ -1138,6 +1205,7 @@ mod tests {
                     position: Position::Before,
                 }),
                 agent: None,
+                subman_login: None,
             })
             .unwrap();
         let snap = s.snapshot();
@@ -1382,6 +1450,7 @@ mod tests {
                 url: None,
                 target: None,
                 agent: None,
+                subman_login: None,
             })
             .unwrap();
         assert_eq!(p.cwd.as_deref(), Some("/tmp"));
@@ -1407,6 +1476,7 @@ mod tests {
             PathBuf::from("/tmp"),
             PathBuf::from("/tmp"),
             "aciddog-run".into(),
+            "aciddog-subman".into(),
             EventBus::new(),
         );
         assert!(matches!(
@@ -1429,6 +1499,7 @@ mod tests {
                 url: None,
                 target: None,
                 agent: Some("rm -rf /".into()),
+                subman_login: None,
             }),
             Err(SessionError::BadRequest(_))
         ));
@@ -1440,6 +1511,7 @@ mod tests {
                 url: None,
                 target: None,
                 agent: Some("claude".into()),
+                subman_login: None,
             }),
             Err(SessionError::BadRequest(_))
         ));
@@ -1454,6 +1526,7 @@ mod tests {
             url: None,
             target: None,
             agent: Some("claude".into()),
+            subman_login: None,
         }) {
             Ok(p) => {
                 assert_eq!(p.agent.as_deref(), Some("claude"));

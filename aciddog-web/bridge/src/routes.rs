@@ -23,7 +23,8 @@ use crate::desktop::{self, Desktops};
 use crate::error::ApiError;
 use crate::files;
 use crate::pkg;
-use crate::sessions::{OpenPane, PaneKind, Sessions, SplitTarget};
+use crate::sessions::{OpenPane, PaneKind, Sessions, SplitTarget, SubmanLogin};
+use crate::subman;
 use crate::term;
 
 /// Shared axum state for the bridge's own routes: config, the live
@@ -34,6 +35,7 @@ pub struct AppState {
     pub desktops: Desktops,
     pub sessions: Arc<Sessions>,
     pub pkg_lock: pkg::PkgLock,
+    pub subman_lock: subman::SubmanLock,
 }
 
 impl FromRef<AppState> for Arc<Config> {
@@ -99,6 +101,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pkg/update", post(pkg::update_handler))
         .route("/api/pkg/deploy", post(pkg::deploy_handler))
         .route("/api/pkg/undeploy", post(pkg::undeploy_handler))
+        // Settings: subscription manager (shells out to aciddog-subman).
+        .route("/api/subman/accounts", get(subman::accounts_handler))
+        .route("/api/subman/usage", get(subman::usage_handler))
+        .route("/api/subman/switch", post(subman::switch_handler))
+        .route("/api/subman/import", post(subman::import_handler))
+        .route("/api/subman/remove", post(subman::remove_handler))
+        .route("/api/subman/login_key", post(subman::login_key_handler))
         // Web-pane preview proxy (all methods; gated on the preview cookie).
         .route(
             "/preview/{*target}",
@@ -283,6 +292,10 @@ struct PaneOpenReq {
     /// Launch `aciddog-run run <harness>` in the pane instead of the shell.
     #[serde(default)]
     agent: Option<String>,
+    /// Launch `aciddog-subman login <provider> --name <name>` in the pane
+    /// (interactive subscription login). Mutually exclusive with `agent`.
+    #[serde(default)]
+    subman_login: Option<SubmanLogin>,
 }
 
 async fn pane_open(
@@ -297,6 +310,7 @@ async fn pane_open(
         url: req.url,
         target: req.target,
         agent: req.agent,
+        subman_login: req.subman_login,
     })?;
     Ok(Json(pane))
 }

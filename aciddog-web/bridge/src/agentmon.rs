@@ -190,6 +190,7 @@ mod tests {
             PathBuf::from("/"),
             PathBuf::from("/"),
             "aciddog-run".into(),
+            "aciddog-subman".into(),
             EventBus::new(),
         );
         sessions.create_workspace(None, None).unwrap();

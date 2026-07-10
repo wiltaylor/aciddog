@@ -22,6 +22,8 @@ import type {
   PkgTarget,
   SplitDir,
   SplitPosition,
+  SubmanAccount,
+  SubmanUsageReport,
 } from './types';
 
 export const api = createClient();
@@ -137,6 +139,9 @@ export interface OpenPaneArgs {
   target?: { pane_id: string; dir: SplitDir; position?: SplitPosition };
   // Launch `aciddog-run run <harness>` in the pane instead of the shell.
   agent?: string;
+  // Launch `aciddog-subman login <provider> --name <name>` in the pane
+  // (interactive subscription login). Mutually exclusive with `agent`.
+  subman_login?: { provider: string; name: string };
 }
 
 export const openPane = (args: OpenPaneArgs) => post<Pane>('/api/pane/open', args);
@@ -307,6 +312,32 @@ export const pkgUndeploy = (
     force: force ?? false,
     ...target,
   });
+
+// --- Settings: subscription manager (aciddog-subman) -----------------------
+// Bridge routes that shell out to aciddog-subman. Read routes pass the CLI's
+// --json output through; mutations return a sanitized text tail in `output`.
+// Interactive logins (claude/copilot/openai) go through a terminal pane
+// instead — see OpenPaneArgs.subman_login.
+
+export const submanAccounts = () =>
+  apiGet<{ accounts: SubmanAccount[] }>('/api/subman/accounts', {}).then((r) => r.accounts ?? []);
+
+export const submanUsage = (provider?: string) =>
+  apiGet<{ reports: SubmanUsageReport[] }>('/api/subman/usage', provider ? { provider } : {}).then(
+    (r) => r.reports ?? [],
+  );
+
+export const submanSwitch = (provider: string, name: string) =>
+  post<{ output: string }>('/api/subman/switch', { provider, name });
+
+export const submanImport = (provider: string, name: string) =>
+  post<{ output: string }>('/api/subman/import', { provider, name });
+
+export const submanRemove = (provider: string, name: string) =>
+  post<{ output: string }>('/api/subman/remove', { provider, name });
+
+export const submanLoginKey = (name: string, apiKey: string) =>
+  post<{ output: string }>('/api/subman/login_key', { name, api_key: apiKey });
 
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {

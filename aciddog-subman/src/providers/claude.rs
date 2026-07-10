@@ -1,0 +1,131 @@
+//! Claude (Anthropic subscription) — OAuth credentials in
+//! `.claude/.credentials.json`. The usage endpoint is the one Claude Code's
+//! own /usage hits; it is undocumented, so it lives behind overrides and a
+//! pure parser.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::usage::{ProviderUsage, UsageWindow};
+
+const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+/// The endpoint rate-limits aggressively unless the UA looks like Claude
+/// Code itself.
+const USER_AGENT: &str = "claude-code/2.1.206";
+
+pub fn describe(home: &Path) -> (Option<String>, Option<String>) {
+    let plan = read_creds(home).ok().and_then(|c| {
+        c["claudeAiOauth"]["subscriptionType"]
+            .as_str()
+            .map(str::to_string)
+    });
+    // ~/.claude.json mixes account info with project history — read the
+    // email for the label, never swap the file.
+    let label = std::fs::read(home.join(".claude.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| {
+            v["oauthAccount"]["emailAddress"]
+                .as_str()
+                .map(str::to_string)
+        });
+    (label, plan)
+}
+
+pub fn fetch_usage(
+    client: &reqwest::blocking::Client,
+    root: &Path,
+    url_override: Option<&str>,
+) -> Result<ProviderUsage> {
+    let creds = read_creds(root)?;
+    let oauth = &creds["claudeAiOauth"];
+    let token = oauth["accessToken"]
+        .as_str()
+        .context("no accessToken in .claude/.credentials.json")?;
+    if let Some(expires_ms) = oauth["expiresAt"].as_i64()
+        && chrono::Utc::now().timestamp_millis() >= expires_ms
+    {
+        anyhow::bail!("access token expired — run claude once (it refreshes on start) or re-login");
+    }
+
+    let url = super::usage_url(USAGE_URL, "ACIDDOG_SUBMAN_CLAUDE_USAGE_URL", url_override);
+    let ua = std::env::var("ACIDDOG_SUBMAN_CLAUDE_UA").unwrap_or_else(|_| USER_AGENT.to_string());
+    let body = super::get_json(
+        client
+            .get(url)
+            .bearer_auth(token)
+            .header("anthropic-beta", "oauth-2025-04-20")
+            .header("User-Agent", ua)
+            .header("Content-Type", "application/json"),
+    )?;
+    let mut usage = parse_usage(&body)?;
+    if usage.plan.is_none() {
+        usage.plan = oauth["subscriptionType"].as_str().map(str::to_string);
+    }
+    Ok(usage)
+}
+
+pub fn parse_usage(v: &Value) -> Result<ProviderUsage> {
+    let mut windows = Vec::new();
+    for (key, label) in [
+        ("five_hour", "5h"),
+        ("seven_day", "week"),
+        ("seven_day_opus", "week (opus)"),
+        ("seven_day_sonnet", "week (sonnet)"),
+    ] {
+        let w = &v[key];
+        let Some(used) = w["utilization"].as_f64() else {
+            continue;
+        };
+        windows.push(UsageWindow {
+            label: label.to_string(),
+            used_pct: used,
+            resets_at: w["resets_at"].as_str().map(str::to_string),
+        });
+    }
+    if windows.is_empty() {
+        anyhow::bail!("no usage windows in response (endpoint shape changed?)");
+    }
+    Ok(ProviderUsage {
+        plan: None,
+        windows,
+    })
+}
+
+fn read_creds(root: &Path) -> Result<Value> {
+    let path = root.join(".claude/.credentials.json");
+    let bytes =
+        std::fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("failed to parse {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_oauth_usage() {
+        let v: Value = serde_json::json!({
+            "five_hour": {"utilization": 34.0, "resets_at": "2026-07-10T12:00:00Z"},
+            "seven_day": {"utilization": 12.5, "resets_at": "2026-07-14T00:00:00Z"},
+            "seven_day_opus": {"utilization": null},
+            "extra_usage": {"is_enabled": false}
+        });
+        let u = parse_usage(&v).unwrap();
+        assert_eq!(u.windows.len(), 2);
+        assert_eq!(u.windows[0].label, "5h");
+        assert_eq!(u.windows[0].used_pct, 34.0);
+        assert_eq!(u.windows[1].label, "week");
+        assert_eq!(
+            u.windows[1].resets_at.as_deref(),
+            Some("2026-07-14T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_shape() {
+        assert!(parse_usage(&serde_json::json!({"nope": 1})).is_err());
+    }
+}

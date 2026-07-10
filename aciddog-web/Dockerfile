@@ -40,14 +40,17 @@ WORKDIR /work/aciddog
 COPY Cargo.toml Cargo.lock ./
 COPY aciddog-run/ ./aciddog-run/
 COPY aciddog-pkg/ ./aciddog-pkg/
+COPY aciddog-subman/ ./aciddog-subman/
 COPY aciddog-web/bridge/ ./aciddog-web/bridge/
 COPY --from=web /work/aciddog/aciddog-web/dist ./aciddog-web/dist
-# aciddog-run (agent PTY runner) and aciddog-pkg (package/harness manager)
-# ship in the image too: the bridge spawns them for agent panes and the
-# Settings → Packages UI. `--bin aciddog-run` keeps the fake test harness out.
+# aciddog-run (agent PTY runner), aciddog-pkg (package/harness manager) and
+# aciddog-subman (subscription manager) ship in the image too: the bridge
+# spawns them for agent panes and the Settings → Packages/Subscriptions UI.
+# `--bin aciddog-run` keeps the fake test harness out.
 RUN cargo build --release -p aciddog-bridge --bin aciddog-bridge --bin webui \
     && cargo build --release -p aciddog-run --bin aciddog-run \
-    && cargo build --release -p aciddog-pkg --bin aciddog-pkg
+    && cargo build --release -p aciddog-pkg --bin aciddog-pkg \
+    && cargo build --release -p aciddog-subman --bin aciddog-subman
 
 # ---- runtime ----
 # Pinned by release (not :latest) so rebuilds are reproducible-ish. The
@@ -121,6 +124,7 @@ COPY --from=bridge /work/aciddog/target/release/aciddog-bridge /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/webui /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-run /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-pkg /usr/local/bin/
+COPY --from=bridge /work/aciddog/target/release/aciddog-subman /usr/local/bin/
 
 # Make `webui open` the default browser: anything that shells out to xdg-open /
 # $BROWSER / www-browser to open a URL lands in a web tab. /usr/local/bin is

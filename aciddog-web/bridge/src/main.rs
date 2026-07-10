@@ -17,6 +17,7 @@ mod pkg;
 mod preview;
 mod routes;
 mod sessions;
+mod subman;
 mod term;
 
 use std::sync::Arc;
@@ -68,6 +69,10 @@ async fn main() -> Result<()> {
         cfg.home.clone(),
         cfg.fs_root.clone(),
         cfg.aciddog_run_bin.clone(),
+        cfg.subman_bin
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "aciddog-subman".into()),
         bus.clone(),
     );
     sessions.bootstrap_default();
@@ -94,6 +99,7 @@ async fn main() -> Result<()> {
         desktops,
         sessions,
         pkg_lock: Arc::new(tokio::sync::Mutex::new(())),
+        subman_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     // The bridge's routes are merged into forge's router — one app, one port.

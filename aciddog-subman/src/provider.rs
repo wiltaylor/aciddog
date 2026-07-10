@@ -1,0 +1,148 @@
+use std::fmt;
+
+/// The subscription providers subman manages. Not the same set as the
+/// harness CLIs (aciddog-pkg's HarnessId): openai is the ChatGPT
+/// subscription behind the codex harness, and zai has no harness at all —
+/// it is an API key subman stores itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProviderId {
+    Claude,
+    Copilot,
+    Openai,
+    Zai,
+}
+
+impl ProviderId {
+    pub const ALL: [ProviderId; 4] = [
+        ProviderId::Claude,
+        ProviderId::Copilot,
+        ProviderId::Openai,
+        ProviderId::Zai,
+    ];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "claude" => Some(ProviderId::Claude),
+            "copilot" => Some(ProviderId::Copilot),
+            "openai" => Some(ProviderId::Openai),
+            "zai" => Some(ProviderId::Zai),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            ProviderId::Claude => "claude",
+            ProviderId::Copilot => "copilot",
+            ProviderId::Openai => "openai",
+            ProviderId::Zai => "zai",
+        }
+    }
+
+    /// The harness CLI whose credentials this provider owns.
+    pub fn harness(&self) -> Option<&'static str> {
+        match self {
+            ProviderId::Claude => Some("claude"),
+            ProviderId::Copilot => Some("copilot"),
+            ProviderId::Openai => Some("codex"),
+            ProviderId::Zai => None,
+        }
+    }
+}
+
+impl fmt::Display for ProviderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+pub fn parse_provider(s: &str) -> anyhow::Result<ProviderId> {
+    ProviderId::parse(s)
+        .ok_or_else(|| anyhow::anyhow!("unknown provider '{s}' (claude | copilot | openai | zai)"))
+}
+
+/// One credential path a harness owns, relative to $HOME (or, mirrored, to an
+/// account's `files/` snapshot dir).
+#[derive(Debug, Clone, Copy)]
+pub enum CredPath {
+    File {
+        rel: &'static str,
+        required: bool,
+    },
+    /// Every file directly inside `dir` whose name ends with `suffix`.
+    /// Needed for copilot, whose token file is named after a host hash.
+    Glob {
+        dir: &'static str,
+        suffix: &'static str,
+        required: bool,
+    },
+}
+
+impl CredPath {
+    pub fn required(&self) -> bool {
+        match self {
+            CredPath::File { required, .. } | CredPath::Glob { required, .. } => *required,
+        }
+    }
+}
+
+/// The credential files to swap on switch. zai is empty: subman stores its
+/// API key in the account snapshot only (`files/apikey`), nothing lives in
+/// the home dir.
+pub fn cred_paths(id: ProviderId) -> &'static [CredPath] {
+    match id {
+        ProviderId::Claude => &[CredPath::File {
+            rel: ".claude/.credentials.json",
+            required: true,
+        }],
+        ProviderId::Openai => &[CredPath::File {
+            rel: ".codex/auth.json",
+            required: true,
+        }],
+        // Keyring-less environments only (e.g. the aciddog-web container):
+        // the copilot CLI prefers the OS keyring and falls back to
+        // ~/.copilot/<host-hash>.tokens.json. When the keyring is in play
+        // there is nothing on disk to swap — login/import detect and explain.
+        ProviderId::Copilot => &[CredPath::Glob {
+            dir: ".copilot",
+            suffix: ".tokens.json",
+            required: true,
+        }],
+        ProviderId::Zai => &[],
+    }
+}
+
+/// How `subman login <provider>` authenticates a new account.
+pub enum LoginFlow {
+    /// Spawn the harness interactively with inherited stdio; its own
+    /// first-run/login flow does the OAuth dance (credentials are stashed
+    /// away first so it starts logged out).
+    Command {
+        bin: &'static str,
+        args: &'static [&'static str],
+        note: &'static str,
+    },
+    /// No harness: accept/prompt for an API key.
+    ApiKey,
+}
+
+pub fn login_flow(id: ProviderId) -> LoginFlow {
+    match id {
+        ProviderId::Claude => LoginFlow::Command {
+            bin: "claude",
+            args: &[],
+            note: "complete the login flow inside claude, then exit (Ctrl+C twice or /exit)",
+        },
+        ProviderId::Openai => LoginFlow::Command {
+            bin: "codex",
+            args: &["login"],
+            note: "complete the login flow in your browser",
+        },
+        ProviderId::Copilot => LoginFlow::Command {
+            bin: "copilot",
+            args: &[],
+            note: "run /login inside copilot, then /exit",
+        },
+        ProviderId::Zai => LoginFlow::ApiKey,
+    }
+}

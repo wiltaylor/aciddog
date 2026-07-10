@@ -276,7 +276,16 @@ export function createSessionStore() {
   }
 
   // Open a pane in the active tab, splitting the current display pane.
-  async function addPane(kind: PaneKind, opts?: { url?: string; cwd?: string; agent?: string }) {
+  async function addPane(
+    kind: PaneKind,
+    opts?: {
+      url?: string;
+      cwd?: string;
+      agent?: string;
+      // Interactive subscription login (`aciddog-subman login <provider>`).
+      submanLogin?: { provider: string; name: string };
+    },
+  ) {
     const tabId = state.activeTabId;
     if (!tabId) return;
     const target = displayPaneId(state);
@@ -289,6 +298,7 @@ export function createSessionStore() {
         cwd: opts?.agent ? undefined : (opts?.cwd ?? (kind === 'files' ? currentDir() : undefined)),
         target: target ? { pane_id: target, dir: 'row' } : undefined,
         agent: opts?.agent,
+        subman_login: opts?.submanLogin,
       }),
     );
     await doRefresh();

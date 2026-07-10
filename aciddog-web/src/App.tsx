@@ -25,6 +25,8 @@ import TabStrip from './components/TabStrip';
 import PaneTabs from './components/PaneTabs';
 import PaneGrid from './components/PaneGrid';
 import Settings from './components/Settings';
+import type { SettingsPage } from './components/Settings';
+import UsagePill from './components/subman/UsagePill';
 
 export default function App() {
   return (
@@ -51,6 +53,11 @@ function Dashboard() {
   const [drawerOpen, setDrawerOpen] = createSignal(false);
   // Full-screen Settings (container-global; replaces the workspace view).
   const [settingsOpen, setSettingsOpen] = createSignal(false);
+  const [settingsPage, setSettingsPage] = createSignal<SettingsPage>('packages');
+  const openSettings = (page: SettingsPage) => {
+    setSettingsPage(page);
+    setSettingsOpen(true);
+  };
 
   const [dark, setDark] = createSignal(true);
   const toggleTheme = () => {
@@ -175,6 +182,7 @@ function Dashboard() {
               </Show>
             </button>
           </Show>
+          <UsagePill onOpen={() => openSettings('subscriptions')} />
           <span class="conn-status" title={connTitle()}>
             <StatusDot tone={connTone()} />
             <span class="conn-label">{connLabel()}</span>
@@ -184,7 +192,7 @@ function Dashboard() {
             <button
               class="ftopbar-icon-btn"
               classList={{ 'is-active': settingsOpen() }}
-              onClick={() => setSettingsOpen((v) => !v)}
+              onClick={() => (settingsOpen() ? setSettingsOpen(false) : openSettings('packages'))}
               title="Settings"
               aria-label="Settings"
             >
@@ -237,7 +245,11 @@ function Dashboard() {
 
       <main class="app-main">
         <Show when={settingsOpen()}>
-          <Settings session={session} onClose={() => setSettingsOpen(false)} />
+          <Settings
+            session={session}
+            onClose={() => setSettingsOpen(false)}
+            initialPage={settingsPage()}
+          />
         </Show>
         {/* The workspace view stays mounted under Settings so VNC/iframe/
             terminal state survives a visit to the gear. */}

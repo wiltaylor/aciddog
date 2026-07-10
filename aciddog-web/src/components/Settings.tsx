@@ -1,19 +1,27 @@
 import { createSignal, onCleanup, Show } from 'solid-js';
-import { ArrowLeft, Blocks, GitBranch, Wrench } from 'lucide-solid';
+import { ArrowLeft, Blocks, GitBranch, KeyRound, Wrench } from 'lucide-solid';
 
 import { Toast } from '@forge/ui';
 import type { createSessionStore } from '../state/session';
 import HarnessesPanel from './pkg/HarnessesPanel';
 import ReposPanel from './pkg/ReposPanel';
 import PackagesPanel from './pkg/PackagesPanel';
+import SubscriptionsPanel from './subman/SubscriptionsPanel';
 
 type Session = ReturnType<typeof createSessionStore>;
 
+export type SettingsPage = 'packages' | 'harnesses' | 'repos' | 'subscriptions';
+
 // Full-screen Settings: left nav, content on the right. Backed by aciddog-pkg
-// through the bridge's /api/pkg/* routes. Container-global — not tied to a
-// workspace (the Packages panel picks its own workspace for deploy scope).
-export default function Settings(props: { session: Session; onClose: () => void }) {
-  const [page, setPage] = createSignal<'packages' | 'harnesses' | 'repos'>('packages');
+// and aciddog-subman through the bridge's /api/pkg/* and /api/subman/* routes.
+// Container-global — not tied to a workspace (the Packages panel picks its
+// own workspace for deploy scope).
+export default function Settings(props: {
+  session: Session;
+  onClose: () => void;
+  initialPage?: SettingsPage;
+}) {
+  const [page, setPage] = createSignal<SettingsPage>(props.initialPage ?? 'packages');
   const [toast, setToast] = createSignal<{ tone: 'success' | 'danger'; text: string } | null>(null);
 
   let toastTimer: number | undefined;
@@ -53,6 +61,13 @@ export default function Settings(props: { session: Session; onClose: () => void 
           <a classList={{ 'is-active': page() === 'repos' }} onClick={() => setPage('repos')}>
             <GitBranch size={14} strokeWidth={1.5} /> Repositories
           </a>
+          <div class="eyebrow">Accounts</div>
+          <a
+            classList={{ 'is-active': page() === 'subscriptions' }}
+            onClick={() => setPage('subscriptions')}
+          >
+            <KeyRound size={14} strokeWidth={1.5} /> Subscriptions
+          </a>
         </nav>
 
         <div class="settings-content">
@@ -64,6 +79,9 @@ export default function Settings(props: { session: Session; onClose: () => void 
           </Show>
           <Show when={page() === 'repos'}>
             <ReposPanel notify={notify} />
+          </Show>
+          <Show when={page() === 'subscriptions'}>
+            <SubscriptionsPanel session={props.session} notify={notify} onClose={props.onClose} />
           </Show>
         </div>
       </div>

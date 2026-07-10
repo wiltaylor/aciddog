@@ -23,6 +23,10 @@ pub enum Command {
     Run {
         /// Harness to run: claude | codex | copilot | opencode | pi | omp
         harness: String,
+        /// Switch to this aciddog-subman account before launching
+        /// (claude/codex/copilot only)
+        #[arg(long)]
+        subscription: Option<String>,
         /// Arguments passed through to the harness binary
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,

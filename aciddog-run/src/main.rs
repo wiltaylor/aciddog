@@ -21,12 +21,44 @@ fn main() {
     std::process::exit(exit);
 }
 
+/// Make `name` the active aciddog-subman account for the harness's provider
+/// before launching. Shell-out keeps subman the sole owner of its store lock;
+/// switching to the already-active account is idempotent.
+fn select_subscription(harness: &str, name: &str) -> Result<()> {
+    let provider = match harness {
+        "claude" => "claude",
+        "codex" => "openai",
+        "copilot" => "copilot",
+        other => anyhow::bail!("--subscription is not supported for harness '{other}'"),
+    };
+    let bin = std::env::var("ACIDDOG_RUN_SUBMAN_BIN").unwrap_or_else(|_| "aciddog-subman".into());
+    let status = std::process::Command::new(&bin)
+        .args(["switch", provider, name])
+        .status()
+        .map_err(|e| {
+            anyhow::anyhow!("failed to run '{bin}' (is aciddog-subman installed?): {e}")
+        })?;
+    if !status.success() {
+        anyhow::bail!("aciddog-subman switch {provider} {name} failed ({status})");
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<i32> {
     let dirs = dirs::Dirs::resolve();
     let config = config::Config::load(cli.config.as_deref(), &dirs)?;
 
     match cli.command {
-        Command::Run { harness, args } => runner::run_session(&harness, &args, &config, &dirs),
+        Command::Run {
+            harness,
+            subscription,
+            args,
+        } => {
+            if let Some(name) = subscription {
+                select_subscription(&harness, &name)?;
+            }
+            runner::run_session(&harness, &args, &config, &dirs)
+        }
         Command::Rpc {
             session,
             method,
