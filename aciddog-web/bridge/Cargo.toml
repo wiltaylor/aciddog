@@ -10,25 +10,22 @@ name = "aciddog-bridge"
 path = "src/main.rs"
 
 [[bin]]
-name = "hash"
-path = "src/bin/hash.rs"
-
-[[bin]]
-name = "previewproxy"
-path = "src/bin/previewproxy.rs"
-
-[[bin]]
 name = "webui"
 path = "src/bin/webui.rs"
 
 [dependencies]
-axum.workspace = true
+# forge-server is the framework layer (auth, event bus, VNC widget, static
+# embedding). It is a sibling repo (its own workspace), consumed by path; the
+# `vnc` feature pulls in the server-side RFB decoder. It carries axum 0.8, so
+# the bridge is on axum 0.8 too (not the workspace's 0.7).
+forge-server = { path = "../../../forge/crates/forge-server", features = ["vnc"] }
+rust-embed = "8"
+axum = { version = "0.8", features = ["ws"] }
 bytes.workspace = true
 tokio = { workspace = true, features = ["full"] }
 serde.workspace = true
 serde_json.workspace = true
 jsonwebtoken.workspace = true
-bcrypt.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -38,3 +35,7 @@ reqwest.workspace = true
 regex.workspace = true
 base64.workspace = true
 portable-pty = "0.8"
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

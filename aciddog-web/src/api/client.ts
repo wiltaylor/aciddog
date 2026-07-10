@@ -1,40 +1,49 @@
-// HTTP client for the bridge. Holds the JWT, attaches it to every request, and
-// invokes a handler on 401 so the app can drop back to the login screen.
+// API layer over @forge/client. One ForgeClient instance owns the JWT
+// (localStorage 'forge.token'), attaches it to every request, unwraps forge
+// envelope errors, and funnels 401s into the unauthorized handler so the app
+// drops back to the login screen. The exported functions are the app's façade;
+// `api` itself is exported for the event socket and widget URLs.
+
+import { createClient } from '@forge/client';
 
 import type {
+  AvailablePackage,
   BridgeState,
   FsList,
   FsRead,
   GitStatus,
+  HarnessStatus,
+  InstalledPackage,
+  PackageInfo,
   Pane,
   PaneKind,
+  PkgRepo,
+  PkgScope,
+  PkgTarget,
   SplitDir,
   SplitPosition,
 } from './types';
 
-const TOKEN_KEY = 'herdr_jwt';
-const EXPIRES_KEY = 'herdr_jwt_expires';
+export const api = createClient();
 
-let authToken: string | null = localStorage.getItem(TOKEN_KEY);
+const EXPIRES_KEY = 'forge.token.expires';
+
 let onUnauthorized: () => void = () => {};
+// @forge/client clears its stored token before firing (real 401s).
+api.onUnauthorized(() => onUnauthorized());
 
 export function setAuthToken(token: string | null, expiresAt?: number) {
-  authToken = token;
-  if (token) {
-    localStorage.setItem(TOKEN_KEY, token);
-    if (expiresAt) localStorage.setItem(EXPIRES_KEY, String(expiresAt));
-  } else {
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(EXPIRES_KEY);
-  }
+  api.auth.setToken(token);
+  if (token && expiresAt) localStorage.setItem(EXPIRES_KEY, String(expiresAt));
+  else localStorage.removeItem(EXPIRES_KEY);
 }
 
 export function getAuthToken(): string | null {
-  return authToken;
+  return api.auth.token();
 }
 
 // True when the stored token is past its login-reported expiry (unknown expiry
-// counts as valid — the bridge 401s if it isn't).
+// counts as valid — the server 401s if it isn't).
 export function tokenExpired(): boolean {
   const raw = localStorage.getItem(EXPIRES_KEY);
   if (!raw) return false;
@@ -46,8 +55,8 @@ export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn;
 }
 
-// Drop to the login screen (used when the token expires with only the SSE
-// connection open, where no fetch ever sees a 401).
+// Drop to the login screen (used when the token expires with only the event
+// socket open, where no fetch ever sees a 401).
 export function forceUnauthorized(): void {
   onUnauthorized();
 }
@@ -58,16 +67,14 @@ export interface LoginResult {
 }
 
 export async function login(user: string, pass: string): Promise<LoginResult> {
-  const res = await fetch('/api/auth/login', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ user, pass }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data?.error?.message ?? 'Login failed');
-  }
-  return data as LoginResult;
+  // forge-server's login ({username, password} → {token, expires_at, user});
+  // the client stores the token itself.
+  const result = await api.auth.login(user, pass);
+  setAuthToken(result.token, result.expires_at);
+  // Mint the path-scoped /preview cookie (iframe subresources can't carry a
+  // Bearer header). Best-effort: web panes just 401 until the next login.
+  await api.request('POST', '/api/preview/session').catch(() => {});
+  return { token: result.token, expiresAt: result.expires_at };
 }
 
 export interface HealthResult {
@@ -78,85 +85,48 @@ export interface HealthResult {
   tunnelUrl?: string | null;
 }
 
-export async function health(): Promise<HealthResult> {
-  const res = await fetch('/api/health');
-  return res.json();
+// The bridge's info surface (forge-server owns /api/health).
+export function health(): Promise<HealthResult> {
+  return api.request<HealthResult>('GET', '/api/bridge/info');
 }
 
-// Attach the token and funnel 401s into the unauthorized handler — the one
-// place this logic lives.
-async function authedFetch(path: string, init: RequestInit = {}): Promise<Response> {
-  const headers = new Headers(init.headers);
-  if (authToken) headers.set('authorization', `Bearer ${authToken}`);
-  const res = await fetch(path, { ...init, headers });
-  if (res.status === 401) {
-    onUnauthorized();
-    throw new Error('Session expired');
-  }
-  return res;
-}
-
-// authedFetch + JSON body/response + error unwrapping.
-async function authedJson<T>(path: string, init: RequestInit, failMsg: string): Promise<T> {
-  const res = await authedFetch(path, init);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error((data as ErrorBody)?.error?.message ?? failMsg);
-  }
-  return data as T;
-}
-
-interface ErrorBody {
-  error?: { message?: string };
-}
-
-function jsonInit(body: unknown): RequestInit {
-  return {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  };
+// True when forge-server has auth enabled (no FORGE_JWT_SECRET → open mode,
+// where the login screen is skipped).
+export async function authEnabled(): Promise<boolean> {
+  const h = await api.health();
+  return h.auth_enabled;
 }
 
 // --- session state + mutations ---------------------------------------------
-// The bridge owns the workspace/tab/pane model; every mutation broadcasts a
-// `state_changed` SSE event, after which clients re-fetch the snapshot.
+// The bridge owns the workspace/tab/pane model; every mutation publishes a
+// `state_changed` event, after which clients re-fetch the snapshot.
 
-export const fetchState = () => authedJson<BridgeState>('/api/state', {}, 'state fetch failed');
+const post = <T>(path: string, body?: unknown) => api.request<T>('POST', path, body ?? {});
 
-export const createWorkspace = (name?: string) =>
-  authedJson<{ workspace_id: string }>(
-    '/api/workspace/create',
-    jsonInit(name ? { name } : {}),
-    'workspace create failed',
-  ).then((r) => r.workspace_id);
+export const fetchState = () => api.request<BridgeState>('GET', '/api/state');
+
+export const createWorkspace = (name?: string, root?: string) =>
+  post<{ workspace_id: string }>('/api/workspace/create', {
+    ...(name ? { name } : {}),
+    ...(root ? { root } : {}),
+  }).then((r) => r.workspace_id);
 
 export const closeWorkspace = (workspaceId: string) =>
-  authedJson<void>(
-    '/api/workspace/close',
-    jsonInit({ workspace_id: workspaceId }),
-    'workspace close failed',
-  );
+  post<void>('/api/workspace/close', { workspace_id: workspaceId });
 
 export const renameWorkspace = (workspaceId: string, name: string) =>
-  authedJson<void>(
-    '/api/workspace/rename',
-    jsonInit({ workspace_id: workspaceId, name }),
-    'workspace rename failed',
-  );
+  post<void>('/api/workspace/rename', { workspace_id: workspaceId, name });
 
 export const createTab = (workspaceId: string, name?: string) =>
-  authedJson<{ tab_id: string }>(
+  post<{ tab_id: string }>(
     '/api/tab/create',
-    jsonInit(name ? { workspace_id: workspaceId, name } : { workspace_id: workspaceId }),
-    'tab create failed',
+    name ? { workspace_id: workspaceId, name } : { workspace_id: workspaceId },
   ).then((r) => r.tab_id);
 
-export const closeTab = (tabId: string) =>
-  authedJson<void>('/api/tab/close', jsonInit({ tab_id: tabId }), 'tab close failed');
+export const closeTab = (tabId: string) => post<void>('/api/tab/close', { tab_id: tabId });
 
 export const renameTab = (tabId: string, name: string) =>
-  authedJson<void>('/api/tab/rename', jsonInit({ tab_id: tabId, name }), 'tab rename failed');
+  post<void>('/api/tab/rename', { tab_id: tabId, name });
 
 export interface OpenPaneArgs {
   tab_id: string;
@@ -165,36 +135,34 @@ export interface OpenPaneArgs {
   url?: string;
   // Split this pane (default: the tab's focused pane, row-wise after).
   target?: { pane_id: string; dir: SplitDir; position?: SplitPosition };
+  // Launch `aciddog-run run <harness>` in the pane instead of the shell.
+  agent?: string;
 }
 
-export const openPane = (args: OpenPaneArgs) =>
-  authedJson<Pane>('/api/pane/open', jsonInit(args), 'pane open failed');
+export const openPane = (args: OpenPaneArgs) => post<Pane>('/api/pane/open', args);
 
-export const closePane = (paneId: string) =>
-  authedJson<void>('/api/pane/close', jsonInit({ pane_id: paneId }), 'pane close failed');
+export const closePane = (paneId: string) => post<void>('/api/pane/close', { pane_id: paneId });
 
 export const renamePane = (paneId: string, title: string) =>
-  authedJson<void>('/api/pane/rename', jsonInit({ pane_id: paneId, title }), 'pane rename failed');
+  post<void>('/api/pane/rename', { pane_id: paneId, title });
 
-export const focusPane = (paneId: string) =>
-  authedJson<void>('/api/pane/focus', jsonInit({ pane_id: paneId }), 'pane focus failed');
+export const focusPane = (paneId: string) => post<void>('/api/pane/focus', { pane_id: paneId });
 
 export const setPaneUrl = (paneId: string, url: string) =>
-  authedJson<void>('/api/pane/set_url', jsonInit({ pane_id: paneId, url }), 'set url failed');
+  post<void>('/api/pane/set_url', { pane_id: paneId, url });
 
 export const setSplitRatio = (tabId: string, splitId: number, ratio: number) =>
-  authedJson<void>(
-    '/api/layout/ratio',
-    jsonInit({ tab_id: tabId, split_id: splitId, ratio }),
-    'ratio update failed',
-  );
+  post<void>('/api/layout/ratio', { tab_id: tabId, split_id: splitId, ratio });
 
-// WebSocket URL for a terminal pane's byte stream. The JWT rides in the query
-// (browsers can't set headers on WebSockets) like /websockify's `&auth=`.
+// WebSocket URL for a terminal pane's byte stream (forge widget protocol; the
+// JWT rides in the query because browsers can't set headers on WebSockets).
 export function termSocketUrl(paneId: string): string {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const token = encodeURIComponent(getAuthToken() ?? '');
-  return `${proto}://${location.host}/api/term/${encodeURIComponent(paneId)}?token=${token}`;
+  return api.wsUrl(`/api/term/${encodeURIComponent(paneId)}`);
+}
+
+// WebSocket URL for the forge VNC widget (server-side RFB decode).
+export function vncSocketUrl(): string {
+  return api.wsUrl('/api/desktop/vnc');
 }
 
 // Send a pasted image to a pane's agent: the bridge writes it to a file and
@@ -202,121 +170,132 @@ export function termSocketUrl(paneId: string): string {
 export async function sendImageToPane(paneId: string, blob: Blob): Promise<{ path: string }> {
   const dataUrl = await blobToDataUrl(blob);
   const ext = (blob.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '');
-  return authedJson<{ path: string }>(
-    '/api/agent/image',
-    jsonInit({ pane_id: paneId, filename: `paste.${ext}`, data_base64: dataUrl }),
-    'image upload failed',
-  );
+  return post<{ path: string }>('/api/agent/image', {
+    pane_id: paneId,
+    filename: `paste.${ext}`,
+    data_base64: dataUrl,
+  });
 }
 
 // --- filesystem / git (Files tab + Settings editors) ----------------------
 
 function apiGet<T>(path: string, params: Record<string, string>): Promise<T> {
   const qs = new URLSearchParams(params).toString();
-  return authedJson<T>(`${path}?${qs}`, {}, `${path} failed`);
+  return api.request<T>('GET', `${path}?${qs}`);
 }
 
 export const fsList = (path: string) => apiGet<FsList>('/api/fs/list', { path });
 export const fsRead = (path: string) => apiGet<FsRead>('/api/fs/read', { path });
 export const fsWrite = (path: string, content: string) =>
-  authedJson<{ path: string; ok: boolean }>(
-    '/api/fs/write',
-    jsonInit({ path, content }),
-    'save failed',
-  );
+  post<{ path: string }>('/api/fs/write', { path, content });
 export const gitStatus = (dir: string) => apiGet<GitStatus>('/api/git/status', { dir });
 export const gitDiff = (dir: string, path: string) =>
   apiGet<{ diff: string }>('/api/git/diff', { dir, path });
 
 // Ensure a workspace's isolated desktop is running; returns its display number
-// (the websockify ?token). 0 on failure (callers show "disconnected").
+// (VNC listens on 5900 + number). 0 on failure (callers show "disconnected").
 export async function ensureDesktop(workspaceId: string): Promise<number> {
   try {
-    const data = await authedJson<{ number?: unknown }>(
-      '/api/desktop/ensure',
-      jsonInit({ workspace_id: workspaceId }),
-      'desktop ensure failed',
-    );
+    const data = await post<{ number?: unknown }>('/api/desktop/ensure', {
+      workspace_id: workspaceId,
+    });
     return typeof data.number === 'number' ? data.number : 0;
   } catch {
     return 0;
   }
 }
 
-// --- Settings: plugin/marketplace manager ---------------------------------
-// Dedicated bridge routes that shell out to the agent CLIs (claude/pi/omp).
+// --- Settings: package/harness manager (aciddog-pkg) ----------------------
+// Bridge routes that shell out to aciddog-pkg. Read routes pass the CLI's
+// --json output through; mutations return a sanitized text tail in `output`.
 
-export interface AgentCapabilities {
-  marketplaces: boolean;
-  installBySource: boolean;
-  enableDisable: boolean;
-  scopes: string[];
-}
+const targetParams = (t: PkgTarget): Record<string, string> => ({
+  scope: t.scope,
+  ...(t.workspace_root ? { workspace_root: t.workspace_root } : {}),
+});
 
-export interface AgentInfo {
-  id: string;
-  label: string;
-  installed: boolean;
-  configDir: string;
-  capabilities: AgentCapabilities | null;
-}
+export const pkgHarnesses = () =>
+  apiGet<{ harnesses: HarnessStatus[] }>('/api/pkg/harnesses', {}).then((r) => r.harnesses ?? []);
 
-export const pluginAgents = () =>
-  authedJson<{ agents: AgentInfo[] }>('/api/plugins/agents', {}, 'agent list failed').then(
-    (r) => r.agents ?? [],
-  );
+export const pkgHarnessInstall = (harness: string) =>
+  post<{ output: string }>('/api/pkg/harness/install', { harness });
 
-export const marketplaceList = (agent: string) =>
-  apiGet<{ marketplaces: unknown }>('/api/plugins/marketplaces', { agent });
+export const pkgHarnessUpdate = (harnesses?: string[]) =>
+  post<{ output: string }>('/api/pkg/harness/update', { harnesses: harnesses ?? [] });
 
-export const marketplaceAdd = (agent: string, source: string) =>
-  authedJson<{ ok: boolean; marketplaces: unknown }>(
-    '/api/plugins/marketplaces/add',
-    jsonInit({ agent, source }),
-    'marketplace add failed',
-  );
+export const pkgRepos = () =>
+  apiGet<{ repos: PkgRepo[] }>('/api/pkg/repos', {}).then((r) => r.repos ?? []);
 
-export const marketplaceRemove = (agent: string, name: string) =>
-  authedJson<{ ok: boolean }>(
-    '/api/plugins/marketplaces/remove',
-    jsonInit({ agent, name }),
-    'marketplace remove failed',
-  );
+export const pkgRepoAdd = (url: string, name?: string) =>
+  post<{ output: string }>('/api/pkg/repo/add', { url, ...(name ? { name } : {}) });
 
-export const marketplaceUpdate = (agent: string, name?: string) =>
-  authedJson<{ ok: boolean; output: unknown }>(
-    '/api/plugins/marketplaces/update',
-    jsonInit(name ? { agent, name } : { agent }),
-    'marketplace update failed',
-  );
+export const pkgRepoRemove = (name: string) =>
+  post<{ output: string }>('/api/pkg/repo/remove', { name });
 
-export const pluginCatalog = (agent: string, marketplace?: string) =>
-  apiGet<{ catalog: unknown }>(
-    '/api/plugins/catalog',
-    marketplace ? { agent, marketplace } : { agent },
-  );
+export const pkgRepoRefresh = () => post<{ output: string }>('/api/pkg/repo/refresh');
 
-export const pluginInstalled = (agent: string, projectDir?: string) =>
-  apiGet<{ plugins: unknown }>(
-    '/api/plugins/installed',
-    projectDir ? { agent, project_dir: projectDir } : { agent },
-  );
+export const pkgInstalled = (target: PkgTarget) =>
+  apiGet<{ scope: PkgScope; packages: InstalledPackage[] }>(
+    '/api/pkg/packages',
+    targetParams(target),
+  ).then((r) => r.packages ?? []);
 
-export interface PluginOpArgs {
-  agent: string;
-  plugin?: string;
-  marketplace?: string;
-  source?: string;
-  scope: 'user' | 'project' | 'local';
-  project_dir?: string;
-}
+// Empty search = the full available catalog.
+export const pkgAvailable = (search?: string) =>
+  apiGet<{ results?: AvailablePackage[]; packages?: AvailablePackage[] }>(
+    '/api/pkg/available',
+    search ? { search } : {},
+  ).then((r) => r.results ?? r.packages ?? []);
 
-export const pluginOp = (op: 'install' | 'uninstall' | 'enable' | 'disable', args: PluginOpArgs) =>
-  authedJson<{ ok: boolean; output: unknown }>(
-    `/api/plugins/${op}`,
-    jsonInit(args),
-    `plugin ${op} failed`,
-  );
+export const pkgInfo = (pkg: string) => apiGet<PackageInfo>('/api/pkg/info', { package: pkg });
+
+export const pkgInstall = (
+  pkg: string,
+  target: PkgTarget,
+  opts?: { harnesses?: string[]; noDeploy?: boolean },
+) =>
+  post<{ output: string }>('/api/pkg/install', {
+    package: pkg,
+    ...target,
+    harnesses: opts?.harnesses ?? [],
+    no_deploy: opts?.noDeploy ?? false,
+  });
+
+export const pkgRemove = (pkg: string, target: PkgTarget, keepFiles?: boolean) =>
+  post<{ output: string }>('/api/pkg/remove', {
+    package: pkg,
+    ...target,
+    keep_files: keepFiles ?? false,
+  });
+
+export const pkgUpdate = (target: PkgTarget, pkgs?: string[]) =>
+  post<{ output: string }>('/api/pkg/update', { packages: pkgs ?? [], ...target });
+
+export const pkgDeploy = (
+  target: PkgTarget,
+  pkgs?: string[],
+  harnesses?: string[],
+  force?: boolean,
+) =>
+  post<{ output: string }>('/api/pkg/deploy', {
+    packages: pkgs ?? [],
+    harnesses: harnesses ?? [],
+    force: force ?? false,
+    ...target,
+  });
+
+export const pkgUndeploy = (
+  target: PkgTarget,
+  pkgs?: string[],
+  harnesses?: string[],
+  force?: boolean,
+) =>
+  post<{ output: string }>('/api/pkg/undeploy', {
+    packages: pkgs ?? [],
+    harnesses: harnesses ?? [],
+    force: force ?? false,
+    ...target,
+  });
 
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {

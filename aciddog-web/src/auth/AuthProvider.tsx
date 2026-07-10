@@ -12,6 +12,7 @@ import {
 } from 'solid-js';
 
 import {
+  authEnabled,
   getAuthToken,
   login as apiLogin,
   setAuthToken,
@@ -26,6 +27,10 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue>();
 
+// Sentinel for forge-server's auth-disabled mode: the app treats it as signed
+// in, but nothing is stored in the client (requests/sockets go tokenless).
+const OPEN_MODE = 'open-mode';
+
 export function AuthProvider(props: { children: JSX.Element }) {
   const [token, setToken] = createSignal<string | null>(getAuthToken());
 
@@ -35,12 +40,22 @@ export function AuthProvider(props: { children: JSX.Element }) {
   };
 
   const login = async (user: string, pass: string) => {
-    const { token: t, expiresAt } = await apiLogin(user, pass);
-    setAuthToken(t, expiresAt);
+    // The client façade stores the token + expiry and mints the /preview cookie.
+    const { token: t } = await apiLogin(user, pass);
     setToken(t);
   };
 
-  onMount(() => setUnauthorizedHandler(logout));
+  onMount(() => {
+    setUnauthorizedHandler(logout);
+    // With no FORGE_JWT_SECRET the server is open — skip the login screen.
+    if (!token()) {
+      void authEnabled()
+        .then((enabled) => {
+          if (!enabled) setToken(OPEN_MODE);
+        })
+        .catch(() => {});
+    }
+  });
 
   return (
     <AuthContext.Provider value={{ token, login, logout }}>{props.children}</AuthContext.Provider>

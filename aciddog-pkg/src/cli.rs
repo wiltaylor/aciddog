@@ -13,6 +13,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
+    /// Emit machine-readable JSON (read commands only: harness list,
+    /// repo list, search, info, list)
+    #[arg(long, global = true)]
+    pub json: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -34,6 +39,8 @@ pub enum Command {
     List {
         #[arg(long)]
         available: bool,
+        #[arg(long, value_parser = ["user", "project"])]
+        scope: Option<String>,
     },
     /// Install a package (and deploy it unless --no-deploy)
     Install {
@@ -53,12 +60,17 @@ pub enum Command {
         /// Leave deployed files in place
         #[arg(long)]
         keep_files: bool,
+        #[arg(long, value_parser = ["user", "project"])]
+        scope: Option<String>,
     },
     /// Update installed packages to the newest matching versions
     Update {
         packages: Vec<String>,
         #[arg(long)]
         dry_run: bool,
+        /// Default: project when the cwd has .aciddog-pkg/, else user
+        #[arg(long, value_parser = ["user", "project"])]
+        scope: Option<String>,
     },
     /// Deploy installed packages into harnesses
     Deploy {
@@ -83,6 +95,9 @@ pub enum Command {
         harnesses: Vec<String>,
         #[arg(long)]
         force: bool,
+        /// Default: project when the cwd has .aciddog-pkg/, else user
+        #[arg(long, value_parser = ["user", "project"])]
+        scope: Option<String>,
     },
     /// Manage profiles (named sets of packages)
     #[command(subcommand)]

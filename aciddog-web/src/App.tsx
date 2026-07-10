@@ -14,7 +14,7 @@ import {
 } from 'lucide-solid';
 import { createSignal } from 'solid-js';
 
-import { StatusDot } from './forge/ui';
+import { StatusDot } from '@forge/ui';
 import { AuthProvider, useAuth } from './auth/AuthProvider';
 import { sendImageToPane } from './api/client';
 import { createSessionStore, paneById, tabPanes } from './state/session';

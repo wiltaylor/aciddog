@@ -1,10 +1,16 @@
-//! Transparent-ish reverse proxy for previewing web apps inside the container.
+//! Transparent-ish reverse proxy for previewing web apps, mounted at
+//! `/preview/{*target}` on the bridge (formerly the standalone `previewproxy`
+//! binary behind an nginx `auth_request`).
 //!
 //! The web UI loads `/preview/<absolute target url>/...` in an iframe. This proxy
 //! strips the `/preview/` prefix, forwards the request to the target with the
 //! target's own Host (so the app is unaware it's being proxied), then on the way
 //! back removes frame-blocking headers and rewrites HTML/CSS URLs so links,
 //! assets, and redirects stay inside `/preview/...`.
+//!
+//! Auth: iframe subresources can't carry a Bearer header, so the whole subtree
+//! is gated on the path-scoped `herdr_preview` cookie minted by
+//! `POST /api/preview/session` after a forge login (validated in-handler here).
 //!
 //! Pragmatic by design: great for static/simple sites (the bundled nginx test
 //! site); complex SPAs (client-side routing, XHR to root paths) and WebSockets
@@ -15,35 +21,19 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Router;
 use regex::Regex;
 use reqwest::redirect::Policy;
+
+use crate::auth;
+use crate::routes::{AppState, PREVIEW_COOKIE};
 
 const PREVIEW_PREFIX: &str = "/preview/";
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("previewproxy=info")),
-        )
-        .init();
-
-    let addr = std::env::var("PREVIEW_ADDR").unwrap_or_else(|_| "127.0.0.1:8788".to_string());
-    let app = Router::new().fallback(handle);
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .expect("bind previewproxy");
-    tracing::info!("previewproxy listening on http://{addr}");
-    axum::serve(listener, app).await.expect("serve");
-}
 
 /// Previewing apps running *inside* the container (localhost:3000 etc.) is the
 /// main use case, so loopback/RFC1918 targets are allowed unless
@@ -124,8 +114,26 @@ fn client_for(host: &str, addr: SocketAddr) -> Result<reqwest::Client, reqwest::
         .build()
 }
 
-async fn handle(req: Request) -> Response {
+pub async fn handle(State(state): State<AppState>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
+
+    // Gate on the path-scoped preview cookie (open mode: no secret → allowed).
+    if state.cfg.jwt_secret.is_some() {
+        let cookies = parts
+            .headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let authed =
+            cookie_value(cookies, PREVIEW_COOKIE).is_some_and(|t| auth::check(&state.cfg, &t));
+        if !authed {
+            return (
+                StatusCode::UNAUTHORIZED,
+                "preview session expired; log in again",
+            )
+                .into_response();
+        }
+    }
 
     // Reconstruct the target URL from everything after /preview/.
     let path = parts.uri.path();
@@ -224,6 +232,13 @@ async fn handle(req: Request) -> Response {
     };
 
     build_response(status, &resp_headers, &scheme, &authority, out_body)
+}
+
+fn cookie_value(header: &str, name: &str) -> Option<String> {
+    header.split(';').find_map(|kv| {
+        let (k, v) = kv.trim().split_once('=')?;
+        (k == name).then(|| v.to_string())
+    })
 }
 
 /// Ensure a scheme and repair `http:/host` if `//` got collapsed upstream.

@@ -29,19 +29,30 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Harness(cmd) => {
             match cmd {
                 HarnessCmd::Install { harness, dry_run } => {
+                    no_json(cli.json)?;
                     harnesses::install(&harness, &config, dry_run)?
                 }
                 HarnessCmd::Update {
                     harnesses: names,
                     dry_run,
-                } => harnesses::update(&names, &config, &dirs, dry_run)?,
-                HarnessCmd::List => harnesses::list(&dirs)?,
+                } => {
+                    no_json(cli.json)?;
+                    harnesses::update(&names, &config, &dirs, dry_run)?
+                }
+                HarnessCmd::List => harnesses::list(&dirs, cli.json)?,
             }
             Ok(0)
         }
         cmd => {
-            pkg::dispatch(cmd, &dirs)?;
+            pkg::dispatch(cmd, &dirs, cli.json)?;
             Ok(0)
         }
     }
+}
+
+fn no_json(json: bool) -> Result<()> {
+    if json {
+        anyhow::bail!("--json is not supported for this command");
+    }
+    Ok(())
 }

@@ -19,12 +19,12 @@ describe('token storage', () => {
   it('round-trips the token through localStorage', () => {
     setAuthToken('tok123', 9999999999);
     expect(getAuthToken()).toBe('tok123');
-    expect(localStorage.getItem('herdr_jwt')).toBe('tok123');
+    expect(localStorage.getItem('forge.token')).toBe('tok123');
 
     setAuthToken(null);
     expect(getAuthToken()).toBeNull();
-    expect(localStorage.getItem('herdr_jwt')).toBeNull();
-    expect(localStorage.getItem('herdr_jwt_expires')).toBeNull();
+    expect(localStorage.getItem('forge.token')).toBeNull();
+    expect(localStorage.getItem('forge.token.expires')).toBeNull();
   });
 
   it('tokenExpired reflects the stored expiry', () => {
@@ -95,7 +95,7 @@ describe('session API', () => {
       vi.fn(async () => new Response('{}', { status: 401 })),
     );
 
-    await expect(fetchState()).rejects.toThrow('Session expired');
+    await expect(fetchState()).rejects.toThrow();
     expect(onUnauthorized).toHaveBeenCalledOnce();
     setUnauthorizedHandler(() => {});
   });
@@ -104,7 +104,8 @@ describe('session API', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(
-        async () => new Response(JSON.stringify({ error: { message: 'nope' } }), { status: 404 }),
+        async () =>
+          new Response(JSON.stringify({ ok: false, error: 'not_found: nope' }), { status: 404 }),
       ),
     );
     await expect(fetchState()).rejects.toThrow('nope');

@@ -15,7 +15,7 @@ dir="$HOME/.webui/cloudflared"
 mkdir -p "$dir"
 rm -f "$dir/url"    # never leave a stale URL for the bridge to serve
 
-wait_for_nginx() {
+wait_for_bridge() {
     until curl -sf http://localhost:8080/api/health >/dev/null 2>&1; do
         sleep 1
     done
@@ -24,7 +24,7 @@ wait_for_nginx() {
 case "$mode" in
     temp | quick)
         echo "cloudflared: starting temporary quick tunnel (TUNNEL_MODE=$mode)"
-        wait_for_nginx
+        wait_for_bridge
         # Pipe output so we can pick the random *.trycloudflare.com URL out of
         # the logs; every line is still echoed for `docker logs`. The while
         # loop ends only when cloudflared dies — exit 1 then, so supervisord
@@ -64,7 +64,7 @@ case "$mode" in
             printf 'https://%s\n' "$TUNNEL_HOSTNAME" > "$dir/url"
         fi
         echo "cloudflared: starting permanent tunnel (TUNNEL_MODE=token)"
-        wait_for_nginx
+        wait_for_bridge
         # --no-autoupdate is a `tunnel`-level flag: it must precede `run`.
         exec cloudflared tunnel --no-autoupdate run --token "$token"
         ;;

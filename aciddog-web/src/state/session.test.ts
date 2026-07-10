@@ -39,6 +39,7 @@ const baseState = (over: Partial<SessionState> = {}): SessionState => ({
   activeTabId: null,
   activePaneId: null,
   highlightPaneId: null,
+  agentStates: {},
   features: { desktop: false, preview: false },
   previewDefaultUrl: '',
   tunnelUrl: '',
@@ -47,7 +48,7 @@ const baseState = (over: Partial<SessionState> = {}): SessionState => ({
 
 const twoPaneState = (over: Partial<SessionState> = {}): SessionState =>
   baseState({
-    workspaces: [{ id: 'ws1', number: 1, name: 'main' }],
+    workspaces: [{ id: 'ws1', number: 1, name: 'main', root: '/home/user' }],
     tabs: [{ id: 't1', workspace_id: 'ws1', name: 'shell', focused_pane_id: 'p1' }],
     panes: [pane('p1'), pane('p2', { kind: 'web', title: 'docs', url: 'http://d' })],
     layouts: { t1: row('p1', 'p2') },
@@ -93,14 +94,17 @@ describe('createSessionStore selection', () => {
   // Canned bridge snapshot so doRefresh() can run without a network.
   const snapshot: BridgeState = {
     workspaces: [
-      { id: 'ws1', number: 1, name: 'one' },
-      { id: 'ws2', number: 2, name: 'two' },
+      { id: 'ws1', number: 1, name: 'one', root: '/home/user' },
+      { id: 'ws2', number: 2, name: 'two', root: '/home/user' },
     ],
     tabs: [
       { id: 't1', workspace_id: 'ws1', name: 'shell', focused_pane_id: 'p1' },
       { id: 't2', workspace_id: 'ws2', name: 'shell', focused_pane_id: 'p2' },
     ],
-    panes: [pane('p1'), pane('p2', { workspace_id: 'ws2', tab_id: 't2' })],
+    panes: [
+      pane('p1'),
+      pane('p2', { workspace_id: 'ws2', tab_id: 't2', agent: 'claude', agent_state: 'idle' }),
+    ],
     layouts: {
       t1: { type: 'leaf', pane_id: 'p1' },
       t2: { type: 'leaf', pane_id: 'p2' },
@@ -109,7 +113,7 @@ describe('createSessionStore selection', () => {
 
   const fixture = (url: string): unknown => {
     if (url === '/api/state') return snapshot;
-    if (url === '/api/health') return { status: 'ok' };
+    if (url === '/api/bridge/info') return { status: 'ok' };
     return {};
   };
 
@@ -144,11 +148,17 @@ describe('createSessionStore selection', () => {
     expect(store.state.activeTabId).toBe('t2');
   });
 
-  it('stores the tunnel URL from /api/health on refresh', async () => {
+  it('seeds agent states from the snapshot', async () => {
+    const store = createSessionStore();
+    await store.refresh();
+    expect(store.state.agentStates).toEqual({ p2: 'idle' });
+  });
+
+  it('stores the tunnel URL from /api/bridge/info on refresh', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: unknown) => {
-        if (String(url) === '/api/health') {
+        if (String(url) === '/api/bridge/info') {
           return new Response(
             JSON.stringify({ status: 'ok', tunnelUrl: 'https://demo.trycloudflare.com' }),
             { status: 200 },
@@ -167,7 +177,7 @@ describe('createSessionStore selection', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(
-        async () => new Response(JSON.stringify({ error: { message: 'boom' } }), { status: 500 }),
+        async () => new Response(JSON.stringify({ ok: false, error: 'boom' }), { status: 500 }),
       ),
     );
     const store = createSessionStore();

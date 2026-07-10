@@ -242,7 +242,7 @@ fn write_file_sync(root: &Path, path: &str, content: &str) -> Result<Value, FsEr
         Err(e) => return Err(FsError::io(e)),
     };
     std::fs::write(&target, content).map_err(FsError::io)?;
-    Ok(json!({ "path": target.display().to_string(), "ok": true }))
+    Ok(json!({ "path": target.display().to_string() }))
 }
 
 /// Confine a not-yet-existing file path: no relative/`.`/`..` forms, deepest

@@ -1,43 +1,39 @@
-//! HTTP surface: login, health, the session/state API, per-pane terminal
-//! WebSockets, and the SSE event stream. Everything under `/api` except login
-//! and health requires a token.
+//! The bridge's HTTP surface, merged into forge-server's router: health, the
+//! session/state API, per-pane terminal WebSockets, files/git, plugins, the
+//! preview-cookie gate, and desktop lifecycle. Login, JWT issuance, the event
+//! stream (`/api/events` + `/api/ws`) and the VNC widget are forge-server's.
+//! Everything here requires a valid forge JWT (via [`AuthUser`]) except health.
 
-use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, FromRef, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use futures::Stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::broadcast;
 
-use crate::auth::{self, AuthUser};
+use crate::auth::AuthUser;
 use crate::config::Config;
 use crate::desktop::{self, Desktops};
 use crate::error::ApiError;
 use crate::files;
-use crate::plugins;
+use crate::pkg;
 use crate::sessions::{OpenPane, PaneKind, Sessions, SplitTarget};
 use crate::term;
 
-/// Shared axum state: config, the event bus (session changes + UI commands,
-/// forwarded to browsers over SSE), the live per-workspace desktops, and the
-/// session store itself.
+/// Shared axum state for the bridge's own routes: config, the live
+/// per-workspace desktops, and the session store.
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: Arc<Config>,
-    pub ui_tx: broadcast::Sender<String>,
     pub desktops: Desktops,
     pub sessions: Arc<Sessions>,
-    pub plugin_locks: plugins::Locks,
+    pub pkg_lock: pkg::PkgLock,
 }
 
 impl FromRef<AppState> for Arc<Config> {
@@ -51,8 +47,9 @@ const IMAGE_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/api/health", get(health))
-        .route("/api/auth/login", post(login))
+        // forge-server owns `/api/health` (liveness + auth_enabled); this is the
+        // bridge's own info surface (features, preview default, tunnel URL).
+        .route("/api/bridge/info", get(bridge_info))
         // Session state + mutations (the bridge owns the model).
         .route("/api/state", get(state_snapshot))
         .route("/api/workspace/create", post(workspace_create))
@@ -68,7 +65,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pane/set_url", post(pane_set_url))
         .route("/api/layout/ratio", post(layout_ratio))
         // Terminal byte stream (auth handled inside: WS needs close codes).
-        .route("/api/term/:pane_id", get(term::term_ws))
+        .route("/api/term/{pane_id}", get(term::term_ws))
+        // Mint the path-scoped preview cookie after a forge login (iframe
+        // subresources can't carry a Bearer header).
+        .route("/api/preview/session", post(preview_session))
         .route(
             "/api/agent/image",
             post(agent_image).layer(DefaultBodyLimit::max(IMAGE_BODY_LIMIT)),
@@ -79,44 +79,36 @@ pub fn router(state: AppState) -> Router {
         .route("/api/fs/write", post(files::write_handler))
         .route("/api/git/status", get(files::status_handler))
         .route("/api/git/diff", get(files::diff_handler))
-        // Settings: plugin/marketplace manager (shells out to agent CLIs).
-        .route("/api/plugins/agents", get(plugins::agents_handler))
+        // Settings: package/harness manager (shells out to aciddog-pkg).
+        .route("/api/pkg/harnesses", get(pkg::harnesses_handler))
         .route(
-            "/api/plugins/marketplaces",
-            get(plugins::marketplaces_list_handler),
+            "/api/pkg/harness/install",
+            post(pkg::harness_install_handler),
         )
+        .route("/api/pkg/harness/update", post(pkg::harness_update_handler))
+        .route("/api/pkg/repos", get(pkg::repos_handler))
+        .route("/api/pkg/repo/add", post(pkg::repo_add_handler))
+        .route("/api/pkg/repo/remove", post(pkg::repo_remove_handler))
+        .route("/api/pkg/repo/refresh", post(pkg::repo_refresh_handler))
+        .route("/api/pkg/packages", get(pkg::packages_handler))
+        .route("/api/pkg/available", get(pkg::available_handler))
+        .route("/api/pkg/info", get(pkg::info_handler))
+        .route("/api/pkg/install", post(pkg::install_handler))
+        .route("/api/pkg/remove", post(pkg::remove_handler))
+        .route("/api/pkg/update", post(pkg::update_handler))
+        .route("/api/pkg/deploy", post(pkg::deploy_handler))
+        .route("/api/pkg/undeploy", post(pkg::undeploy_handler))
+        // Web-pane preview proxy (all methods; gated on the preview cookie).
         .route(
-            "/api/plugins/marketplaces/add",
-            post(plugins::marketplace_add_handler),
+            "/preview/{*target}",
+            axum::routing::any(crate::preview::handle),
         )
-        .route(
-            "/api/plugins/marketplaces/remove",
-            post(plugins::marketplace_remove_handler),
-        )
-        .route(
-            "/api/plugins/marketplaces/update",
-            post(plugins::marketplace_update_handler),
-        )
-        .route("/api/plugins/catalog", get(plugins::catalog_handler))
-        .route("/api/plugins/installed", get(plugins::installed_handler))
-        .route("/api/plugins/install", post(plugins::install_handler))
-        .route("/api/plugins/uninstall", post(plugins::uninstall_handler))
-        .route("/api/plugins/enable", post(plugins::enable_handler))
-        .route("/api/plugins/disable", post(plugins::disable_handler))
-        // POST as well as GET: Cloudflare quick tunnels buffer GET streams
-        // indefinitely (documented TryCloudflare limitation) but stream POST
-        // responses in real time, so the web client subscribes via POST.
-        .route("/api/events", get(events).post(events))
-        // nginx auth_request gates for the surfaces that bypass /api (not
-        // proxied externally — only nginx's internal subrequests reach them).
-        .route("/internal/ws-auth", get(ws_auth))
-        .route("/internal/preview-auth", get(preview_auth))
         .with_state(state)
 }
 
-/* ------------------------------- health --------------------------------- */
+/* ----------------------------- bridge info ------------------------------ */
 
-async fn health(State(state): State<AppState>) -> Json<Value> {
+async fn bridge_info(State(state): State<AppState>) -> Json<Value> {
     let cfg = &state.cfg;
     let snap = state.sessions.snapshot();
     // Public tunnel URL, written by the cloudflared launcher. Read per request
@@ -139,36 +131,27 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-/* -------------------------------- login --------------------------------- */
-
-#[derive(Deserialize)]
-struct LoginReq {
-    user: String,
-    pass: String,
-}
+/* ---------------------------- preview cookie ---------------------------- */
 
 /// Cookie carrying the JWT for `/preview/` (iframe subresources can't send a
-/// Bearer header; a path-scoped HttpOnly cookie flows automatically).
-const PREVIEW_COOKIE: &str = "herdr_preview";
+/// Bearer header; a path-scoped HttpOnly cookie flows automatically). The
+/// preview proxy validates it in-handler.
+pub const PREVIEW_COOKIE: &str = "herdr_preview";
 
-async fn login(
+/// Set the path-scoped preview cookie from the caller's (already-validated)
+/// forge JWT. The frontend calls this right after `POST /api/auth/login`.
+async fn preview_session(
+    _auth: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<LoginReq>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let cfg = &state.cfg;
-    let user_ok = req.user == cfg.user;
-    let pass_ok = bcrypt::verify(&req.pass, &cfg.pass_hash).unwrap_or(false);
-    if !(user_ok && pass_ok) {
-        return Err(ApiError::unauthorized());
-    }
-    let (token, expires_at) = auth::issue(cfg, &req.user)?;
-
-    let mut resp = Json(json!({ "token": token, "expiresAt": expires_at })).into_response();
+    let token = bearer_from(&headers).ok_or_else(ApiError::unauthorized)?;
+    let mut resp = StatusCode::NO_CONTENT.into_response();
     // No `Secure` flag: the demo serves plaintext HTTP; a fronting TLS proxy is
     // the documented deployment for anything beyond a trusted network.
     let cookie = format!(
         "{PREVIEW_COOKIE}={token}; Max-Age={}; Path=/preview; HttpOnly; SameSite=Strict",
-        cfg.token_ttl_secs
+        state.cfg.token_ttl_secs
     );
     if let Ok(v) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, v);
@@ -176,40 +159,12 @@ async fn login(
     Ok(resp)
 }
 
-/* --------------------- nginx auth_request endpoints ---------------------- */
-
-/// Gate for `/websockify`: the browser appends `&auth=<jwt>` to the websocket
-/// URL (alongside websockify's own `?token=<display>`); nginx forwards the
-/// original URI in `X-Original-URI`.
-async fn ws_auth(State(state): State<AppState>, headers: HeaderMap) -> StatusCode {
-    let uri = headers
-        .get("x-original-uri")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let query = uri.split_once('?').map(|(_, q)| q).unwrap_or("");
-    match auth::query_param(query, "auth") {
-        Some(token) if auth::check(&state.cfg, &token) => StatusCode::NO_CONTENT,
-        _ => StatusCode::UNAUTHORIZED,
-    }
-}
-
-/// Gate for `/preview/`: validates the path-scoped cookie set at login.
-async fn preview_auth(State(state): State<AppState>, headers: HeaderMap) -> StatusCode {
-    let cookies = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    match cookie_value(cookies, PREVIEW_COOKIE) {
-        Some(token) if auth::check(&state.cfg, &token) => StatusCode::NO_CONTENT,
-        _ => StatusCode::UNAUTHORIZED,
-    }
-}
-
-fn cookie_value(header: &str, name: &str) -> Option<String> {
-    header.split(';').find_map(|kv| {
-        let (k, v) = kv.trim().split_once('=')?;
-        (k == name).then(|| v.to_string())
-    })
+fn bearer_from(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))
+        .map(|s| s.trim().to_string())
 }
 
 /* ---------------------------- session state ------------------------------ */
@@ -225,8 +180,10 @@ async fn state_snapshot(
 struct WorkspaceCreateReq {
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
-    cwd: Option<String>,
+    /// Workspace root directory (validated + confined to fs_root). The old
+    /// `cwd` key is accepted as an alias.
+    #[serde(default, alias = "cwd")]
+    root: Option<String>,
 }
 
 async fn workspace_create(
@@ -236,7 +193,7 @@ async fn workspace_create(
 ) -> Result<Json<Value>, ApiError> {
     let id = state
         .sessions
-        .create_workspace(req.name, req.cwd.map(PathBuf::from))?;
+        .create_workspace(req.name, req.root.map(PathBuf::from))?;
     Ok(Json(json!({ "workspace_id": id })))
 }
 
@@ -322,6 +279,9 @@ struct PaneOpenReq {
     url: Option<String>,
     #[serde(default)]
     target: Option<SplitTarget>,
+    /// Launch `aciddog-run run <harness>` in the pane instead of the shell.
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 async fn pane_open(
@@ -335,6 +295,7 @@ async fn pane_open(
         cwd: req.cwd.map(PathBuf::from),
         url: req.url,
         target: req.target,
+        agent: req.agent,
     })?;
     Ok(Json(pane))
 }
@@ -470,14 +431,7 @@ async fn desktop_ensure(
     State(state): State<AppState>,
     Json(req): Json<EnsureReq>,
 ) -> Result<Json<Value>, ApiError> {
-    match desktop::ensure_for_workspace(
-        state.cfg.clone(),
-        &state.desktops,
-        &state.sessions,
-        &req.workspace_id,
-    )
-    .await
-    {
+    match desktop::ensure_for_workspace(&state.desktops, &state.sessions, &req.workspace_id).await {
         Some(n) => Ok(Json(json!({ "number": n }))),
         None => Err(ApiError::not_found("workspace not found")),
     }
@@ -500,42 +454,6 @@ fn sanitize_filename(name: Option<&str>) -> String {
         .collect()
 }
 
-/* -------------------------------- events -------------------------------- */
-
-/// Every event is bridge-generated now: session `state_changed`/`pane_exited`
-/// plus `ui.open_url`/`ui.open_desktop` focus hints, all on the one bus.
-async fn events(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let mut ui_rx = state.ui_tx.subscribe();
-
-    let stream = async_stream::stream! {
-        // Tell the client we are up; it can reset any "disconnected" banner.
-        yield Ok(Event::default().data(r#"{"type":"bridge_connected"}"#));
-
-        loop {
-            match ui_rx.recv().await {
-                Ok(msg) => yield Ok(Event::default().data(msg)),
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    // Coalescable events only — a refresh catches the client up.
-                    tracing::warn!("SSE client lagged; dropped {n} events");
-                    yield Ok(Event::default().data(r#"{"type":"state_changed","reason":"lagged"}"#));
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-
-        yield Ok(Event::default().data(r#"{"type":"bridge_disconnected"}"#));
-    };
-
-    Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("keep-alive"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,19 +470,5 @@ mod tests {
             "evil_sh.png"
         );
         assert_eq!(sanitize_filename(Some("a/b/c.jpg")), "c.jpg");
-    }
-
-    #[test]
-    fn cookie_value_finds_named_cookie() {
-        assert_eq!(
-            cookie_value("a=1; herdr_preview=tok; b=2", "herdr_preview"),
-            Some("tok".to_string())
-        );
-        assert_eq!(
-            cookie_value("herdr_preview=tok", "herdr_preview"),
-            Some("tok".into())
-        );
-        assert_eq!(cookie_value("herdr_previewx=tok", "herdr_preview"), None);
-        assert_eq!(cookie_value("", "herdr_preview"), None);
     }
 }

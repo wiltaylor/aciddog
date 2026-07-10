@@ -580,21 +580,6 @@ body {
 .settings-content {
   min-width: 0;
 }
-/* The embedded config editor needs a bounded height inside the scrolling page. */
-.settings-agent .cfg-editor {
-  height: min(64vh, 640px);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  overflow: hidden;
-}
-.cfg-file.is-dirty {
-  color: var(--warning, #d9a03f);
-}
-.cfg-file {
-  font-size: 12px;
-  color: var(--fg-1);
-  margin-left: auto;
-}
 .cfg-toast {
   position: fixed;
   right: 20px;
@@ -602,37 +587,7 @@ body {
   z-index: 60;
 }
 
-/* plugins / marketplaces panels */
-.plug-agent-tabs {
-  display: inline-flex;
-  gap: 2px;
-  background: var(--bg-2);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 2px;
-  margin-bottom: 14px;
-}
-.plug-agent-tabs button {
-  appearance: none;
-  background: transparent;
-  border: 0;
-  cursor: pointer;
-  padding: 3px 10px;
-  border-radius: 6px;
-  font-size: 12px;
-  color: var(--fg-2);
-}
-.plug-agent-tabs button:hover {
-  color: var(--fg-0);
-}
-.plug-agent-tabs button.is-active {
-  background: var(--bg-0);
-  color: var(--fg-0);
-}
-.plug-agent-tabs button:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
+/* packages panels (Settings) */
 .plug-target {
   display: flex;
   align-items: center;
@@ -718,6 +673,91 @@ body {
 }
 .plug-busy {
   margin-top: 8px;
+}
+
+/* ----- agent launch dropdown (tab strip) ------------------------------- */
+.agent-launch {
+  position: relative;
+  display: inline-flex;
+}
+.agent-menu {
+  /* Rendered via a Portal (the tabstrip clips overflow); top/left inline. */
+  position: fixed;
+  z-index: 80;
+  min-width: 160px;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  background: var(--bg-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+}
+.agent-menu button {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: transparent;
+  border: 0;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  padding: 6px 10px;
+  font-size: 13px;
+  color: var(--fg-0);
+  text-align: left;
+}
+.agent-menu button:hover {
+  background: var(--bg-2);
+}
+.agent-menu-version {
+  font-family: var(--mono, monospace);
+  font-size: 11px;
+  color: var(--fg-2);
+}
+.agent-menu-note {
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+
+/* agent state badge in a pane header */
+.pane-frame-agent-state {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+/* ----- new-workspace inline form (sidebar) ------------------------------ */
+.ws-add-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ws-add-input {
+  background: var(--bg-2);
+  color: var(--fg-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  width: 100%;
+}
+.ws-add-submit {
+  appearance: none;
+  align-self: flex-end;
+  background: var(--bg-2);
+  color: var(--fg-0);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+.ws-add-submit:hover {
+  border-color: var(--border-strong);
 }
 
 /* ----- file browser --------------------------------------------------- */
@@ -1027,18 +1067,7 @@ body {
     z-index: 20;
   }
 
-  /* Settings: single-column; the config editor stacks its tree above the
-     editor instead of using the Files tab's off-canvas drawer. */
+  /* Settings: single-column on small screens. */
   .settings-view .settings-layout { grid-template-columns: 1fr; gap: 16px; }
   .settings-nav { position: static; flex-direction: row; flex-wrap: wrap; }
-  .cfg-editor .files-body { display: flex; flex-direction: column; }
-  .cfg-editor .files-side {
-    position: static;
-    transform: none;
-    width: auto;
-    max-height: 30vh;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
-  .cfg-editor .files-main { flex: 1; min-height: 0; }
 }

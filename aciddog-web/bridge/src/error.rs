@@ -7,7 +7,7 @@ use axum::Json;
 use serde_json::json;
 
 use crate::files::FsError;
-use crate::plugins::PluginError;
+use crate::pkg::PkgError;
 use crate::sessions::SessionError;
 
 pub struct ApiError {
@@ -61,36 +61,29 @@ impl From<FsError> for ApiError {
     }
 }
 
-impl From<PluginError> for ApiError {
-    fn from(e: PluginError) -> Self {
+impl From<PkgError> for ApiError {
+    fn from(e: PkgError) -> Self {
         match e {
-            PluginError::InvalidInput(m) => Self {
+            PkgError::InvalidInput(m) => Self {
                 status: StatusCode::BAD_REQUEST,
                 code: "invalid_input".into(),
                 message: m,
             },
-            PluginError::AgentNotInstalled(a) => {
-                ApiError::not_found(format!("agent '{a}' is not installed"))
-            }
-            PluginError::Unsupported(m) => Self {
-                status: StatusCode::NOT_IMPLEMENTED,
-                code: "agent_unsupported".into(),
-                message: m,
-            },
-            PluginError::CliFailed { status, stderr } => Self {
+            PkgError::NotInstalled(b) => ApiError::not_found(format!("'{b}' is not installed")),
+            PkgError::CliFailed { status, stderr } => Self {
                 status: StatusCode::BAD_GATEWAY,
-                code: "agent_cli_failed".into(),
+                code: "pkg_cli_failed".into(),
                 message: match status {
-                    Some(s) => format!("agent CLI exited with status {s}: {stderr}"),
-                    None => format!("agent CLI was killed: {stderr}"),
+                    Some(s) => format!("aciddog-pkg exited with status {s}: {stderr}"),
+                    None => format!("aciddog-pkg was killed: {stderr}"),
                 },
             },
-            PluginError::Timeout(m) => Self {
+            PkgError::Timeout(m) => Self {
                 status: StatusCode::GATEWAY_TIMEOUT,
-                code: "agent_cli_timeout".into(),
+                code: "pkg_cli_timeout".into(),
                 message: m,
             },
-            PluginError::Fs(e) => e.into(),
+            PkgError::Fs(e) => e.into(),
         }
     }
 }
@@ -107,9 +100,12 @@ impl From<SessionError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        // Forge envelope error shape ({ok:false, error}) so `@forge/client`'s
+        // `request()` surfaces the message on throw. Success bodies stay plain
+        // JSON (no `ok` key) and are returned raw by the client.
         (
             self.status,
-            Json(json!({ "error": { "code": self.code, "message": self.message } })),
+            Json(json!({ "ok": false, "error": format!("{}: {}", self.code, self.message) })),
         )
             .into_response()
     }

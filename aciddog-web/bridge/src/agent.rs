@@ -14,11 +14,10 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
-use crate::config::Config;
 use crate::desktop::{self, Desktops};
 use crate::sessions::Sessions;
 
-pub async fn serve(socket: PathBuf, sessions: Arc<Sessions>, cfg: Arc<Config>, desktops: Desktops) {
+pub async fn serve(socket: PathBuf, sessions: Arc<Sessions>, desktops: Desktops) {
     use std::os::unix::fs::PermissionsExt;
 
     if let Some(parent) = socket.parent() {
@@ -42,24 +41,14 @@ pub async fn serve(socket: PathBuf, sessions: Arc<Sessions>, cfg: Arc<Config>, d
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                tokio::spawn(handle(
-                    stream,
-                    sessions.clone(),
-                    cfg.clone(),
-                    desktops.clone(),
-                ));
+                tokio::spawn(handle(stream, sessions.clone(), desktops.clone()));
             }
             Err(e) => tracing::warn!("agent socket accept error: {e}"),
         }
     }
 }
 
-async fn handle(
-    stream: tokio::net::UnixStream,
-    sessions: Arc<Sessions>,
-    cfg: Arc<Config>,
-    desktops: Desktops,
-) {
+async fn handle(stream: tokio::net::UnixStream, sessions: Arc<Sessions>, desktops: Desktops) {
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -76,14 +65,7 @@ async fn handle(
                     .get("workspace_id")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let reply = match desktop::ensure_for_workspace(
-                    cfg.clone(),
-                    &desktops,
-                    &sessions,
-                    ws,
-                )
-                .await
-                {
+                let reply = match desktop::ensure_for_workspace(&desktops, &sessions, ws).await {
                     Some(n) => json!({ "display": format!(":{n}") }),
                     None => json!({ "display": "" }),
                 };

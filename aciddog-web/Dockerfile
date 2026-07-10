@@ -1,36 +1,64 @@
 # syntax=docker/dockerfile:1
 
+# The bridge is a forge-server app; the forge framework lives in a SIBLING
+# repo, wired in as a BuildKit named context (see docker-compose.yml
+# `additional_contexts: forge: ../../forge`). Build stages replicate the
+# on-disk layout — /work/aciddog + /work/forge — so the repo's relative
+# path deps (Cargo `../../../forge`, pnpm `link:../../forge`) resolve as-is.
+
+# ---- forge frontend packages ----
+# The forge context ships no dist/ (its .dockerignore), so build the packages
+# the SPA links against once, here.
+FROM node:22-bookworm-slim AS forgepkgs
+RUN corepack enable
+COPY --from=forge . /work/forge
+WORKDIR /work/forge
+RUN pnpm install --filter "./packages/**" \
+    && pnpm --filter "./packages/**" run build
+
 # ---- build the SPA ----
-# Build context is the repo root (see docker-compose.yml), so frontend sources
-# are under aciddog-web/.
+# Build context is the aciddog repo root, so frontend sources are under
+# aciddog-web/. The @forge/* deps are pnpm link:s into /work/forge.
 FROM node:22-bookworm-slim AS web
-WORKDIR /app
-COPY aciddog-web/package.json aciddog-web/package-lock.json ./
-RUN npm ci
+RUN corepack enable
+COPY --from=forgepkgs /work/forge /work/forge
+WORKDIR /work/aciddog/aciddog-web
+COPY aciddog-web/package.json aciddog-web/pnpm-lock.yaml ./
+RUN pnpm install
 COPY aciddog-web/tsconfig.json aciddog-web/vite.config.ts aciddog-web/index.html ./
 COPY aciddog-web/src ./src
-RUN npm run build            # -> /app/dist
+RUN pnpm build               # -> dist/ (embedded into the bridge below)
 
-# ---- build the Rust bridge + preview proxy ----
+# ---- build the Rust bridge (forge-server app) ----
 # The bridge is a Cargo workspace member, so it can't build standalone: copy the
-# workspace root + members and build scoped to the bridge (`-p aciddog-bridge`),
-# which resolves aicore's manifest but does not compile it.
+# workspace root + members and build scoped to the bridge (`-p aciddog-bridge`).
+# The release build embeds the SPA (rust-embed reads ../dist) — one binary
+# serves the UI, the API, the event socket, terminals, VNC and /preview.
 FROM rust:1-bookworm AS bridge
-WORKDIR /app
+COPY --from=forge . /work/forge
+WORKDIR /work/aciddog
 COPY Cargo.toml Cargo.lock ./
-COPY aicore/ ./aicore/
+COPY aciddog-run/ ./aciddog-run/
+COPY aciddog-pkg/ ./aciddog-pkg/
 COPY aciddog-web/bridge/ ./aciddog-web/bridge/
-RUN cargo build --release -p aciddog-bridge \
-      --bin aciddog-bridge --bin previewproxy --bin webui
+COPY --from=web /work/aciddog/aciddog-web/dist ./aciddog-web/dist
+# aciddog-run (agent PTY runner) and aciddog-pkg (package/harness manager)
+# ship in the image too: the bridge spawns them for agent panes and the
+# Settings → Packages UI. `--bin aciddog-run` keeps the fake test harness out.
+RUN cargo build --release -p aciddog-bridge --bin aciddog-bridge --bin webui \
+    && cargo build --release -p aciddog-run --bin aciddog-run \
+    && cargo build --release -p aciddog-pkg --bin aciddog-pkg
 
 # ---- runtime ----
 # Pinned by release (not :latest) so rebuilds are reproducible-ish. The
 # `curl | sh` installers below (just, uv, starship, compose) are an
 # accepted risk for this demo image: upstream endpoints are HTTPS but the
 # scripts are unpinned/unchecksummed — pin versions if that matters to you.
+# No nginx and no websockify: the bridge serves everything on :8080 itself,
+# and forge's VNC widget talks straight to the per-workspace Xvnc.
 FROM fedora:42 AS runtime
 RUN dnf -y install \
-      nginx tigervnc-server-minimal python3-websockify icewm xterm wmctrl xsetroot \
+      tigervnc-server-minimal icewm xterm wmctrl xsetroot \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
       git gh ripgrep nodejs npm golang rust cargo fastfetch \
       gawk tar gzip xz findutils \
@@ -88,11 +116,11 @@ RUN groupadd -f docker && usermod -aG docker overseer
 # /bin/bash anyway, but be explicit so ~/.bashrc (banner, PATH) always runs.
 ENV SHELL=/bin/bash
 
-# artifacts
-COPY --from=web /app/dist /var/www/aciddog-web
-COPY --from=bridge /app/target/release/aciddog-bridge /usr/local/bin/
-COPY --from=bridge /app/target/release/previewproxy /usr/local/bin/
-COPY --from=bridge /app/target/release/webui /usr/local/bin/
+# artifacts (the SPA is embedded inside aciddog-bridge)
+COPY --from=bridge /work/aciddog/target/release/aciddog-bridge /usr/local/bin/
+COPY --from=bridge /work/aciddog/target/release/webui /usr/local/bin/
+COPY --from=bridge /work/aciddog/target/release/aciddog-run /usr/local/bin/
+COPY --from=bridge /work/aciddog/target/release/aciddog-pkg /usr/local/bin/
 
 # Make `webui open` the default browser: anything that shells out to xdg-open /
 # $BROWSER / www-browser to open a URL lands in a web tab. /usr/local/bin is
@@ -104,7 +132,6 @@ RUN for n in xdg-open www-browser x-www-browser sensible-browser; do \
 ENV BROWSER=/usr/local/bin/xdg-open
 
 # configs + scripts
-COPY aciddog-web/docker/nginx.conf /etc/nginx/nginx.conf
 COPY aciddog-web/docker/supervisord.conf /etc/supervisor/aciddog-web.conf
 COPY aciddog-web/docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY aciddog-web/docker/install-harnesses.sh /usr/local/bin/install-harnesses.sh

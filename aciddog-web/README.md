@@ -11,15 +11,16 @@ tabs, and typed panes — and hosts a real PTY shell behind every terminal pane.
 The SolidJS app talks to `/api` (Vite proxies it to the bridge in dev):
 
 ```
-browser ──/api──▶ Vite proxy ──▶ Rust bridge :8787 ──▶ PTY shells (portable-pty)
-  login → JWT                     (axum, jsonwebtoken, bcrypt)
-  /api/term/<pane> WebSocket ◀──raw bytes──▶ xterm.js
+browser ──/api──▶ Vite proxy ──▶ bridge :8787 (forge-server app) ──▶ PTY shells
+  login → JWT (forge auth)        + /api/ws event socket           (portable-pty)
+  /api/term/<pane> WebSocket ◀──raw bytes──▶ @forge/term (xterm.js)
+  /api/desktop/vnc WebSocket ◀──RGBA rects──▶ @forge/desktop (canvas)
 ```
 
-- **Auth:** a single username/password (JWT). The bridge is the security
-  boundary. In the container, the desktop websocket and the preview proxy are
-  gated too (nginx `auth_request` against the bridge; the preview uses an
-  HttpOnly cookie set at login).
+- **Auth:** forge-server's JWT auth (`FORGE_JWT_SECRET` / `FORGE_AUTH_USERS`).
+  The bridge is the security boundary; its own routes validate the same forge
+  tokens, and the preview proxy is gated on an HttpOnly cookie minted after
+  login (`POST /api/preview/session`).
 - **Transport:** everything is plaintext HTTP on one port. There is no TLS —
   front it with a TLS proxy (Caddy/Traefik/nginx) or keep it on a trusted
   network/VPN; the login password and JWT ride that connection.
@@ -30,8 +31,9 @@ browser ──/api──▶ Vite proxy ──▶ Rust bridge :8787 ──▶ PTY
 - **Session:** in-memory. The bridge starts with one workspace (one tab, one
   shell); closing everything recreates that default. Restarting the bridge
   starts fresh.
-- **Live updates:** session changes broadcast over SSE; clients re-fetch one
-  `/api/state` snapshot.
+- **Live updates:** session changes publish on the forge event bus; clients
+  subscribe over the auto-reconnecting `/api/ws` socket (SSE also available)
+  and re-fetch one `/api/state` snapshot.
 
 ## The model
 
@@ -39,12 +41,13 @@ browser ──/api──▶ Vite proxy ──▶ Rust bridge :8787 ──▶ PTY
 panes — any mix of:
 
 - **Terminal** — a live shell (xterm.js over the PTY WebSocket).
-- **Desktop** — a live [noVNC](https://novnc.com/) view of the workspace's
-  **own isolated desktop** (its own TigerVNC Xvnc X server running
-  [IceWM](https://ice-wm.org/), dark-themed, with a taskbar). The desktop
-  resolution follows the pane's size, and GUI apps launched from a terminal in
-  that workspace appear only on its desktop; launching one auto-reveals a
-  desktop pane.
+- **Desktop** — a live VNC view of the workspace's **own isolated desktop**
+  (its own TigerVNC Xvnc X server running [IceWM](https://ice-wm.org/),
+  dark-themed, with a taskbar), rendered by the Forge desktop widget: the
+  bridge decodes the VNC protocol server-side and streams pixels to a canvas.
+  The view scales to the pane, and GUI apps launched from a terminal in that
+  workspace appear only on its desktop; launching one auto-reveals a desktop
+  pane.
 - **Web** — an in-app browser (URL bar + back/forward/refresh) that previews
   web apps through a transparent reverse proxy. Clicking a URL printed in a
   terminal opens it in a web pane in the same workspace.
@@ -69,10 +72,10 @@ just demo            # docker compose up --build  →  http://localhost:8080
 ```
 
 Log in with the credentials from `docker-compose.yml` (default `overseer` /
-`password`, from `HERDR_WEB_USER` / `HERDR_WEB_PASS` — **change them**; the same
-password is also the `overseer` OS account's, and the bridge logs a warning on
-the shipped default). Local dev via `.env` uses its own credentials
-(`.env.example` suggests `user`); the two are independent.
+`password`, from `FORGE_AUTH_USERS` — **change them**; a plaintext first secret
+is also applied as the `overseer` OS account password). Local dev via `.env`
+uses its own credentials (`.env.example` suggests `user`); the two are
+independent.
 
 - **Agents ↔ UI:** inside the container, agents can drive the web UI with the
   `webui` CLI — `webui open <url>` opens the page in a web pane in the agent's
@@ -85,11 +88,18 @@ the shipped default). Local dev via `.env` uses its own credentials
 - **Tooling:** `git`, `gh`, `ripgrep` (`rg`), `node`/`npm`, `uv`, `just`, `go`,
   `rust`/`cargo`, `starship`, and `fastfetch` are installed for real work.
 - **AI harnesses:** set `HARNESS_*` env vars in `docker-compose.yml`
-  (`HARNESS_CLAUDE_CODE: "1"`, `HARNESS_CODEX`, `HARNESS_COPILOT`, `HARNESS_PI`,
-  `HARNESS_OMP`, or `HARNESS_EXTRA_NPM` for arbitrary npm globals) to
-  auto-install those CLIs into the home on start. They install into the
-  persistent home (`~/.local`), so it happens once for a new home and survives
-  restarts.
+  (`HARNESS_CLAUDE_CODE: "1"`, `HARNESS_CODEX`, `HARNESS_COPILOT`,
+  `HARNESS_OPENCODE`, `HARNESS_PI`, `HARNESS_OMP`, or `HARNESS_EXTRA_NPM` for
+  arbitrary npm globals) to auto-install those CLIs on start via
+  `aciddog-pkg harness install` — the same tool the Settings → Packages screen
+  uses to install and update them later. They install into the persistent home
+  (`~/.local`), so it happens once for a new home and survives restarts. Set
+  `HARNESS_AUTO_UPDATE: "1"` to also update detected harnesses at each boot.
+- **Agent panes:** the robot button in the tab strip launches an installed
+  harness in a terminal pane wrapped by `aciddog-run`, which reports the
+  agent's live state (idle / working / blocked / waiting on subagents / error)
+  as a badge in the pane header. Agent panes start in the workspace's root
+  directory (set when creating a workspace).
 - **Docker inside the container:** agents can build and run containers. The
   docker engine is baked into the image; the `DOCKER_MODE` env var in
   `docker-compose.yml` selects how it runs — match the commented compose stanza
@@ -107,21 +117,16 @@ the shipped default). Local dev via `.env` uses its own credentials
   In a workspace terminal, `docker` and `docker compose` work without `sudo`
   (overseer is in the `docker` group). Images/containers persist in the
   `docker-data` volume (dind/sysbox); `just demo-reset` wipes it.
-- **Settings (gear icon in the topbar):** manage the AI agents from the
-  browser.
-  - **Per-agent config editors** — every installed agent gets a file editor
-    rooted at its user-level config folder (`~/.claude`, `~/.codex`,
-    `~/.copilot`, `~/.pi`, `~/.omp`): browse the tree, edit with syntax
-    highlighting, Save. If an agent hasn't run yet, one click creates a
-    starter config file.
-  - **Plugins** — install plugins into Claude Code / Oh My Pi from their
-    marketplaces (browse + filter the catalog), or into Pi by package source
-    (`npm:…`, `git:…`); Pi's catalog is an npm search for `pi-package`.
-    Installs target **User** (default) or a **Project** directory picked from
-    the open panes' working directories (or typed). Enable/disable/uninstall
-    from the same screen.
-  - **Marketplaces** — add (GitHub `owner/repo`, https URL, or local path),
-    update, and remove plugin marketplaces for Claude Code and Oh My Pi.
+- **Settings (gear icon in the topbar):** the package manager, backed by
+  `aciddog-pkg`.
+  - **Packages** — search/browse the configured repositories, install,
+    deploy/undeploy, update and remove packages (skills, agents, commands, MCP
+    servers, settings) into each harness's native layout. Deploys target
+    **Global** (your home directory) or a **Workspace** (its root directory).
+  - **Harnesses** — see which agent CLIs are detected (binary + version),
+    install missing ones, and update them.
+  - **Repositories** — add (https URL or local path), refresh, and remove the
+    git repos packages come from.
 - **Cloudflare tunnel (public access):** by default the container opens a
   **temporary** [TryCloudflare](https://try.cloudflare.com/) quick tunnel — a
   new random `https://….trycloudflare.com` URL each start, no account needed.
@@ -137,42 +142,53 @@ the shipped default). Local dev via `.env` uses its own credentials
     The token is saved into the home volume (mode 0600) on first run, so you
     can remove it from the compose file afterwards. Optionally set
     `TUNNEL_HOSTNAME` to your public hostname so the topbar link shows it.
-- Everything is behind one published port (8080, nginx); the bridge, preview
-  proxy, websockify, and X stack stay internal. `just demo-down` stops it.
+- Everything is behind one published port (8080) served by the bridge itself —
+  a single forge-server binary hosts the UI, API, event socket, terminals, the
+  VNC widget, and the preview proxy; only the per-workspace X stack runs
+  alongside it. `just demo-down` stops it.
 
 ## Stack
 
 - [SolidJS](https://www.solidjs.com/) + [Vite](https://vite.dev/) + TypeScript
-- [xterm.js](https://xtermjs.org/) terminals over per-pane WebSockets
-- Forge design system (synced from the in-repo `.claude/skills/forge-design`
-  skill) — assets in `src/forge/`
+- The **Forge framework** (sibling repo `../../forge`): `@forge/ui` app shell +
+  components, `@forge/tokens` theming, `@forge/client` typed API/WS client,
+  `@forge/term` terminals (per-pane persistent PTYs behind the forge widget
+  protocol), `@forge/desktop` VNC viewer (server-side RFB decode)
 - `lucide-solid` icons
-- Bridge: Rust ([axum](https://github.com/tokio-rs/axum) + tokio +
-  [portable-pty](https://crates.io/crates/portable-pty))
+- Bridge: Rust — a [forge-server](../../forge/crates/forge-server) app (axum +
+  tokio + [portable-pty](https://crates.io/crates/portable-pty)) with the
+  session model, files/git, the aciddog-pkg package routes and preview proxy
+  merged in as custom routes; release builds embed the SPA (one self-contained
+  binary). Agent panes spawn `aciddog-run`; the packages screen drives
+  `aciddog-pkg` (both built from this workspace and shipped in the image)
 
 ## Setup
 
-Requires Node and a Rust toolchain (`cargo`).
+Requires Node + pnpm and a Rust toolchain (`cargo`), plus a checkout of the
+forge framework at `../../forge` (sibling of this repo — the frontend's
+`@forge/*` packages are pnpm `link:` deps and the bridge's `forge-server` is a
+Cargo path dep).
 
 ```sh
-just install                      # frontend deps
+just install                      # frontend deps (pnpm)
 
-cp .env.example .env              # then edit .env:
-just hash 'your password'         # → paste into HERDR_WEB_PASS_HASH
-#   set HERDR_WEB_USER and HERDR_WEB_JWT_SECRET too
+cp .env.example .env              # then edit .env
+just hash 'your password'         # → argon2id hash for FORGE_AUTH_USERS
 ```
 
-Minimal `.env` (single-quote the hash — it contains `$`):
+Minimal `.env` (single-quote hashes — they contain `$`):
 
 ```sh
-HERDR_WEB_USER=user
-HERDR_WEB_PASS_HASH='$2b$12$...'   # from `just hash 'password'`, in single quotes
-HERDR_WEB_JWT_SECRET=some-long-random-string
+FORGE_JWT_SECRET=some-long-random-string-at-least-32-chars
+FORGE_AUTH_USERS=user:password              # or user:'$argon2id$...'
+FORGE_VNC_ENABLE=1
+FORGE_DESKTOP_ALLOW_HOSTS=127.0.0.1
 ```
 
-The committed `.env.example` defaults to `user` with a placeholder hash — set
-your own. `HERDR_WEB_JWT_SECRET` must be at least 32 characters (leave it unset
-to get a random ephemeral secret; logins then reset on every restart).
+`FORGE_JWT_SECRET` must be at least 32 characters. **Leaving it unset disables
+auth entirely** (forge open mode — every route public; the login screen is
+skipped). The demo container's entrypoint mints an ephemeral secret when unset,
+so the container never runs open.
 
 ## Run
 

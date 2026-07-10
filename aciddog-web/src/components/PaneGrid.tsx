@@ -1,5 +1,6 @@
 import { createMemo, For, Show, type JSX } from 'solid-js';
 import {
+  Bot,
   FolderTree,
   Globe,
   Monitor,
@@ -9,9 +10,10 @@ import {
   X,
 } from 'lucide-solid';
 
+import { Badge } from '@forge/ui';
 import type { Pane, PaneKind } from '../api/types';
 import type { SessionStore } from '../state/session';
-import { displayPaneId, paneTitle } from '../state/session';
+import { agentBadge, displayPaneId, paneTitle } from '../state/session';
 import { dividerRects, layoutLeaves, paneRects, type Rect } from '../state/layout';
 import { useIsMobile } from '../state/mobile';
 import Terminal from './Terminal';
@@ -115,13 +117,22 @@ export default function PaneGrid(props: { session: SessionStore; tabId: string }
                   >
                     <div class="pane-frame-head">
                       <span class="pane-frame-kind">
-                        <KindIcon kind={pane()!.kind} />
+                        <Show when={pane()!.agent} fallback={<KindIcon kind={pane()!.kind} />}>
+                          <Bot size={13} strokeWidth={1.5} />
+                        </Show>
                       </span>
                       <InlineEdit
                         class="pane-frame-label"
                         value={paneTitle(state, paneId)}
                         onRename={(title) => void props.session.renamePane(paneId, title)}
                       />
+                      <Show when={pane()!.agent && state.agentStates[paneId]}>
+                        <span class="pane-frame-agent-state">
+                          <Badge tone={agentBadge(state.agentStates[paneId]).tone} dot>
+                            {agentBadge(state.agentStates[paneId]).label}
+                          </Badge>
+                        </span>
+                      </Show>
                       <span class="pane-frame-actions">
                         <button
                           title="Split right"
@@ -175,21 +186,11 @@ export default function PaneGrid(props: { session: SessionStore; tabId: string }
 }
 
 function PaneBody(props: { session: SessionStore; pane: Pane }) {
-  const state = props.session.state;
   // Solid components don't re-mount when props change identity-compatibly;
   // switch on kind once — a pane never changes kind.
   switch (props.pane.kind) {
     case 'terminal':
-      return (
-        <Terminal
-          paneId={props.pane.id}
-          onOpenUrl={
-            state.features.preview
-              ? (uri) => void props.session.addPane('web', { url: uri })
-              : undefined
-          }
-        />
-      );
+      return <Terminal paneId={props.pane.id} />;
     case 'desktop':
       return <Desktop workspaceId={props.pane.workspace_id} />;
     case 'web':

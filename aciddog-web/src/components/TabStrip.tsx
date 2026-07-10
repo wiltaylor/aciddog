@@ -1,14 +1,78 @@
-import { For, Show } from 'solid-js';
-import { FolderTree, Globe, Monitor, Plus, SquareTerminal, X } from 'lucide-solid';
+import { createSignal, For, onCleanup, Show } from 'solid-js';
+import { Portal } from 'solid-js/web';
+import { Bot, FolderTree, Globe, Monitor, Plus, SquareTerminal, X } from 'lucide-solid';
 
+import { pkgHarnesses } from '../api/client';
+import type { HarnessStatus } from '../api/types';
 import type { SessionStore } from '../state/session';
 import InlineEdit from './InlineEdit';
+
+// Fallback when /api/pkg/harnesses is unavailable (aciddog-pkg missing in
+// dev): offer every known harness; a missing binary just errors in the pane.
+const ALL_HARNESSES = ['claude', 'codex', 'copilot', 'opencode', 'pi', 'omp'];
 
 // Tab bar across the top of the active workspace: the workspace's tabs, then a
 // new-tab button and add-pane buttons (which split a pane into the active tab).
 export default function TabStrip(props: { session: SessionStore }) {
   const state = props.session.state;
   const tabs = () => state.tabs.filter((t) => t.workspace_id === state.activeWorkspaceId);
+
+  // Launch-agent dropdown: harness list fetched lazily on first open. The
+  // menu renders through a Portal with fixed positioning — the tabstrip is a
+  // short overflow-x:auto row that would clip an absolutely-positioned child.
+  const [agentMenu, setAgentMenu] = createSignal(false);
+  const [menuPos, setMenuPos] = createSignal({ top: 0, left: 0 });
+  const [harnesses, setHarnesses] = createSignal<HarnessStatus[] | null>(null);
+  const [loadingHarnesses, setLoadingHarnesses] = createSignal(false);
+  let agentBtn: HTMLButtonElement | undefined;
+
+  const toggleAgentMenu = () => {
+    const open = !agentMenu();
+    if (open && agentBtn) {
+      const r = agentBtn.getBoundingClientRect();
+      setMenuPos({
+        top: r.bottom + 4,
+        left: Math.max(8, Math.min(r.left, window.innerWidth - 180)),
+      });
+    }
+    setAgentMenu(open);
+    if (open && harnesses() === null && !loadingHarnesses()) {
+      setLoadingHarnesses(true);
+      pkgHarnesses()
+        .then((list) => setHarnesses(list.filter((h) => h.detected)))
+        .catch(() =>
+          setHarnesses(
+            ALL_HARNESSES.map((h) => ({
+              harness: h,
+              detected: true,
+              binary: null,
+              system_managed: false,
+              version: null,
+            })),
+          ),
+        )
+        .finally(() => setLoadingHarnesses(false));
+    }
+  };
+
+  const launchAgent = (harness: string) => {
+    setAgentMenu(false);
+    void props.session.addPane('terminal', { agent: harness });
+  };
+
+  const onDocClick = (e: MouseEvent) => {
+    const t = e.target as HTMLElement;
+    if (!t.closest('.agent-launch') && !t.closest('.agent-menu')) setAgentMenu(false);
+  };
+  const onDocKey = (e: KeyboardEvent) => {
+    if (e.key === 'Escape') setAgentMenu(false);
+  };
+  document.addEventListener('click', onDocClick);
+  document.addEventListener('keydown', onDocKey);
+  onCleanup(() => {
+    document.removeEventListener('click', onDocClick);
+    document.removeEventListener('keydown', onDocKey);
+  });
 
   // Tabs contain nested buttons, so they can't be <button>s themselves; give
   // the divs button semantics + keyboard activation instead.
@@ -69,6 +133,48 @@ export default function TabStrip(props: { session: SessionStore }) {
           >
             <SquareTerminal size={14} strokeWidth={1.5} />
           </button>
+          <span class="agent-launch">
+            <button
+              ref={agentBtn}
+              class="tab-add"
+              title="Launch agent"
+              aria-label="Launch agent"
+              aria-expanded={agentMenu()}
+              onClick={toggleAgentMenu}
+            >
+              <Bot size={14} strokeWidth={1.5} />
+            </button>
+            <Show when={agentMenu()}>
+              <Portal>
+                <div
+                  class="agent-menu"
+                  role="menu"
+                  style={{ top: `${menuPos().top}px`, left: `${menuPos().left}px` }}
+                >
+                  <Show
+                    when={!loadingHarnesses()}
+                    fallback={<span class="agent-menu-note">Loading…</span>}
+                  >
+                    <Show
+                      when={(harnesses() ?? []).length > 0}
+                      fallback={<span class="agent-menu-note">No agents installed</span>}
+                    >
+                      <For each={harnesses() ?? []}>
+                        {(h) => (
+                          <button role="menuitem" onClick={() => launchAgent(h.harness)}>
+                            <span>{h.harness}</span>
+                            <Show when={h.version}>
+                              <span class="agent-menu-version">{h.version}</span>
+                            </Show>
+                          </button>
+                        )}
+                      </For>
+                    </Show>
+                  </Show>
+                </div>
+              </Portal>
+            </Show>
+          </span>
           <Show when={state.features.desktop}>
             <button
               class="tab-add"

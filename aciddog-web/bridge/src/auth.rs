@@ -1,73 +1,39 @@
-//! Single-user login + JWT verification.
+//! JWT verification for the bridge's own routes.
 //!
-//! Tokens are HS256, signed with the secret from [`Config`]. The browser sends
-//! them as `Authorization: Bearer <token>` on normal requests, and — because
-//! `EventSource` cannot set headers — as a `?token=<token>` query param on the
-//! SSE endpoint. [`AuthUser`] accepts either.
+//! Login and JWT *issuance* belong to forge-server (`POST /api/auth/login`,
+//! keyed on `FORGE_JWT_SECRET`/`FORGE_AUTH_USERS`). The bridge only *validates*
+//! those forge-issued HS256 tokens on the routes it merges into forge's router
+//! — the per-pane terminal WebSocket and the preview cookie gate. It reuses
+//! forge's own [`decode_token`] so validation is bit-for-bit identical.
+//!
+//! The browser sends the token as `Authorization: Bearer <token>` on normal
+//! requests and — because `WebSocket`/`EventSource` cannot set headers — as a
+//! `?token=<token>` query param. [`AuthUser`] accepts either. With no secret
+//! configured the bridge is open, mirroring forge's auth-disabled mode.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
-use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
-use serde::{Deserialize, Serialize};
+use forge_server::auth::jwt::decode_token;
 
 use crate::config::Config;
 use crate::error::ApiError;
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Claims {
-    pub sub: String,
-    pub exp: usize,
-}
-
-/// Mint a token for `user`; returns `(token, expiry_unix_seconds)`.
-pub fn issue(cfg: &Config, user: &str) -> Result<(String, u64), ApiError> {
-    let now = now_secs();
-    let exp = now + cfg.token_ttl_secs;
-    let claims = Claims {
-        sub: user.to_string(),
-        exp: exp as usize,
-    };
-    let token = encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(&cfg.jwt_secret),
-    )
-    .map_err(|e| ApiError::internal(format!("token signing failed: {e}")))?;
-    Ok((token, exp))
-}
-
-/// Validate a raw token string. Used by the nginx `auth_request` endpoints,
+/// Validate a raw token string against the configured forge secret. Returns
+/// `true` in open mode (no secret). Used by the terminal WS and preview gate,
 /// which carry the token outside the usual Authorization header.
 pub fn check(cfg: &Config, token: &str) -> bool {
-    verify(cfg, token).is_ok()
+    match &cfg.jwt_secret {
+        Some(secret) => decode_token(token, secret, None).is_ok(),
+        None => true,
+    }
 }
 
-fn verify(cfg: &Config, token: &str) -> Result<Claims, ApiError> {
-    decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(&cfg.jwt_secret),
-        &Validation::default(),
-    )
-    .map(|data| data.claims)
-    .map_err(|_| ApiError::unauthorized())
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-/// Extractor that proves the caller holds a valid token. Rejects with 401.
-/// (Single-user system — the subject is always the configured user, so the
-/// claims themselves carry no information worth keeping.)
+/// Extractor that proves the caller holds a valid forge JWT. Rejects with 401.
+/// Open (always allows) when auth is disabled.
 pub struct AuthUser;
 
-#[axum::async_trait]
 impl<S> FromRequestParts<S> for AuthUser
 where
     S: Send + Sync,
@@ -77,9 +43,12 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let cfg = Arc::<Config>::from_ref(state);
+        let Some(secret) = cfg.jwt_secret.as_deref() else {
+            return Ok(AuthUser); // open mode
+        };
         let token = bearer_token(parts).or_else(|| query_token(parts));
         let token = token.ok_or_else(ApiError::unauthorized)?;
-        verify(&cfg, &token)?;
+        decode_token(&token, secret, None).map_err(|_| ApiError::unauthorized())?;
         Ok(AuthUser)
     }
 }

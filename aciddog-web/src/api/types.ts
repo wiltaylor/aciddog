@@ -8,6 +8,9 @@ export interface Workspace {
   // Drives the workspace's X display :N (websockify ?token).
   number: number;
   name: string;
+  // Root directory: default cwd for terminals/agents and the target of
+  // workspace-scope package deploys.
+  root: string;
 }
 
 export interface Tab {
@@ -18,6 +21,9 @@ export interface Tab {
   focused_pane_id?: string;
 }
 
+// Live agent states reported by aciddog-run.
+export type AgentState = 'idle' | 'working' | 'blocked' | 'waiting_subagents' | 'error';
+
 export interface Pane {
   id: string;
   workspace_id: string;
@@ -26,6 +32,8 @@ export interface Pane {
   title: string;
   cwd?: string; // terminal/files
   url?: string; // web
+  agent?: string; // harness name when the pane runs `aciddog-run run <harness>`
+  agent_state?: AgentState;
 }
 
 export type SplitDir = 'row' | 'col';
@@ -74,4 +82,57 @@ export interface GitStatus {
   is_repo: boolean;
   root: string | null;
   files: GitFile[];
+}
+
+// --- aciddog-pkg (Settings → Packages) --------------------------------------
+// Shapes mirror aciddog-pkg's `--json` output, passed through by the bridge.
+
+export interface HarnessStatus {
+  harness: string;
+  detected: boolean;
+  binary: string | null;
+  system_managed: boolean;
+  version: string | null;
+}
+
+export interface PkgRepo {
+  name: string;
+  url: string;
+}
+
+export interface AvailablePackage {
+  repo: string;
+  name: string;
+  external: boolean;
+}
+
+export interface InstalledPackage {
+  name: string;
+  version: string;
+  rev: string;
+  deployed: string[]; // harness names; empty = not deployed
+}
+
+export interface PackageInfo {
+  name: string;
+  version: string;
+  description: string;
+  repo: string;
+  rev: string;
+  skills: string[];
+  agents: string[];
+  commands: string[];
+  mcps: string[];
+  hooks: string[];
+  settings: string[];
+  polyfills: string[];
+  depends: { pkg: string; version: string | null }[];
+}
+
+export type PkgScope = 'user' | 'project';
+
+// user = "Global" in the UI; project = "Workspace" (deploys into workspace_root).
+export interface PkgTarget {
+  scope: PkgScope;
+  workspace_root?: string;
 }

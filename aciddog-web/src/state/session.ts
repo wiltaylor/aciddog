@@ -1,10 +1,13 @@
 // Live session state: workspaces, tabs, typed panes, and per-tab layouts —
 // fetched as one snapshot from the bridge (which owns the model) and kept
-// fresh by a debounced refetch on every `state_changed` SSE event.
+// fresh by a debounced refetch on every `state_changed` event from the forge
+// event socket (/api/ws; auto-reconnecting, works through Cloudflare tunnels).
 
 import { createStore } from 'solid-js/store';
+import type { ForgeSocket } from '@forge/client';
 
 import {
+  api,
   closePane,
   closeTab,
   closeWorkspace,
@@ -21,8 +24,15 @@ import {
   setSplitRatio,
   tokenExpired,
 } from '../api/client';
-import { connectEvents, type BridgeEvent, type EventConnection } from '../api/events';
-import type { LayoutNode, Pane, PaneKind, SplitDir, Tab, Workspace } from '../api/types';
+import type {
+  AgentState,
+  LayoutNode,
+  Pane,
+  PaneKind,
+  SplitDir,
+  Tab,
+  Workspace,
+} from '../api/types';
 import { layoutLeaves, withRatio } from './layout';
 
 export interface SessionState {
@@ -38,10 +48,30 @@ export interface SessionState {
   // The pane the user last clicked/focused (paste target + focus ring).
   activePaneId: string | null;
   highlightPaneId: string | null;
+  // Live agent state per agent pane, fed by `agent_state` events and seeded
+  // from the snapshot (late joiners converge on refetch).
+  agentStates: Record<string, AgentState>;
   features: { desktop: boolean; preview: boolean };
   previewDefaultUrl: string;
   // Public Cloudflare tunnel URL from /api/health ('' → no tunnel).
   tunnelUrl: string;
+}
+
+// Badge label + @forge/ui tone for an agent state.
+export type BadgeTone = 'neutral' | 'success' | 'warning' | 'danger' | 'info' | 'accent';
+export function agentBadge(state: AgentState): { label: string; tone: BadgeTone } {
+  switch (state) {
+    case 'idle':
+      return { label: 'idle', tone: 'success' };
+    case 'working':
+      return { label: 'working', tone: 'info' };
+    case 'blocked':
+      return { label: 'blocked', tone: 'warning' };
+    case 'waiting_subagents':
+      return { label: 'subagents', tone: 'neutral' };
+    case 'error':
+      return { label: 'error', tone: 'danger' };
+  }
 }
 
 // Display title for a pane: its server title, else the tail of its id.
@@ -88,12 +118,13 @@ export function createSessionStore() {
     activeTabId: null,
     activePaneId: null,
     highlightPaneId: null,
+    agentStates: {},
     features: { desktop: false, preview: false },
     previewDefaultUrl: '',
     tunnelUrl: '',
   });
 
-  let conn: EventConnection | null = null;
+  let socket: ForgeSocket | null = null;
   let refreshTimer: number | undefined;
   let inFlight = false;
   let pending = false;
@@ -115,11 +146,18 @@ export function createSessionStore() {
     inFlight = true;
     try {
       const snap = await fetchState();
+      // Seed agent states from the snapshot so late joiners/reconnects
+      // converge even when they missed the live events.
+      const agentStates: Record<string, AgentState> = {};
+      for (const p of snap.panes) {
+        if (p.agent && p.agent_state) agentStates[p.id] = p.agent_state;
+      }
       setState({
         workspaces: snap.workspaces,
         tabs: snap.tabs,
         panes: snap.panes,
         layouts: snap.layouts,
+        agentStates,
         error: null,
       });
 
@@ -165,38 +203,24 @@ export function createSessionStore() {
     }, 500);
   }
 
-  function handleEvent(ev: BridgeEvent) {
-    if (ev.type === 'bridge_connected') {
-      setState('connected', true);
-      void loadHealth();
-      void doRefresh();
-      return;
-    }
-    if (ev.type === 'bridge_disconnected') {
-      setState('connected', false);
-      return;
-    }
-    // Agent-driven reveals: the bridge already created/reused the pane (every
-    // browser gets this broadcast — creating panes here would duplicate them);
-    // we just select what it names.
-    if (ev.type === 'ui.open_url' || ev.type === 'ui.open_desktop') {
-      const wsId = typeof ev.workspace_id === 'string' ? ev.workspace_id : '';
-      const tabId = typeof ev.tab_id === 'string' ? ev.tab_id : '';
-      const paneId = typeof ev.pane_id === 'string' ? ev.pane_id : '';
-      void doRefresh().then(() => {
-        if (wsId && state.workspaces.some((w) => w.id === wsId)) {
-          setState('activeWorkspaceId', wsId);
-        }
-        if (tabId && state.tabs.some((t) => t.id === tabId)) selectTab(tabId);
-        if (paneId && state.panes.some((p) => p.id === paneId)) {
-          setState('activePaneId', paneId);
-          setState('highlightPaneId', paneId);
-        }
-      });
-      return;
-    }
-    // state_changed, pane_exited, anything new → converge via refetch.
-    scheduleRefresh();
+  // Agent-driven reveals: the bridge already created/reused the pane (every
+  // browser gets this broadcast — creating panes here would duplicate them);
+  // we just select what it names.
+  function revealFromHint(data: unknown) {
+    const ev = (data ?? {}) as Record<string, unknown>;
+    const wsId = typeof ev.workspace_id === 'string' ? ev.workspace_id : '';
+    const tabId = typeof ev.tab_id === 'string' ? ev.tab_id : '';
+    const paneId = typeof ev.pane_id === 'string' ? ev.pane_id : '';
+    void doRefresh().then(() => {
+      if (wsId && state.workspaces.some((w) => w.id === wsId)) {
+        setState('activeWorkspaceId', wsId);
+      }
+      if (tabId && state.tabs.some((t) => t.id === tabId)) selectTab(tabId);
+      if (paneId && state.panes.some((p) => p.id === paneId)) {
+        setState('activePaneId', paneId);
+        setState('highlightPaneId', paneId);
+      }
+    });
   }
 
   function setActivePane(paneId: string | null) {
@@ -235,8 +259,8 @@ export function createSessionStore() {
     }
   }
 
-  async function addWorkspace() {
-    const wsId = await guard(() => createWorkspace());
+  async function addWorkspace(opts?: { name?: string; root?: string }) {
+    const wsId = await guard(() => createWorkspace(opts?.name, opts?.root));
     await doRefresh();
     if (wsId) selectWorkspace(wsId);
   }
@@ -250,7 +274,7 @@ export function createSessionStore() {
   }
 
   // Open a pane in the active tab, splitting the current display pane.
-  async function addPane(kind: PaneKind, opts?: { url?: string; cwd?: string }) {
+  async function addPane(kind: PaneKind, opts?: { url?: string; cwd?: string; agent?: string }) {
     const tabId = state.activeTabId;
     if (!tabId) return;
     const target = displayPaneId(state);
@@ -259,8 +283,10 @@ export function createSessionStore() {
         tab_id: tabId,
         kind,
         url: kind === 'web' ? (opts?.url ?? state.previewDefaultUrl ?? '') : undefined,
-        cwd: opts?.cwd ?? (kind === 'files' ? currentDir() : undefined),
+        // Agent panes always start in the workspace root (server default).
+        cwd: opts?.agent ? undefined : (opts?.cwd ?? (kind === 'files' ? currentDir() : undefined)),
         target: target ? { pane_id: target, dir: 'row' } : undefined,
+        agent: opts?.agent,
       }),
     );
     await doRefresh();
@@ -357,30 +383,52 @@ export function createSessionStore() {
     }
   }
 
-  function start(token: string) {
+  function start(_token: string) {
     setState('connected', true);
     void loadHealth();
     void refresh();
-    conn = connectEvents(
-      token,
-      handleEvent,
-      () => setState('connected', true),
-      () => {
-        // Connection dropped (or never opened). Show it — and if the token has
-        // expired, stop the event stream from retrying a dead token forever.
-        setState('connected', false);
-        if (tokenExpired()) {
-          conn?.close();
-          conn = null;
-          forceUnauthorized();
-        }
-      },
-    );
+    // Forge event socket: auto-reconnects with backoff, re-reading the stored
+    // token on each attempt. No subscribe() call = all topics.
+    socket = api.ws.connect();
+    socket.on('open', () => {
+      setState('connected', true);
+      void loadHealth();
+      void doRefresh();
+    });
+    socket.on('close', () => {
+      // Connection dropped (or never opened). Show it — and if the token has
+      // expired, stop the socket from retrying a dead token forever.
+      setState('connected', false);
+      if (tokenExpired()) {
+        socket?.close();
+        socket = null;
+        forceUnauthorized();
+      }
+    });
+    // state_changed / pane_exited → converge via debounced refetch.
+    socket.onEvent('state_changed', () => scheduleRefresh());
+    socket.onEvent('pane_exited', (data) => {
+      const ev = (data ?? {}) as Record<string, unknown>;
+      if (typeof ev.pane_id === 'string') {
+        setState('agentStates', ev.pane_id, undefined!);
+      }
+      scheduleRefresh();
+    });
+    // Live agent badges: low-latency, no snapshot refetch (the snapshot's
+    // agent_state field reconciles on the next refresh anyway).
+    socket.onEvent('agent_state', (data) => {
+      const ev = (data ?? {}) as Record<string, unknown>;
+      if (typeof ev.pane_id === 'string' && typeof ev.state === 'string') {
+        setState('agentStates', ev.pane_id, ev.state as AgentState);
+      }
+    });
+    socket.onEvent('ui.open_url', revealFromHint);
+    socket.onEvent('ui.open_desktop', revealFromHint);
   }
 
   function stop() {
-    conn?.close();
-    conn = null;
+    socket?.close();
+    socket = null;
     if (refreshTimer != null) {
       clearTimeout(refreshTimer);
       refreshTimer = undefined;

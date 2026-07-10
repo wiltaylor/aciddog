@@ -10,14 +10,19 @@ pub mod layout;
 pub mod pty;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 
+use forge_server::EventBus;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 use layout::{Direction, LayoutNode, Position};
 use pty::PtySession;
+
+/// Harnesses `aciddog-run run <name>` accepts. The name becomes an argv
+/// element of the spawned runner, so it is allowlisted, never sanitized.
+pub const HARNESSES: &[&str] = &["claude", "codex", "copilot", "opencode", "pi", "omp"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,6 +40,9 @@ pub struct Workspace {
     /// positive integer, reused after close (desktop-up is idempotent).
     pub number: u32,
     pub name: String,
+    /// Root directory: default cwd for the workspace's terminals and agents,
+    /// and the target of workspace-scope package deploys. Confined to fs_root.
+    pub root: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -57,6 +65,13 @@ pub struct Pane {
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Harness name when this terminal runs `aciddog-run run <harness>`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Latest agent state (idle|working|blocked|waiting_subagents|error),
+    /// kept in the snapshot so late-joining browsers converge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_state: Option<String>,
 }
 
 /// The `GET /api/state` body (see `src/api/types.ts`).
@@ -116,6 +131,8 @@ pub struct OpenPane {
     pub cwd: Option<PathBuf>,
     pub url: Option<String>,
     pub target: Option<SplitTarget>,
+    /// Launch `aciddog-run run <harness>` instead of the shell.
+    pub agent: Option<String>,
 }
 
 pub struct Sessions {
@@ -124,27 +141,41 @@ pub struct Sessions {
     shell: String,
     scrollback: usize,
     home: PathBuf,
-    ui_tx: broadcast::Sender<String>,
+    /// Confinement root for workspace root directories (same contract as the
+    /// fs/git endpoints).
+    fs_root: PathBuf,
+    /// Program spawned for agent panes (`aciddog-run`, PATH or override).
+    aciddog_run_bin: String,
+    /// Self-handle for spawning per-agent-pane monitor tasks from `&self`.
+    self_ref: Weak<Sessions>,
+    bus: EventBus,
     exit_tx: mpsc::UnboundedSender<String>,
 }
 
 impl Sessions {
     /// Returns the store plus the receiver the pane-exit reaper task drains.
+    /// Session events are published on the forge [`EventBus`], fanned out to
+    /// browsers over `/api/events` (SSE) and `/api/ws` (WebSocket).
     pub fn new(
         shell: String,
         scrollback: usize,
         home: PathBuf,
-        ui_tx: broadcast::Sender<String>,
+        fs_root: PathBuf,
+        aciddog_run_bin: String,
+        bus: EventBus,
     ) -> (Arc<Sessions>, mpsc::UnboundedReceiver<String>) {
         let (exit_tx, exit_rx) = mpsc::unbounded_channel();
         (
-            Arc::new(Sessions {
+            Arc::new_cyclic(|self_ref| Sessions {
                 state: Mutex::new(SessionState::default()),
                 ptys: Mutex::new(HashMap::new()),
                 shell,
                 scrollback,
                 home,
-                ui_tx,
+                fs_root,
+                aciddog_run_bin,
+                self_ref: self_ref.clone(),
+                bus,
                 exit_tx,
             }),
             exit_rx,
@@ -173,8 +204,12 @@ impl Sessions {
     pub fn create_workspace(
         &self,
         name: Option<String>,
-        cwd: Option<PathBuf>,
+        root: Option<PathBuf>,
     ) -> Result<String, SessionError> {
+        let root = match root {
+            Some(p) => self.validate_root(&p)?,
+            None => self.home.clone(),
+        };
         let (ws_id, tab_id) = {
             let mut s = self.state.lock().unwrap();
             let number = (1..)
@@ -187,6 +222,7 @@ impl Sessions {
                 id: ws_id.clone(),
                 number,
                 name,
+                root: root.display().to_string(),
             });
             s.next_tab += 1;
             let tab_id = format!("t{}", s.next_tab);
@@ -199,19 +235,43 @@ impl Sessions {
             (ws_id, tab_id)
         };
 
-        // Seed the first terminal; a workspace whose shell fails to spawn is
-        // still usable (empty tab with an add-pane prompt).
+        // Seed the first terminal (cwd defaults to the workspace root); a
+        // workspace whose shell fails to spawn is still usable (empty tab
+        // with an add-pane prompt).
         if let Err(e) = self.open_pane(OpenPane {
             tab_id,
             kind: PaneKind::Terminal,
-            cwd,
+            cwd: None,
             url: None,
             target: None,
+            agent: None,
         }) {
             tracing::warn!("seed terminal for {ws_id}: {e}");
             self.emit_state_changed("workspace_created");
         }
         Ok(ws_id)
+    }
+
+    /// Expand `~`, canonicalise + confine a workspace root: must be an
+    /// existing directory under `fs_root` (the fs/git endpoints' contract,
+    /// via the same `files::resolve` primitive).
+    fn validate_root(&self, p: &Path) -> Result<PathBuf, SessionError> {
+        let raw = p.display().to_string();
+        let canon = crate::files::resolve(&self.fs_root, &raw).map_err(|e| {
+            SessionError::BadRequest(match e {
+                crate::files::FsError::NotFound(p) => format!("root not found: {p}"),
+                crate::files::FsError::Forbidden(p) => {
+                    format!("root is outside the allowed file root: {p}")
+                }
+                crate::files::FsError::Io(m) => format!("root {raw}: {m}"),
+            })
+        })?;
+        if !canon.is_dir() {
+            return Err(SessionError::BadRequest(format!(
+                "root {raw} is not a directory"
+            )));
+        }
+        Ok(canon)
     }
 
     pub fn close_workspace(&self, id: &str) -> Result<(), SessionError> {
@@ -359,6 +419,19 @@ impl Sessions {
     /* ------------------------------- panes ------------------------------- */
 
     pub fn open_pane(&self, req: OpenPane) -> Result<Pane, SessionError> {
+        if let Some(agent) = &req.agent {
+            if !HARNESSES.contains(&agent.as_str()) {
+                return Err(SessionError::BadRequest(format!(
+                    "unknown agent harness '{agent}'"
+                )));
+            }
+            if req.kind != PaneKind::Terminal {
+                return Err(SessionError::BadRequest(
+                    "agent panes must be terminals".into(),
+                ));
+            }
+        }
+
         // Reserve the pane against the tab, but spawn the PTY outside the lock.
         let pane = {
             let mut s = self.state.lock().unwrap();
@@ -368,12 +441,18 @@ impl Sessions {
                 .find(|t| t.id == req.tab_id)
                 .ok_or_else(|| SessionError::NotFound(format!("tab {}", req.tab_id)))?;
             let workspace_id = tab.workspace_id.clone();
+            let ws_root = s
+                .workspaces
+                .iter()
+                .find(|w| w.id == workspace_id)
+                .map(|w| PathBuf::from(&w.root));
             s.next_pane += 1;
             let id = format!("p{}", s.next_pane);
             let cwd = match req.kind {
                 PaneKind::Terminal | PaneKind::Files => Some(
                     req.cwd
                         .clone()
+                        .or(ws_root)
                         .unwrap_or_else(|| self.home.clone())
                         .display()
                         .to_string(),
@@ -384,24 +463,40 @@ impl Sessions {
                 PaneKind::Web => Some(req.url.clone().unwrap_or_default()),
                 _ => None,
             };
+            let title = match &req.agent {
+                Some(agent) => agent.clone(),
+                None => default_title(req.kind, url.as_deref(), &self.shell),
+            };
             Pane {
                 id,
                 workspace_id,
                 tab_id: req.tab_id.clone(),
                 kind: req.kind,
-                title: default_title(req.kind, url.as_deref(), &self.shell),
+                title,
                 cwd,
                 url,
+                agent: req.agent.clone(),
+                // aciddog-run's initial state is `working` until the harness
+                // settles; the monitor task corrects this shortly.
+                agent_state: req.agent.as_ref().map(|_| "working".to_string()),
             }
         };
 
         let pty = if req.kind == PaneKind::Terminal {
             let cwd = PathBuf::from(pane.cwd.as_deref().unwrap());
             let cwd = if cwd.is_dir() { cwd } else { self.home.clone() };
+            let (program, args) = match &req.agent {
+                Some(harness) => (
+                    self.aciddog_run_bin.as_str(),
+                    vec!["run".to_string(), harness.clone()],
+                ),
+                None => (self.shell.as_str(), Vec::new()),
+            };
             match PtySession::spawn(
                 pane.id.clone(),
                 &pane.workspace_id,
-                &self.shell,
+                program,
+                &args,
                 &cwd,
                 self.scrollback,
                 self.exit_tx.clone(),
@@ -464,10 +559,53 @@ impl Sessions {
         }
 
         if let Some(pty) = pty {
+            // Agent panes get a monitor task that follows the aciddog-run
+            // status socket; its lifetime is tied to the PTY's exit watch.
+            if pane.agent.is_some() {
+                match (pty.child_pid(), tokio::runtime::Handle::try_current()) {
+                    (Some(pid), Ok(handle)) => {
+                        if let Some(sessions) = self.self_ref.upgrade() {
+                            handle.spawn(crate::agentmon::monitor(
+                                pane.id.clone(),
+                                pid,
+                                sessions,
+                                pty.exited(),
+                            ));
+                        }
+                    }
+                    (None, _) => {
+                        tracing::warn!(pane = %pane.id, "agent pane has no child pid; state untracked");
+                    }
+                    // No tokio runtime (sync unit tests): skip monitoring.
+                    (_, Err(_)) => {}
+                }
+            }
             self.ptys.lock().unwrap().insert(pane.id.clone(), pty);
         }
         self.emit_state_changed("pane_opened");
         Ok(pane)
+    }
+
+    /// Record an agent pane's state and broadcast it as an `agent_state`
+    /// event. Idempotent and tolerant of a vanished pane (the monitor task
+    /// races pane close, like the exit reaper does).
+    pub fn set_agent_state(&self, pane_id: &str, state: &str) {
+        {
+            let mut s = self.state.lock().unwrap();
+            let Some(pane) = s.panes.iter_mut().find(|p| p.id == pane_id) else {
+                return;
+            };
+            if pane.agent.is_none() || pane.agent_state.as_deref() == Some(state) {
+                return;
+            }
+            pane.agent_state = Some(state.to_string());
+        }
+        // A dedicated event (not `state_changed`): badges want low latency
+        // without triggering the debounced full-snapshot refetch.
+        self.bus.publish(
+            "agent_state",
+            serde_json::json!({ "pane_id": pane_id, "state": state }),
+        );
     }
 
     pub fn close_pane(&self, pane_id: &str) -> Result<(), SessionError> {
@@ -565,9 +703,8 @@ impl Sessions {
     pub fn handle_pane_exit(&self, pane_id: &str) {
         self.ptys.lock().unwrap().remove(pane_id);
         if self.remove_pane_from_state(pane_id) {
-            let _ = self
-                .ui_tx
-                .send(serde_json::json!({ "type": "pane_exited", "pane_id": pane_id }).to_string());
+            self.bus
+                .publish("pane_exited", serde_json::json!({ "pane_id": pane_id }));
             self.emit_state_changed("pane_exited");
         }
     }
@@ -602,6 +739,7 @@ impl Sessions {
             cwd: None,
             url: Some(url.to_string()),
             target: None,
+            agent: None,
         })?;
         Ok((tab_id, pane.id))
     }
@@ -628,6 +766,7 @@ impl Sessions {
             cwd: None,
             url: None,
             target: None,
+            agent: None,
         })?;
         Ok((tab_id, pane.id))
     }
@@ -679,19 +818,32 @@ impl Sessions {
         }
     }
 
-    /// Broadcast a `ui.*` focus hint (agent socket / desktop watcher) onto the
-    /// same bus the session events use.
-    pub fn emit_ui(&self, event: serde_json::Value) {
-        if self.ui_tx.send(event.to_string()).is_err() {
-            tracing::debug!("UI event dropped: no browser connected");
+    /// Test-only: flag a pane as an agent pane without spawning aciddog-run.
+    #[cfg(test)]
+    pub fn mark_agent_for_test(&self, pane_id: &str) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(p) = s.panes.iter_mut().find(|p| p.id == pane_id) {
+            p.agent = Some("claude".into());
+            p.agent_state = Some("working".into());
         }
     }
 
+    /// Broadcast a `ui.*` focus hint (agent socket / desktop watcher) onto the
+    /// same bus the session events use. The event's `type` field is the topic
+    /// (e.g. `ui.open_url`), so `@forge/client`'s `events.on('ui.open_url', …)`
+    /// receives the whole payload.
+    pub fn emit_ui(&self, event: serde_json::Value) {
+        let topic = event
+            .get("type")
+            .and_then(|t| t.as_str())
+            .unwrap_or("ui")
+            .to_string();
+        self.bus.publish(topic, event);
+    }
+
     fn emit_state_changed(&self, reason: &str) {
-        // send() failing just means no SSE client is connected.
-        let _ = self
-            .ui_tx
-            .send(serde_json::json!({ "type": "state_changed", "reason": reason }).to_string());
+        self.bus
+            .publish("state_changed", serde_json::json!({ "reason": reason }));
     }
 }
 
@@ -717,8 +869,14 @@ mod tests {
     use super::*;
 
     fn make() -> Arc<Sessions> {
-        let (tx, _rx) = broadcast::channel(64);
-        let (sessions, _exit_rx) = Sessions::new("/bin/sh".into(), 4096, PathBuf::from("/"), tx);
+        let (sessions, _exit_rx) = Sessions::new(
+            "/bin/sh".into(),
+            4096,
+            PathBuf::from("/"),
+            PathBuf::from("/"),
+            "aciddog-run".into(),
+            EventBus::new(),
+        );
         sessions
     }
 
@@ -729,6 +887,7 @@ mod tests {
             cwd: None,
             url: Some("http://example.com/x".into()),
             target: None,
+            agent: None,
         })
         .unwrap()
     }
@@ -843,6 +1002,7 @@ mod tests {
                     dir: Direction::Col,
                     position: Position::Before,
                 }),
+                agent: None,
             })
             .unwrap();
         let snap = s.snapshot();
@@ -896,6 +1056,143 @@ mod tests {
         assert!(s.snapshot().panes.is_empty());
         s.handle_pane_exit(&pane); // second exit report: no panic, no change
         assert!(s.snapshot().panes.is_empty());
+    }
+
+    #[test]
+    fn workspace_root_is_stored_and_seeds_pane_cwd() {
+        let s = make();
+        let ws = s
+            .create_workspace(None, Some(PathBuf::from("/tmp")))
+            .unwrap();
+        let snap = s.snapshot();
+        let workspace = snap.workspaces.iter().find(|w| w.id == ws).unwrap();
+        assert_eq!(workspace.root, "/tmp");
+        assert_eq!(snap.panes[0].cwd.as_deref(), Some("/tmp"));
+
+        // Panes opened later without a cwd inherit the workspace root too.
+        let tab = snap.tabs[0].id.clone();
+        let p = s
+            .open_pane(OpenPane {
+                tab_id: tab,
+                kind: PaneKind::Files,
+                cwd: None,
+                url: None,
+                target: None,
+                agent: None,
+            })
+            .unwrap();
+        assert_eq!(p.cwd.as_deref(), Some("/tmp"));
+    }
+
+    #[test]
+    fn workspace_root_is_validated() {
+        let s = make();
+        // Nonexistent path.
+        assert!(matches!(
+            s.create_workspace(None, Some(PathBuf::from("/nonexistent-aciddog"))),
+            Err(SessionError::BadRequest(_))
+        ));
+        // A file, not a directory.
+        assert!(matches!(
+            s.create_workspace(None, Some(PathBuf::from("/etc/hostname"))),
+            Err(SessionError::BadRequest(_))
+        ));
+        // Outside fs_root.
+        let (confined, _rx) = Sessions::new(
+            "/bin/sh".into(),
+            4096,
+            PathBuf::from("/tmp"),
+            PathBuf::from("/tmp"),
+            "aciddog-run".into(),
+            EventBus::new(),
+        );
+        assert!(matches!(
+            confined.create_workspace(None, Some(PathBuf::from("/etc"))),
+            Err(SessionError::BadRequest(_))
+        ));
+    }
+
+    #[test]
+    fn agent_pane_sets_metadata_and_validates_harness() {
+        let s = make();
+        let _ws = s.create_workspace(None, None).unwrap();
+        let tab = s.snapshot().tabs[0].id.clone();
+
+        assert!(matches!(
+            s.open_pane(OpenPane {
+                tab_id: tab.clone(),
+                kind: PaneKind::Terminal,
+                cwd: None,
+                url: None,
+                target: None,
+                agent: Some("rm -rf /".into()),
+            }),
+            Err(SessionError::BadRequest(_))
+        ));
+        assert!(matches!(
+            s.open_pane(OpenPane {
+                tab_id: tab.clone(),
+                kind: PaneKind::Web,
+                cwd: None,
+                url: None,
+                target: None,
+                agent: Some("claude".into()),
+            }),
+            Err(SessionError::BadRequest(_))
+        ));
+
+        // A valid harness: metadata is set even though the aciddog-run binary
+        // may be missing in the test environment (spawn failure is fine to
+        // assert separately — portable-pty spawn fails fast on missing bins).
+        match s.open_pane(OpenPane {
+            tab_id: tab,
+            kind: PaneKind::Terminal,
+            cwd: None,
+            url: None,
+            target: None,
+            agent: Some("claude".into()),
+        }) {
+            Ok(p) => {
+                assert_eq!(p.agent.as_deref(), Some("claude"));
+                assert_eq!(p.agent_state.as_deref(), Some("working"));
+                assert_eq!(p.title, "claude");
+            }
+            Err(SessionError::Spawn(_)) => {} // binary not on PATH here
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+
+    #[test]
+    fn set_agent_state_updates_and_tolerates_missing_panes() {
+        let s = make();
+        let _ws = s.create_workspace(None, None).unwrap();
+        let snap = s.snapshot();
+        let term = snap.panes[0].id.clone();
+
+        // Non-agent pane: ignored.
+        s.set_agent_state(&term, "idle");
+        assert!(s.snapshot().panes[0].agent_state.is_none());
+
+        // Vanished pane: no panic.
+        s.set_agent_state("p-gone", "idle");
+
+        // Agent pane: state recorded (fake the agent metadata directly since
+        // spawning aciddog-run isn't possible in unit tests).
+        {
+            let mut st = s.state.lock().unwrap();
+            let pane = st.panes.iter_mut().find(|p| p.id == term).unwrap();
+            pane.agent = Some("claude".into());
+            pane.agent_state = Some("working".into());
+        }
+        s.set_agent_state(&term, "blocked");
+        let snap = s.snapshot();
+        assert_eq!(snap.panes[0].agent_state.as_deref(), Some("blocked"));
+        // Idempotent on repeat.
+        s.set_agent_state(&term, "blocked");
+        assert_eq!(
+            s.snapshot().panes[0].agent_state.as_deref(),
+            Some("blocked")
+        );
     }
 
     #[test]

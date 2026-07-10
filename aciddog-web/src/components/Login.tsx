@@ -1,7 +1,7 @@
 import { createSignal, Show } from 'solid-js';
 import { LogIn, Lock, User, SquareTerminal } from 'lucide-solid';
 
-import { Button, Card, Input } from '../forge/ui';
+import { Button, Card, Input } from '@forge/ui';
 import { useAuth } from '../auth/AuthProvider';
 
 export default function Login() {

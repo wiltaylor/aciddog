@@ -14,52 +14,94 @@ env prefix is a legacy naming choice).
 
 ## Architecture (built)
 
-- **`bridge/`** — Rust (axum + tokio) session host on `127.0.0.1:8787`, behind
-  JWT login. It owns the model: **workspaces → tabs → typed panes**
+- **`bridge/`** — Rust session host on `127.0.0.1:8787`, built as a
+  **forge-server app** (the Forge framework is the sibling repo `../../forge`,
+  consumed as a Cargo path dep with the `vnc` feature; axum 0.8). forge
+  provides login/JWT (`FORGE_JWT_SECRET`/`FORGE_AUTH_USERS`, argon2), the event
+  bus (`/api/events` SSE + `/api/ws`), the VNC widget, the doc store and
+  single-binary SPA embedding (rust-embed, release builds); the bridge's own
+  routes are `merge()`d into forge's router in `main.rs`. It owns the model:
+  **workspaces → tabs → typed panes**
   (`terminal | desktop | web | files`), with a per-tab **split tree** layout
   (`bridge/src/sessions/layout.rs`; split nodes carry stable numeric ids for
-  ratio updates). All state is in-memory: boot bootstraps one workspace/tab/
-  terminal; closing the last workspace recreates it; restart = fresh.
+  ratio updates). Workspaces carry a **root directory** (validated + confined
+  to `fs_root`, default `$HOME`) — the default cwd for terminals/agents and
+  the target of workspace-scope package deploys. All state is in-memory: boot
+  bootstraps one workspace/tab/terminal; closing the last workspace recreates
+  it; restart = fresh.
   - `bridge/src/sessions/mod.rs` — the `Sessions` store (std mutexes, never
     held across await; PTY spawn happens between two lock sections with
-    re-validation). Every mutation emits `{type:"state_changed"}` on the one
-    broadcast bus (`ui_tx`) that SSE forwards.
+    re-validation). It holds the forge `EventBus`; every mutation publishes on
+    topic `state_changed` (plus `pane_exited`, `agent_state`, `ui.open_url`,
+    `ui.open_desktop`), fanned out by forge over `/api/ws` and SSE. **Agent
+    panes**: `pane/open` with `agent: <harness>` (allowlisted:
+    claude/codex/copilot/opencode/pi/omp) spawns `aciddog-run run <harness>`
+    instead of the shell, cwd = the workspace root.
+  - `bridge/src/agentmon.rs` — per-agent-pane monitor task: poll-connects to
+    aciddog-run's NDJSON JSON-RPC unix socket (`$XDG_RUNTIME_DIR/aciddog-run/
+    <child-pid>.sock` — path mirrored from aciddog-run/src/dirs.rs; never read
+    the registry json, it's written before the socket binds), subscribes to
+    `state.changed`, and mirrors states (idle|working|blocked|
+    waiting_subagents|error) into `Pane.agent_state` + `agent_state` bus
+    events via `Sessions::set_agent_state`. Task lifetime is tied to the
+    PTY's exit watch — no JoinHandle bookkeeping.
   - `bridge/src/sessions/pty.rs` — one `PtySession` per terminal pane
-    (portable-pty): shell from `HERDR_WEB_SHELL`/`$SHELL`, env `TERM` +
-    `HERDR_WORKSPACE_ID` (name kept so the container bashrc and `webui` CLI
-    are untouched). A reader thread appends to a 256KiB ring buffer AND
+    (portable-pty): spawns `program + args` (the shell from
+    `HERDR_WEB_SHELL`/`$SHELL`, or `aciddog-run run <harness>` from
+    `HERDR_WEB_ACIDDOG_RUN_BIN`), env `TERM` + `HERDR_WORKSPACE_ID` (name kept
+    so the container bashrc and `webui` CLI are untouched); `child_pid()`
+    feeds agentmon. A reader thread appends to a 256KiB ring buffer AND
     broadcasts **under one lock** — that makes `attach()` (snapshot +
     subscribe under the same lock) gap- and duplicate-free. A wait thread
     reaps the child and reports exits to a reaper task
     (`handle_pane_exit`, idempotent — explicit close races the reaper).
     PTY size = min cols × min rows across attached WS clients.
-  - `bridge/src/term.rs` — `GET /api/term/:pane_id` WebSocket: binary =
-    raw PTY bytes (scrollback replay first), text = JSON control
-    (`{"type":"resize",cols,rows}`); server pings every 30s (Cloudflare idles
-    quiet streams); Text `{"type":"exit"}` + Close on shell exit. Auth is
-    checked in-handler via `?token=` so failures carry app close codes:
-    **4401** unauthorized (client force-logs-out), **4404** no such pane.
+  - `bridge/src/term.rs` — `GET /api/term/{pane_id}` WebSocket speaking the
+    **forge widget wire protocol** (docs/widgets-protocol.md in the forge repo)
+    so `@forge/term`'s `<Terminal>` drives it unmodified — but backed by the
+    persistent per-pane PTY: first frame `{"type":"start",cols,rows}` →
+    `{"type":"ready"}` → one binary frame of ANSI reset (`\x1bc`) + scrollback
+    (reset makes replay idempotent; the widget doesn't clear on connect) → raw
+    byte streaming. `{"type":"resize"}` control; `{"type":"exit"}` + Close on
+    shell exit; server pings every 30s (Cloudflare idles quiet streams). Auth
+    in-handler via `?token=` (forge JWT) with app close codes **4401**/**4404**.
     A lagging client is closed (it reconnects for a clean replay).
-  - Routes (`bridge/src/routes.rs`): `GET /api/state` (flat snapshot:
-    workspaces/tabs/panes/layouts keyed by tab), POST mutations
-    `workspace|tab/create|close|rename`, `pane/open|close|rename|focus|
-    set_url`, `layout/ratio`. `POST /api/auth/login` → JWT + preview cookie.
-    `GET|POST /api/events` = SSE (POST + fetch-stream because Cloudflare
-    buffers GET streams) forwarding the bus verbatim. `/api/agent/image`
-    writes the paste then types its path into the pane's PTY. `/api/fs/*`,
-    `/api/git/*`, `/api/plugins/*`, `/api/desktop/ensure`, `/internal/*`
-    auth_request gates unchanged from before the rewrite.
-  - Config from env only (`.env.example`): `HERDR_WEB_USER`/`PASS_HASH`/
-    `JWT_SECRET`/`ADDR`/`FS_ROOT`/`SHELL`/`SCROLLBACK_BYTES`/… Helper bins:
-    `hash`, `previewproxy`, `webui`.
-- **Frontend** — `src/api/` (client + SSE + types mirroring the bridge model),
-  `src/state/session.ts` (store; debounced `/api/state` refetch on every
-  `state_changed`), `src/state/layout.ts` (pure split-tree → fractional rects,
-  dividers, `withRatio`; unit-tested), `src/components/`.
-  - `Terminal.tsx` — xterm.js attached to the pane WS: binary → `term.write`,
-    `onData` → binary, `onResize` → resize frame; `term.reset()` on open makes
-    the replay idempotent; reconnect with 500ms→8s backoff, stopping on
-    4401/4404/1000 or an expired token.
+  - Routes (`bridge/src/routes.rs`, merged into forge's router — custom routes
+    sit OUTSIDE forge's auth middleware, so every handler extracts `AuthUser`,
+    which validates forge JWTs via forge's own `decode_token`): `GET /api/state`
+    (flat snapshot), POST mutations `workspace|tab/create|close|rename`,
+    `pane/open|close|rename|focus|set_url`, `layout/ratio`, `/api/agent/image`,
+    `/api/fs/*`, `/api/git/*`, `/api/pkg/*`, `/api/desktop/ensure`,
+    `GET /api/bridge/info` (features/tunnel URL — forge owns `/api/health`),
+    `POST /api/preview/session` (mints the preview cookie from the caller's
+    JWT), and `/preview/{*target}` (`bridge/src/preview.rs`, the folded-in
+    proxy, gated on that cookie). Login/`/api/ws`/`/api/events`/
+    `/api/desktop/vnc` are forge's. Error responses use the forge envelope
+    (`{ok:false, error}`); success bodies are plain JSON with no `ok` key
+    (`@forge/client` returns them raw).
+  - Config from env only (`.env.example`): forge's `FORGE_JWT_SECRET`/
+    `AUTH_USERS`/`HOST`/`PORT`/`VNC_ENABLE`/`DESKTOP_ALLOW_HOSTS` + app-specific
+    `HERDR_WEB_FS_ROOT`/`SHELL`/`SCROLLBACK_BYTES`/…. **Unset FORGE_JWT_SECRET
+    = open mode** (no auth; login screen skipped — the container entrypoint
+    mints an ephemeral secret so the demo never runs open). Helper bin:
+    `webui` (hash → forge's `forge-hash`; previewproxy folded into the bridge).
+- **Frontend** — `src/api/client.ts` is a façade over **`@forge/client`**'s
+  `createClient()` (exported as `api`): `api.auth.login` (+ auto-mints the
+  preview cookie), `api.request` for the bridge routes, `api.wsUrl(...)` for
+  widget sockets, `api.ws.connect()` for events. `src/state/session.ts` (store;
+  subscribes `state_changed`/`pane_exited`/`ui.*` topics on the auto-reconnecting
+  forge socket; debounced `/api/state` refetch), `src/state/layout.ts` (pure
+  split-tree → fractional rects, dividers, `withRatio`; unit-tested),
+  `src/components/`.
+  - `Terminal.tsx` — thin wrapper around **`@forge/term`**'s `<Terminal
+    url={termSocketUrl(paneId)} mode="local" toolbar={false}>`; adds the
+    500ms→8s reconnect backoff via the `ref` API (the widget has none),
+    stopping after shell exit or an expired token (server-side reset+replay
+    keeps reconnects idempotent).
+  - `Desktop.tsx` — **`@forge/desktop`**'s `<VncViewer url={vncSocketUrl()}
+    host="127.0.0.1" port={5900+N}>` after `POST /api/desktop/ensure` → N; the
+    bridge decodes RFB server-side and streams RGBA rects (no noVNC, no
+    websockify).
   - `PaneGrid.tsx` — renders a tab's grid **flat**: stable-keyed `<For>` over
     leaf ids, absolute positioning from `paneRects` (tree refetches never
     remount xterm/VNC/iframe), body switches on pane kind → `Terminal` /
@@ -68,62 +110,74 @@ env prefix is a legacy naming choice).
   - `App.tsx` keeps one hidden/shown `<PaneGrid>` view-layer per tab of the
     active workspace (WS/VNC/iframe survive tab switches; switching workspaces
     unmounts). `TabStrip.tsx` = server tabs + add-tab + add-pane-of-kind
-    buttons (desktop/web gated on `/api/health` features).
+    buttons (desktop/web gated on `/api/health` features) + the **Launch
+    agent** dropdown (Bot icon; lazily fetches `/api/pkg/harnesses`, filters
+    `detected`, opens a terminal pane with `agent: <harness>`).
+  - **Agent badges**: `session.ts` keeps `agentStates` (pane id → state), fed
+    by `agent_state` events and seeded from the snapshot's
+    `pane.agent_state`; `agentBadge()` maps states to `@forge/ui` Badge tones
+    rendered in the pane header by `PaneGrid.tsx`.
   - Selection (`activeWorkspaceId`/`activeTabId`/`activePaneId`) is
     client-side; the tab's `focused_pane_id` from the server is a hint.
     `ui.open_url`/`ui.open_desktop` SSE events are **server-side creations**
     (the bridge opened/reused the pane — `open_or_focus_web/desktop`) carrying
-    `workspace_id/tab_id/pane_id`; clients only refetch + select. Agent-status
-    UI was removed (may return later).
+    `workspace_id/tab_id/pane_id`; clients only refetch + select.
 
 ### Container (`Dockerfile`, `docker-compose.yml`, `docker/`)
 
 `just demo` builds one image (fedora, for current dev-tool versions) running the
-whole stack under supervisord (self-contained config, PID1 via compose
-`init: true`), behind nginx on **:8080** (only exposed port). The SPA/bridge
-build stages stay on node/rust bookworm.
-
-- nginx: SPA + `/api`→bridge + **`/api/term/` in its own location with
-  WebSocket upgrade headers** (the `/api/` block's `Connection ''` for SSE
-  would kill upgrades) + `/websockify`→websockify + `/preview/`→preview proxy.
+stack under supervisord (self-contained config, PID1 via compose `init: true`).
+**No nginx, no websockify**: the bridge (release build, SPA embedded) binds
+**0.0.0.0:8080** and serves everything itself. The forge repo is wired into the
+build as a BuildKit named context (compose `additional_contexts: forge:
+../../forge`); build stages replicate the on-disk layout (`/work/aciddog` +
+`/work/forge`) so the relative path/link deps resolve, and the forge frontend
+packages are built in a dedicated stage (forge's .dockerignore ships no dist).
 - OS user **`overseer`**; `/home/overseer` is a **named volume** (files +
   agent configs persist; pane layout is in-memory and resets). Dev tools
   (dnf): `git gh ripgrep nodejs npm golang rust cargo fastfetch`; standalone
   installers to `/usr/local/bin`: `just`, `uv`, `starship`.
 - **AI harnesses:** `docker/install-harnesses.sh` (a supervisord one-shot, runs
-  as overseer each start) installs the tools whose `HARNESS_*` env var is set,
-  into `$HOME/.local`. Covers claude-code/codex/copilot/pi (npm), omp, +
-  `HARNESS_EXTRA_NPM`. Env catalog is in `docker-compose.yml`.
+  as overseer each start) runs `aciddog-pkg harness install <name>` for each
+  set `HARNESS_*` env var (claude/codex/copilot/opencode/pi/omp), installing
+  into `$HOME/.local` (it writes `prefix=$HOME/.local` to `~/.npmrc` so
+  UI-triggered installs land there too). `HARNESS_AUTO_UPDATE=1` also updates
+  detected harnesses at boot; `HARNESS_EXTRA_NPM` is the npm escape hatch. Env
+  catalog is in `docker-compose.yml`. The `aciddog-run` and `aciddog-pkg`
+  binaries are built in the bridge stage and shipped at `/usr/local/bin`.
 - **Isolated per-workspace desktops:** each workspace gets its own X server —
   `desktop-up <N>` starts TigerVNC `Xvnc :N` (X server + VNC on 5900+N in one
-  process; `-AcceptSetDesktopSize` + noVNC `resizeSession` keep the X session
-  sized to its pane) + icewm (dark IceAdwaita; config via `docker/icewm/` →
-  `/etc/icewm`) (N = the workspace's server-assigned number, smallest free),
-  spawned lazily by the bridge
-  (`bridge/src/desktop.rs`) when first used. A pane's shell runs
+  process) + icewm (dark IceAdwaita; config via `docker/icewm/` → `/etc/icewm`)
+  (N = the workspace's server-assigned number, smallest free), spawned lazily
+  by the bridge (`bridge/src/desktop.rs`) when first used. A pane's shell runs
   `webui display` from `/etc/bashrc` (keyed on `HERDR_WORKSPACE_ID`, which the
-  bridge sets in the PTY env) to set `DISPLAY`. One websockify (TokenFile
-  plugin, `~/.webui/vnc-tokens`) fans out by `?token=N`. `desktop-watch <N>`
-  (`wmctrl` poll) makes the bridge create-or-focus a desktop pane and
-  broadcast `ui.open_desktop` when a window appears.
-- **Preview proxy** = `bridge/src/bin/previewproxy.rs` (separate binary, port
-  8788): `/preview/<abs target>` → fetch with target's Host → strip
-  `X-Frame-Options`/CSP, rewrite URLs. Auth: iframe subresources can't carry a
-  Bearer token, so login sets an `HttpOnly; Path=/preview` JWT cookie and nginx
-  `auth_request`s it (`/internal/preview-auth`); `/websockify` is gated via
-  `&auth=<jwt>` (`/internal/ws-auth`). SSRF guard: DNS-resolved + pinned;
-  link-local/metadata always blocked; loopback/RFC1918 allowed unless
-  `PREVIEW_ALLOW_PRIVATE=0`.
-- Credentials from compose env (`HERDR_WEB_USER`/`HERDR_WEB_PASS`);
+  bridge sets in the PTY env) to set `DISPLAY`. forge's VNC widget
+  (`WS /api/desktop/vnc`, `FORGE_DESKTOP_ALLOW_HOSTS=127.0.0.1`) connects
+  straight to `127.0.0.1:5900+N` — the viewer scales the desktop to the pane
+  (`scale="fit"`); client-driven X resizing (SetDesktopSize) is not part of
+  forge's protocol v1. `desktop-watch <N>` (`wmctrl` poll) makes the bridge
+  create-or-focus a desktop pane and publish `ui.open_desktop` when a window
+  appears.
+- **Preview proxy** = `bridge/src/preview.rs`, mounted at `/preview/{*target}`
+  on the bridge itself: fetch with target's Host → strip `X-Frame-Options`/CSP,
+  rewrite URLs. Auth: iframe subresources can't carry a Bearer token, so the
+  frontend `POST`s `/api/preview/session` right after login, which mints an
+  `HttpOnly; Path=/preview` cookie the handler validates in-line. SSRF guard:
+  DNS-resolved + pinned; link-local/metadata always blocked; loopback/RFC1918
+  allowed unless `PREVIEW_ALLOW_PRIVATE=0`.
+- Credentials from compose env (`FORGE_AUTH_USERS`; the entrypoint mints an
+  ephemeral `FORGE_JWT_SECRET` when unset so the container never runs open,
+  and syncs a plaintext first secret to the overseer OS password);
   `HERDR_WEB_DESKTOP`/`HERDR_WEB_PREVIEW` toggle the desktop/web pane buttons
-  via `/api/health`.
+  via `/api/bridge/info`.
 - **Cloudflare tunnel:** `TUNNEL_MODE` — `temp` (default, TryCloudflare),
   `token` (permanent; `TUNNEL_TOKEN` persisted 0600 to
   `~/.webui/cloudflared/token`; optional `TUNNEL_HOSTNAME`), `off`.
   `docker/cloudflared-tunnel.sh` writes the public URL to
-  `~/.webui/cloudflared/url`, served as `tunnelUrl` on `/api/health` and shown
-  as a topbar globe link. nginx uses relative redirects. Terminal + VNC
-  WebSockets and the POST-stream SSE all work through the tunnel.
+  `~/.webui/cloudflared/url`, served as `tunnelUrl` on `/api/bridge/info` and
+  shown as a topbar globe link. Terminal + VNC WebSockets and the `/api/ws`
+  event socket all work through the tunnel (WS chosen over GET-SSE because
+  quick tunnels buffer GET streams).
 - **Docker in the container:** engine baked in; `DOCKER_MODE` = `dind`
   (default, `privileged: true`) | `sysbox` | `dood` | `off`, via
   `docker/docker-daemon.sh`. overseer is in the `docker` group; dood remaps
@@ -133,14 +187,19 @@ build stages stay on node/rust bookworm.
   bridge (`bridge/src/files.rs` → `/api/fs/{list,read,write}`,
   `/api/git/{status,diff}`; `git` shelled out) back a lazy tree + CodeMirror
   viewer with All-files and Git-diff modes. Paths are canonicalised and
-  confined to `HERDR_WEB_FS_ROOT` (default `$HOME`). `fs/write` exists for
-  the Settings editors.
+  confined to `HERDR_WEB_FS_ROOT` (default `$HOME`); workspace roots and
+  workspace-scope deploys use the same confinement (`files::resolve`).
 - **Settings** (`src/components/Settings.tsx`, topbar gear → full-screen
-  `.view-layer` over the workspace view, which stays mounted): per-agent
-  config editors (`ConfigEditor.tsx`) + plugin/marketplace manager
-  (`bridge/src/plugins.rs` → `/api/plugins/*`; adapters for claude/omp/pi;
-  kebab-case name validation, source allowlists, per-agent mutex, timeout
-  `HERDR_WEB_PLUGIN_TIMEOUT_SECS`).
+  `.view-layer` over the workspace view, which stays mounted): the package
+  manager, backed by `aciddog-pkg` (`bridge/src/pkg.rs` → `/api/pkg/*`; read
+  commands use the CLI's `--json` mode and pass output through, mutations
+  return a sanitized text tail). Panels: Packages
+  (`src/components/pkg/PackagesPanel.tsx`, Global = `--scope user` vs
+  Workspace = `--scope project` with cwd = the workspace root), Harnesses
+  (install/update the agent CLIs), Repositories. Safety: allowlisted
+  harness names, kebab-case/spec regexes (no leading `-`), https-only or
+  fs_root-confined repo urls, one global `pkg_lock` mutex serializing
+  mutations, timeout `HERDR_WEB_PKG_TIMEOUT_SECS` (default 300s).
 - **web↔agent channel** (bridge is the daemon): `bridge/src/agent.rs` listens
   on `~/.webui/agent.sock`; the **`webui` CLI** (`bridge/src/bin/webui.rs`)
   sends commands — `webui open <url>` → the bridge opens/reuses a web pane in
@@ -152,17 +211,18 @@ build stages stay on node/rust bookworm.
 
 ## Stack
 
-- SolidJS + Vite + TypeScript. Entry `src/index.tsx` → `src/App.tsx`.
-- **Forge design system** in `src/forge/` (`colors_and_type.css`, `console.css`,
-  `ui.jsx`). These mirror the meta repo's `forge-design` skill — treat them as
-  read-only and re-sync from that skill rather than editing in place. New CSS
-  goes in a project-owned `src/forge/custom.css` imported after `console.css`;
-  new components go in `src/components/`.
+- SolidJS + Vite + TypeScript + **pnpm** (the `@forge/*` deps are pnpm `link:`s
+  into the sibling repo `../../forge` — it must be checked out next to this
+  repo). Entry `src/index.tsx` → `src/App.tsx`.
+- **Forge framework packages**: `@forge/tokens` (CSS tokens + `applyTheme`),
+  `@forge/ui` (primitives — Button/Card/Input/… and the `.app-shell`/`.ftopbar`/
+  `.fsidebar` class layer), `@forge/client` (auth/REST/WS), `@forge/term`
+  (`<Terminal>`), `@forge/desktop` (`<VncViewer>`). Entry CSS order:
+  fonts → tokens → base → ui → term → desktop → project `src/forge/custom.css`
+  (the only file left in `src/forge/` — app-specific CSS lives there).
 - Icons: `lucide-solid` (16px, 1.5px stroke, `currentColor`).
 - Solid rules: never destructure props; `class`/`classList`; `<Show>`/`<For>`;
   inputs fire `onInput`. Dark by default; honor `prefers-color-scheme`.
-- xterm.js (`@xterm/xterm` + fit + web-links addons) for terminals;
-  `@novnc/novnc` for desktop panes.
 - **Responsive:** below 768px a hamburger drawer replaces the `.fsidebar`
   and `PaneGrid` shows one pane at a time, chosen by a secondary `PaneTabs`
   row (`displayPaneId` in `state/session.ts`; hidden panes stay mounted so
@@ -171,11 +231,14 @@ build stages stay on node/rust bookworm.
 
 ## Extending the API surface
 
-Add a `Sessions` method (`bridge/src/sessions/mod.rs`) emitting
-`state_changed`, a route + handler in `bridge/src/routes.rs`, a helper in
-`src/api/client.ts`, and a store action in `src/state/session.ts`. The wire
-contract (snake_case JSON) is documented by `StateSnapshot`/`LayoutNode` in
-Rust and mirrored in `src/api/types.ts`.
+Add a `Sessions` method (`bridge/src/sessions/mod.rs`) publishing
+`state_changed`, a route + handler in `bridge/src/routes.rs` (extract
+`AuthUser` — custom routes are outside forge's auth middleware), a helper in
+`src/api/client.ts` (use the `api` ForgeClient), and a store action in
+`src/state/session.ts`. The wire contract (snake_case JSON) is documented by
+`StateSnapshot`/`LayoutNode` in Rust and mirrored in `src/api/types.ts`.
+forge-server's own surface is frozen — see `../../forge/docs/api-contract.md`
+and `docs/widgets-protocol.md`.
 
 ## Conventions
 

@@ -36,6 +36,9 @@ pub struct PtySession {
     size: Mutex<(u16, u16)>,
     next_client: AtomicU64,
     exited_rx: watch::Receiver<bool>,
+    /// OS pid of the spawned child (agent panes use it to locate the
+    /// aciddog-run status socket, which is keyed by the runner's pid).
+    child_pid: Option<u32>,
 }
 
 struct Ring {
@@ -68,13 +71,15 @@ impl Ring {
 }
 
 impl PtySession {
-    /// Spawn `shell` on a fresh PTY. The child inherits the bridge's env plus
+    /// Spawn `program args…` (a shell, or `aciddog-run run <harness>` for
+    /// agent panes) on a fresh PTY. The child inherits the bridge's env plus
     /// TERM and HERDR_WORKSPACE_ID (which the container bashrc uses to attach
     /// the shell to its workspace's X display via `webui display`).
     pub fn spawn(
         pane_id: String,
         workspace_id: &str,
-        shell: &str,
+        program: &str,
+        args: &[String],
         cwd: &Path,
         scrollback: usize,
         exit_tx: mpsc::UnboundedSender<String>,
@@ -86,14 +91,27 @@ impl PtySession {
             pixel_height: 0,
         })?;
 
-        let mut cmd = CommandBuilder::new(shell);
+        let mut cmd = CommandBuilder::new(program);
+        cmd.args(args);
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("HERDR_WORKSPACE_ID", workspace_id);
+        // Harness CLIs install into ~/.local/bin (the persistent volume), but
+        // the bridge's own PATH under supervisord is the minimal system one.
+        // Interactive shells fix PATH up in their profile; agent panes exec
+        // the harness directly (aciddog-run → claude etc.), so fix it here.
+        if let Ok(home) = std::env::var("HOME") {
+            let local_bin = format!("{home}/.local/bin");
+            let path = std::env::var("PATH").unwrap_or_default();
+            if !path.split(':').any(|d| d == local_bin) {
+                cmd.env("PATH", format!("{local_bin}:{path}"));
+            }
+        }
 
         let mut child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave); // the parent must not hold the slave side
 
+        let child_pid = child.process_id();
         let killer = child.clone_killer();
         let writer = pair.master.take_writer()?;
         let mut reader = pair.master.try_clone_reader()?;
@@ -141,7 +159,13 @@ impl PtySession {
             size: Mutex::new((DEFAULT_COLS, DEFAULT_ROWS)),
             next_client: AtomicU64::new(1),
             exited_rx,
+            child_pid,
         })
+    }
+
+    /// OS pid of the spawned child, when the platform reports one.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child_pid
     }
 
     /// Atomically snapshot the scrollback and subscribe to live output, and
@@ -244,11 +268,13 @@ mod tests {
             "p-test".into(),
             "ws-test",
             "/bin/sh",
+            &[],
             Path::new("/"),
             64 * 1024,
             exit_tx,
         )
         .expect("spawn sh");
+        assert!(session.child_pid().is_some());
 
         let (_snap, mut rx, client) = session.attach();
         session

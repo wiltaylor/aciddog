@@ -1,15 +1,20 @@
 //! aciddog-web bridge: hosts the workspace/tab/pane session model (terminal
-//! panes are PTY-hosted shells) and exposes it as authenticated HTTP/JSON,
-//! per-pane terminal WebSockets, and SSE for the browser UI.
+//! panes are PTY-hosted shells) as a set of routes merged into a forge-server
+//! app. forge provides auth (login + JWT), the event bus (`/api/events` SSE +
+//! `/api/ws`), the VNC widget, the doc store and single-binary frontend
+//! embedding; the bridge adds the session model, the persistent terminal WS,
+//! files/git, plugins, the preview cookie and desktop lifecycle.
 
 mod agent;
+mod agentmon;
 mod agentsock;
 mod auth;
 mod config;
 mod desktop;
 mod error;
 mod files;
-mod plugins;
+mod pkg;
+mod preview;
 mod routes;
 mod sessions;
 mod term;
@@ -17,32 +22,53 @@ mod term;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use tokio::sync::broadcast;
-use tracing_subscriber::EnvFilter;
+use forge_server::ForgeApp;
 
 use config::Config;
 use routes::AppState;
+
+/// The built SPA, embedded into the release binary (read from disk in debug so
+/// edit-refresh works). `just build` writes `aciddog-web/dist`.
+#[derive(rust_embed::RustEmbed)]
+#[folder = "../dist"]
+struct Assets;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("aciddog_bridge=info,axum=warn")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("aciddog_bridge=info,axum=warn")
+            }),
         )
         .init();
 
     let cfg = Arc::new(Config::from_env().context("invalid configuration")?);
     tracing::info!(addr = %cfg.addr, shell = %cfg.shell, "starting bridge");
+    tracing::info!(
+        aciddog_run = %cfg.aciddog_run_bin,
+        aciddog_pkg = %cfg.pkg_bin.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(PATH lookup)".into()),
+        "helper binaries"
+    );
 
-    // One event bus: session state changes + UI commands → SSE clients.
-    let (ui_tx, _) = broadcast::channel::<String>(256);
+    // The forge-server app: auth/login + JWT, the event bus (SSE + WS), the
+    // VNC widget, the doc store, and the embedded SPA. `auth_from_env` is a
+    // no-op (open mode) when FORGE_JWT_SECRET is unset.
+    let app = ForgeApp::new("aciddog-web")
+        .auth_from_env()
+        .with_events()
+        .with_vnc_from_env()
+        .with_docstore_from_env()
+        .frontend_embedded::<Assets>();
+    let bus = app.event_bus();
 
     let (sessions, mut exit_rx) = sessions::Sessions::new(
         cfg.shell.clone(),
         cfg.scrollback_bytes,
         cfg.home.clone(),
-        ui_tx.clone(),
+        cfg.fs_root.clone(),
+        cfg.aciddog_run_bin.clone(),
+        bus.clone(),
     );
     sessions.bootstrap_default();
 
@@ -60,23 +86,25 @@ async fn main() -> Result<()> {
     tokio::spawn(agent::serve(
         cfg.agent_socket.clone(),
         sessions.clone(),
-        cfg.clone(),
         desktops.clone(),
     ));
 
     let state = AppState {
         cfg: cfg.clone(),
-        ui_tx,
         desktops,
         sessions,
-        plugin_locks: Arc::new(plugins::PluginLocks::default()),
+        pkg_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
-    let app = routes::router(state);
+    // The bridge's routes are merged into forge's router — one app, one port.
+    let router = app.router().merge(routes::router(state));
+
     let listener = tokio::net::TcpListener::bind(&cfg.addr)
         .await
         .with_context(|| format!("failed to bind {}", cfg.addr))?;
     tracing::info!("listening on http://{}", cfg.addr);
-    axum::serve(listener, app).await.context("server error")?;
+    axum::serve(listener, router)
+        .await
+        .context("server error")?;
     Ok(())
 }

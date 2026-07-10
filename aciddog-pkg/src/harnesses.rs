@@ -206,29 +206,57 @@ pub fn update(
     Ok(())
 }
 
-pub fn list(dirs: &crate::dirs::Dirs) -> Result<()> {
+/// One row of `harness list`, also the `--json` wire shape consumed by the
+/// aciddog-web bridge.
+#[derive(Debug, serde::Serialize)]
+pub struct HarnessStatus {
+    pub harness: &'static str,
+    pub detected: bool,
+    pub binary: Option<String>,
+    pub system_managed: bool,
+    pub version: Option<String>,
+}
+
+pub fn statuses(dirs: &crate::dirs::Dirs) -> Vec<HarnessStatus> {
+    HarnessId::ALL
+        .iter()
+        .map(|&id| {
+            let bin = binary_path(id.name());
+            HarnessStatus {
+                harness: id.name(),
+                detected: harness_impl(id).detect(&dirs.home),
+                system_managed: bin.as_deref().is_some_and(system_managed),
+                binary: bin.map(|p| p.display().to_string()),
+                version: version_of(id.name()),
+            }
+        })
+        .collect()
+}
+
+pub fn list(dirs: &crate::dirs::Dirs, json: bool) -> Result<()> {
+    let rows = statuses(dirs);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "harnesses": rows }))?
+        );
+        return Ok(());
+    }
     println!(
         "{:<10} {:<10} {:<50} VERSION",
         "HARNESS", "DETECTED", "BINARY"
     );
-    for id in HarnessId::ALL {
-        let detected = harness_impl(id).detect(&dirs.home);
-        let bin = binary_path(id.name());
-        let managed = bin.as_deref().is_some_and(system_managed);
+    for row in rows {
+        let mut bin = row.binary.unwrap_or_else(|| "-".to_string());
+        if row.system_managed {
+            bin.push_str(" (system)");
+        }
         println!(
             "{:<10} {:<10} {:<50} {}",
-            id.name(),
-            if detected { "yes" } else { "no" },
-            bin.as_ref()
-                .map(|p| {
-                    let mut s = p.display().to_string();
-                    if managed {
-                        s.push_str(" (system)");
-                    }
-                    s
-                })
-                .unwrap_or_else(|| "-".to_string()),
-            version_of(id.name()).unwrap_or_else(|| "-".to_string()),
+            row.harness,
+            if row.detected { "yes" } else { "no" },
+            bin,
+            row.version.unwrap_or_else(|| "-".to_string()),
         );
     }
     Ok(())

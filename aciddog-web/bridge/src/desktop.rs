@@ -1,11 +1,10 @@
 //! Per-workspace isolated desktops. Each workspace gets its own X server
 //! (TigerVNC `Xvnc :N` serving VNC on 5900+N + icewm, where N is the workspace
-//! number), spawned lazily via `desktop-up`. Xvnc accepts SetDesktopSize, so
-//! the X session tracks the browser pane's size. One websockify (TokenFile
-//! plugin) fans out to the right VNC by `?token=N`; we keep its token file in
-//! sync here. When a desktop comes up we also watch it for new windows and
-//! reveal the workspace's desktop pane (creating one if needed) via
-//! `ui.open_desktop`.
+//! number), spawned lazily via `desktop-up`. forge-server's VNC widget
+//! (`WS /api/desktop/vnc`) connects straight to `127.0.0.1:5900+N` and decodes
+//! RFB server-side — no websockify in the path anymore. When a desktop comes
+//! up we also watch it for new windows and reveal the workspace's desktop pane
+//! (creating one if needed) via `ui.open_desktop`.
 
 use std::collections::HashSet;
 use std::process::Stdio;
@@ -15,10 +14,7 @@ use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
 
-use crate::config::Config;
 use crate::sessions::Sessions;
-
-const VNC_BASE: u32 = 5900;
 
 /// Tracks which display numbers are up, and which are mid-`desktop-up` (so two
 /// ensures for the same display don't race while others proceed in parallel).
@@ -36,25 +32,24 @@ pub fn new_tracker() -> Desktops {
 
 /// Ensure the isolated desktop for a workspace is running; returns its number.
 pub async fn ensure_for_workspace(
-    cfg: Arc<Config>,
     desktops: &Desktops,
     sessions: &Arc<Sessions>,
     workspace_id: &str,
 ) -> Option<u32> {
     let n = sessions.workspace_number(workspace_id)?;
-    ensure_display(cfg, desktops, sessions, n).await;
+    ensure_display(desktops, sessions, n).await;
     Some(n)
 }
 
-/// Spawn `desktop-up <n>` (idempotent) if we haven't already, refresh the
-/// websockify token file, and start watching the display for new windows.
+/// Spawn `desktop-up <n>` (idempotent) if we haven't already, and start
+/// watching the display for new windows.
 ///
 /// We run desktop-up every time — it's idempotent and self-heals a desktop
 /// whose X server/x11vnc died — but only spawn the window watcher (and log)
 /// the first time we see this display. The subprocess runs *outside* the lock
 /// (a per-display `starting` marker prevents same-display races) so one slow
 /// start doesn't serialize every other workspace's desktop.
-async fn ensure_display(cfg: Arc<Config>, desktops: &Desktops, sessions: &Arc<Sessions>, n: u32) {
+async fn ensure_display(desktops: &Desktops, sessions: &Arc<Sessions>, n: u32) {
     loop {
         let mut set = desktops.lock().await;
         if !set.starting.contains(&n) {
@@ -78,7 +73,6 @@ async fn ensure_display(cfg: Arc<Config>, desktops: &Desktops, sessions: &Arc<Se
         Ok(status) if status.success() => {
             let already = set.live.contains(&n);
             set.live.insert(n);
-            write_tokens(&cfg, &set.live);
             if !already {
                 tracing::info!("desktop up for display :{n}");
                 tokio::spawn(watch_display(sessions.clone(), n));
@@ -130,18 +124,5 @@ async fn watch_display(sessions: Arc<Sessions>, n: u32) {
                 break;
             }
         }
-    }
-}
-
-fn write_tokens(cfg: &Config, set: &HashSet<u32>) {
-    if let Some(parent) = cfg.vnc_tokens.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let mut body = String::new();
-    for &n in set {
-        body.push_str(&format!("{n}: localhost:{}\n", VNC_BASE + n));
-    }
-    if let Err(e) = std::fs::write(&cfg.vnc_tokens, body) {
-        tracing::error!("write vnc tokens: {e}");
     }
 }

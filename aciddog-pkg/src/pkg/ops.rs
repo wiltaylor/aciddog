@@ -112,8 +112,17 @@ pub fn repo_remove(dirs: &Dirs, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn repo_list(dirs: &Dirs) -> Result<()> {
+pub fn repo_list(dirs: &Dirs, json: bool) -> Result<()> {
     let refs = load::load_repo_refs(&resolve::repos_file(dirs))?;
+    if json {
+        let repos: Vec<_> = refs
+            .repos
+            .iter()
+            .map(|r| serde_json::json!({ "name": r.name, "url": r.url }))
+            .collect();
+        print_json(&serde_json::json!({ "repos": repos }))?;
+        return Ok(());
+    }
     if refs.repos.is_empty() {
         println!("no repos configured (aicore repo add <git-url>)");
         return Ok(());
@@ -121,6 +130,11 @@ pub fn repo_list(dirs: &Dirs) -> Result<()> {
     for r in refs.repos {
         println!("{:<20} {}", r.name, r.url);
     }
+    Ok(())
+}
+
+fn print_json(value: &serde_json::Value) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
 
@@ -139,34 +153,67 @@ pub fn repo_refresh(dirs: &Dirs) -> Result<()> {
 
 // ---- search / info / list ---------------------------------------------------
 
-pub fn search(dirs: &Dirs, term: &str) -> Result<()> {
+pub fn search(dirs: &Dirs, term: &str, json: bool) -> Result<()> {
     let repos = resolve::load_known_repos(dirs, false)?;
     let term = term.to_lowercase();
-    let mut hits = 0;
+    let mut results = Vec::new();
     for repo in &repos {
         for p in &repo.manifest.packages {
             if p.name.to_lowercase().contains(&term) {
-                println!("{}/{}", repo.name, p.name);
-                hits += 1;
+                results.push(serde_json::json!({
+                    "repo": repo.name, "name": p.name, "external": false,
+                }));
             }
         }
         for e in &repo.manifest.externals {
             if e.name.to_lowercase().contains(&term) {
-                println!("{}/{} (external: {})", repo.name, e.name, e.git);
-                hits += 1;
+                results.push(serde_json::json!({
+                    "repo": repo.name, "name": e.name, "external": true, "git": e.git,
+                }));
             }
         }
     }
-    if hits == 0 {
+    if json {
+        return print_json(&serde_json::json!({ "results": results }));
+    }
+    if results.is_empty() {
         println!("no packages matching '{term}'");
+        return Ok(());
+    }
+    for r in &results {
+        let (repo, name) = (r["repo"].as_str().unwrap(), r["name"].as_str().unwrap());
+        match r.get("git").and_then(|g| g.as_str()) {
+            Some(git) => println!("{repo}/{name} (external: {git})"),
+            None => println!("{repo}/{name}"),
+        }
     }
     Ok(())
 }
 
-pub fn info(dirs: &Dirs, name: &str) -> Result<()> {
+pub fn info(dirs: &Dirs, name: &str, json: bool) -> Result<()> {
     let repos = resolve::load_known_repos(dirs, false)?;
     let resolved = resolve::resolve(dirs, &repos, name, None)?;
     let m = &resolved.manifest;
+    if json {
+        let names = |v: Vec<&str>| v.into_iter().map(String::from).collect::<Vec<_>>();
+        return print_json(&serde_json::json!({
+            "name": m.name,
+            "version": m.version,
+            "description": m.description,
+            "repo": resolved.repo,
+            "rev": resolved.rev,
+            "skills": names(m.skills.iter().map(|s| s.name.as_str()).collect()),
+            "agents": names(m.agents.iter().map(|s| s.name.as_str()).collect()),
+            "commands": names(m.commands.iter().map(|s| s.name.as_str()).collect()),
+            "mcps": names(m.mcps.iter().map(|s| s.name.as_str()).collect()),
+            "hooks": names(m.hooks.iter().map(|s| s.name.as_str()).collect()),
+            "settings": names(m.settings.iter().map(|s| s.harness.as_str()).collect()),
+            "polyfills": names(m.polyfills.iter().map(|s| s.name.as_str()).collect()),
+            "depends": m.depends.iter().map(|d| serde_json::json!({
+                "pkg": d.pkg, "version": d.version,
+            })).collect::<Vec<_>>(),
+        }));
+    }
     println!("{} {} — {}", m.name, m.version, m.description);
     println!("repo: {}  rev: {}", resolved.repo, &resolved.rev[..12]);
     let line = |kind: &str, names: Vec<&str>| {
@@ -193,9 +240,30 @@ pub fn info(dirs: &Dirs, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn list(ctx: &Ctx, available: bool) -> Result<()> {
+pub fn list(ctx: &Ctx, available: bool, json: bool) -> Result<()> {
     if available {
         let repos = resolve::load_known_repos(ctx.dirs, false)?;
+        if json {
+            let packages: Vec<_> = repos
+                .iter()
+                .flat_map(|repo| {
+                    let by_repo = |name: &str, external: bool| {
+                        serde_json::json!({ "repo": repo.name, "name": name, "external": external })
+                    };
+                    repo.manifest
+                        .packages
+                        .iter()
+                        .map(move |p| by_repo(&p.name, false))
+                        .chain(
+                            repo.manifest
+                                .externals
+                                .iter()
+                                .map(move |e| by_repo(&e.name, true)),
+                        )
+                })
+                .collect();
+            return print_json(&serde_json::json!({ "packages": packages }));
+        }
         for repo in &repos {
             for p in &repo.manifest.packages {
                 println!("{}/{}", repo.name, p.name);
@@ -207,11 +275,31 @@ pub fn list(ctx: &Ctx, available: bool) -> Result<()> {
         return Ok(());
     }
     let lock = resolve::read_lock(&ctx.lock_path())?;
+    let state = DeployState::load(&ctx.state_path())?;
+    if json {
+        let packages: Vec<_> = lock
+            .packages
+            .iter()
+            .map(|p| {
+                let deployed: Vec<String> = state
+                    .deployments
+                    .get(&p.name)
+                    .map(|d| d.targets.keys().cloned().collect())
+                    .unwrap_or_default();
+                serde_json::json!({
+                    "name": p.name, "version": p.version, "rev": p.rev, "deployed": deployed,
+                })
+            })
+            .collect();
+        return print_json(&serde_json::json!({
+            "scope": format!("{:?}", ctx.scope).to_lowercase(),
+            "packages": packages,
+        }));
+    }
     if lock.packages.is_empty() {
         println!("no packages installed at {:?} scope", ctx.scope);
         return Ok(());
     }
-    let state = DeployState::load(&ctx.state_path())?;
     for p in &lock.packages {
         let targets = state
             .deployments

@@ -1,4 +1,4 @@
-import { For, Show } from 'solid-js';
+import { createSignal, For, Show } from 'solid-js';
 import { Plus, X, RefreshCw, Sun, Moon, LogOut, Settings as SettingsIcon } from 'lucide-solid';
 
 import type { SessionStore } from '../state/session';
@@ -19,6 +19,21 @@ export default function Sidebar(props: {
 }) {
   const state = props.session.state;
   const isMobile = useIsMobile();
+  const [adding, setAdding] = createSignal(false);
+  const [newName, setNewName] = createSignal('');
+  const [newRoot, setNewRoot] = createSignal('');
+
+  const submitAdd = () => {
+    const name = newName().trim();
+    const root = newRoot().trim();
+    void props.session.addWorkspace({
+      name: name || undefined,
+      root: root || undefined,
+    });
+    setAdding(false);
+    setNewName('');
+    setNewRoot('');
+  };
 
   const paneCount = (workspaceId: string) =>
     state.panes.filter((p) => p.workspace_id === workspaceId).length;
@@ -45,11 +60,39 @@ export default function Sidebar(props: {
           class="side-add"
           title="New workspace"
           aria-label="New workspace"
-          onClick={() => void props.session.addWorkspace()}
+          onClick={() => setAdding((v) => !v)}
         >
           <Plus size={14} strokeWidth={1.5} />
         </button>
       </div>
+
+      <Show when={adding()}>
+        <form
+          class="ws-add-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            submitAdd();
+          }}
+        >
+          <input
+            class="ws-add-input"
+            placeholder="Name (optional)"
+            value={newName()}
+            onInput={(e) => setNewName(e.currentTarget.value)}
+            onKeyDown={(e) => e.key === 'Escape' && setAdding(false)}
+          />
+          <input
+            class="ws-add-input"
+            placeholder="Root directory (~)"
+            value={newRoot()}
+            onInput={(e) => setNewRoot(e.currentTarget.value)}
+            onKeyDown={(e) => e.key === 'Escape' && setAdding(false)}
+          />
+          <button class="ws-add-submit" type="submit">
+            Create
+          </button>
+        </form>
+      </Show>
 
       <For each={state.workspaces}>
         {(w) => (
