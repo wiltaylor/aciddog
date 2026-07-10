@@ -5,6 +5,7 @@ import { Bot, FolderTree, Globe, Monitor, Plus, SquareTerminal, X } from 'lucide
 import { pkgHarnesses } from '../api/client';
 import type { HarnessStatus } from '../api/types';
 import type { SessionStore } from '../state/session';
+import { dropTarget, paneDrag } from '../state/paneDrag';
 import InlineEdit from './InlineEdit';
 
 // Fallback when /api/pkg/harnesses is unavailable (aciddog-pkg missing in
@@ -74,6 +75,13 @@ export default function TabStrip(props: { session: SessionStore }) {
     document.removeEventListener('keydown', onDocKey);
   });
 
+  // Drop-target feedback during a pane drag (hit testing lives in PaneGrid;
+  // the data attrs below are its targets, these classes the highlights).
+  const tabDropId = () => {
+    const t = dropTarget();
+    return t?.type === 'tab' ? t.tabId : null;
+  };
+
   // Tabs contain nested buttons, so they can't be <button>s themselves; give
   // the divs button semantics + keyboard activation instead.
   const keyActivate = (fn: () => void) => (e: KeyboardEvent) => {
@@ -89,7 +97,12 @@ export default function TabStrip(props: { session: SessionStore }) {
         {(t) => (
           <div
             class="tab"
-            classList={{ 'is-active': state.activeTabId === t.id }}
+            classList={{
+              'is-active': state.activeTabId === t.id,
+              'is-drop-target': tabDropId() === t.id,
+              'is-drop-dim': paneDrag()?.fromTabId === t.id,
+            }}
+            data-drop-tab={t.id}
             role="button"
             tabIndex={0}
             onClick={() => props.session.selectTab(t.id)}
@@ -119,6 +132,8 @@ export default function TabStrip(props: { session: SessionStore }) {
         <div class="tab-adds">
           <button
             class="tab-add"
+            classList={{ 'is-drop-target': dropTarget()?.type === 'new-tab' }}
+            data-drop-new-tab
             title="New tab"
             aria-label="New tab"
             onClick={() => void props.session.addTab()}

@@ -173,6 +173,35 @@ describe('createSessionStore selection', () => {
     await vi.waitFor(() => expect(store.state.tunnelUrl).toBe('https://demo.trycloudflare.com'));
   });
 
+  it('movePaneTo selects the destination tab and keeps the pane active', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: unknown) => {
+        if (String(url) === '/api/pane/move') {
+          return new Response(JSON.stringify({ tab_id: 't2' }), { status: 200 });
+        }
+        return new Response(JSON.stringify(fixture(String(url))), { status: 200 });
+      }),
+    );
+    const store = createSessionStore();
+    await store.refresh();
+    expect(store.state.activeTabId).toBe('t1');
+
+    await store.movePaneTo('p1', {
+      toTabId: 't2',
+      target: { paneId: 'p2', dir: 'col', position: 'before' },
+    });
+    const calls = (fetch as ReturnType<typeof vi.fn>).mock.calls;
+    const move = calls.find(([url]) => String(url) === '/api/pane/move')!;
+    expect(JSON.parse((move[1] as RequestInit).body as string)).toEqual({
+      pane_id: 'p1',
+      to_tab_id: 't2',
+      target: { pane_id: 'p2', dir: 'col', position: 'before' },
+    });
+    expect(store.state.activeTabId).toBe('t2');
+    expect(store.state.activePaneId).toBe('p1');
+  });
+
   it('surfaces refresh failures in state.error and clears them on demand', async () => {
     vi.stubGlobal(
       'fetch',

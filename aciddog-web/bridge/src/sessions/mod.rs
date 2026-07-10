@@ -684,6 +684,141 @@ impl Sessions {
         Ok(())
     }
 
+    /// Move a pane within its tab or to another tab in the same workspace
+    /// (`to_tab: None` → a fresh tab). Returns the destination tab id. Only
+    /// the layout trees and the pane's `tab_id` change — the PTY (keyed by
+    /// pane id) is untouched, so a moved terminal keeps running.
+    pub fn move_pane(
+        &self,
+        pane_id: &str,
+        to_tab: Option<&str>,
+        target: Option<SplitTarget>,
+    ) -> Result<String, SessionError> {
+        let dest_tab_id = {
+            let mut s = self.state.lock().unwrap();
+            let pane = s
+                .panes
+                .iter()
+                .find(|p| p.id == pane_id)
+                .ok_or_else(|| SessionError::NotFound(format!("pane {pane_id}")))?;
+            let source_tab_id = pane.tab_id.clone();
+            let workspace_id = pane.workspace_id.clone();
+
+            // Dropping a pane onto itself is a no-op.
+            if target.as_ref().is_some_and(|t| t.pane_id == pane_id) {
+                return Ok(source_tab_id);
+            }
+
+            let dest_tab_id = match to_tab {
+                Some(id) => {
+                    let tab = s
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .ok_or_else(|| SessionError::NotFound(format!("tab {id}")))?;
+                    if tab.workspace_id != workspace_id {
+                        // A terminal's env (HERDR_WORKSPACE_ID) and an agent's
+                        // cwd are fixed at spawn; a cross-workspace move would
+                        // leave them silently bound to the old workspace.
+                        return Err(SessionError::BadRequest(
+                            "cannot move a pane across workspaces".into(),
+                        ));
+                    }
+                    id.to_string()
+                }
+                // Mint the tab inline (not via create_tab) so the whole move
+                // is one mutation and one state_changed event.
+                None => {
+                    s.next_tab += 1;
+                    let tab_id = format!("t{}", s.next_tab);
+                    let count = s
+                        .tabs
+                        .iter()
+                        .filter(|t| t.workspace_id == workspace_id)
+                        .count();
+                    s.tabs.push(Tab {
+                        id: tab_id.clone(),
+                        workspace_id: workspace_id.clone(),
+                        name: format!("tab {}", count + 1),
+                        focused_pane_id: None,
+                    });
+                    tab_id
+                }
+            };
+
+            // Detach from the source tree; source focus falls to the neighbor.
+            let neighbor = s
+                .layouts
+                .get(&source_tab_id)
+                .and_then(|l| l.neighbor_of(pane_id).map(String::from));
+            if let Some(tree) = s.layouts.remove(&source_tab_id) {
+                if let (Some(tree), _) = tree.remove(pane_id) {
+                    s.layouts.insert(source_tab_id.clone(), tree);
+                }
+            }
+            if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == source_tab_id) {
+                if tab.focused_pane_id.as_deref() == Some(pane_id) {
+                    tab.focused_pane_id = neighbor;
+                }
+            }
+
+            // Attach to the destination tree (same placement rules as
+            // open_pane: explicit target, else focused pane, else first leaf;
+            // fall back to the first leaf when the target has vanished).
+            let split_id = {
+                s.next_split += 1;
+                s.next_split
+            };
+            let new_layout = match s.layouts.remove(&dest_tab_id) {
+                None => LayoutNode::leaf(pane_id),
+                Some(tree) => {
+                    let (at, dir, pos) = match &target {
+                        Some(t) => (t.pane_id.clone(), t.dir, t.position),
+                        None => {
+                            let focused = s
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == dest_tab_id)
+                                .and_then(|t| t.focused_pane_id.clone())
+                                .filter(|p| tree.contains(p));
+                            let at = focused.unwrap_or_else(|| tree.leaves()[0].to_string());
+                            (at, Direction::Row, Position::After)
+                        }
+                    };
+                    match tree.insert(&at, pane_id, dir, pos, split_id) {
+                        Ok(t) => t,
+                        Err(tree) => {
+                            let at = tree.leaves()[0].to_string();
+                            tree.insert(&at, pane_id, Direction::Row, Position::After, split_id)
+                                .unwrap_or_else(|t| t)
+                        }
+                    }
+                }
+            };
+            s.layouts.insert(dest_tab_id.clone(), new_layout);
+
+            if let Some(pane) = s.panes.iter_mut().find(|p| p.id == pane_id) {
+                pane.tab_id = dest_tab_id.clone();
+            }
+            if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == dest_tab_id) {
+                tab.focused_pane_id = Some(pane_id.to_string());
+            }
+
+            // A cross-tab move that emptied its source leaves pure residue —
+            // close the tab (unlike close_pane, where the user may refill the
+            // empty tab). The destination tab is in the same workspace, so
+            // the workspace always keeps at least one tab.
+            if dest_tab_id != source_tab_id && !s.panes.iter().any(|p| p.tab_id == source_tab_id) {
+                s.tabs.retain(|t| t.id != source_tab_id);
+                s.layouts.remove(&source_tab_id);
+            }
+
+            dest_tab_id
+        };
+        self.emit_state_changed("pane_moved");
+        Ok(dest_tab_id)
+    }
+
     /* ---------------------------- PTY plumbing --------------------------- */
 
     pub fn pty(&self, pane_id: &str) -> Option<Arc<PtySession>> {
@@ -1010,6 +1145,174 @@ mod tests {
             snap.layouts[&tab].leaves(),
             vec![p3.id.as_str(), p1.as_str(), p2.id.as_str()]
         );
+    }
+
+    #[test]
+    fn move_pane_within_tab_reorders_leaves() {
+        let s = make();
+        let _ws = s.create_workspace(None, None).unwrap();
+        let snap = s.snapshot();
+        let tab = snap.tabs[0].id.clone();
+        let p1 = snap.panes[0].id.clone();
+        let p2 = web_pane(&s, &tab);
+        let p3 = web_pane(&s, &tab);
+
+        // Move p1 below p3: [p1 | p2 | p3] → [p2 | [p3 / p1]].
+        let dest = s
+            .move_pane(
+                &p1,
+                Some(&tab),
+                Some(SplitTarget {
+                    pane_id: p3.id.clone(),
+                    dir: Direction::Col,
+                    position: Position::After,
+                }),
+            )
+            .unwrap();
+        assert_eq!(dest, tab);
+        let snap = s.snapshot();
+        assert_eq!(
+            snap.layouts[&tab].leaves(),
+            vec![p2.id.as_str(), p3.id.as_str(), p1.as_str()]
+        );
+        assert_eq!(snap.tabs[0].focused_pane_id.as_deref(), Some(p1.as_str()));
+    }
+
+    #[test]
+    fn move_pane_to_other_tab_updates_model_and_keeps_pty() {
+        let s = make();
+        let ws = s.create_workspace(None, None).unwrap();
+        let snap = s.snapshot();
+        let tab_a = snap.tabs[0].id.clone();
+        let p1 = snap.panes[0].id.clone(); // terminal with a live PTY
+        let p2 = web_pane(&s, &tab_a);
+        let tab_b = s.create_tab(&ws, None).unwrap();
+        let p3 = web_pane(&s, &tab_b);
+
+        let dest = s.move_pane(&p1, Some(&tab_b), None).unwrap();
+        assert_eq!(dest, tab_b);
+        let snap = s.snapshot();
+        let pane = snap.panes.iter().find(|p| p.id == p1).unwrap();
+        assert_eq!(pane.tab_id, tab_b);
+        assert_eq!(snap.layouts[&tab_a].leaves(), vec![p2.id.as_str()]);
+        assert_eq!(
+            snap.layouts[&tab_b].leaves(),
+            vec![p3.id.as_str(), p1.as_str()]
+        );
+        let tab = snap.tabs.iter().find(|t| t.id == tab_b).unwrap();
+        assert_eq!(tab.focused_pane_id.as_deref(), Some(p1.as_str()));
+        let src = snap.tabs.iter().find(|t| t.id == tab_a).unwrap();
+        assert_eq!(src.focused_pane_id.as_deref(), Some(p2.id.as_str()));
+        assert!(s.pty(&p1).is_some(), "the moved pane's PTY must survive");
+    }
+
+    #[test]
+    fn moving_last_pane_out_closes_the_source_tab() {
+        let s = make();
+        let ws = s.create_workspace(None, None).unwrap();
+        let snap = s.snapshot();
+        let tab_a = snap.tabs[0].id.clone();
+        let p1 = snap.panes[0].id.clone();
+        let tab_b = s.create_tab(&ws, None).unwrap();
+
+        s.move_pane(&p1, Some(&tab_b), None).unwrap();
+        let snap = s.snapshot();
+        assert!(!snap.tabs.iter().any(|t| t.id == tab_a));
+        assert!(!snap.layouts.contains_key(&tab_a));
+        assert!(snap.workspaces.iter().any(|w| w.id == ws));
+        assert_eq!(snap.layouts[&tab_b].leaves(), vec![p1.as_str()]);
+    }
+
+    #[test]
+    fn move_pane_to_new_tab_creates_root_leaf() {
+        let s = make();
+        let _ws = s.create_workspace(None, None).unwrap();
+        let snap = s.snapshot();
+        let tab_a = snap.tabs[0].id.clone();
+        let p1 = snap.panes[0].id.clone();
+        let p2 = web_pane(&s, &tab_a);
+
+        let dest = s.move_pane(&p2.id, None, None).unwrap();
+        assert_ne!(dest, tab_a);
+        let snap = s.snapshot();
+        assert!(snap.tabs.iter().any(|t| t.id == dest));
+        assert_eq!(snap.layouts[&dest].leaves(), vec![p2.id.as_str()]);
+        assert_eq!(snap.layouts[&tab_a].leaves(), vec![p1.as_str()]);
+    }
+
+    #[test]
+    fn move_with_vanished_target_falls_back_to_first_leaf() {
+        let s = make();
+        let ws = s.create_workspace(None, None).unwrap();
+        let snap = s.snapshot();
+        let p1 = snap.panes[0].id.clone();
+        let tab_b = s.create_tab(&ws, None).unwrap();
+        let p2 = web_pane(&s, &tab_b);
+
+        let dest = s
+            .move_pane(
+                &p1,
+                Some(&tab_b),
+                Some(SplitTarget {
+                    pane_id: "vanished".into(),
+                    dir: Direction::Col,
+                    position: Position::Before,
+                }),
+            )
+            .unwrap();
+        assert_eq!(dest, tab_b);
+        let snap = s.snapshot();
+        assert_eq!(
+            snap.layouts[&tab_b].leaves(),
+            vec![p2.id.as_str(), p1.as_str()]
+        );
+    }
+
+    #[test]
+    fn move_onto_itself_is_a_noop() {
+        let s = make();
+        let _ws = s.create_workspace(None, None).unwrap();
+        let snap = s.snapshot();
+        let tab = snap.tabs[0].id.clone();
+        let p1 = snap.panes[0].id.clone();
+        let before = snap.layouts[&tab].clone();
+
+        let dest = s
+            .move_pane(
+                &p1,
+                Some(&tab),
+                Some(SplitTarget {
+                    pane_id: p1.clone(),
+                    dir: Direction::Row,
+                    position: Position::After,
+                }),
+            )
+            .unwrap();
+        assert_eq!(dest, tab);
+        assert_eq!(s.snapshot().layouts[&tab], before);
+    }
+
+    #[test]
+    fn move_pane_validates_pane_tab_and_workspace() {
+        let s = make();
+        let _ws_a = s.create_workspace(None, None).unwrap();
+        let snap = s.snapshot();
+        let p1 = snap.panes[0].id.clone();
+        let _ws_b = s.create_workspace(None, None).unwrap();
+        let other_ws_tab = s.snapshot().tabs.last().unwrap().id.clone();
+
+        assert!(matches!(
+            s.move_pane("nope", None, None),
+            Err(SessionError::NotFound(_))
+        ));
+        assert!(matches!(
+            s.move_pane(&p1, Some("nope"), None),
+            Err(SessionError::NotFound(_))
+        ));
+        assert!(matches!(
+            s.move_pane(&p1, Some(&other_ws_tab), None),
+            Err(SessionError::BadRequest(_))
+        ));
     }
 
     #[test]

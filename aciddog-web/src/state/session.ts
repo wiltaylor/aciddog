@@ -16,6 +16,7 @@ import {
   fetchState,
   forceUnauthorized,
   health,
+  movePane,
   openPane,
   renamePane,
   renameTab,
@@ -30,6 +31,7 @@ import type {
   Pane,
   PaneKind,
   SplitDir,
+  SplitPosition,
   Tab,
   Workspace,
 } from '../api/types';
@@ -313,6 +315,33 @@ export function createSessionStore() {
     if (opened) setState('activePaneId', opened.id);
   }
 
+  // Move a pane within its tab or to another/new tab (drag-and-drop). No
+  // optimistic tree surgery — the server owns the placement rules and the
+  // immediate doRefresh() lands in tens of ms. Note: a cross-tab move remounts
+  // the pane (one PaneGrid per tab) — xterm reconnects via the idempotent
+  // replay; web iframes reload.
+  async function movePaneTo(
+    paneId: string,
+    dest: {
+      toTabId?: string; // omitted → new tab
+      target?: { paneId: string; dir: SplitDir; position: SplitPosition };
+    },
+  ) {
+    const res = await guard(() =>
+      movePane({
+        pane_id: paneId,
+        to_tab_id: dest.toTabId,
+        target: dest.target
+          ? { pane_id: dest.target.paneId, dir: dest.target.dir, position: dest.target.position }
+          : undefined,
+      }),
+    );
+    await doRefresh();
+    if (res && res.tab_id !== state.activeTabId) selectTab(res.tab_id);
+    // After selectTab, which clears the pane selection.
+    setState('activePaneId', paneId);
+  }
+
   async function removePane(paneId: string) {
     await guard(() => closePane(paneId));
     await doRefresh();
@@ -446,6 +475,7 @@ export function createSessionStore() {
     addTab,
     addPane,
     split,
+    movePaneTo,
     removePane,
     removeTab,
     removeWorkspace,

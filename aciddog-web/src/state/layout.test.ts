@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { LayoutNode } from '../api/types';
-import { dividerRects, layoutLeaves, paneRects, withRatio } from './layout';
+import { dividerRects, dropZoneAt, layoutLeaves, paneRects, withRatio } from './layout';
 
 const leaf = (id: string): LayoutNode => ({ type: 'leaf', pane_id: id });
 
@@ -49,6 +49,52 @@ describe('dividerRects', () => {
     expect(inner.dir).toBe('col');
     expect(inner.rect).toEqual({ x: 0.5, y: 0.25, w: 0.5, h: 0 });
     expect(inner.splitRect).toEqual({ x: 0.5, y: 0, w: 0.5, h: 1 });
+  });
+});
+
+describe('dropZoneAt', () => {
+  // p1 occupies {x:0, y:0, w:0.5, h:1}; its center is (0.25, 0.5).
+  it('maps each quadrant of a leaf to a split zone with a preview rect', () => {
+    expect(dropZoneAt(tree, 0.05, 0.5)).toEqual({
+      paneId: 'p1',
+      dir: 'row',
+      position: 'before',
+      previewRect: { x: 0, y: 0, w: 0.25, h: 1 },
+    });
+    expect(dropZoneAt(tree, 0.45, 0.5)).toEqual({
+      paneId: 'p1',
+      dir: 'row',
+      position: 'after',
+      previewRect: { x: 0.25, y: 0, w: 0.25, h: 1 },
+    });
+    expect(dropZoneAt(tree, 0.25, 0.05)).toEqual({
+      paneId: 'p1',
+      dir: 'col',
+      position: 'before',
+      previewRect: { x: 0, y: 0, w: 0.5, h: 0.5 },
+    });
+    expect(dropZoneAt(tree, 0.25, 0.95)).toEqual({
+      paneId: 'p1',
+      dir: 'col',
+      position: 'after',
+      previewRect: { x: 0, y: 0.5, w: 0.5, h: 0.5 },
+    });
+  });
+
+  it('normalizes to the leaf rect, not the canvas', () => {
+    // p2 is {x:0.5, y:0, w:0.5, h:0.25}: a point near its top edge is col/
+    // before even though it sits in the canvas's right half.
+    expect(dropZoneAt(tree, 0.75, 0.02)).toMatchObject({
+      paneId: 'p2',
+      dir: 'col',
+      position: 'before',
+    });
+  });
+
+  it('returns null over the excluded pane, outside, or with no tree', () => {
+    expect(dropZoneAt(tree, 0.25, 0.5, 'p1')).toBeNull();
+    expect(dropZoneAt(tree, 1.5, 0.5)).toBeNull();
+    expect(dropZoneAt(null, 0.5, 0.5)).toBeNull();
   });
 });
 

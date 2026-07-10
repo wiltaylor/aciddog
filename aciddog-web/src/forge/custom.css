@@ -425,6 +425,59 @@ body {
   background: var(--bg-3);
   color: var(--fg-0);
 }
+
+/* ----- pane drag-and-drop (move within a tab / send to another tab) ----- */
+.pane-frame-head {
+  cursor: grab;
+}
+body.pane-dragging {
+  user-select: none;
+  cursor: grabbing;
+}
+body.pane-dragging .pane-frame-head {
+  cursor: grabbing;
+}
+/* Quadrant drop preview: the half of the target pane the drop would occupy. */
+.drop-preview {
+  position: absolute;
+  z-index: 6; /* above the grid dividers (5) */
+  pointer-events: none;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  transition:
+    left 90ms,
+    top 90ms,
+    width 90ms,
+    height 90ms;
+}
+/* Cursor-following chip naming the dragged pane. */
+.drag-ghost {
+  position: fixed;
+  z-index: 200;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  color: var(--fg-1);
+  background: var(--bg-1);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  transform: translate(10px, 10px);
+}
+/* Tab-strip targets: ring the hovered tab / + button, dim the source tab. */
+.tab.is-drop-target,
+.tab-add.is-drop-target {
+  box-shadow: inset 0 0 0 1px var(--accent);
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.tab.is-drop-dim {
+  opacity: 0.55;
+}
 .terminal-host {
   flex: 1;
   min-height: 0;

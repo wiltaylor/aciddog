@@ -1,4 +1,5 @@
 import { createMemo, For, Show, type JSX } from 'solid-js';
+import { Portal } from 'solid-js/web';
 import {
   Bot,
   FolderTree,
@@ -14,8 +15,16 @@ import { Badge } from '@forge/ui';
 import type { Pane, PaneKind } from '../api/types';
 import type { SessionStore } from '../state/session';
 import { agentBadge, displayPaneId, paneTitle } from '../state/session';
-import { dividerRects, layoutLeaves, paneRects, type Rect } from '../state/layout';
+import { dividerRects, dropZoneAt, layoutLeaves, paneRects, type Rect } from '../state/layout';
 import { useIsMobile } from '../state/mobile';
+import {
+  dragPos,
+  dropTarget,
+  paneDrag,
+  setDragPos,
+  setDropTarget,
+  setPaneDrag,
+} from '../state/paneDrag';
 import Terminal from './Terminal';
 import Desktop from './Desktop';
 import Browser from './Browser';
@@ -90,6 +99,127 @@ export default function PaneGrid(props: { session: SessionStore; tabId: string }
     el.addEventListener('pointercancel', up);
   };
 
+  // Drag a pane by its header: same pointer-capture pattern as the dividers,
+  // which keeps pointermove flowing even over iframe/VNC/xterm bodies (they
+  // never see the events); drop targets are hit-tested by coordinates.
+  const startPaneDrag = (e: PointerEvent, paneId: string) => {
+    if (e.button !== 0 || isMobile()) return;
+    // Leave the action buttons and InlineEdit alone; label clicks still work
+    // because the drag only starts past the movement threshold.
+    if ((e.target as HTMLElement).closest('button, input')) return;
+    const el = e.currentTarget as HTMLElement;
+    const pointerId = e.pointerId;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let dragging = false;
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', cancel);
+      document.removeEventListener('keydown', onKey);
+      if (dragging) {
+        document.body.classList.remove('pane-dragging');
+        setPaneDrag(null);
+        setDropTarget(null);
+      }
+    };
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') cleanup();
+    };
+
+    const move = (ev: PointerEvent) => {
+      if (!dragging) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) <= 5) return;
+        dragging = true;
+        // Capture only once the drag is real: capturing at pointerdown would
+        // retarget the compatibility mouse events too, breaking InlineEdit's
+        // double-click rename on the header label.
+        el.setPointerCapture(pointerId);
+        const p = state.panes.find((pp) => pp.id === paneId);
+        setPaneDrag({
+          paneId,
+          fromTabId: props.tabId,
+          title: paneTitle(state, paneId),
+          kind: p?.kind ?? 'terminal',
+        });
+        document.body.classList.add('pane-dragging');
+      }
+      setDragPos({ x: ev.clientX, y: ev.clientY });
+
+      // Pointer capture pins ev.target to the header — hit-test by point.
+      // The ghost and preview overlays are pointer-events:none, so they never
+      // shadow the element under the cursor.
+      const hit = document.elementFromPoint(ev.clientX, ev.clientY);
+      const tabEl = hit?.closest('[data-drop-tab]');
+      if (tabEl) {
+        const tabId = tabEl.getAttribute('data-drop-tab')!;
+        // Dropping on the pane's own tab is a no-op — show no target.
+        setDropTarget(tabId === props.tabId ? null : { type: 'tab', tabId });
+        return;
+      }
+      if (hit?.closest('[data-drop-new-tab]')) {
+        setDropTarget({ type: 'new-tab' });
+        return;
+      }
+      if (canvasEl) {
+        const c = canvasEl.getBoundingClientRect();
+        if (
+          ev.clientX >= c.left &&
+          ev.clientX < c.right &&
+          ev.clientY >= c.top &&
+          ev.clientY < c.bottom
+        ) {
+          const zone = dropZoneAt(
+            layout(),
+            (ev.clientX - c.left) / c.width,
+            (ev.clientY - c.top) / c.height,
+            paneId,
+          );
+          setDropTarget(zone ? { type: 'pane', tabId: props.tabId, ...zone } : null);
+          return;
+        }
+      }
+      setDropTarget(null);
+    };
+
+    const up = () => {
+      const t = dropTarget();
+      const dropped = dragging;
+      cleanup();
+      if (!dropped || !t) return; // plain click or cancelled drop
+      if (t.type === 'pane') {
+        void props.session.movePaneTo(paneId, {
+          toTabId: t.tabId,
+          target: { paneId: t.paneId, dir: t.dir, position: t.position },
+        });
+      } else if (t.type === 'tab') {
+        void props.session.movePaneTo(paneId, { toTabId: t.tabId });
+      } else {
+        void props.session.movePaneTo(paneId, {});
+      }
+    };
+    const cancel = () => cleanup();
+
+    // Window-level listeners: before the threshold there is no capture, so a
+    // fast pointer can leave the header without ending the armed state.
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', cancel);
+    document.addEventListener('keydown', onKey);
+  };
+
+  // This tab's quadrant drop preview (other mounted grids ignore the signal).
+  const panePreview = () => {
+    const t = dropTarget();
+    return t && t.type === 'pane' && t.tabId === props.tabId ? t : null;
+  };
+  // The cursor ghost belongs to the grid the drag started in.
+  const ghost = () => {
+    const d = paneDrag();
+    return d && d.fromTabId === props.tabId ? d : null;
+  };
+
   return (
     <Show when={leafIds().length > 0} fallback={<EmptyTab session={props.session} />}>
       <div class="pane-canvas" ref={canvasEl}>
@@ -115,7 +245,7 @@ export default function PaneGrid(props: { session: SessionStore; tabId: string }
                     onMouseDown={() => props.session.setActivePane(paneId)}
                     onFocusIn={() => props.session.setActivePane(paneId)}
                   >
-                    <div class="pane-frame-head">
+                    <div class="pane-frame-head" onPointerDown={(e) => startPaneDrag(e, paneId)}>
                       <span class="pane-frame-kind">
                         <Show when={pane()!.agent} fallback={<KindIcon kind={pane()!.kind} />}>
                           <Bot size={13} strokeWidth={1.5} />
@@ -180,6 +310,18 @@ export default function PaneGrid(props: { session: SessionStore; tabId: string }
             />
           )}
         </For>
+
+        <Show when={panePreview()}>
+          <div class="drop-preview" style={boxStyle(panePreview()!.previewRect)} />
+        </Show>
+        <Show when={ghost()}>
+          <Portal>
+            <div class="drag-ghost" style={{ left: `${dragPos().x}px`, top: `${dragPos().y}px` }}>
+              <KindIcon kind={ghost()!.kind} />
+              <span>{ghost()!.title}</span>
+            </div>
+          </Portal>
+        </Show>
       </div>
     </Show>
   );

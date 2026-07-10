@@ -148,6 +148,17 @@ export const renamePane = (paneId: string, title: string) =>
 
 export const focusPane = (paneId: string) => post<void>('/api/pane/focus', { pane_id: paneId });
 
+export interface MovePaneArgs {
+  pane_id: string;
+  // Destination tab; omitted → a new tab in the pane's workspace.
+  to_tab_id?: string;
+  // Where in the destination tree; omitted → focused/first leaf, row-after.
+  target?: { pane_id: string; dir: SplitDir; position?: SplitPosition };
+}
+
+// Returns the destination tab id (the server mints one for a new-tab move).
+export const movePane = (args: MovePaneArgs) => post<{ tab_id: string }>('/api/pane/move', args);
+
 export const setPaneUrl = (paneId: string, url: string) =>
   post<void>('/api/pane/set_url', { pane_id: paneId, url });
 

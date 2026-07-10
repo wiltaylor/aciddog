@@ -2,7 +2,7 @@
 // layout.rs). The grid renders panes flat — stable-keyed leaves positioned by
 // fractional rects — so a tree refetch never remounts an xterm/VNC/iframe.
 
-import type { LayoutNode, SplitDir } from '../api/types';
+import type { LayoutNode, SplitDir, SplitPosition } from '../api/types';
 
 export interface Rect {
   x: number; // fractions of the canvas, 0..1
@@ -79,6 +79,43 @@ function walkDividers(node: LayoutNode, rect: Rect, out: DividerSpec[]) {
   });
   walkDividers(node.a, a, out);
   walkDividers(node.b, b, out);
+}
+
+// Where a dragged pane would land: split `paneId` in `dir`, placed `position`;
+// `previewRect` is the half of the leaf the drop would occupy (overlay-ready).
+export interface DropZone {
+  paneId: string;
+  dir: SplitDir;
+  position: SplitPosition;
+  previewRect: Rect;
+}
+
+// Drop-zone hit test for a fractional canvas point (0..1). The containing
+// leaf's dominant axis from its center picks the zone: left/right halves →
+// row before/after, top/bottom → col before/after. Returns null outside every
+// leaf or over the excluded (dragged) pane.
+export function dropZoneAt(
+  node: LayoutNode | undefined | null,
+  fx: number,
+  fy: number,
+  excludePaneId?: string,
+): DropZone | null {
+  for (const [paneId, r] of paneRects(node)) {
+    if (fx < r.x || fx >= r.x + r.w || fy < r.y || fy >= r.y + r.h) continue;
+    if (paneId === excludePaneId) return null;
+    // Offsets from the leaf center, normalized to its own size so the zones
+    // stay quarter-shaped regardless of the pane's aspect ratio.
+    const dx = (fx - (r.x + r.w / 2)) / r.w;
+    const dy = (fy - (r.y + r.h / 2)) / r.h;
+    const dir: SplitDir = Math.abs(dx) >= Math.abs(dy) ? 'row' : 'col';
+    const position: SplitPosition = (dir === 'row' ? dx : dy) < 0 ? 'before' : 'after';
+    const previewRect: Rect =
+      dir === 'row'
+        ? { ...r, w: r.w / 2, x: position === 'before' ? r.x : r.x + r.w / 2 }
+        : { ...r, h: r.h / 2, y: position === 'before' ? r.y : r.y + r.h / 2 };
+    return { paneId, dir, position, previewRect };
+  }
+  return null;
 }
 
 // Immutable ratio update for the optimistic drag preview.

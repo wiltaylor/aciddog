@@ -62,6 +62,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pane/close", post(pane_close))
         .route("/api/pane/rename", post(pane_rename))
         .route("/api/pane/focus", post(pane_focus))
+        .route("/api/pane/move", post(pane_move))
         .route("/api/pane/set_url", post(pane_set_url))
         .route("/api/layout/ratio", post(layout_ratio))
         // Terminal byte stream (auth handled inside: WS needs close codes).
@@ -337,6 +338,30 @@ async fn pane_focus(
 ) -> Result<StatusCode, ApiError> {
     state.sessions.focus_pane(&req.pane_id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct PaneMoveReq {
+    pane_id: String,
+    /// Destination tab; omitted → a new tab in the pane's workspace.
+    #[serde(default)]
+    to_tab_id: Option<String>,
+    /// Where in the destination tree; omitted → focused/first leaf, row-after.
+    #[serde(default)]
+    target: Option<SplitTarget>,
+}
+
+/// Returns the destination tab id so the client can select the (possibly
+/// newly created) tab without guessing.
+async fn pane_move(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<PaneMoveReq>,
+) -> Result<Json<Value>, ApiError> {
+    let tab_id = state
+        .sessions
+        .move_pane(&req.pane_id, req.to_tab_id.as_deref(), req.target)?;
+    Ok(Json(json!({ "tab_id": tab_id })))
 }
 
 async fn pane_set_url(
