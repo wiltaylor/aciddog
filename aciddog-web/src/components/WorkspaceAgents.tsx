@@ -6,11 +6,13 @@ import {
   attachWorkspaceAgent,
   deleteAgentDef,
   pkgHarnesses,
+  repoInfo,
   saveAgentDef,
   spawnWorkspaceAgent,
   stopWorkspaceAgent,
   workspaceAgents,
 } from '../api/client';
+import type { AgentSpawnTarget } from '../api/client';
 import type { AgentDef, RunnerSession } from '../api/types';
 import { TASK_HARNESSES } from '../api/types';
 import type { SessionStore } from '../state/session';
@@ -40,7 +42,58 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
   // Pids with a spawn/stop in flight; def names with a spawn in flight.
   const [busy, setBusy] = createSignal<Set<string>>(new Set());
   const [harnessOptions, setHarnessOptions] = createSignal<string[]>(TASK_HARNESSES);
+  // Spawn-target picker: which def's picker is open, the encoded target
+  // ('root' | 'main:<repo>' | 'wt:<repo>:<name>' | 'new:<repo>'), the name for
+  // a new worktree, and each repo's known worktrees (lazily fetched).
+  const [spawnPicker, setSpawnPicker] = createSignal<string | null>(null);
+  const [spawnTarget, setSpawnTarget] = createSignal('root');
+  const [newWtName, setNewWtName] = createSignal('');
+  const [repoTrees, setRepoTrees] = createSignal<Record<string, string[]>>({});
   let timer: number | undefined;
+
+  const activeWorkspace = () => state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+  const workspaceRepos = () => activeWorkspace()?.repos ?? [];
+
+  const openSpawnPicker = (def: AgentDef) => {
+    setSpawnTarget('root');
+    setNewWtName('');
+    setSpawnPicker(def.name);
+    const ws = state.activeWorkspaceId;
+    if (!ws) return;
+    for (const r of workspaceRepos()) {
+      void repoInfo(ws, r.name)
+        .then((info) =>
+          setRepoTrees((prev) => ({
+            ...prev,
+            [r.name]: info.checkouts.filter((c) => c.kind === 'worktree').map((c) => c.name),
+          })),
+        )
+        .catch(() => {});
+    }
+  };
+
+  const parseSpawnTarget = (): AgentSpawnTarget | undefined => {
+    const t = spawnTarget();
+    if (t === 'root') return undefined;
+    const [kind, repo, ...rest] = t.split(':');
+    if (kind === 'main') return { repo };
+    if (kind === 'wt') return { repo, worktree: rest.join(':') };
+    if (kind === 'new') return { repo, newWorktree: newWtName().trim() };
+    return undefined;
+  };
+
+  // Where an instance runs, relative to the workspace root:
+  // "workspace" | "<repo>" | "<repo> : <wt>" | the cwd tail as a fallback.
+  const locationLabel = (cwd: string) => {
+    const root = activeWorkspace()?.root;
+    if (!root) return null;
+    if (cwd === root) return 'workspace';
+    if (!cwd.startsWith(`${root}/`)) return cwd.split('/').pop() ?? cwd;
+    const rel = cwd.slice(root.length + 1);
+    const [repo, tree, wt] = rel.split('/');
+    if (tree === '.tree' && wt) return `${repo} : ${wt}`;
+    return rel;
+  };
 
   const markBusy = (key: string, on: boolean) => {
     const next = new Set(busy());
@@ -111,12 +164,13 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
     }
   };
 
-  const spawn = async (def: AgentDef) => {
+  const spawn = async (def: AgentDef, target?: AgentSpawnTarget) => {
     const workspace = state.activeWorkspaceId;
     if (!workspace) return;
     markBusy(`spawn:${def.name}`, true);
     try {
-      await spawnWorkspaceAgent(workspace, def.name);
+      await spawnWorkspaceAgent(workspace, def.name, target);
+      setSpawnPicker(null);
       await load();
     } catch (e) {
       setActionError(e instanceof Error ? e.message : String(e));
@@ -209,6 +263,11 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
           </Show>
           PID {agent.pid}
         </span>
+        <Show when={locationLabel(agent.cwd)}>
+          <span class="agent-instance-location col-mono" title={agent.cwd}>
+            {locationLabel(agent.cwd)}
+          </span>
+        </Show>
         <span class="agent-instance-meta">
           {agent.attachments ?? 0} attached · started{' '}
           {new Date(agent.started_at).toLocaleTimeString()}
@@ -378,7 +437,11 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
                       size="sm"
                       variant="secondary"
                       disabled={busy().has(`spawn:${def.name}`)}
-                      onClick={() => void spawn(def)}
+                      onClick={() => {
+                        if (workspaceRepos().length === 0) void spawn(def);
+                        else if (spawnPicker() === def.name) setSpawnPicker(null);
+                        else openSpawnPicker(def);
+                      }}
                     >
                       <Play size={13} /> New instance
                     </Button>
@@ -390,6 +453,70 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
                     </Button>
                   </div>
                 </div>
+                <Show when={spawnPicker() === def.name}>
+                  <form
+                    class="agent-spawn-picker"
+                    onSubmit={(ev) => {
+                      ev.preventDefault();
+                      void spawn(def, parseSpawnTarget());
+                    }}
+                  >
+                    <label class="agent-def-field">
+                      <span>Run in</span>
+                      <select
+                        class="agent-def-select"
+                        value={spawnTarget()}
+                        onInput={(ev) => setSpawnTarget(ev.currentTarget.value)}
+                      >
+                        <option value="root">Workspace root</option>
+                        <For each={workspaceRepos()}>
+                          {(r) => (
+                            <>
+                              <option value={`main:${r.name}`}>{r.name} (main)</option>
+                              <For each={repoTrees()[r.name] ?? []}>
+                                {(wt) => (
+                                  <option value={`wt:${r.name}:${wt}`}>
+                                    {r.name} : {wt}
+                                  </option>
+                                )}
+                              </For>
+                              <option value={`new:${r.name}`}>{r.name} : new worktree…</option>
+                            </>
+                          )}
+                        </For>
+                      </select>
+                    </label>
+                    <Show when={spawnTarget().startsWith('new:')}>
+                      <input
+                        class="agent-def-select"
+                        placeholder="Worktree name (becomes the branch)"
+                        value={newWtName()}
+                        onInput={(ev) => setNewWtName(ev.currentTarget.value)}
+                      />
+                    </Show>
+                    <span class="agent-spawn-picker-actions">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        type="button"
+                        onClick={() => setSpawnPicker(null)}
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        type="submit"
+                        disabled={
+                          busy().has(`spawn:${def.name}`) ||
+                          (spawnTarget().startsWith('new:') && !newWtName().trim())
+                        }
+                      >
+                        <Play size={13} /> Spawn
+                      </Button>
+                    </span>
+                  </form>
+                </Show>
                 <div class="agent-instance-list">
                   <Show
                     when={instancesOf(def).length}

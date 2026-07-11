@@ -27,12 +27,33 @@ pub struct AgentDef {
     pub prompt: Option<String>,
 }
 
+/// A git repository declared in `workspace.wcl`:
+///
+/// ```wcl
+/// repo "aciddog" {
+///   url = "https://github.com/you/aciddog.git"
+///   credential = "gh-work"
+/// }
+/// ```
+///
+/// The checkout lives at `<workspace root>/<name>`; worktrees under
+/// `<workspace root>/<name>/.tree/<wt-name>`. `credential` names an entry in
+/// the bridge's git-credential store — never secret material.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RepoDef {
+    pub name: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredWorkspace {
     pub id: String,
     pub name: String,
     pub root: PathBuf,
     pub agents: Vec<AgentDef>,
+    pub repos: Vec<RepoDef>,
 }
 
 pub fn discover(base: &Path) -> Result<Vec<StoredWorkspace>> {
@@ -98,6 +119,7 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
         name,
         root: root.to_path_buf(),
         agents: read_agents(&doc, &config),
+        repos: read_repos(&doc, &config),
     })
 }
 
@@ -129,7 +151,7 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
             block
                 .field(key)
                 .and_then(|f| f.value().ok())
-                .and_then(|v| as_string(&v))
+                .and_then(as_string)
         };
         let Some(harness) = field("harness") else {
             tracing::warn!(path = %config.display(), agent = %name, "skipping agent: missing harness");
@@ -156,6 +178,48 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
     agents
 }
 
+/// Parse the top-level `repo "<name>" { … }` blocks. Same leniency contract
+/// as `read_agents`: an invalid block warns and is skipped.
+fn read_repos(doc: &Document, config: &Path) -> Vec<RepoDef> {
+    let mut repos: Vec<RepoDef> = Vec::new();
+    for block in doc.blocks().filter(|b| b.kind() == "repo") {
+        let Some(name) = block
+            .labels()
+            .ok()
+            .and_then(|ls| ls.into_iter().next())
+            .as_ref()
+            .and_then(as_string)
+        else {
+            tracing::warn!(path = %config.display(), "skipping repo block without a name label");
+            continue;
+        };
+        if !valid_slug(&name) {
+            tracing::warn!(path = %config.display(), repo = %name, "skipping repo: name must be a kebab-case slug");
+            continue;
+        }
+        if repos.iter().any(|r| r.name == name) {
+            tracing::warn!(path = %config.display(), repo = %name, "skipping duplicate repo definition");
+            continue;
+        }
+        let field = |key: &str| {
+            block
+                .field(key)
+                .and_then(|f| f.value().ok())
+                .and_then(as_string)
+        };
+        let Some(url) = field("url").filter(|s| !s.is_empty()) else {
+            tracing::warn!(path = %config.display(), repo = %name, "skipping repo: missing url");
+            continue;
+        };
+        repos.push(RepoDef {
+            name,
+            url,
+            credential: field("credential").filter(|s| !s.is_empty()),
+        });
+    }
+    repos
+}
+
 pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
     std::fs::create_dir_all(base)?;
     let display = if requested_name.trim().is_empty() {
@@ -177,6 +241,7 @@ pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
         name: display.to_string(),
         root,
         agents: Vec::new(),
+        repos: Vec::new(),
     };
     if let Err(e) = write(&ws) {
         let _ = std::fs::remove_dir(&ws.root);
@@ -186,14 +251,25 @@ pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
 }
 
 /// Regenerate `workspace.wcl` canonically: the workspace block plus one
-/// `agent` block per definition. The file is bridge-owned; hand-written
-/// comments do not survive a rewrite.
+/// `agent`/`repo` block per definition. The file is bridge-owned;
+/// hand-written comments do not survive a rewrite.
 pub fn write(ws: &StoredWorkspace) -> Result<()> {
     let mut content = format!(
         "workspace {{\n  version = 1\n  id = \"{}\"\n  name = {}\n}}\n",
         ws.id,
         quote(&ws.name)
     );
+    for repo in &ws.repos {
+        content.push_str(&format!(
+            "\nrepo \"{}\" {{\n  url = {}\n",
+            repo.name,
+            quote(&repo.url)
+        ));
+        if let Some(credential) = &repo.credential {
+            content.push_str(&format!("  credential = {}\n", quote(credential)));
+        }
+        content.push_str("}\n");
+    }
     for agent in &ws.agents {
         content.push_str(&format!(
             "\nagent \"{}\" {{\n  harness = \"{}\"\n",
@@ -214,15 +290,18 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
     Ok(())
 }
 
-/// Rewrite only the identity, preserving the agent definitions on disk
-/// (the in-memory `Workspace` doesn't carry them).
+/// Rewrite only the identity, preserving the agent and repo definitions on
+/// disk (the in-memory `Workspace` doesn't carry the agents).
 pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
-    let agents = read(root).map(|ws| ws.agents).unwrap_or_default();
+    let (agents, repos) = read(root)
+        .map(|ws| (ws.agents, ws.repos))
+        .unwrap_or_default();
     write(&StoredWorkspace {
         id: id.to_string(),
         name: name.to_string(),
         root: root.to_path_buf(),
         agents,
+        repos,
     })
 }
 
@@ -248,6 +327,26 @@ pub fn delete_agent(root: &Path, name: &str) -> Result<()> {
     ws.agents.retain(|a| a.name != name);
     if ws.agents.len() == before {
         bail!("no agent named \"{name}\"");
+    }
+    write(&ws)
+}
+
+/// Insert or replace a repo definition (keyed by name).
+pub fn upsert_repo(root: &Path, def: RepoDef) -> Result<()> {
+    let mut ws = read(root)?;
+    match ws.repos.iter_mut().find(|r| r.name == def.name) {
+        Some(slot) => *slot = def,
+        None => ws.repos.push(def),
+    }
+    write(&ws)
+}
+
+pub fn delete_repo(root: &Path, name: &str) -> Result<()> {
+    let mut ws = read(root)?;
+    let before = ws.repos.len();
+    ws.repos.retain(|r| r.name != name);
+    if ws.repos.len() == before {
+        bail!("no repo named \"{name}\"");
     }
     write(&ws)
 }
@@ -326,7 +425,7 @@ pub(crate) fn valid_slug(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
-fn slugify(name: &str) -> String {
+pub(crate) fn slugify(name: &str) -> String {
     let slug = name
         .to_ascii_lowercase()
         .chars()
@@ -446,6 +545,72 @@ mod tests {
         delete_agent(&ws.root, "helper").unwrap();
         assert_eq!(read(&ws.root).unwrap().agents.len(), 1);
         assert!(delete_agent(&ws.root, "helper").is_err());
+    }
+
+    #[test]
+    fn repo_definitions_round_trip_and_survive_identity_rewrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = create(temp.path(), "Repos").unwrap();
+        ws.repos = vec![
+            RepoDef {
+                name: "aciddog".into(),
+                url: "https://github.com/you/aciddog.git".into(),
+                credential: Some("gh-work".into()),
+            },
+            RepoDef {
+                name: "notes".into(),
+                url: "git@github.com:you/notes.git".into(),
+                credential: None,
+            },
+        ];
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().repos, ws.repos);
+
+        // Identity rewrite keeps repos (and agents).
+        write_identity(&ws.root, &ws.id, "Renamed").unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.name, "Renamed");
+        assert_eq!(loaded.repos, ws.repos);
+    }
+
+    #[test]
+    fn upsert_and_delete_repo() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Repos").unwrap();
+        let def = RepoDef {
+            name: "aciddog".into(),
+            url: "https://example.com/a.git".into(),
+            credential: None,
+        };
+        upsert_repo(&ws.root, def.clone()).unwrap();
+        // Replace in place.
+        let updated = RepoDef {
+            credential: Some("gh-work".into()),
+            ..def
+        };
+        upsert_repo(&ws.root, updated.clone()).unwrap();
+        assert_eq!(read(&ws.root).unwrap().repos, vec![updated]);
+        delete_repo(&ws.root, "aciddog").unwrap();
+        assert!(read(&ws.root).unwrap().repos.is_empty());
+        assert!(delete_repo(&ws.root, "aciddog").is_err());
+    }
+
+    #[test]
+    fn invalid_repo_blocks_are_skipped_not_fatal() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Repos").unwrap();
+        let content = format!(
+            "workspace {{\n  version = 1\n  id = \"{}\"\n  name = \"Repos\"\n}}\n\n\
+             repo \"ok\" {{\n  url = \"https://example.com/a.git\"\n}}\n\n\
+             repo \"no-url\" {{\n  credential = \"x\"\n}}\n\n\
+             repo \"Bad Name\" {{\n  url = \"https://example.com/b.git\"\n}}\n\n\
+             repo \"ok\" {{\n  url = \"https://example.com/dup.git\"\n}}\n",
+            ws.id
+        );
+        std::fs::write(ws.root.join("workspace.wcl"), content).unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.repos.len(), 1);
+        assert_eq!(loaded.repos[0].url, "https://example.com/a.git");
     }
 
     #[test]

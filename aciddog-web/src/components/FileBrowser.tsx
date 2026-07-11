@@ -227,8 +227,9 @@ function FileTypeIcon(props: { name: string }) {
 }
 
 /* ----------------------------- code viewer ------------------------------ */
+// Exported for reuse by the workspace repo browser (RepoView).
 
-function CodeView(props: { content: string; filename: string }) {
+export function CodeView(props: { content: string; filename: string }) {
   let host: HTMLDivElement | undefined;
   let view: EditorView | undefined;
   const lang = new Compartment();
@@ -280,7 +281,7 @@ function CodeView(props: { content: string; filename: string }) {
 
 /* ------------------------------ git views ------------------------------- */
 
-function GitList(props: {
+export function GitList(props: {
   git: GitStatus | null;
   picked: () => string | null;
   onPick: (p: string) => void;
@@ -313,7 +314,7 @@ function GitList(props: {
   );
 }
 
-function DiffView(props: { text: string; path: string | null }) {
+export function DiffView(props: { text: string; path: string | null }) {
   const lines = () => (props.text ? props.text.split('\n') : []);
   return (
     <Show when={props.path} fallback={<div class="files-empty">Select a changed file.</div>}>

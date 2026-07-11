@@ -11,6 +11,16 @@ export interface Workspace {
   // Root directory: default cwd for terminals/agents and the target of
   // workspace-scope package deploys.
   root: string;
+  // Git repos declared in workspace.wcl (checkouts under the root).
+  repos: RepoDef[];
+}
+
+// A git repo declared in the workspace's workspace.wcl (bridge-owned).
+// `credential` names a stored git credential — never secret material.
+export interface RepoDef {
+  name: string;
+  url: string;
+  credential?: string | null;
 }
 
 export interface Tab {
@@ -108,6 +118,56 @@ export interface GitStatus {
   is_repo: boolean;
   root: string | null;
   files: GitFile[];
+}
+
+// --- workspace git repos + worktrees (bridge /api/repo/*, /api/gitcred/*) ---
+
+export type GitCredentialKind = 'ssh_key' | 'user_pass' | 'github_token';
+
+// Everything except the secret — list responses never carry secret material.
+export interface GitCredential {
+  name: string;
+  kind: GitCredentialKind;
+  username?: string | null;
+  label?: string | null;
+  created_at: number; // unix seconds
+}
+
+export interface WorkspaceRepo {
+  name: string;
+  url: string;
+  credential?: string | null;
+  cloned: boolean;
+}
+
+// One checkout of a repo: the main clone or a worktree under .tree/.
+export interface RepoCheckout {
+  kind: 'main' | 'worktree';
+  name: string;
+  path: string;
+  branch: string | null;
+  head: string;
+  dirty: boolean;
+  ahead: number | null;
+  behind: number | null;
+  // What ahead/behind was measured against.
+  base: 'upstream' | 'default';
+}
+
+export interface RepoInfo {
+  default_branch: string;
+  checkouts: RepoCheckout[];
+}
+
+// Branch-vs-default status: committed + working-tree changes since the merge
+// base with the default branch, plus untracked files.
+export interface GitBranchStatus {
+  is_repo: boolean;
+  base_branch: string | null;
+  merge_base?: string;
+  ahead?: number;
+  behind?: number;
+  files: { path: string; status: string }[];
 }
 
 // --- aciddog-pkg (Settings → Packages) --------------------------------------

@@ -13,6 +13,8 @@ mod config;
 mod desktop;
 mod error;
 mod files;
+mod gitcred;
+mod gitrepo;
 mod pkg;
 mod preview;
 mod routes;
@@ -112,6 +114,7 @@ async fn main() -> Result<()> {
         sessions,
         pkg_lock: Arc::new(tokio::sync::Mutex::new(())),
         subman_lock: Arc::new(tokio::sync::Mutex::new(())),
+        git_locks: gitrepo::GitLocks::default(),
         taskd_available,
     };
 

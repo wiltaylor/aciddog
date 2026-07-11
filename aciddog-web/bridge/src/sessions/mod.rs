@@ -69,6 +69,9 @@ pub struct Workspace {
     /// Root directory: default cwd for the workspace's terminals and agents,
     /// and the target of workspace-scope package deploys. Confined to fs_root.
     pub root: String,
+    /// Git repos declared in workspace.wcl (checkouts under the root); kept
+    /// in the snapshot so the sidebar lists them without extra fetches.
+    pub repos: Vec<crate::workspace_store::RepoDef>,
 }
 
 #[derive(Clone, Serialize)]
@@ -288,7 +291,7 @@ impl Sessions {
         match crate::workspace_store::discover(base) {
             Ok(workspaces) if !workspaces.is_empty() => {
                 for ws in workspaces {
-                    if let Err(e) = self.register_workspace(ws.id, ws.name, ws.root) {
+                    if let Err(e) = self.register_workspace(ws.id, ws.name, ws.root, ws.repos) {
                         tracing::warn!("load workspace: {e}");
                     }
                 }
@@ -320,7 +323,7 @@ impl Sessions {
                 let requested = name.unwrap_or_else(|| "Workspace".into());
                 let ws = crate::workspace_store::create(base, &requested)
                     .map_err(|e| SessionError::Spawn(format!("create workspace: {e:#}")))?;
-                return self.register_workspace(ws.id, ws.name, ws.root);
+                return self.register_workspace(ws.id, ws.name, ws.root, ws.repos);
             }
         }
         let root = match root {
@@ -331,7 +334,12 @@ impl Sessions {
         s.next_ws += 1;
         let id = format!("ws{}", s.next_ws);
         drop(s);
-        self.register_workspace(id, name.unwrap_or_else(|| "workspace".into()), root)
+        self.register_workspace(
+            id,
+            name.unwrap_or_else(|| "workspace".into()),
+            root,
+            Vec::new(),
+        )
     }
 
     fn register_workspace(
@@ -339,6 +347,7 @@ impl Sessions {
         ws_id: String,
         name: String,
         root: PathBuf,
+        repos: Vec<crate::workspace_store::RepoDef>,
     ) -> Result<String, SessionError> {
         let (ws_id, tab_id) = {
             let mut s = self.state.lock().unwrap();
@@ -355,6 +364,7 @@ impl Sessions {
                 number,
                 name,
                 root: root.display().to_string(),
+                repos,
             });
             s.next_tab += 1;
             let tab_id = format!("t{}", s.next_tab);
@@ -490,6 +500,33 @@ impl Sessions {
             .iter()
             .find(|w| w.id == id)
             .map(|w| PathBuf::from(&w.root))
+    }
+
+    /// Re-read the workspace's repo definitions from workspace.wcl into the
+    /// snapshot and notify clients. Called after every repo mutation.
+    pub fn refresh_workspace_repos(&self, id: &str) {
+        let Some(root) = self.workspace_root(id) else {
+            return;
+        };
+        let repos = if root.join("workspace.wcl").is_file() {
+            match crate::workspace_store::read(&root) {
+                Ok(ws) => ws.repos,
+                Err(e) => {
+                    tracing::warn!(workspace = %id, "refresh repos: {e:#}");
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        {
+            let mut s = self.state.lock().unwrap();
+            let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
+                return;
+            };
+            ws.repos = repos;
+        }
+        self.emit_state_changed("repos_changed");
     }
 
     pub fn attached_agent_pane(&self, workspace_id: &str, pid: u32) -> Option<Pane> {

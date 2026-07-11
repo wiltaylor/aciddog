@@ -9,11 +9,16 @@ import {
   Settings as SettingsIcon,
   PanelsTopLeft,
   Bot,
+  GitBranch,
 } from 'lucide-solid';
 
+import { gitCreds, repoAdd } from '../api/client';
+import type { GitCredential } from '../api/types';
 import type { SessionStore } from '../state/session';
 import { useIsMobile } from '../state/mobile';
 import InlineEdit from './InlineEdit';
+
+type SidebarView = 'workspace' | 'consoles' | 'agents' | 'repo';
 
 // Left nav: the workspace list. On mobile it becomes an off-canvas drawer
 // (open/onClose) and hosts the topbar actions in a footer.
@@ -26,13 +31,55 @@ export default function Sidebar(props: {
   onToggleTheme?: () => void;
   onLogout?: () => void;
   onOpenSettings?: () => void;
-  activeView?: 'workspace' | 'consoles' | 'agents';
-  onView?: (view: 'workspace' | 'consoles' | 'agents') => void;
+  activeView?: SidebarView;
+  activeRepo?: string | null;
+  onView?: (view: SidebarView, repo?: string) => void;
 }) {
   const state = props.session.state;
   const isMobile = useIsMobile();
   const [adding, setAdding] = createSignal(false);
   const [newName, setNewName] = createSignal('');
+  // Inline add-repo form (per the active workspace's subnav).
+  const [addingRepo, setAddingRepo] = createSignal(false);
+  const [repoUrl, setRepoUrl] = createSignal('');
+  const [repoName, setRepoName] = createSignal('');
+  const [repoCred, setRepoCred] = createSignal('');
+  const [creds, setCreds] = createSignal<GitCredential[]>([]);
+  const [cloning, setCloning] = createSignal(false);
+  const [repoError, setRepoError] = createSignal('');
+
+  const toggleAddRepo = () => {
+    setAddingRepo((v) => !v);
+    setRepoError('');
+    if (addingRepo())
+      void gitCreds()
+        .then(setCreds)
+        .catch(() => {});
+  };
+
+  const submitAddRepo = async (workspaceId: string) => {
+    const url = repoUrl().trim();
+    if (!url || cloning()) return;
+    setCloning(true);
+    setRepoError('');
+    try {
+      const r = await repoAdd(
+        workspaceId,
+        url,
+        repoName().trim() || undefined,
+        repoCred() || undefined,
+      );
+      setAddingRepo(false);
+      setRepoUrl('');
+      setRepoName('');
+      setRepoCred('');
+      props.onView?.('repo', r.repo.name);
+    } catch (e) {
+      setRepoError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCloning(false);
+    }
+  };
 
   const submitAdd = () => {
     const name = newName().trim();
@@ -158,6 +205,64 @@ export default function Sidebar(props: {
                     {state.panes.filter((p) => p.workspace_id === w.id && p.agent).length}
                   </span>
                 </button>
+                <For each={w.repos}>
+                  {(r) => (
+                    <button
+                      classList={{
+                        'is-active': props.activeView === 'repo' && props.activeRepo === r.name,
+                      }}
+                      title={r.url}
+                      onClick={() => props.onView?.('repo', r.name)}
+                    >
+                      <GitBranch size={13} strokeWidth={1.5} />
+                      <span>{r.name}</span>
+                    </button>
+                  )}
+                </For>
+                <button class="subnav-add-repo" onClick={toggleAddRepo}>
+                  <Plus size={13} strokeWidth={1.5} />
+                  <span>Add repo</span>
+                </button>
+                <Show when={addingRepo()}>
+                  <form
+                    class="repo-add-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void submitAddRepo(w.id);
+                    }}
+                  >
+                    <input
+                      class="ws-add-input"
+                      placeholder="Git URL (https or ssh)"
+                      value={repoUrl()}
+                      disabled={cloning()}
+                      onInput={(e) => setRepoUrl(e.currentTarget.value)}
+                      onKeyDown={(e) => e.key === 'Escape' && setAddingRepo(false)}
+                    />
+                    <input
+                      class="ws-add-input"
+                      placeholder="Name (optional)"
+                      value={repoName()}
+                      disabled={cloning()}
+                      onInput={(e) => setRepoName(e.currentTarget.value)}
+                    />
+                    <select
+                      class="ws-add-input"
+                      value={repoCred()}
+                      disabled={cloning()}
+                      onInput={(e) => setRepoCred(e.currentTarget.value)}
+                    >
+                      <option value="">Ambient auth (ssh-agent / helpers)</option>
+                      <For each={creds()}>{(c) => <option value={c.name}>{c.name}</option>}</For>
+                    </select>
+                    <Show when={repoError()}>
+                      <span class="repo-add-error">{repoError()}</span>
+                    </Show>
+                    <button class="ws-add-submit" type="submit" disabled={cloning()}>
+                      {cloning() ? 'Cloning…' : 'Clone'}
+                    </button>
+                  </form>
+                </Show>
               </div>
             </Show>
           </>

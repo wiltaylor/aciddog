@@ -84,6 +84,24 @@ pub async fn diff_handler(
     Ok(Json(git_diff(&state.cfg.fs_root, &q.dir, &q.path).await?))
 }
 
+pub async fn branch_status_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<DirQ>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(git_branch_status(&state.cfg.fs_root, &q.dir).await?))
+}
+
+pub async fn branch_diff_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<DirPathQ>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        git_branch_diff(&state.cfg.fs_root, &q.dir, &q.path).await?,
+    ))
+}
+
 #[derive(Debug)]
 pub enum FsError {
     NotFound(String),
@@ -366,6 +384,116 @@ fn check_rel_path(path: &str) -> Result<(), FsError> {
     Ok(())
 }
 
+/// The branch's merge base with the default branch: prefers the remote-
+/// tracking ref (`origin/<default>`) so a stale local default doesn't skew
+/// the diff. Returns `(base_branch, merge_base_sha)`.
+async fn merge_base_with_default(dir: &Path) -> Result<(String, String), FsError> {
+    let default = crate::gitrepo::default_branch(dir)
+        .await
+        .map_err(|e| FsError::Io(format!("{e:?}")))?;
+    let remote = format!("refs/remotes/origin/{default}");
+    let base_branch = if git(dir, &["rev-parse", "--verify", "--quiet", &remote])
+        .await?
+        .status
+        .success()
+    {
+        format!("origin/{default}")
+    } else {
+        default
+    };
+    let out = git(dir, &["merge-base", "HEAD", &base_branch]).await?;
+    if !out.status.success() {
+        return Err(FsError::Io(format!(
+            "no merge base between HEAD and {base_branch}"
+        )));
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    Ok((base_branch, sha))
+}
+
+/// Branch-vs-default status: everything that would land if this checkout's
+/// branch merged right now — committed changes since the merge base AND the
+/// working tree (`git diff --name-status <merge-base>` diffs the working
+/// tree, not HEAD), plus untracked files.
+pub async fn git_branch_status(root: &Path, dir: &str) -> Result<Value, FsError> {
+    let dir = resolve(root, dir)?;
+    let probe = git(&dir, &["rev-parse", "--show-toplevel"]).await?;
+    if !probe.status.success() {
+        return Ok(json!({ "is_repo": false, "base_branch": Value::Null, "files": [] }));
+    }
+    let (base_branch, base) = merge_base_with_default(&dir).await?;
+
+    let out = git(&dir, &["diff", "--name-status", "-M", &base]).await?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut files = parse_name_status(&text);
+    let out = git(&dir, &["status", "--porcelain=v1", "--untracked-files=all"]).await?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix("?? ") {
+            files.push(json!({ "path": path, "status": "untracked" }));
+        }
+    }
+
+    let (mut ahead, mut behind) = (0u64, 0u64);
+    let range = format!("{base_branch}...HEAD");
+    let out = git(&dir, &["rev-list", "--left-right", "--count", &range]).await?;
+    if out.status.success() {
+        let counts = String::from_utf8_lossy(&out.stdout);
+        let mut parts = counts.split_whitespace();
+        behind = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        ahead = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    }
+
+    Ok(json!({
+        "is_repo": true,
+        "base_branch": base_branch,
+        "merge_base": base,
+        "ahead": ahead,
+        "behind": behind,
+        "files": files,
+    }))
+}
+
+/// Parse `git diff --name-status` lines (`M\tpath`, `R100\told\tnew`, …),
+/// keeping the new path for renames/copies.
+fn parse_name_status(text: &str) -> Vec<Value> {
+    let mut files = Vec::new();
+    for line in text.lines() {
+        let mut cols = line.split('\t');
+        let Some(code) = cols.next().filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        let Some(path) = cols.next_back() else {
+            continue;
+        };
+        let status = match &code[0..1] {
+            "A" => "added",
+            "D" => "deleted",
+            "R" => "renamed",
+            "C" => "copied",
+            "U" => "conflict",
+            _ => "modified",
+        };
+        files.push(json!({ "path": path, "status": status }));
+    }
+    files
+}
+
+/// Unified diff for one file against the merge base with the default branch.
+/// Untracked files diff against /dev/null (same as git_diff).
+pub async fn git_branch_diff(root: &Path, dir: &str, path: &str) -> Result<Value, FsError> {
+    let dir = resolve(root, dir)?;
+    check_rel_path(path)?;
+    let tracked = git(&dir, &["ls-files", "--error-unmatch", "--", path]).await?;
+    let out = if tracked.status.success() {
+        let (_, base) = merge_base_with_default(&dir).await?;
+        git(&dir, &["diff", &base, "--", path]).await?
+    } else {
+        git(&dir, &["diff", "--no-index", "--", "/dev/null", path]).await?
+    };
+    Ok(json!({ "diff": String::from_utf8_lossy(&out.stdout) }))
+}
+
 /// Unified diff for one file. Untracked files diff against /dev/null.
 pub async fn git_diff(root: &Path, dir: &str, path: &str) -> Result<Value, FsError> {
     let dir = resolve(root, dir)?;
@@ -506,6 +634,90 @@ mod tests {
             write_file_sync(&root, root.join("f").to_str().unwrap(), &big),
             Err(FsError::Io(_))
         ));
+    }
+
+    #[test]
+    fn parse_name_status_maps_codes_and_rename_paths() {
+        let text = "M\tsrc/a.rs\nA\tnew.rs\nD\tgone.rs\nR100\told.rs\tnew-name.rs\nT\tmode.rs\n";
+        let files = parse_name_status(text);
+        assert_eq!(files.len(), 5);
+        assert_eq!(files[0]["status"], "modified");
+        assert_eq!(files[1]["status"], "added");
+        assert_eq!(files[2]["status"], "deleted");
+        assert_eq!(files[3]["status"], "renamed");
+        assert_eq!(files[3]["path"], "new-name.rs");
+        assert_eq!(files[4]["status"], "modified");
+    }
+
+    async fn sh_git(dir: &Path, args: &[&str]) {
+        let out = tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_status_includes_commits_working_tree_and_untracked() {
+        let root = test_root("branch-status");
+        let repo = root.join("r");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh_git(&repo, &["init", "-b", "main"]).await;
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        sh_git(&repo, &["add", "."]).await;
+        sh_git(&repo, &["commit", "-m", "init"]).await;
+
+        // Feature branch: one committed file, one uncommitted edit, one untracked.
+        sh_git(&repo, &["checkout", "-b", "feat"]).await;
+        std::fs::write(repo.join("committed.txt"), "c\n").unwrap();
+        sh_git(&repo, &["add", "committed.txt"]).await;
+        sh_git(&repo, &["commit", "-m", "feat"]).await;
+        std::fs::write(repo.join("base.txt"), "edited\n").unwrap();
+        std::fs::write(repo.join("untracked.txt"), "u\n").unwrap();
+
+        let dir = repo.display().to_string();
+        let status = git_branch_status(&root, &dir).await.unwrap();
+        assert_eq!(status["is_repo"], true);
+        assert_eq!(status["base_branch"], "main");
+        assert_eq!(status["ahead"], 1);
+        let files: Vec<(String, String)> = status["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["path"].as_str().unwrap().to_string(),
+                    f["status"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert!(files.contains(&("committed.txt".into(), "added".into())));
+        assert!(files.contains(&("base.txt".into(), "modified".into())));
+        assert!(files.contains(&("untracked.txt".into(), "untracked".into())));
+
+        // Branch diff shows the committed file's content (vs HEAD would not).
+        let diff = git_branch_diff(&root, &dir, "committed.txt").await.unwrap();
+        assert!(diff["diff"].as_str().unwrap().contains("+c"));
+        let diff = git_branch_diff(&root, &dir, "untracked.txt").await.unwrap();
+        assert!(diff["diff"].as_str().unwrap().contains("+u"));
+
+        // On the default branch itself: merge base == HEAD → uncommitted only.
+        sh_git(&repo, &["stash", "--include-untracked"]).await;
+        sh_git(&repo, &["checkout", "main"]).await;
+        let status = git_branch_status(&root, &dir).await.unwrap();
+        assert_eq!(status["ahead"], 0);
+        assert_eq!(status["files"].as_array().unwrap().len(), 0);
     }
 
     #[test]

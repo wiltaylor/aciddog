@@ -116,6 +116,37 @@ impl From<crate::taskman::TaskdError> for ApiError {
     }
 }
 
+impl From<crate::gitrepo::GitError> for ApiError {
+    fn from(e: crate::gitrepo::GitError) -> Self {
+        use crate::gitrepo::GitError;
+        match e {
+            GitError::InvalidInput(m) => Self {
+                status: StatusCode::BAD_REQUEST,
+                code: "invalid_input".into(),
+                message: m,
+            },
+            GitError::NotFound(m) => ApiError::not_found(m),
+            GitError::Conflict(m) => Self {
+                status: StatusCode::CONFLICT,
+                code: "git_conflict".into(),
+                message: m,
+            },
+            GitError::CliFailed(m) => Self {
+                status: StatusCode::BAD_GATEWAY,
+                code: "git_cli_failed".into(),
+                message: m,
+            },
+            GitError::Timeout(m) => Self {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                code: "git_cli_timeout".into(),
+                message: m,
+            },
+            GitError::Fs(e) => e.into(),
+            GitError::Io(m) => ApiError::internal(m),
+        }
+    }
+}
+
 impl From<SessionError> for ApiError {
     fn from(e: SessionError) -> Self {
         match e {

@@ -54,6 +54,9 @@ pub struct Config {
     pub taskd_sock: PathBuf,
     /// Parent directory containing filesystem-backed workspaces.
     pub workspaces_dir: PathBuf,
+    /// Git credential store (0700 dir; secrets 0600). Override:
+    /// HERDR_WEB_GITCRED_DIR (tests point it at a temp tree).
+    pub gitcred_dir: PathBuf,
 }
 
 impl Config {
@@ -113,6 +116,15 @@ impl Config {
         };
         let fs_root = std::fs::canonicalize(&fs_root).unwrap_or(fs_root);
 
+        let gitcred_dir = match std::env::var("HERDR_WEB_GITCRED_DIR") {
+            Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+            _ => match std::env::var("XDG_DATA_HOME") {
+                Ok(d) if !d.trim().is_empty() => PathBuf::from(d),
+                _ => home.join(".local/share"),
+            }
+            .join("aciddog-web/git-credentials"),
+        };
+
         let tunnel_url_file = match std::env::var("HERDR_WEB_TUNNEL_URL_FILE") {
             Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
             _ => webui_dir.join("cloudflared").join("url"),
@@ -151,6 +163,7 @@ impl Config {
             },
             taskd_sock: crate::taskman::socket_path(),
             workspaces_dir,
+            gitcred_dir,
         })
     }
 }

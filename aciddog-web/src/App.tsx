@@ -1,4 +1,4 @@
-import { createMemo, For, onCleanup, onMount, Show } from 'solid-js';
+import { createEffect, createMemo, For, onCleanup, onMount, Show } from 'solid-js';
 import {
   SquareTerminal,
   RefreshCw,
@@ -32,6 +32,7 @@ import { taskman } from './state/taskman';
 import UsagePill from './components/subman/UsagePill';
 import Consoles from './components/Consoles';
 import WorkspaceAgents from './components/WorkspaceAgents';
+import RepoView from './components/RepoView';
 
 function externalHost(url: string): string {
   try {
@@ -70,9 +71,15 @@ function Dashboard() {
   // Full-screen Tasks section (kanban/mailboxes/agents); mutually exclusive
   // with Settings — only one overlay covers the workspace at a time.
   const [tasksOpen, setTasksOpen] = createSignal(false);
-  const [workspaceView, setWorkspaceView] = createSignal<'workspace' | 'consoles' | 'agents'>(
-    'workspace',
-  );
+  const [workspaceView, setWorkspaceView] = createSignal<
+    'workspace' | 'consoles' | 'agents' | 'repo'
+  >('workspace');
+  // The repo shown when workspaceView is 'repo' (a name from workspace.repos).
+  const [activeRepo, setActiveRepo] = createSignal<string | null>(null);
+  const selectView = (view: 'workspace' | 'consoles' | 'agents' | 'repo', repo?: string) => {
+    setActiveRepo(view === 'repo' ? (repo ?? null) : null);
+    setWorkspaceView(view);
+  };
   const openSettings = (page: SettingsPage) => {
     setTasksOpen(false);
     setSettingsPage(page);
@@ -132,13 +139,23 @@ function Dashboard() {
   const activeWorkspace = createMemo(() =>
     state.workspaces.find((w) => w.id === state.activeWorkspaceId),
   );
+  // Leave the repo view when its repo disappears (removed, or the active
+  // workspace changed to one without it).
+  createEffect(() => {
+    const repo = activeRepo();
+    if (workspaceView() !== 'repo' || !repo) return;
+    const ws = activeWorkspace();
+    if (ws && !ws.repos.some((r) => r.name === repo)) selectView('workspace');
+  });
   const activeTab = createMemo(() => state.tabs.find((t) => t.id === state.activeTabId));
   const workspaceTabs = createMemo(() =>
     state.tabs.filter((t) => t.workspace_id === state.activeWorkspaceId),
   );
-  const crumbTail = createMemo(() =>
-    workspaceView() === 'workspace' ? activeTab()?.name : workspaceView(),
-  );
+  const crumbTail = createMemo(() => {
+    if (workspaceView() === 'workspace') return activeTab()?.name;
+    if (workspaceView() === 'repo') return activeRepo() ?? 'repo';
+    return workspaceView();
+  });
 
   const connTone = () => (state.connected ? 'success' : 'danger');
   const connLabel = () => (state.connected ? 'connected' : 'disconnected');
@@ -285,7 +302,8 @@ function Dashboard() {
         onLogout={logout}
         onOpenSettings={() => setSettingsOpen(true)}
         activeView={workspaceView()}
-        onView={setWorkspaceView}
+        activeRepo={activeRepo()}
+        onView={selectView}
       />
       <Show when={isMobile() && drawerOpen()}>
         <div class="app-backdrop" onClick={() => setDrawerOpen(false)} />
@@ -356,6 +374,13 @@ function Dashboard() {
             </Show>
             <Show when={workspaceView() === 'agents'}>
               <WorkspaceAgents session={session} onOpen={() => setWorkspaceView('workspace')} />
+            </Show>
+            <Show when={workspaceView() === 'repo' && activeRepo()}>
+              <RepoView
+                session={session}
+                repo={activeRepo()!}
+                onClosed={() => selectView('workspace')}
+              />
             </Show>
             {/* One grid per tab of the active workspace, keyed by stable tab
                 id and kept mounted so terminal WebSockets, VNC, and iframe

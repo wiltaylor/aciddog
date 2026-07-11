@@ -1855,3 +1855,136 @@ body.pane-dragging .pane-frame-head {
     flex-wrap: wrap;
   }
 }
+
+/* ----- workspace git repos (RepoView + sidebar + settings) --------------- */
+.repo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+.repo-head-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.repo-url {
+  color: var(--fg-2);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 40vw;
+}
+.repo-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.repo-worktree-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.repo-checkout-select {
+  color: var(--fg-1);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  height: 26px;
+  padding: 0 7px;
+  max-width: 260px;
+}
+.repo-checkout-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.repo-branch-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.repo-ahead-behind {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--fg-2);
+  font-size: 11px;
+}
+.repo-view .workspace-inline-error {
+  margin: 8px 12px 0;
+}
+
+/* Sidebar: add-repo row + inline clone form. */
+.subnav-add-repo {
+  color: var(--fg-2);
+}
+.repo-add-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 8px 8px;
+}
+.repo-add-error {
+  color: var(--danger, var(--fg-1));
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+/* Agents: spawn-target picker + instance location chip. */
+.agent-spawn-picker {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+.agent-spawn-picker .agent-def-field {
+  flex: 1;
+  min-width: 200px;
+}
+.agent-spawn-picker-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.agent-instance-location {
+  color: var(--fg-2);
+  font-size: 11px;
+  background: var(--bg-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 1px 6px;
+  white-space: nowrap;
+}
+
+/* Settings: git credentials form. */
+.gitcred-form {
+  display: grid;
+  gap: 10px;
+}
+.gitcred-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.gitcred-kind {
+  flex: 0 1 180px;
+}
+.gitcred-key {
+  font: 12px var(--font-mono);
+  line-height: 1.45;
+  resize: vertical;
+  padding: 8px 9px;
+}

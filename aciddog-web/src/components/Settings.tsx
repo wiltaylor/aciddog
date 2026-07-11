@@ -1,5 +1,5 @@
 import { createSignal, onCleanup, Show } from 'solid-js';
-import { ArrowLeft, Blocks, GitBranch, KeyRound, Wrench } from 'lucide-solid';
+import { ArrowLeft, Blocks, GitBranch, KeyRound, Lock, Wrench } from 'lucide-solid';
 
 import { Toast } from '@forge/ui';
 import type { createSessionStore } from '../state/session';
@@ -7,10 +7,11 @@ import HarnessesPanel from './pkg/HarnessesPanel';
 import ReposPanel from './pkg/ReposPanel';
 import PackagesPanel from './pkg/PackagesPanel';
 import SubscriptionsPanel from './subman/SubscriptionsPanel';
+import GitCredentialsPanel from './gitcred/GitCredentialsPanel';
 
 type Session = ReturnType<typeof createSessionStore>;
 
-export type SettingsPage = 'packages' | 'harnesses' | 'repos' | 'subscriptions';
+export type SettingsPage = 'packages' | 'harnesses' | 'repos' | 'subscriptions' | 'gitcreds';
 
 // Full-screen Settings: left nav, content on the right. Backed by aciddog-pkg
 // and aciddog-subman through the bridge's /api/pkg/* and /api/subman/* routes.
@@ -68,6 +69,9 @@ export default function Settings(props: {
           >
             <KeyRound size={14} strokeWidth={1.5} /> Subscriptions
           </a>
+          <a classList={{ 'is-active': page() === 'gitcreds' }} onClick={() => setPage('gitcreds')}>
+            <Lock size={14} strokeWidth={1.5} /> Git credentials
+          </a>
         </nav>
 
         <div class="settings-content">
@@ -82,6 +86,9 @@ export default function Settings(props: {
           </Show>
           <Show when={page() === 'subscriptions'}>
             <SubscriptionsPanel session={props.session} notify={notify} onClose={props.onClose} />
+          </Show>
+          <Show when={page() === 'gitcreds'}>
+            <GitCredentialsPanel notify={notify} />
           </Show>
         </div>
       </div>

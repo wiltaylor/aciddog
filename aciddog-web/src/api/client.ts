@@ -12,6 +12,9 @@ import type {
   BridgeState,
   FsList,
   FsRead,
+  GitBranchStatus,
+  GitCredential,
+  GitCredentialKind,
   GitStatus,
   HarnessStatus,
   InstalledPackage,
@@ -21,6 +24,7 @@ import type {
   PkgRepo,
   PkgScope,
   PkgTarget,
+  RepoInfo,
   SplitDir,
   SplitPosition,
   SubmanAccount,
@@ -32,6 +36,7 @@ import type {
   TaskMessage,
   TaskTemplate,
   WorkspaceAgentsResponse,
+  WorkspaceRepo,
 } from './types';
 
 export const api = createClient();
@@ -150,11 +155,26 @@ export const deleteAgentDef = (workspaceId: string, name: string) =>
     name,
   }).then((r) => r.defs);
 
+// Where a headless agent instance runs: a repo's main checkout, an existing
+// worktree, or a new worktree created on the fly (branch off the default).
+export interface AgentSpawnTarget {
+  repo?: string;
+  worktree?: string;
+  newWorktree?: string;
+}
+
 // Spawn a headless instance of a definition; attach is a separate action.
-export const spawnWorkspaceAgent = (workspaceId: string, agent: string) =>
-  post<{ pid: number; agent: string }>('/api/workspace/agent/spawn', {
+export const spawnWorkspaceAgent = (
+  workspaceId: string,
+  agent: string,
+  target?: AgentSpawnTarget,
+) =>
+  post<{ pid: number; agent: string; cwd: string }>('/api/workspace/agent/spawn', {
     workspace_id: workspaceId,
     agent,
+    ...(target?.repo ? { repo: target.repo } : {}),
+    ...(target?.worktree ? { worktree: target.worktree } : {}),
+    ...(target?.newWorktree ? { new_worktree: target.newWorktree } : {}),
   });
 
 export const stopWorkspaceAgent = (workspaceId: string, pid: number) =>
@@ -251,6 +271,89 @@ export const fsWrite = (path: string, content: string) =>
 export const gitStatus = (dir: string) => apiGet<GitStatus>('/api/git/status', { dir });
 export const gitDiff = (dir: string, path: string) =>
   apiGet<{ diff: string }>('/api/git/diff', { dir, path });
+export const gitBranchStatus = (dir: string) =>
+  apiGet<GitBranchStatus>('/api/git/branch_status', { dir });
+export const gitBranchDiff = (dir: string, path: string) =>
+  apiGet<{ diff: string }>('/api/git/branch_diff', { dir, path });
+
+// --- workspace git repos + worktrees ---------------------------------------
+// Repos live under the workspace root and persist as `repo` blocks in
+// workspace.wcl; worktrees under `<repo>/.tree/<name>`. Mutations publish
+// state_changed (the sidebar list rides in the state snapshot).
+
+export const repoList = (workspaceId: string) =>
+  apiGet<{ repos: WorkspaceRepo[] }>('/api/repo/list', { workspace_id: workspaceId }).then(
+    (r) => r.repos ?? [],
+  );
+
+// Clone a repo into the workspace (name defaults to the URL basename).
+export const repoAdd = (workspaceId: string, url: string, name?: string, credential?: string) =>
+  post<{ repo: WorkspaceRepo }>('/api/repo/add', {
+    workspace_id: workspaceId,
+    url,
+    ...(name ? { name } : {}),
+    ...(credential ? { credential } : {}),
+  });
+
+export const repoRemove = (workspaceId: string, name: string, deleteFiles: boolean) =>
+  post<{ removed: string }>('/api/repo/remove', {
+    workspace_id: workspaceId,
+    name,
+    delete_files: deleteFiles,
+  });
+
+export const repoInfo = (workspaceId: string, name: string) =>
+  apiGet<RepoInfo>('/api/repo/info', { workspace_id: workspaceId, name });
+
+export const repoFetch = (workspaceId: string, name: string) =>
+  post<{ output: string }>('/api/repo/fetch', { workspace_id: workspaceId, name });
+
+// Fast-forward the main checkout only; the bridge refuses merge commits.
+export const repoPull = (workspaceId: string, name: string) =>
+  post<{ output: string }>('/api/repo/pull', { workspace_id: workspaceId, name });
+
+export const worktreeCreate = (workspaceId: string, repo: string, name: string) =>
+  post<{ path: string; branch: string }>('/api/repo/worktree/create', {
+    workspace_id: workspaceId,
+    repo,
+    name,
+  });
+
+export const worktreeDelete = (
+  workspaceId: string,
+  repo: string,
+  name: string,
+  opts?: { force?: boolean; deleteBranch?: boolean },
+) =>
+  post<{ removed: string; branch_deleted: boolean }>('/api/repo/worktree/delete', {
+    workspace_id: workspaceId,
+    repo,
+    name,
+    force: opts?.force ?? false,
+    delete_branch: opts?.deleteBranch ?? false,
+  });
+
+// --- Settings: git credentials ----------------------------------------------
+// Named credentials (ssh key / user+pass / GitHub token) that repos reference
+// by name. The secret travels only in the save body; lists never return it.
+
+export const gitCreds = () =>
+  apiGet<{ credentials: GitCredential[] }>('/api/gitcred/list', {}).then(
+    (r) => r.credentials ?? [],
+  );
+
+export const gitCredSave = (cred: {
+  name: string;
+  kind: GitCredentialKind;
+  username?: string;
+  label?: string;
+  secret: string;
+}) => post<{ credentials: GitCredential[] }>('/api/gitcred/save', cred).then((r) => r.credentials);
+
+export const gitCredDelete = (name: string) =>
+  post<{ credentials: GitCredential[] }>('/api/gitcred/delete', { name }).then(
+    (r) => r.credentials,
+  );
 
 // Ensure a workspace's isolated desktop is running; returns its display number
 // (VNC listens on 5900 + number). 0 on failure (callers show "disconnected").

@@ -199,6 +199,32 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   allowlisted harness names, kebab-case/spec regexes (no leading `-`),
   https-only or fs_root-confined repo urls, one global `pkg_lock` mutex
   serializing mutations, timeout `HERDR_WEB_PKG_TIMEOUT_SECS` (default 300s).
+- **Workspace git repos + worktrees**: repos persist as `repo "<name>" { url
+  credential }` blocks in `workspace.wcl` (`workspace_store::RepoDef`, ride in
+  the state snapshot on `Workspace.repos`) with the checkout at
+  `<workspace root>/<name>` and worktrees at `<name>/.tree/<wt>` (excluded via
+  the git common-dir's `info/exclude`, branched off the detected default
+  branch). `bridge/src/gitrepo.rs` → `/api/repo/*` (list/add/remove/info/
+  fetch/pull/worktree create+delete): git shelled out with per-repo async
+  locks + one wcl-rewrite lock; deletes refuse while agent sessions run
+  inside (cwd-prefix check). `bridge/src/gitcred.rs` → `/api/gitcred/*`:
+  named credentials (ssh_key | user_pass | github_token) stored subman-style
+  (0700 dirs, 0600 `meta.json`+`secret`, flock); repos reference one by name
+  and auth is injected per git invocation via env only — `GIT_SSH_COMMAND -i
+  <store path>` or `GIT_ASKPASS`+`ACIDDOG_GIT_{USERNAME,PASSWORD}` with
+  `-c credential.helper=`; no credential = ambient agent/helpers;
+  `GIT_TERMINAL_PROMPT=0` everywhere; secrets never in argv/URLs/WCL/logs.
+  Branch review diffs live in files.rs: `/api/git/branch_status` +
+  `/api/git/branch_diff` (working tree vs merge-base with the default branch,
+  untracked included). Headless agent spawns take `repo`/`worktree`/
+  `new_worktree` (`routes.rs` → `gitrepo::resolve_spawn_dir`, cwd = the
+  checkout). Frontend: sidebar subnav lists `workspace.repos` + an inline
+  clone form; `RepoView.tsx` (checkout selector, All files/Diff toggle, diff
+  base vs HEAD / vs default, branch strip, worktree + fetch/pull actions)
+  reuses FileBrowser's exported `TreeDir`/`CodeView`/`GitList`/`DiffView`;
+  Settings → Accounts → Git credentials (`gitcred/GitCredentialsPanel.tsx`);
+  WorkspaceAgents' spawn picker targets root/main/worktree/new-worktree and
+  instance rows carry a cwd-derived location chip.
 - **Subscriptions** (Settings → Accounts): AI subscription accounts, backed by
   `aciddog-subman` (`bridge/src/subman.rs` → `/api/subman/*`; same
   shell-out/validator/lock pattern as pkg.rs, `HERDR_WEB_SUBMAN_BIN`

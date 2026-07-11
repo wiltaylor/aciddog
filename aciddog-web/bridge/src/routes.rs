@@ -37,6 +37,8 @@ pub struct AppState {
     pub sessions: Arc<Sessions>,
     pub pkg_lock: pkg::PkgLock,
     pub subman_lock: subman::SubmanLock,
+    /// Per-repo git mutation locks + the workspace.wcl rewrite lock.
+    pub git_locks: crate::gitrepo::GitLocks,
     /// Whether the aciddog-task daemon connection is currently up.
     pub taskd_available: tokio::sync::watch::Receiver<bool>,
 }
@@ -91,6 +93,27 @@ pub fn router(state: AppState) -> Router {
         .route("/api/fs/write", post(files::write_handler))
         .route("/api/git/status", get(files::status_handler))
         .route("/api/git/diff", get(files::diff_handler))
+        .route("/api/git/branch_status", get(files::branch_status_handler))
+        .route("/api/git/branch_diff", get(files::branch_diff_handler))
+        // Settings: git credential store (named creds referenced by repos).
+        .route("/api/gitcred/list", get(crate::gitcred::list_handler))
+        .route("/api/gitcred/save", post(crate::gitcred::save_handler))
+        .route("/api/gitcred/delete", post(crate::gitcred::delete_handler))
+        // Workspace git repos + worktrees.
+        .route("/api/repo/list", get(crate::gitrepo::list_handler))
+        .route("/api/repo/add", post(crate::gitrepo::add_handler))
+        .route("/api/repo/remove", post(crate::gitrepo::remove_handler))
+        .route("/api/repo/info", get(crate::gitrepo::info_handler))
+        .route("/api/repo/fetch", post(crate::gitrepo::fetch_handler))
+        .route("/api/repo/pull", post(crate::gitrepo::pull_handler))
+        .route(
+            "/api/repo/worktree/create",
+            post(crate::gitrepo::worktree_create_handler),
+        )
+        .route(
+            "/api/repo/worktree/delete",
+            post(crate::gitrepo::worktree_delete_handler),
+        )
         // Settings: package/harness manager (shells out to aciddog-pkg).
         .route("/api/pkg/harnesses", get(pkg::harnesses_handler))
         .route(
@@ -292,10 +315,10 @@ struct RunnerSessionsOutput {
 }
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
-struct RunnerSession {
-    pid: u32,
+pub(crate) struct RunnerSession {
+    pub(crate) pid: u32,
     harness: String,
-    cwd: String,
+    pub(crate) cwd: String,
     started_at: String,
     /// Workspace agent-definition tag from `run --agent-name`.
     #[serde(default)]
@@ -304,7 +327,7 @@ struct RunnerSession {
     attachments: Option<u64>,
 }
 
-async fn runner_sessions(
+pub(crate) async fn runner_sessions(
     state: &AppState,
     workspace_id: &str,
 ) -> Result<Vec<RunnerSession>, ApiError> {
@@ -452,6 +475,14 @@ struct AgentSpawnReq {
     workspace_id: String,
     /// Agent-definition name from workspace.wcl.
     agent: String,
+    /// Optional target: a workspace repo, and within it either an existing
+    /// worktree or a new one created on the fly (mutually exclusive).
+    #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
+    worktree: Option<String>,
+    #[serde(default)]
+    new_worktree: Option<String>,
 }
 
 /// Spawn a headless instance of an agent definition: `aciddog-run run
@@ -470,12 +501,23 @@ async fn workspace_agent_spawn(
         .sessions
         .workspace_root(&req.workspace_id)
         .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
+    let root = std::fs::canonicalize(&root)
+        .map_err(|e| ApiError::internal(format!("canonicalize workspace root: {e}")))?;
+    let cwd = crate::gitrepo::resolve_spawn_dir(
+        &state,
+        &req.workspace_id,
+        &root,
+        req.repo.as_deref(),
+        req.worktree.as_deref(),
+        req.new_worktree.as_deref(),
+    )
+    .await?;
 
     // Flags must precede the harness positional (trailing_var_arg).
     let mut cmd = tokio::process::Command::new(&state.cfg.aciddog_run_bin);
     cmd.arg("run")
         .args(["--detach", "--agent-name", &def.name])
-        .current_dir(&root)
+        .current_dir(&cwd)
         .stdin(std::process::Stdio::null());
     // Harness CLIs install into ~/.local/bin (the persistent volume), but the
     // bridge's own PATH under supervisord is the minimal system one. Pane
@@ -507,7 +549,9 @@ async fn workspace_agent_spawn(
     }
     let ready: Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| ApiError::internal(format!("invalid detach output: {e}")))?;
-    Ok(Json(json!({"pid": ready["pid"], "agent": def.name})))
+    Ok(Json(
+        json!({"pid": ready["pid"], "agent": def.name, "cwd": cwd.display().to_string()}),
+    ))
 }
 
 #[derive(Deserialize)]
