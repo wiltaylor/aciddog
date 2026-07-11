@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, Show } from 'solid-js';
-import { ArrowDown, ArrowUp, Bot, GitBranch, Plus, Trash2 } from 'lucide-solid';
+import { ArrowDown, ArrowUp, Bot, GitBranch, Pin, Plus, Trash2 } from 'lucide-solid';
 
 import { Badge, Button, Input } from '@forge/ui';
 import {
@@ -442,6 +442,7 @@ interface DefEditor {
   harness: string;
   model: string;
   prompt: string;
+  pinned: boolean;
 }
 
 // Agent-definition CRUD (spawning/attaching instances lives in the Agents
@@ -475,6 +476,7 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
             harness: def.harness,
             model: def.model ?? '',
             prompt: def.prompt ?? '',
+            pinned: def.pinned,
           }
         : {
             prevName: null,
@@ -482,6 +484,7 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
             harness: harnessOptions()[0] ?? 'claude',
             model: '',
             prompt: '',
+            pinned: false,
           },
     );
 
@@ -497,6 +500,7 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
           harness: e.harness,
           model: e.model.trim() || null,
           prompt: e.prompt || null,
+          pinned: e.pinned,
         },
         e.prevName ?? undefined,
       );
@@ -528,12 +532,20 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
           <Plus size={13} /> New agent
         </Button>
       </div>
+      <p class="ws-settings-hint">
+        Pin an organizer to keep one supervised instance running for the lifetime of the workspace.
+      </p>
       <For each={defs()}>
         {(def) => (
           <div class="ws-settings-row ws-settings-def">
             <Bot size={13} strokeWidth={1.5} />
             <span class="ws-settings-repo-name">{def.name}</span>
             <Badge tone="neutral">{def.harness}</Badge>
+            <Show when={def.pinned}>
+              <Badge tone="success">
+                <Pin size={10} /> Always on
+              </Badge>
+            </Show>
             <Show when={def.model}>
               <code>{def.model}</code>
             </Show>
@@ -598,6 +610,19 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
                 disabled={saving()}
                 onInput={(ev) => setEditor({ ...e(), prompt: ev.currentTarget.value })}
               />
+            </label>
+            <label class="pinned-agent-control">
+              <input
+                type="checkbox"
+                checked={e().pinned}
+                disabled={saving()}
+                onChange={(ev) => setEditor({ ...e(), pinned: ev.currentTarget.checked })}
+              />
+              <span class="pinned-agent-switch" aria-hidden="true" />
+              <span>
+                <strong>Keep this agent running</strong>
+                <small>Start it with the workspace and reopen it whenever it exits.</small>
+              </span>
             </label>
             <div class="agent-def-editor-actions">
               <Button

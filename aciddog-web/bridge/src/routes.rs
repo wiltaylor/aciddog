@@ -4,6 +4,7 @@
 //! stream (`/api/events` + `/api/ws`) and the VNC widget are forge-server's.
 //! Everything here requires a valid forge JWT (via [`AuthUser`]) except health.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,6 +42,9 @@ pub struct AppState {
     pub git_locks: crate::gitrepo::GitLocks,
     /// Whether the aciddog-task daemon connection is currently up.
     pub taskd_available: tokio::sync::watch::Receiver<bool>,
+    /// Definitions are reconciled periodically and after settings writes;
+    /// this gate prevents those paths from spawning the same pinned instance.
+    pub pinned_spawns: Arc<tokio::sync::Mutex<HashSet<String>>>,
 }
 
 impl FromRef<AppState> for Arc<Config> {
@@ -340,8 +344,16 @@ pub(crate) struct RunnerSession {
     /// Workspace agent-definition tag from `run --agent-name`.
     #[serde(default)]
     agent_name: Option<String>,
+    #[serde(default)]
+    pinned: bool,
     state: Option<String>,
     attachments: Option<u64>,
+}
+
+fn has_pinned_instance(sessions: &[RunnerSession], name: &str) -> bool {
+    sessions
+        .iter()
+        .any(|session| session.pinned && session.agent_name.as_deref() == Some(name))
 }
 
 pub(crate) async fn runner_sessions(
@@ -415,6 +427,8 @@ struct AgentDefSaveReq {
     model: Option<String>,
     #[serde(default)]
     prompt: Option<String>,
+    #[serde(default)]
+    pinned: bool,
     /// Present when renaming: the definition being replaced.
     #[serde(default)]
     prev_name: Option<String>,
@@ -451,6 +465,7 @@ async fn agent_def_save(
             .prompt
             .map(|p| p.trim_end().to_string())
             .filter(|p| !p.is_empty()),
+        pinned: req.pinned,
     };
     let defs = tokio::task::spawn_blocking(move || {
         crate::workspace_store::upsert_agent(&root, def, req.prev_name.as_deref())?;
@@ -459,7 +474,86 @@ async fn agent_def_save(
     .await
     .map_err(|e| ApiError::internal(format!("save agent: {e}")))?
     .map_err(|e| ApiError::bad_request(format!("save agent: {e:#}")))?;
+    let reconcile_state = state.clone();
+    tokio::spawn(async move {
+        reconcile_pinned_agents(&reconcile_state).await;
+    });
     Ok(Json(json!({"defs": defs})))
+}
+
+/// Maintain exactly one live instance for every pinned definition. This is
+/// deliberately level-triggered: startup, settings changes, crashes and
+/// explicit stops all converge on the same desired state without special
+/// exit-path bookkeeping.
+pub(crate) async fn reconcile_pinned_agents(state: &AppState) {
+    for workspace in state.sessions.snapshot().workspaces {
+        let defs = match agent_defs(state, &workspace.id) {
+            Ok(defs) => defs,
+            Err(error) => {
+                tracing::warn!(workspace = %workspace.id, error = ?error, "read pinned agents");
+                continue;
+            }
+        };
+        let pinned = defs
+            .into_iter()
+            .filter(|def| def.pinned)
+            .collect::<Vec<_>>();
+        if pinned.is_empty() {
+            continue;
+        }
+        let live = match runner_sessions(state, &workspace.id).await {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                tracing::warn!(workspace = %workspace.id, error = ?error, "list pinned agent sessions");
+                continue;
+            }
+        };
+        for def in pinned {
+            if has_pinned_instance(&live, &def.name) {
+                continue;
+            }
+            let key = format!("{}:{}", workspace.id, def.name);
+            {
+                let mut spawning = state.pinned_spawns.lock().await;
+                if !spawning.insert(key.clone()) {
+                    continue;
+                }
+            }
+            // Another reconciliation may have completed while this one was
+            // waiting for the spawn gate; make the decision from fresh state.
+            if runner_sessions(state, &workspace.id)
+                .await
+                .is_ok_and(|sessions| has_pinned_instance(&sessions, &def.name))
+            {
+                state.pinned_spawns.lock().await.remove(&key);
+                continue;
+            }
+            let result = spawn_agent_definition(
+                state,
+                &workspace.id,
+                &def,
+                std::path::Path::new(&workspace.root),
+                None,
+                true,
+            )
+            .await;
+            state.pinned_spawns.lock().await.remove(&key);
+            match result {
+                Ok(ready) => tracing::info!(
+                    workspace = %workspace.id,
+                    agent = %def.name,
+                    pid = ready["pid"].as_u64(),
+                    "started pinned agent"
+                ),
+                Err(error) => tracing::warn!(
+                    workspace = %workspace.id,
+                    agent = %def.name,
+                    error = ?error,
+                    "start pinned agent"
+                ),
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -530,7 +624,7 @@ async fn workspace_agent_spawn(
     )
     .await?;
 
-    let ready = spawn_agent_definition(&state, &req.workspace_id, &def, &cwd, None).await?;
+    let ready = spawn_agent_definition(&state, &req.workspace_id, &def, &cwd, None, false).await?;
     Ok(Json(
         json!({"pid": ready["pid"], "agent": def.name, "cwd": cwd.display().to_string()}),
     ))
@@ -542,6 +636,7 @@ pub(crate) async fn spawn_agent_definition(
     def: &crate::workspace_store::AgentDef,
     cwd: &std::path::Path,
     ticket: Option<&str>,
+    pinned_instance: bool,
 ) -> Result<Value, ApiError> {
     // Flags must precede the harness positional (trailing_var_arg).
     // --task-agent + the workspace env register the session with the task
@@ -575,6 +670,9 @@ pub(crate) async fn spawn_agent_definition(
         .stdin(std::process::Stdio::null());
     if let Some(task) = ticket {
         cmd.env("ACIDDOG_TASK_TASK", task);
+    }
+    if pinned_instance {
+        cmd.env("ACIDDOG_PINNED_AGENT", "1");
     }
     // Harness CLIs install into ~/.local/bin (the persistent volume), but the
     // bridge's own PATH under supervisord is the minimal system one. Pane
@@ -1023,5 +1121,28 @@ mod tests {
         assert!(prompt.starts_with("You are the backend specialist.\n\n"));
         assert!(prompt.contains("aciddog-task task show t-abc123"));
         assert!(prompt.contains("aciddog-task task done t-abc123"));
+    }
+
+    #[test]
+    fn only_supervised_instance_satisfies_a_pin() {
+        let session = |name: &str, pinned| RunnerSession {
+            pid: 1,
+            harness: "claude".into(),
+            cwd: "/workspace".into(),
+            started_at: "now".into(),
+            agent_name: Some(name.into()),
+            pinned,
+            state: None,
+            attachments: None,
+        };
+        assert!(!has_pinned_instance(
+            &[session("organizer", false)],
+            "organizer"
+        ));
+        assert!(!has_pinned_instance(&[session("other", true)], "organizer"));
+        assert!(has_pinned_instance(
+            &[session("organizer", true)],
+            "organizer"
+        ));
     }
 }

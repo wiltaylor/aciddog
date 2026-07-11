@@ -370,7 +370,7 @@ pub async fn task_assign_handler(
         .map_err(|e| ApiError::internal(format!("canonicalize workspace root: {e}")))?;
     let cwd =
         crate::gitrepo::resolve_ticket_dir(&state, &root, task["repository"].as_str(), id).await?;
-    crate::routes::spawn_agent_definition(&state, workspace, &def, &cwd, Some(id)).await?;
+    crate::routes::spawn_agent_definition(&state, workspace, &def, &cwd, Some(id), false).await?;
     proxy(
         &state,
         "task.get",

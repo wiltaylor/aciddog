@@ -73,6 +73,7 @@ pub fn list_sessions(dirs: &Dirs, json_output: bool) -> Result<()> {
                     "started_at": s.started_at,
                     "version": s.aciddog_run_version,
                     "agent_name": s.agent_name,
+                    "pinned": s.pinned,
                     "state": info.as_ref().and_then(|v| v["state"].as_str()),
                     "attachments": info.as_ref().and_then(|v| v["attachments"].as_u64()),
                 })

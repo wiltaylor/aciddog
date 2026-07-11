@@ -152,6 +152,7 @@ export const saveAgentDef = (workspaceId: string, def: AgentDef, prevName?: stri
     harness: def.harness,
     ...(def.model ? { model: def.model } : {}),
     ...(def.prompt ? { prompt: def.prompt } : {}),
+    pinned: def.pinned,
     ...(prevName ? { prev_name: prevName } : {}),
   }).then((r) => r.defs);
 

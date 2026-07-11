@@ -117,7 +117,21 @@ async fn main() -> Result<()> {
         subman_lock: Arc::new(tokio::sync::Mutex::new(())),
         git_locks: gitrepo::GitLocks::default(),
         taskd_available,
+        pinned_spawns: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
     };
+
+    // Pinned definitions are desired state, not one-shot launches. Reconcile
+    // immediately after loading workspaces and periodically thereafter so a
+    // crashed or manually stopped organizer returns without browser activity.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                routes::reconcile_pinned_agents(&state).await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+    }
 
     // The bridge's routes are merged into forge's router — one app, one port.
     let router = app.router().merge(routes::router(state));

@@ -195,6 +195,7 @@ fn run_host(
     let session_cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let pinned = std::env::var("ACIDDOG_PINNED_AGENT").is_ok_and(|value| value == "1");
     let task_activation = taskbridge::activation(task_agent, &config.runner.task);
     let task_meta = taskbridge::SessionMeta {
         harness: harness.to_string(),
@@ -328,6 +329,7 @@ fn run_host(
             started_at,
             aciddog_run_version: env!("CARGO_PKG_VERSION").to_string(),
             agent_name: agent_name.map(str::to_string),
+            pinned,
         },
     )?;
     let _registry_guard = RegistryGuard {

@@ -54,6 +54,7 @@ export interface RunnerSession {
   started_at: string;
   // Workspace agent-definition tag (`aciddog-run run --agent-name`).
   agent_name?: string | null;
+  pinned: boolean;
   state: AgentState | null;
   attachments: number | null;
 }
@@ -65,6 +66,7 @@ export interface AgentDef {
   harness: string;
   model?: string | null;
   prompt?: string | null;
+  pinned: boolean;
 }
 
 export interface WorkspaceAgentsResponse {

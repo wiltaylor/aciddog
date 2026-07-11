@@ -10,6 +10,7 @@ use crate::files::FsError;
 use crate::pkg::PkgError;
 use crate::sessions::SessionError;
 
+#[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     code: String,

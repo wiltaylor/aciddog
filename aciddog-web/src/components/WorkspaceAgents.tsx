@@ -1,5 +1,14 @@
 import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js';
-import { Bot, Cable, Play, RefreshCw, Settings as SettingsIcon, Square, X } from 'lucide-solid';
+import {
+  Bot,
+  Cable,
+  Pin,
+  Play,
+  RefreshCw,
+  Settings as SettingsIcon,
+  Square,
+  X,
+} from 'lucide-solid';
 import { Badge, Button } from '@forge/ui';
 
 import {
@@ -221,7 +230,7 @@ export default function WorkspaceAgents(props: {
           <span class="eyebrow">workspace.wcl</span>
           <h1>Agents</h1>
           <p>
-            Agent definitions for this workspace. Spawn instances headless, then attach a console.
+            Spawn agent instances headless, attach a console, or pin an organizer to keep it online.
           </p>
         </div>
         <div class="workspace-index-actions">
@@ -275,6 +284,11 @@ export default function WorkspaceAgents(props: {
                     <div>
                       <strong>{def.name}</strong>
                       <Badge tone="neutral">{def.harness}</Badge>
+                      <Show when={def.pinned}>
+                        <Badge tone="success">
+                          <Pin size={10} /> Pinned
+                        </Badge>
+                      </Show>
                       <Show when={def.model}>
                         <code>{def.model}</code>
                       </Show>

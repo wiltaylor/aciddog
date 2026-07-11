@@ -12,6 +12,7 @@ use crate::sessions::HARNESSES;
 ///   harness = "claude"
 ///   model = "claude-sonnet-5"
 ///   prompt = "You are testbot."
+///   pinned = true
 /// }
 /// ```
 ///
@@ -25,6 +26,9 @@ pub struct AgentDef {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Keep one workspace-scoped instance running continuously.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// A git repository declared in `workspace.wcl`:
@@ -153,6 +157,15 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
                 .and_then(|f| f.value().ok())
                 .and_then(as_string)
         };
+        let bool_field = |key: &str| {
+            block
+                .field(key)
+                .and_then(|f| f.value().ok())
+                .and_then(|value| match value {
+                    Value::Bool(value) => Some(*value),
+                    _ => None,
+                })
+        };
         let Some(harness) = field("harness") else {
             tracing::warn!(path = %config.display(), agent = %name, "skipping agent: missing harness");
             continue;
@@ -173,6 +186,7 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
             prompt: field("prompt")
                 .map(|p| p.trim_end_matches('\n').to_string())
                 .filter(|s| !s.is_empty()),
+            pinned: bool_field("pinned").unwrap_or(false),
         });
     }
     agents
@@ -280,6 +294,9 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         if let Some(prompt) = &agent.prompt {
             content.push_str(&format!("  prompt = {}\n", prompt_literal(prompt)));
+        }
+        if agent.pinned {
+            content.push_str("  pinned = true\n");
         }
         content.push_str("}\n");
     }
@@ -482,15 +499,20 @@ mod tests {
                 harness: "claude".into(),
                 model: Some("claude-sonnet-5".into()),
                 prompt: Some("You are testbot.\nReply \"briefly\" — with ${care}.".into()),
+                pinned: true,
             },
             AgentDef {
                 name: "plain".into(),
                 harness: "codex".into(),
                 model: None,
                 prompt: Some("one line with \\backslash".into()),
+                pinned: false,
             },
         ];
         write(&ws).unwrap();
+        let source = std::fs::read_to_string(ws.root.join("workspace.wcl")).unwrap();
+        assert!(source.contains("pinned = true"));
+        assert_eq!(source.matches("pinned =").count(), 1);
         let loaded = read(&ws.root).unwrap();
         assert_eq!(loaded.agents, ws.agents);
 
@@ -513,6 +535,7 @@ mod tests {
             harness: "claude".into(),
             model: None,
             prompt: None,
+            pinned: false,
         };
         upsert_agent(&ws.root, def.clone(), None).unwrap();
         // Update in place.

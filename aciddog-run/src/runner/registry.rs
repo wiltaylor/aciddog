@@ -19,6 +19,10 @@ pub struct SessionEntry {
     /// Workspace agent-definition tag from `run --agent-name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
+    /// Workspace-supervised always-on instance (not merely an instance of a
+    /// definition that happens to be pinned).
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 pub fn socket_path(dirs: &Dirs, pid: u32) -> PathBuf {
