@@ -3,9 +3,10 @@ import { createSignal, For } from 'solid-js';
 import { Button, Input } from '@forge/ui';
 import { taskCreate } from '../../api/client';
 import { taskman } from '../../state/taskman';
-import type { Notify } from './Tasks';
+import type { Notify } from './notify';
 
-// Modal for creating a task: title, optional description and starting column.
+// Modal for creating a task on the active workspace's board: title, optional
+// description and starting column.
 export default function TaskForm(props: { notify: Notify; onClose: () => void }) {
   const state = taskman.state;
   const [title, setTitle] = createSignal('');
@@ -14,9 +15,10 @@ export default function TaskForm(props: { notify: Notify; onClose: () => void })
 
   const submit = async () => {
     const t = title().trim();
-    if (!t) return;
+    if (!t || !state.workspace) return;
     const created = await taskman.mutate(() =>
       taskCreate({
+        workspace: state.workspace!,
         title: t,
         description: desc(),
         ...(column() ? { column: column() } : {}),

@@ -1,10 +1,11 @@
 import { createSignal, For, Show } from 'solid-js';
-import { Columns3, CornerDownRight, Pencil, Plus } from 'lucide-solid';
+import { CornerDownRight, Plus } from 'lucide-solid';
 
 import { Badge, Button } from '@forge/ui';
 import { taskMove } from '../../api/client';
-import type { TaskColumn, TaskItem } from '../../api/types';
-import { canMove, taskman } from '../../state/taskman';
+import type { TaskItem } from '../../api/types';
+import { taskman } from '../../state/taskman';
+import type { SessionStore } from '../../state/session';
 import {
   dropColumnId,
   setDropColumnId,
@@ -13,26 +14,25 @@ import {
   taskDrag,
   taskDragPos,
 } from '../../state/taskDrag';
-import type { Notify } from './Tasks';
-import ColumnEditor from './ColumnEditor';
+import type { Notify } from './notify';
 import TaskDetail from './TaskDetail';
 import TaskForm from './TaskForm';
 
 // The kanban board: one scrollable row of columns, cards draggable between
-// them. Drops are legal only where the column's transition rules allow —
-// invalid columns dim while dragging. No optimistic move: POST /api/task/move
-// and let the task_changed refetch reconcile (the daemon owns the rules).
-export default function KanbanBoard(props: { notify: Notify }) {
+// them. Movement is free — any other column is a legal drop; the column's
+// status carries the workflow meaning. No optimistic move: POST
+// /api/task/move and let the task_changed refetch reconcile. Column editing
+// lives in the workspace settings page.
+export default function KanbanBoard(props: { session: SessionStore; notify: Notify }) {
   const state = taskman.state;
   const [showTaskForm, setShowTaskForm] = createSignal(false);
-  const [editColumn, setEditColumn] = createSignal<TaskColumn | null | 'new'>(null);
 
   const agentName = (id: string | null | undefined) =>
     id ? (state.agents.find((a) => a.id === id)?.name ?? id) : null;
 
   const move = async (taskId: string, to: string) => {
     const ok = await taskman.mutate(() => taskMove(taskId, to));
-    if (!ok) props.notify('danger', 'Move rejected by the board rules');
+    if (!ok) props.notify('danger', 'Move failed');
   };
 
   // --- drag ------------------------------------------------------------------
@@ -54,9 +54,7 @@ export default function KanbanBoard(props: { notify: Notify }) {
       setTaskDragPos({ x: ev.clientX, y: ev.clientY });
       const hit = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('[data-column-id]');
       const colId = hit?.getAttribute('data-column-id') ?? null;
-      setDropColumnId(
-        colId && colId !== task.column && canMove(state.columns, task.column, colId) ? colId : null,
-      );
+      setDropColumnId(colId && colId !== task.column ? colId : null);
     };
     const onUp = () => {
       el.removeEventListener('pointermove', onMove);
@@ -74,6 +72,7 @@ export default function KanbanBoard(props: { notify: Notify }) {
   };
 
   const columnTasks = (colId: string) => state.tasks.filter((t) => t.column === colId);
+  const doneIds = () => state.columns.filter((c) => c.status === 'done').map((c) => c.id);
 
   return (
     <div class="kanban-wrap">
@@ -82,9 +81,6 @@ export default function KanbanBoard(props: { notify: Notify }) {
           <h1>Board</h1>
         </div>
         <div class="page-actions">
-          <Button variant="ghost" size="sm" icon={Columns3} onClick={() => setEditColumn('new')}>
-            Add column
-          </Button>
           <Button variant="primary" size="sm" icon={Plus} onClick={() => setShowTaskForm(true)}>
             Add task
           </Button>
@@ -106,28 +102,14 @@ export default function KanbanBoard(props: { notify: Notify }) {
             <div
               class="kanban-col"
               data-column-id={col.id}
-              classList={{
-                'is-drop-target': dropColumnId() === col.id,
-                'is-drop-disabled':
-                  !!taskDrag() &&
-                  taskDrag()!.fromColumnId !== col.id &&
-                  !canMove(state.columns, taskDrag()!.fromColumnId, col.id),
-              }}
+              classList={{ 'is-drop-target': dropColumnId() === col.id }}
             >
               <div class="kanban-col-head">
                 <span class="kanban-col-name">{col.name}</span>
-                <Show when={col.terminal}>
-                  <Badge tone="neutral">done</Badge>
+                <Show when={col.status === 'done'}>
+                  <Badge tone="success">done</Badge>
                 </Show>
                 <span class="kanban-col-count col-mono">{columnTasks(col.id).length}</span>
-                <button
-                  class="kanban-col-edit"
-                  title={`Edit ${col.name}`}
-                  aria-label={`Edit column ${col.name}`}
-                  onClick={() => setEditColumn(col)}
-                >
-                  <Pencil size={13} strokeWidth={1.5} />
-                </button>
               </div>
               <div class="kanban-col-body">
                 <For each={columnTasks(col.id)}>
@@ -141,7 +123,7 @@ export default function KanbanBoard(props: { notify: Notify }) {
                       }
                       assignee={agentName(task.assignee)}
                       subtasks={state.tasks.filter((t) => t.parent === task.id)}
-                      terminalIds={state.columns.filter((c) => c.terminal).map((c) => c.id)}
+                      doneIds={doneIds()}
                       onPointerDown={onCardPointerDown(task)}
                     />
                   )}
@@ -162,17 +144,10 @@ export default function KanbanBoard(props: { notify: Notify }) {
       </Show>
 
       <Show when={state.detailId}>
-        <TaskDetail notify={props.notify} />
+        <TaskDetail session={props.session} notify={props.notify} />
       </Show>
       <Show when={showTaskForm()}>
         <TaskForm notify={props.notify} onClose={() => setShowTaskForm(false)} />
-      </Show>
-      <Show when={editColumn()}>
-        <ColumnEditor
-          column={editColumn() === 'new' ? null : (editColumn() as TaskColumn)}
-          notify={props.notify}
-          onClose={() => setEditColumn(null)}
-        />
       </Show>
     </div>
   );
@@ -183,10 +158,10 @@ function TaskCard(props: {
   parentTitle: string | null;
   assignee: string | null;
   subtasks: TaskItem[];
-  terminalIds: string[];
+  doneIds: string[];
   onPointerDown: (e: PointerEvent) => void;
 }) {
-  const doneCount = () => props.subtasks.filter((t) => props.terminalIds.includes(t.column)).length;
+  const doneCount = () => props.subtasks.filter((t) => props.doneIds.includes(t.column)).length;
   return (
     <div
       class="task-card"

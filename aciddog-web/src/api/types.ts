@@ -251,50 +251,44 @@ export interface SubmanUsageReport {
   fetched_at: string;
 }
 
-// --- aciddog-task (Tasks section) --------------------------------------------
+// --- aciddog-task (per-workspace boards) --------------------------------------
 // Shapes mirror aciddog-task's daemon model (aciddog-task/src/model.rs),
-// proxied by the bridge's /api/task/* routes.
+// proxied by the bridge's /api/task/* routes. Board id == workspace id.
 
-export type TaskAgentKind = 'persistent' | 'ephemeral';
 export type TaskAgentStatus = 'online' | 'offline';
 
 export interface TaskAgent {
   id: string;
   name: string;
-  kind: TaskAgentKind;
+  // Workspace (board) the agent belongs to; null = unscoped CLI registration,
+  // assignable on any board.
+  workspace?: string | null;
   status: TaskAgentStatus;
-  // Ephemeral only: the template this instance was spawned from.
-  template?: string | null;
   harness?: string | null;
   cwd?: string | null;
   run_pid?: number | null;
   // Live aciddog-run state, mirrored by the daemon (absent = unknown).
   run_state?: AgentState | null;
-  spawned_pid?: number | null;
   registered_at: string;
   last_seen_at: string;
 }
 
-export interface TaskTemplate {
-  id: string;
-  name: string;
-  harness: string;
-  cwd: string;
-  args: string[];
-  env: Record<string, string>;
-  boot_message?: string | null;
-  restart_on_crash: boolean;
-  created_at: string;
-}
+// The core workflow status a column maps to — custom column names stay
+// cosmetic for agent automation; entering a done column completes the task.
+export type TaskColumnStatus = 'todo' | 'in_progress' | 'done';
 
 export interface TaskColumn {
   id: string;
+  board: string;
   name: string;
   order: number;
-  // Columns tasks here may move to. Empty = no moves out.
-  transitions_to: string[];
-  // Entering this column completes the task.
-  terminal: boolean;
+  status: TaskColumnStatus;
+}
+
+// A column blueprint applied to newly created workspace boards.
+export interface TaskDefaultColumn {
+  name: string;
+  status: TaskColumnStatus;
 }
 
 export interface TaskWorklogEntry {
@@ -306,19 +300,21 @@ export interface TaskWorklogEntry {
 
 export interface TaskItem {
   id: string;
+  board: string;
   parent?: string | null;
   title: string;
   description: string;
   column: string;
   assignee?: string | null;
-  origin_template?: string | null;
   worklog: TaskWorklogEntry[];
   created_at: string;
   updated_at: string;
 }
 
-// One consistent snapshot for the board view.
+// One consistent snapshot of a workspace's board. Agents are the workspace's
+// own plus unscoped ones.
 export interface TaskBoard {
+  board: { id: string };
   columns: TaskColumn[];
   tasks: TaskItem[];
   agents: TaskAgent[];
@@ -338,7 +334,7 @@ export interface TaskMessage {
   acked_at?: string | null;
 }
 
-// Known harness names for the template form (aciddog-run's allowlist).
+// Known harness names (aciddog-run's allowlist) — agent-definition form fallback.
 export const TASK_HARNESSES = ['claude', 'codex', 'copilot', 'opencode', 'pi', 'omp'];
 
 export type PkgScope = 'user' | 'project';

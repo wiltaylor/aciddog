@@ -1,44 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { canMove, createTaskmanStore, taskAgentBadge } from './taskman';
+import { createTaskmanStore, taskAgentBadge } from './taskman';
 import type { TaskAgent, TaskColumn } from '../api/types';
 
-const col = (id: string, to: string[], terminal = false): TaskColumn => ({
+const col = (id: string, status: TaskColumn['status'] = 'todo'): TaskColumn => ({
   id,
+  board: 'w-1',
   name: id,
   order: 0,
-  transitions_to: to,
-  terminal,
+  status,
 });
 
-const columns = [col('c-a', ['c-b']), col('c-b', ['c-a', 'c-done']), col('c-done', [], true)];
-
-describe('canMove', () => {
-  it('follows the transition rules', () => {
-    expect(canMove(columns, 'c-a', 'c-b')).toBe(true);
-    expect(canMove(columns, 'c-b', 'c-a')).toBe(true);
-    expect(canMove(columns, 'c-a', 'c-done')).toBe(false);
-  });
-
-  it('empty rules mean no moves out (not allow-all)', () => {
-    expect(canMove(columns, 'c-done', 'c-a')).toBe(false);
-  });
-
-  it('same column is always a legal no-op', () => {
-    expect(canMove(columns, 'c-done', 'c-done')).toBe(true);
-  });
-
-  it('unknown columns are never legal', () => {
-    expect(canMove(columns, 'c-a', 'c-nope')).toBe(false);
-    expect(canMove(columns, 'c-nope', 'c-a')).toBe(false);
-  });
-});
+const columns = [col('c-a'), col('c-b', 'in_progress'), col('c-done', 'done')];
 
 describe('taskAgentBadge', () => {
   const agent = (over: Partial<TaskAgent>): TaskAgent => ({
     id: 'a-1',
     name: 'dev',
-    kind: 'persistent',
     status: 'online',
     registered_at: 't',
     last_seen_at: 't',
@@ -64,10 +42,12 @@ describe('taskAgentBadge', () => {
 // --- store behaviour over a stubbed fetch -------------------------------------
 
 const board = {
+  board: { id: 'w-1' },
   columns,
   tasks: [
     {
       id: 't-1',
+      board: 'w-1',
       title: 'do it',
       description: '',
       column: 'c-a',
@@ -80,6 +60,39 @@ const board = {
   seq: 3,
 };
 
+const allAgents = [
+  {
+    id: 'a-1',
+    name: 'one',
+    workspace: 'w-1',
+    status: 'online',
+    registered_at: 't',
+    last_seen_at: 't',
+  },
+  {
+    id: 'a-2',
+    name: 'two',
+    workspace: 'w-2',
+    status: 'online',
+    registered_at: 't',
+    last_seen_at: 't',
+  },
+  {
+    id: 'a-3',
+    name: 'free',
+    workspace: null,
+    status: 'offline',
+    registered_at: 't',
+    last_seen_at: 't',
+  },
+];
+
+const userInbox = [
+  { id: 'm-1', from: 'a-1', to: 'user', body: 'hi from w-1', sent_at: 'x', acked_at: null },
+  { id: 'm-2', from: 'a-2', to: 'user', body: 'hi from w-2', sent_at: 'x', acked_at: null },
+  { id: 'm-3', from: 'a-1', to: 'user', body: 'old', sent_at: 'x', acked_at: 'y' },
+];
+
 function stubFetch(overrides: Record<string, unknown> = {}, status = 200) {
   const fixture = (url: string): unknown => {
     for (const [suffix, body] of Object.entries(overrides)) {
@@ -87,9 +100,9 @@ function stubFetch(overrides: Record<string, unknown> = {}, status = 200) {
     }
     if (url.includes('/api/task/info')) return { available: true };
     if (url.includes('/api/task/board')) return board;
-    if (url.includes('/api/task/templates')) return { templates: [] };
+    if (url.includes('/api/task/agents')) return { agents: allAgents };
     if (url.includes('/api/task/mailboxes')) return { counts: { user: 2 } };
-    if (url.includes('/api/task/mailbox')) return { messages: [] };
+    if (url.includes('/api/task/mailbox')) return { messages: userInbox };
     return {};
   };
   const mock = vi.fn(
@@ -106,15 +119,47 @@ describe('taskman store', () => {
     vi.useRealTimers();
   });
 
-  it('start() loads availability, board and the unread badge', async () => {
-    stubFetch();
+  it('start() loads availability, agents and the inbox; setWorkspace loads the board', async () => {
+    const mock = stubFetch();
     const store = createTaskmanStore();
     await store.start();
     expect(store.state.available).toBe(true);
+    expect(store.state.allAgents).toHaveLength(3);
+    // No workspace yet — no board fetch.
+    expect(mock.mock.calls.some((c) => String(c[0]).includes('/api/task/board'))).toBe(false);
+    store.setWorkspace('w-1');
+    await vi.waitFor(() => expect(store.state.loaded).toBe(true));
+    const boardUrl = mock.mock.calls
+      .map((c) => String(c[0]))
+      .find((u) => u.includes('/api/task/board'));
+    expect(boardUrl).toContain('workspace=w-1');
     expect(store.state.tasks).toHaveLength(1);
     expect(store.state.columns).toHaveLength(3);
-    expect(store.unreadUser()).toBe(2);
     expect(store.state.error).toBeNull();
+  });
+
+  it('switching workspace resets board state and the detail drawer', async () => {
+    stubFetch();
+    const store = createTaskmanStore();
+    await store.start();
+    store.setWorkspace('w-1');
+    await vi.waitFor(() => expect(store.state.loaded).toBe(true));
+    await store.openTask('t-1');
+    store.setWorkspace('w-2');
+    expect(store.state.loaded).toBe(false);
+    expect(store.state.detailId).toBeNull();
+    expect(store.state.selectedBox).toBeNull();
+  });
+
+  it('agentsFor and unreadForWorkspace scope by agent workspace', async () => {
+    stubFetch();
+    const store = createTaskmanStore();
+    await store.start();
+    expect(store.agentsFor('w-1').map((a) => a.id)).toEqual(['a-1', 'a-3']);
+    // m-1 (from w-1's agent, unacked) counts; m-2 is w-2's; m-3 is acked.
+    expect(store.unreadForWorkspace('w-1')).toBe(1);
+    expect(store.unreadForWorkspace('w-2')).toBe(1);
+    expect(store.unreadForWorkspace('w-9')).toBe(0);
   });
 
   it('a 503 taskd_unavailable flips available without an error banner', async () => {
@@ -138,13 +183,16 @@ describe('taskman store', () => {
   });
 
   it('other errors surface in the error banner', async () => {
+    // Fail the user-inbox fetch (the last load in the batch): a success that
+    // resolves after a failure clears the banner by design, so the test pins
+    // the error to the final request.
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: unknown) => {
-        if (String(url).includes('/api/task/board')) {
+        if (String(url).includes('/api/task/mailbox?')) {
           return new Response(JSON.stringify({ ok: false, error: 'boom' }), { status: 500 });
         }
-        return new Response(JSON.stringify({ templates: [], counts: {} }), { status: 200 });
+        return new Response(JSON.stringify({ agents: [], counts: {} }), { status: 200 });
       }),
     );
     const store = createTaskmanStore();
@@ -156,18 +204,21 @@ describe('taskman store', () => {
     vi.useFakeTimers();
     const mock = stubFetch();
     const store = createTaskmanStore();
+    store.setWorkspace('w-1');
+    await vi.runOnlyPendingTimersAsync();
+    mock.mockClear();
     store.notifyTaskChanged({ kind: 'task.moved', seq: 4 });
     store.notifyTaskChanged({ kind: 'task.created', seq: 5 });
     expect(mock).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(600);
     const urls = mock.mock.calls.map((c) => String(c[0]));
-    // One board fetch for the burst; no template/mail fetches for task events.
+    // One board fetch for the burst; no agent/mail fetches for task events.
     expect(urls.filter((u) => u.includes('/api/task/board'))).toHaveLength(1);
-    expect(urls.some((u) => u.includes('/api/task/templates'))).toBe(false);
+    expect(urls.some((u) => u.includes('/api/task/agents'))).toBe(false);
     expect(urls.some((u) => u.includes('/api/task/mailboxes'))).toBe(false);
   });
 
-  it('message events refresh unread counts', async () => {
+  it('message events refresh unread counts and the user inbox', async () => {
     vi.useFakeTimers();
     const mock = stubFetch();
     const store = createTaskmanStore();
@@ -175,10 +226,11 @@ describe('taskman store', () => {
     await vi.advanceTimersByTimeAsync(600);
     const urls = mock.mock.calls.map((c) => String(c[0]));
     expect(urls.some((u) => u.includes('/api/task/mailboxes'))).toBe(true);
-    expect(store.unreadUser()).toBe(2);
+    expect(urls.some((u) => u.includes('box=user'))).toBe(true);
+    expect(store.state.userInbox).toHaveLength(3);
   });
 
-  it('a mailbox that drops to zero unread clears from the badge', async () => {
+  it('a mailbox that drops to zero unread clears from the counts', async () => {
     let counts: Record<string, number> = { user: 2 };
     vi.stubGlobal(
       'fetch',
@@ -191,11 +243,11 @@ describe('taskman store', () => {
     );
     const store = createTaskmanStore();
     await store.loadAll();
-    expect(store.unreadUser()).toBe(2);
+    expect(store.state.unread['user']).toBe(2);
     // Everything read: the key disappears from the response entirely.
     counts = {};
     await store.loadAll();
-    expect(store.unreadUser()).toBe(0);
+    expect(store.state.unread['user']).toBeUndefined();
   });
 
   it('recheck() recovers after the daemon comes back', async () => {
@@ -211,9 +263,10 @@ describe('taskman store', () => {
     );
     const store = createTaskmanStore();
     await store.start();
+    store.setWorkspace('w-1');
     expect(store.state.available).toBe(false);
     // …then the daemon (or the whole container) came up: a recheck — fired on
-    // socket reconnect or opening the Tasks section — recovers everything.
+    // socket reconnect or opening a board view — recovers everything.
     stubFetch();
     await store.recheck();
     expect(store.state.available).toBe(true);
@@ -227,20 +280,17 @@ describe('taskman store', () => {
     expect(store.state.available).toBe(false);
   });
 
-  it('opening the user inbox acks its unread messages', async () => {
-    const mock = stubFetch({
-      '/api/task/mailbox?': {
-        messages: [
-          { id: 'm-1', from: 'a-1', to: 'user', body: 'hi', sent_at: 'x', acked_at: null },
-          { id: 'm-2', from: 'a-1', to: 'user', body: 'old', sent_at: 'x', acked_at: 'y' },
-        ],
-      },
-    });
+  it('ackUser acks exactly the given ids and refreshes the inbox', async () => {
+    const mock = stubFetch();
     const store = createTaskmanStore();
-    await store.openBox('user');
+    await store.ackUser(['m-1']);
     const ackCall = mock.mock.calls.find((c) => String(c[0]).includes('/api/task/mailbox/ack'));
     expect(ackCall).toBeTruthy();
     const body = JSON.parse(String(ackCall![1]?.body));
     expect(body.ids).toEqual(['m-1']);
+    // No-op for an empty list.
+    mock.mockClear();
+    await store.ackUser([]);
+    expect(mock).not.toHaveBeenCalled();
   });
 });

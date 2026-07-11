@@ -7,17 +7,20 @@ import {
   taskCreate,
   taskDelete,
   taskMove,
+  taskReassign,
   taskUnassign,
   taskUpdate,
   taskWorklog,
 } from '../../api/client';
-import { canMove, taskman } from '../../state/taskman';
-import type { Notify } from './Tasks';
+import { taskman } from '../../state/taskman';
+import type { SessionStore } from '../../state/session';
+import type { Notify } from './notify';
 
-// Right-side drawer over the board: description, subtasks, worklog, assignee
-// and legal column moves for one task. Data comes from the store's `detail`
-// (task.get with children), which the event-driven refetch keeps current.
-export default function TaskDetail(props: { notify: Notify }) {
+// Right-side drawer over the board: description, subtasks, worklog, assignee,
+// column moves and cross-workspace reassignment for one task. Data comes from
+// the store's `detail` (task.get with children), which the event-driven
+// refetch keeps current.
+export default function TaskDetail(props: { session: SessionStore; notify: Notify }) {
   const state = taskman.state;
   const task = createMemo(() => state.detail?.task);
   const children = createMemo(() => state.detail?.children ?? []);
@@ -44,14 +47,21 @@ export default function TaskDetail(props: { notify: Notify }) {
   const close = () => void taskman.openTask(null);
 
   const column = createMemo(() => state.columns.find((c) => c.id === task()?.column));
-  const legalMoves = createMemo(() => {
+  // Movement is free: every other column on this board.
+  const otherColumns = createMemo(() => {
     const t = task();
     if (!t) return [];
-    return state.columns.filter((c) => c.id !== t.column && canMove(state.columns, t.column, c.id));
+    return state.columns.filter((c) => c.id !== t.column);
   });
 
   const assignee = createMemo(() => state.agents.find((a) => a.id === task()?.assignee));
-  const persistentAgents = createMemo(() => state.agents.filter((a) => a.kind === 'persistent'));
+  // The board's agents (its workspace's plus unscoped) come straight from the
+  // board snapshot.
+  const assignableAgents = createMemo(() => state.agents);
+
+  const otherWorkspaces = createMemo(() =>
+    props.session.state.workspaces.filter((w) => w.id !== state.workspace),
+  );
 
   const actorName = (actor: string) => {
     if (actor === 'user' || actor === 'system') return actor;
@@ -79,8 +89,11 @@ export default function TaskDetail(props: { notify: Notify }) {
   const addSubtask = async () => {
     const t = task();
     const title = subTitle().trim();
-    if (!t || !title) return;
-    await run(() => taskCreate({ title, parent: t.id }), 'Subtask added');
+    if (!t || !title || !state.workspace) return;
+    await run(
+      () => taskCreate({ workspace: state.workspace!, title, parent: t.id }),
+      'Subtask added',
+    );
     setSubTitle('');
   };
 
@@ -94,14 +107,18 @@ export default function TaskDetail(props: { notify: Notify }) {
 
   const assign = async () => {
     const t = task();
-    const target = assignTarget();
-    if (!t || !target) return;
-    const [kind, id] = target.split(':', 2);
-    await run(
-      () => taskAssign(t.id, kind === 'tpl' ? { template: id } : { agent: id }),
-      kind === 'tpl' ? 'Spawning an ephemeral agent' : 'Task assigned',
-    );
+    const agent = assignTarget();
+    if (!t || !agent) return;
+    await run(() => taskAssign(t.id, agent), 'Task assigned');
     setAssignTarget('');
+  };
+
+  const reassign = async (workspaceId: string) => {
+    const t = task();
+    if (!t || !workspaceId) return;
+    const name =
+      props.session.state.workspaces.find((w) => w.id === workspaceId)?.name ?? workspaceId;
+    if (await run(() => taskReassign(t.id, workspaceId), `Moved to ${name}`)) close();
   };
 
   const remove = async () => {
@@ -131,8 +148,10 @@ export default function TaskDetail(props: { notify: Notify }) {
         </div>
         <div class="task-detail-meta">
           <span class="col-mono">{task()!.id}</span>
-          <Badge tone={column()?.terminal ? 'success' : 'info'}>{column()?.name ?? '?'}</Badge>
-          <Show when={legalMoves().length > 0}>
+          <Badge tone={column()?.status === 'done' ? 'success' : 'info'}>
+            {column()?.name ?? '?'}
+          </Badge>
+          <Show when={otherColumns().length > 0}>
             <select
               class="task-select"
               value=""
@@ -142,7 +161,7 @@ export default function TaskDetail(props: { notify: Notify }) {
               }}
             >
               <option value="">Move to…</option>
-              <For each={legalMoves()}>{(c) => <option value={c.id}>{c.name}</option>}</For>
+              <For each={otherColumns()}>{(c) => <option value={c.id}>{c.name}</option>}</For>
             </select>
           </Show>
         </div>
@@ -158,12 +177,9 @@ export default function TaskDetail(props: { notify: Notify }) {
                   value={assignTarget()}
                   onInput={(e) => setAssignTarget(e.currentTarget.value)}
                 >
-                  <option value="">Choose an agent or template…</option>
-                  <For each={persistentAgents()}>
-                    {(a) => <option value={`agent:${a.id}`}>{a.name} (agent)</option>}
-                  </For>
-                  <For each={state.templates}>
-                    {(t) => <option value={`tpl:${t.id}`}>{t.name} (template)</option>}
+                  <option value="">Choose an agent…</option>
+                  <For each={assignableAgents()}>
+                    {(a) => <option value={a.id}>{a.name}</option>}
                   </For>
                 </select>
                 <Button variant="secondary" size="sm" onClick={() => void assign()}>
@@ -173,12 +189,7 @@ export default function TaskDetail(props: { notify: Notify }) {
             }
           >
             <div class="task-assign-row">
-              <span>
-                @{assignee()!.name}{' '}
-                <Show when={assignee()!.kind === 'ephemeral'}>
-                  <Badge tone="accent">ephemeral</Badge>
-                </Show>
-              </span>
+              <span>@{assignee()!.name}</span>
               <Button
                 variant="ghost"
                 size="sm"
@@ -218,7 +229,9 @@ export default function TaskDetail(props: { notify: Notify }) {
                 <span class="task-subtask-title">{sub.title}</span>
                 <Badge
                   tone={
-                    state.columns.find((c) => c.id === sub.column)?.terminal ? 'success' : 'neutral'
+                    state.columns.find((c) => c.id === sub.column)?.status === 'done'
+                      ? 'success'
+                      : 'neutral'
                   }
                 >
                   {state.columns.find((c) => c.id === sub.column)?.name ?? sub.column}
@@ -266,6 +279,20 @@ export default function TaskDetail(props: { notify: Notify }) {
         </div>
 
         <div class="task-detail-foot">
+          <Show when={otherWorkspaces().length > 0}>
+            <select
+              class="task-select"
+              value=""
+              title="Move this task (and its subtasks) to another workspace's board"
+              onInput={(e) => {
+                const ws = e.currentTarget.value;
+                if (ws) void reassign(ws);
+              }}
+            >
+              <option value="">Move to workspace…</option>
+              <For each={otherWorkspaces()}>{(w) => <option value={w.id}>{w.name}</option>}</For>
+            </select>
+          </Show>
           <Button variant="danger" size="sm" icon={Trash2} onClick={() => void remove()}>
             Delete task
           </Button>

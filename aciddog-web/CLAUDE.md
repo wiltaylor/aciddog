@@ -237,23 +237,36 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   endpoints) renders as bars in the panel and as the topbar **usage pill**
   (`src/components/subman/UsagePill.tsx`, fed by the shared
   `src/state/subman.ts` store — one fetch, 5-minute client-side interval).
-- **Tasks section** (`src/components/taskman/`, topbar kanban icon → full-screen
-  overlay like Settings, mutually exclusive with it): kanban board, mailboxes,
-  agents and ephemeral-agent templates, backed by the **aciddog-task daemon**
-  (sibling crate) through `bridge/src/taskman.rs` → `/api/task/*`. The bridge
+- **Per-workspace task boards** (`src/components/taskman/`): each workspace
+  gets a kanban **Board** and a **Mail** sub-page (sidebar subnav; no
+  top-level Tasks entry), backed by the **aciddog-task daemon** (sibling
+  crate, board id == workspace id) through `bridge/src/taskman.rs` →
+  `/api/task/*` (`?workspace=` on board/column/create calls; the bridge maps
+  the field to the daemon's `board` param). Columns are per-board with a
+  `status` mapping (`todo|in_progress|done` — a done column completes the
+  task); movement is free (no transition rules). `POST /api/task/reassign`
+  moves a task (+subtasks) to another workspace's first column, unassigned.
+  Workspace close cascades `board.delete`; boards are lazily created from the
+  **default columns** (`/api/task/defaults`, edited in Settings → Tasks →
+  `TaskDefaultsPanel`). Workspace agents spawned headless register with the
+  daemon as (name, workspace) via `--task-agent` + `ACIDDOG_TASK_WORKSPACE`
+  and are assignable from `TaskDetail` (board-scoped agent list). The bridge
   is a socket *client*: short-lived NDJSON JSON-RPC connection per HTTP call
   (`HERDR_WEB_TASKD_SOCK`, default the daemon's own socket convention), plus a
   long-lived subscriber re-publishing daemon change events on the bus as
   `task_changed {kind, seq}` (`{kind:"daemon", available}` on connect/drop).
   Daemon not running = 503 `taskd_unavailable`; the UI shows an offline hint,
   never an error banner. Frontend: `src/state/taskman.ts` (module singleton
-  like subman.ts; debounced kind-scoped refetch; `canMove` mirrors the
-  transition rules for drag targets — empty `transitions_to` = no moves out),
-  `src/state/taskDrag.ts` (card drag, paneDrag.ts pattern; **no optimistic
-  move** — POST `/api/task/move`, events reconcile; the daemon enforces
-  rules), topbar unread badge from the user mailbox. Mutations POST through
-  `client.ts` task helpers; the bridge stamps `from`/`author` = `user` on
-  mail/worklog writes.
+  like subman.ts; `setWorkspace` driven by an App.tsx effect on
+  `activeWorkspaceId`; debounced kind-scoped refetch; `agentsFor`/
+  `unreadForWorkspace` derive per-workspace agents and the sidebar Mail
+  badge from `/api/task/agents` + the user inbox), `src/state/taskDrag.ts`
+  (card drag, paneDrag.ts pattern; **no optimistic move** — POST
+  `/api/task/move`, events reconcile). The **workspace settings page**
+  (sidebar cog → `WorkspaceSettings.tsx`) holds rename, the board-columns
+  editor, repos and agent-definition CRUD; `WorkspaceAgents.tsx` keeps
+  instance spawn/attach/stop. Mutations POST through `client.ts` task
+  helpers; the bridge stamps `from`/`author` = `user` on mail/worklog writes.
 - **web↔agent channel** (bridge is the daemon): `bridge/src/agent.rs` listens
   on `~/.webui/agent.sock`; the **`webui` CLI** (`bridge/src/bin/webui.rs`)
   sends commands — `webui open <url>` → loopback-hosted urls (localhost/

@@ -11,16 +11,18 @@ import {
   Bot,
   GitBranch,
   SquareKanban,
+  Inbox,
 } from 'lucide-solid';
 
-import { gitCreds, repoAdd } from '../api/client';
-import type { GitCredential } from '../api/types';
 import type { SessionStore } from '../state/session';
 import { taskman } from '../state/taskman';
 import { useIsMobile } from '../state/mobile';
 import InlineEdit from './InlineEdit';
 
-type SidebarView = 'workspace' | 'consoles' | 'agents' | 'repo';
+// The active workspace's sub-pages. 'workspace' is the tabbed pane grid;
+// everything else is a full-body index view (App.tsx switches on this).
+export type WorkspaceView =
+  'workspace' | 'consoles' | 'agents' | 'repo' | 'board' | 'mail' | 'settings';
 
 // Left nav: the workspace list. On mobile it becomes an off-canvas drawer
 // (open/onClose) and hosts the topbar actions in a footer.
@@ -33,57 +35,14 @@ export default function Sidebar(props: {
   onToggleTheme?: () => void;
   onLogout?: () => void;
   onOpenSettings?: () => void;
-  activeView?: SidebarView;
+  activeView?: WorkspaceView;
   activeRepo?: string | null;
-  onView?: (view: SidebarView, repo?: string) => void;
-  tasksActive?: boolean;
-  onOpenTasks?: () => void;
+  onView?: (view: WorkspaceView, repo?: string) => void;
 }) {
   const state = props.session.state;
   const isMobile = useIsMobile();
   const [adding, setAdding] = createSignal(false);
   const [newName, setNewName] = createSignal('');
-  // Inline add-repo form (per the active workspace's subnav).
-  const [addingRepo, setAddingRepo] = createSignal(false);
-  const [repoUrl, setRepoUrl] = createSignal('');
-  const [repoName, setRepoName] = createSignal('');
-  const [repoCred, setRepoCred] = createSignal('');
-  const [creds, setCreds] = createSignal<GitCredential[]>([]);
-  const [cloning, setCloning] = createSignal(false);
-  const [repoError, setRepoError] = createSignal('');
-
-  const toggleAddRepo = () => {
-    setAddingRepo((v) => !v);
-    setRepoError('');
-    if (addingRepo())
-      void gitCreds()
-        .then(setCreds)
-        .catch(() => {});
-  };
-
-  const submitAddRepo = async (workspaceId: string) => {
-    const url = repoUrl().trim();
-    if (!url || cloning()) return;
-    setCloning(true);
-    setRepoError('');
-    try {
-      const r = await repoAdd(
-        workspaceId,
-        url,
-        repoName().trim() || undefined,
-        repoCred() || undefined,
-      );
-      setAddingRepo(false);
-      setRepoUrl('');
-      setRepoName('');
-      setRepoCred('');
-      props.onView?.('repo', r.repo.name);
-    } catch (e) {
-      setRepoError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setCloning(false);
-    }
-  };
 
   const submitAdd = () => {
     const name = newName().trim();
@@ -102,6 +61,13 @@ export default function Sidebar(props: {
     props.onClose?.();
   };
 
+  // Navigate to a sub-page of the active workspace (and close the drawer —
+  // on mobile the subnav is the primary navigation).
+  const goView = (view: WorkspaceView, repo?: string) => {
+    props.onView?.(view, repo);
+    props.onClose?.();
+  };
+
   // The nav rows contain nested buttons, so they can't be <button>s themselves;
   // give the divs button semantics + keyboard activation instead.
   const keyActivate = (fn: () => void) => (e: KeyboardEvent) => {
@@ -111,28 +77,8 @@ export default function Sidebar(props: {
     }
   };
 
-  const openTasks = () => {
-    props.onOpenTasks?.();
-    props.onClose?.();
-  };
-
   return (
     <nav class="fsidebar" classList={{ 'is-open': props.open }}>
-      <div
-        class="side-item side-tasks"
-        classList={{ 'is-active': props.tasksActive }}
-        role="button"
-        tabIndex={0}
-        onClick={() => openTasks()}
-        onKeyDown={keyActivate(() => openTasks())}
-      >
-        <SquareKanban size={14} strokeWidth={1.5} />
-        <span class="side-label">Tasks</span>
-        <Show when={taskman.unreadUser() > 0}>
-          <span class="side-unread">{taskman.unreadUser()}</span>
-        </Show>
-      </div>
-
       <div class="side-head">
         <span class="fsidebar-section">Workspaces</span>
         <button
@@ -187,6 +133,18 @@ export default function Sidebar(props: {
               />
               <span class="side-count">{paneCount(w.id)}</span>
               <button
+                class="side-x side-gear"
+                title="Workspace settings"
+                aria-label="Workspace settings"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.session.selectWorkspace(w.id);
+                  goView('settings');
+                }}
+              >
+                <SettingsIcon size={12} strokeWidth={1.5} />
+              </button>
+              <button
                 class="side-x"
                 title="Close workspace"
                 aria-label="Close workspace"
@@ -194,7 +152,8 @@ export default function Sidebar(props: {
                   e.stopPropagation();
                   if (
                     window.confirm(
-                      `Delete ${w.name} and every file in ${w.root}? This cannot be undone.`,
+                      `Delete ${w.name} and every file in ${w.root}? ` +
+                        `Its task board is deleted too. This cannot be undone.`,
                     )
                   ) {
                     void props.session.removeWorkspace(w.id);
@@ -207,8 +166,25 @@ export default function Sidebar(props: {
             <Show when={state.activeWorkspaceId === w.id}>
               <div class="workspace-subnav">
                 <button
+                  classList={{ 'is-active': props.activeView === 'board' }}
+                  onClick={() => goView('board')}
+                >
+                  <SquareKanban size={13} strokeWidth={1.5} />
+                  <span>Board</span>
+                </button>
+                <button
+                  classList={{ 'is-active': props.activeView === 'mail' }}
+                  onClick={() => goView('mail')}
+                >
+                  <Inbox size={13} strokeWidth={1.5} />
+                  <span>Mail</span>
+                  <Show when={taskman.unreadForWorkspace(w.id) > 0}>
+                    <span class="side-unread">{taskman.unreadForWorkspace(w.id)}</span>
+                  </Show>
+                </button>
+                <button
                   classList={{ 'is-active': props.activeView === 'consoles' }}
-                  onClick={() => props.onView?.('consoles')}
+                  onClick={() => goView('consoles')}
                 >
                   <PanelsTopLeft size={13} strokeWidth={1.5} />
                   <span>Consoles</span>
@@ -221,7 +197,7 @@ export default function Sidebar(props: {
                 </button>
                 <button
                   classList={{ 'is-active': props.activeView === 'agents' }}
-                  onClick={() => props.onView?.('agents')}
+                  onClick={() => goView('agents')}
                 >
                   <Bot size={13} strokeWidth={1.5} />
                   <span>Agents</span>
@@ -236,57 +212,13 @@ export default function Sidebar(props: {
                         'is-active': props.activeView === 'repo' && props.activeRepo === r.name,
                       }}
                       title={r.url}
-                      onClick={() => props.onView?.('repo', r.name)}
+                      onClick={() => goView('repo', r.name)}
                     >
                       <GitBranch size={13} strokeWidth={1.5} />
                       <span>{r.name}</span>
                     </button>
                   )}
                 </For>
-                <button class="subnav-add-repo" onClick={toggleAddRepo}>
-                  <Plus size={13} strokeWidth={1.5} />
-                  <span>Add repo</span>
-                </button>
-                <Show when={addingRepo()}>
-                  <form
-                    class="repo-add-form"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void submitAddRepo(w.id);
-                    }}
-                  >
-                    <input
-                      class="ws-add-input"
-                      placeholder="Git URL (https or ssh)"
-                      value={repoUrl()}
-                      disabled={cloning()}
-                      onInput={(e) => setRepoUrl(e.currentTarget.value)}
-                      onKeyDown={(e) => e.key === 'Escape' && setAddingRepo(false)}
-                    />
-                    <input
-                      class="ws-add-input"
-                      placeholder="Name (optional)"
-                      value={repoName()}
-                      disabled={cloning()}
-                      onInput={(e) => setRepoName(e.currentTarget.value)}
-                    />
-                    <select
-                      class="ws-add-input"
-                      value={repoCred()}
-                      disabled={cloning()}
-                      onInput={(e) => setRepoCred(e.currentTarget.value)}
-                    >
-                      <option value="">Ambient auth (ssh-agent / helpers)</option>
-                      <For each={creds()}>{(c) => <option value={c.name}>{c.name}</option>}</For>
-                    </select>
-                    <Show when={repoError()}>
-                      <span class="repo-add-error">{repoError()}</span>
-                    </Show>
-                    <button class="ws-add-submit" type="submit" disabled={cloning()}>
-                      {cloning() ? 'Cloning…' : 'Clone'}
-                    </button>
-                  </form>
-                </Show>
               </div>
             </Show>
           </>

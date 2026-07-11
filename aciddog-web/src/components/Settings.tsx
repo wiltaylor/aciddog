@@ -1,5 +1,5 @@
 import { createSignal, onCleanup, Show } from 'solid-js';
-import { ArrowLeft, Blocks, GitBranch, KeyRound, Lock, Wrench } from 'lucide-solid';
+import { ArrowLeft, Blocks, GitBranch, KeyRound, Lock, SquareKanban, Wrench } from 'lucide-solid';
 
 import { Toast } from '@forge/ui';
 import type { createSessionStore } from '../state/session';
@@ -8,10 +8,12 @@ import ReposPanel from './pkg/ReposPanel';
 import PackagesPanel from './pkg/PackagesPanel';
 import SubscriptionsPanel from './subman/SubscriptionsPanel';
 import GitCredentialsPanel from './gitcred/GitCredentialsPanel';
+import TaskDefaultsPanel from './taskman/TaskDefaultsPanel';
 
 type Session = ReturnType<typeof createSessionStore>;
 
-export type SettingsPage = 'packages' | 'harnesses' | 'repos' | 'subscriptions' | 'gitcreds';
+export type SettingsPage =
+  'packages' | 'harnesses' | 'repos' | 'subscriptions' | 'gitcreds' | 'taskdefaults';
 
 // Full-screen Settings: left nav, content on the right. Backed by aciddog-pkg
 // and aciddog-subman through the bridge's /api/pkg/* and /api/subman/* routes.
@@ -72,6 +74,13 @@ export default function Settings(props: {
           <a classList={{ 'is-active': page() === 'gitcreds' }} onClick={() => setPage('gitcreds')}>
             <Lock size={14} strokeWidth={1.5} /> Git credentials
           </a>
+          <div class="eyebrow">Tasks</div>
+          <a
+            classList={{ 'is-active': page() === 'taskdefaults' }}
+            onClick={() => setPage('taskdefaults')}
+          >
+            <SquareKanban size={14} strokeWidth={1.5} /> Default columns
+          </a>
         </nav>
 
         <div class="settings-content">
@@ -89,6 +98,9 @@ export default function Settings(props: {
           </Show>
           <Show when={page() === 'gitcreds'}>
             <GitCredentialsPanel notify={notify} />
+          </Show>
+          <Show when={page() === 'taskdefaults'}>
+            <TaskDefaultsPanel notify={notify} />
           </Show>
         </div>
       </div>

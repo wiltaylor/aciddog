@@ -618,10 +618,6 @@ body.pane-dragging .pane-frame-head {
 .settings-view .settings-layout {
   max-width: 1100px;
 }
-/* The kanban board fills the page width; its strip scrolls only past that. */
-.settings-view .settings-layout.is-wide {
-  max-width: none;
-}
 .settings-nav a {
   cursor: pointer;
   display: flex;
@@ -1394,40 +1390,7 @@ body.pane-dragging .pane-frame-head {
   font-family: var(--font-mono);
   color: var(--fg-1);
 }
-.taskman-panel {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-4);
-}
-.taskman-card-empty {
-  margin: 12px;
-}
-.taskman-muted {
-  color: var(--fg-2);
-  font-size: 12px;
-}
-.taskman-link {
-  cursor: pointer;
-  color: var(--fg-0);
-  text-decoration: underline;
-  text-decoration-color: var(--border-strong);
-}
-.taskman-link:hover {
-  text-decoration-color: var(--accent);
-}
-.taskman-row-actions {
-  display: flex;
-  gap: 4px;
-  justify-content: flex-end;
-}
-.settings-nav .fbadge {
-  margin-left: auto;
-}
-
-/* Sidebar Tasks entry: unread-mail count chip. */
-.side-tasks {
-  margin-top: 8px;
-}
+/* Unread-mail count chip (workspace subnav Mail item). */
 .side-unread {
   margin-left: auto;
   min-width: 14px;
@@ -1440,6 +1403,22 @@ body.pane-dragging .pane-frame-head {
   line-height: 14px;
   font-family: var(--font-mono);
   text-align: center;
+}
+
+/* Workspace Board / Mail pages: full-width sub-pages inside .main-body
+   (no 1120px workspace-index cap — the kanban strip wants the room). */
+.board-page,
+.mail-page {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: 18px 20px 24px;
+}
+.mail-page .mail-layout {
+  flex: 1;
+  min-height: 0;
 }
 
 /* Kanban board: one horizontal strip of fixed-width columns. */
@@ -1467,9 +1446,6 @@ body.pane-dragging .pane-frame-head {
   border-color: var(--accent);
   box-shadow: inset 0 0 0 1px var(--accent);
 }
-.kanban-col.is-drop-disabled {
-  opacity: 0.45;
-}
 .kanban-col-head {
   display: flex;
   align-items: center;
@@ -1485,19 +1461,6 @@ body.pane-dragging .pane-frame-head {
   margin-left: auto;
   font-size: 12px;
   color: var(--fg-2);
-}
-.kanban-col-edit {
-  display: inline-flex;
-  background: none;
-  border: none;
-  padding: 2px;
-  color: var(--fg-2);
-  cursor: pointer;
-  border-radius: 4px;
-}
-.kanban-col-edit:hover {
-  color: var(--fg-0);
-  background: var(--bg-2);
 }
 .kanban-col-body {
   display: flex;
@@ -1841,6 +1804,104 @@ body.pane-dragging .pane-frame-head {
   border-color: var(--accent);
 }
 
+/* Workspace settings (cog): stacked sections. */
+.workspace-settings {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-5);
+}
+.ws-settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-4);
+  background: var(--bg-1);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.ws-settings-section h2 {
+  font-size: 14px;
+  margin: 0;
+}
+.ws-settings-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+.ws-settings-hint {
+  margin: 0;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.ws-settings-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.ws-settings-row .finput-wrap,
+.ws-settings-row .ws-add-input {
+  flex: 1;
+  min-width: 140px;
+}
+.ws-settings-repo-name {
+  font-weight: 600;
+  font-size: 13px;
+}
+.ws-settings-repo-url {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.ws-settings-def-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 4px;
+}
+
+/* Column editor rows (workspace settings + default-columns panel). */
+.column-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.column-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.column-row .ws-add-input {
+  flex: 1;
+  min-width: 100px;
+}
+.column-row select.ws-add-input {
+  flex: 0 0 130px;
+}
+.column-row-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 5px;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+.column-row-btn:hover:not(:disabled) {
+  color: var(--fg-0);
+  background: var(--bg-2);
+}
+.column-row-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
 @media (max-width: 768px) {
   .kanban-col {
     flex-basis: 240px;
@@ -1855,6 +1916,10 @@ body.pane-dragging .pane-frame-head {
   .mail-list {
     flex-direction: row;
     flex-wrap: wrap;
+  }
+  .board-page,
+  .mail-page {
+    padding: 12px 10px 20px;
   }
 }
 

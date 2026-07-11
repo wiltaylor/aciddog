@@ -21,12 +21,15 @@ import { createSessionStore, paneById, tabPanes } from './state/session';
 import { useIsMobile } from './state/mobile';
 import Login from './components/Login';
 import Sidebar from './components/Sidebar';
+import type { WorkspaceView } from './components/Sidebar';
 import TabStrip from './components/TabStrip';
 import PaneTabs from './components/PaneTabs';
 import PaneGrid from './components/PaneGrid';
 import Settings from './components/Settings';
 import type { SettingsPage } from './components/Settings';
-import Tasks from './components/taskman/Tasks';
+import WorkspaceBoard from './components/taskman/WorkspaceBoard';
+import WorkspaceMail from './components/taskman/WorkspaceMail';
+import WorkspaceSettings from './components/WorkspaceSettings';
 import { taskman } from './state/taskman';
 import UsagePill from './components/subman/UsagePill';
 import Consoles from './components/Consoles';
@@ -67,34 +70,22 @@ function Dashboard() {
   // Full-screen Settings (container-global; replaces the workspace view).
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [settingsPage, setSettingsPage] = createSignal<SettingsPage>('packages');
-  // Full-screen Tasks section (kanban/mailboxes/agents); mutually exclusive
-  // with Settings — only one overlay covers the workspace at a time.
-  const [tasksOpen, setTasksOpen] = createSignal(false);
-  const [workspaceView, setWorkspaceView] = createSignal<
-    'workspace' | 'consoles' | 'agents' | 'repo'
-  >('workspace');
+  const [workspaceView, setWorkspaceView] = createSignal<WorkspaceView>('workspace');
   // The repo shown when workspaceView is 'repo' (a name from workspace.repos).
   const [activeRepo, setActiveRepo] = createSignal<string | null>(null);
-  const selectView = (view: 'workspace' | 'consoles' | 'agents' | 'repo', repo?: string) => {
+  const selectView = (view: WorkspaceView, repo?: string) => {
     setActiveRepo(view === 'repo' ? (repo ?? null) : null);
     setWorkspaceView(view);
   };
   const openSettings = (page: SettingsPage) => {
-    setTasksOpen(false);
     setSettingsPage(page);
     setSettingsOpen(true);
   };
-  const toggleTasks = () => {
-    if (tasksOpen()) {
-      setTasksOpen(false);
-    } else {
-      setSettingsOpen(false);
-      setTasksOpen(true);
-    }
-  };
-  const overlayOpen = () => settingsOpen() || tasksOpen();
-  // Keep the taskman store live for the sidebar unread badge + Tasks overlay.
+  const overlayOpen = () => settingsOpen();
+  // Keep the taskman store live for the sidebar unread badges + board views,
+  // and point it at the active workspace's board.
   onMount(() => void taskman.start());
+  createEffect(() => taskman.setWorkspace(state.activeWorkspaceId ?? null));
 
   const [dark, setDark] = createSignal(true);
   const toggleTheme = () => {
@@ -290,8 +281,6 @@ function Dashboard() {
         activeView={workspaceView()}
         activeRepo={activeRepo()}
         onView={selectView}
-        tasksActive={tasksOpen()}
-        onOpenTasks={toggleTasks}
       />
       <Show when={isMobile() && drawerOpen()}>
         <div class="app-backdrop" onClick={() => setDrawerOpen(false)} />
@@ -305,11 +294,8 @@ function Dashboard() {
             initialPage={settingsPage()}
           />
         </Show>
-        <Show when={tasksOpen()}>
-          <Tasks onClose={() => setTasksOpen(false)} />
-        </Show>
-        {/* The workspace view stays mounted under the overlays so VNC/iframe/
-            terminal state survives a visit to Settings or Tasks. */}
+        {/* The workspace view stays mounted under the overlay so VNC/iframe/
+            terminal state survives a visit to Settings. */}
         <div class="app-workspace" style={{ display: overlayOpen() ? 'none' : 'contents' }}>
           <Show when={state.error}>
             <div class="main-error">
@@ -361,7 +347,20 @@ function Dashboard() {
               <Consoles session={session} onOpen={() => setWorkspaceView('workspace')} />
             </Show>
             <Show when={workspaceView() === 'agents'}>
-              <WorkspaceAgents session={session} onOpen={() => setWorkspaceView('workspace')} />
+              <WorkspaceAgents
+                session={session}
+                onOpen={() => setWorkspaceView('workspace')}
+                onOpenSettings={() => setWorkspaceView('settings')}
+              />
+            </Show>
+            <Show when={workspaceView() === 'board'}>
+              <WorkspaceBoard session={session} />
+            </Show>
+            <Show when={workspaceView() === 'mail'}>
+              <WorkspaceMail />
+            </Show>
+            <Show when={workspaceView() === 'settings'}>
+              <WorkspaceSettings session={session} />
             </Show>
             <Show when={workspaceView() === 'repo' && activeRepo()}>
               <RepoView

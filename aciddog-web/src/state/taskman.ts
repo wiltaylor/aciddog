@@ -1,52 +1,49 @@
-// Task-manager state: the kanban board, agents, templates and mailboxes
+// Task-manager state: the active workspace's kanban board plus the global
+// agent list and the user's inbox (per-workspace mail + unread badges),
 // served by the aciddog-task daemon through the bridge's /api/task/* routes.
-// One module-level store feeds the Tasks section and the topbar unread badge
-// (precedent: subman.ts). Live updates arrive as `task_changed` bus events
-// (wired in session.ts) and converge via a debounced, kind-scoped refetch —
-// the same server-owns-the-model pattern as the session store.
+// One module-level store feeds the workspace Board/Mail views and the sidebar
+// unread badges (precedent: subman.ts). Live updates arrive as `task_changed`
+// bus events (wired in session.ts) and converge via a debounced, kind-scoped
+// refetch — the same server-owns-the-model pattern as the session store.
 
-import { createMemo } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
 
 import {
+  taskAgents,
   taskBoard,
   taskGet,
   taskInfo,
   taskMailAck,
   taskMailbox,
-  taskTemplates,
   taskUnread,
   taskdUnavailable,
 } from '../api/client';
-import type { TaskAgent, TaskColumn, TaskItem, TaskMessage, TaskTemplate } from '../api/types';
+import type { TaskAgent, TaskColumn, TaskItem, TaskMessage } from '../api/types';
 
 export interface TaskmanState {
   // Daemon reachable (from /api/task/info + `daemon` events). While false the
-  // section shows an offline hint instead of data or error banners.
+  // board/mail views show an offline hint instead of data or error banners.
   available: boolean;
   loaded: boolean;
   error: string | null;
+  // The board being viewed == the active workspace id.
+  workspace: string | null;
+  // Board-scoped data (this workspace's agents + unscoped ones).
   columns: TaskColumn[];
   tasks: TaskItem[];
   agents: TaskAgent[];
-  templates: TaskTemplate[];
+  // Every registered agent, for mail grouping and per-workspace badges.
+  allAgents: TaskAgent[];
   // Unread counts per mailbox ('user' + agent ids).
   unread: Record<string, number>;
-  // The mailbox open in the Mailboxes page and its messages.
+  // The user's whole inbox — per-workspace unread derives from sender agents.
+  userInbox: TaskMessage[];
+  // The mailbox open in the Mail page and its messages.
   selectedBox: string | null;
   thread: TaskMessage[];
   // The task open in the detail drawer.
   detailId: string | null;
   detail: { task: TaskItem; children: TaskItem[] } | null;
-}
-
-/// Client-side mirror of the daemon's transition rules — drives which drop
-/// targets light up during a drag. The daemon remains the source of truth.
-export function canMove(columns: TaskColumn[], fromColumnId: string, toColumnId: string): boolean {
-  if (fromColumnId === toColumnId) return true;
-  const from = columns.find((c) => c.id === fromColumnId);
-  if (!from || !columns.some((c) => c.id === toColumnId)) return false;
-  return from.transitions_to.includes(toColumnId);
 }
 
 // Badge for an agent row: offline agents are neutral, online ones surface
@@ -77,11 +74,13 @@ export function createTaskmanStore() {
     available: false,
     loaded: false,
     error: null,
+    workspace: null,
     columns: [],
     tasks: [],
     agents: [],
-    templates: [],
+    allAgents: [],
     unread: {},
+    userInbox: [],
     selectedBox: null,
     thread: [],
     detailId: null,
@@ -113,8 +112,11 @@ export function createTaskmanStore() {
   }
 
   async function loadBoard() {
-    const board = await guard(taskBoard);
-    if (board) {
+    const ws = state.workspace;
+    if (!ws) return;
+    const board = await guard(() => taskBoard(ws));
+    // The user may have switched workspaces while the fetch was in flight.
+    if (board && state.workspace === ws) {
       setState({
         columns: board.columns ?? [],
         tasks: board.tasks ?? [],
@@ -124,9 +126,9 @@ export function createTaskmanStore() {
     }
   }
 
-  async function loadTemplates() {
-    const templates = await guard(taskTemplates);
-    if (templates) setState('templates', templates);
+  async function loadAgents() {
+    const agents = await guard(taskAgents);
+    if (agents) setState('allAgents', agents);
   }
 
   async function loadUnread() {
@@ -134,6 +136,11 @@ export function createTaskmanStore() {
     // reconcile: plain setState would *merge*, so a mailbox whose unread
     // count drops to zero (key absent from the response) would never clear.
     if (unread) setState('unread', reconcile(unread));
+  }
+
+  async function loadUserInbox() {
+    const messages = await guard(() => taskMailbox('user'));
+    if (messages) setState('userInbox', messages);
   }
 
   async function loadThread() {
@@ -148,19 +155,37 @@ export function createTaskmanStore() {
     if (!id) return;
     const detail = await guard(() => taskGet(id));
     if (detail && state.detailId === id) setState('detail', detail);
-    // Deleted under us → close the drawer on the next refetch.
+    // Deleted (or reassigned away) under us → close the drawer.
     if (!detail && state.detailId === id && !state.tasks.some((t) => t.id === id)) {
       setState({ detailId: null, detail: null });
     }
   }
 
   async function loadAll() {
-    await Promise.all([loadBoard(), loadTemplates(), loadUnread()]);
+    await Promise.all([loadBoard(), loadAgents(), loadUnread(), loadUserInbox()]);
     await Promise.all([loadThread(), loadDetail()]);
   }
 
+  // Point the store at a workspace's board. Called from App.tsx whenever the
+  // active workspace changes; resets board-scoped state and refetches.
+  function setWorkspace(id: string | null) {
+    if (state.workspace === id) return;
+    setState({
+      workspace: id,
+      columns: [],
+      tasks: [],
+      agents: [],
+      loaded: false,
+      detailId: null,
+      detail: null,
+      selectedBox: null,
+      thread: [],
+    });
+    if (id && state.available) void loadBoard();
+  }
+
   // Re-check daemon availability and reload when it's up. Called on first
-  // touch, whenever the Tasks overlay opens, and on event-socket reconnects —
+  // touch, when a board/mail view opens, and on event-socket reconnects —
   // the bridge only *publishes* availability transitions, so a browser that
   // was away (page loaded during downtime, laptop slept, container restarted)
   // must ask again rather than trust its cached `available: false`.
@@ -170,7 +195,7 @@ export function createTaskmanStore() {
     if (info?.available) await loadAll();
   }
 
-  // First touch from App.tsx: availability + unread badge, and the full data
+  // First touch from App.tsx: availability + unread badges, and the full data
   // set once the daemon is reachable. Idempotent.
   async function start() {
     if (started) return;
@@ -196,9 +221,10 @@ export function createTaskmanStore() {
       pendingKinds.clear();
       const wants = (prefix: string) => kinds.some((k) => k.startsWith(prefix) || k === 'daemon');
       const jobs: Promise<void>[] = [];
-      if (wants('task.') || wants('column.') || wants('agent.')) jobs.push(loadBoard());
-      if (wants('template.') || wants('agent.')) jobs.push(loadTemplates());
-      if (wants('message.')) jobs.push(loadUnread(), loadThread());
+      if (wants('task.') || wants('column.') || wants('board.') || wants('agent.'))
+        jobs.push(loadBoard());
+      if (wants('agent.')) jobs.push(loadAgents());
+      if (wants('message.')) jobs.push(loadUnread(), loadUserInbox(), loadThread());
       if (wants('task.')) jobs.push(loadDetail());
       void Promise.all(jobs);
     }, 500);
@@ -218,19 +244,19 @@ export function createTaskmanStore() {
     if (id) await loadDetail();
   }
 
-  // Open a mailbox; viewing the user's own inbox acknowledges its unread mail
-  // (reading it *is* the ack — agents' boxes are acked by their idle driver).
+  // Open a mailbox. Acking is the Mail page's job — it acks only the messages
+  // visible in its workspace filter (see ackUser).
   async function openBox(box: string | null) {
     setState({ selectedBox: box, thread: [] });
-    if (!box) return;
-    await loadThread();
-    if (box === 'user') {
-      const unreadIds = state.thread.filter((m) => m.to === 'user' && !m.acked_at).map((m) => m.id);
-      if (unreadIds.length > 0) {
-        await guard(() => taskMailAck(unreadIds));
-        await loadUnread();
-      }
-    }
+    if (box) await loadThread();
+  }
+
+  // Acknowledge specific user-inbox messages (the Mail page passes the ids
+  // it is actually displaying for its workspace).
+  async function ackUser(ids: string[]) {
+    if (ids.length === 0) return;
+    await guard(() => taskMailAck(ids));
+    await Promise.all([loadUnread(), loadUserInbox()]);
   }
 
   function clearError() {
@@ -246,7 +272,20 @@ export function createTaskmanStore() {
     return result;
   }
 
-  const unreadUser = createMemo(() => state.unread['user'] ?? 0);
+  // --- workspace-scoped derivations ------------------------------------------
+
+  // Agents usable on a workspace's board: its own plus unscoped CLI agents.
+  function agentsFor(ws: string): TaskAgent[] {
+    return state.allAgents.filter((a) => !a.workspace || a.workspace === ws);
+  }
+
+  // Unread user-inbox messages sent by this workspace's agents (strict
+  // workspace match: unscoped agents' mail would otherwise badge every
+  // workspace at once).
+  function unreadForWorkspace(ws: string): number {
+    const senders = new Set(state.allAgents.filter((a) => a.workspace === ws).map((a) => a.id));
+    return state.userInbox.filter((m) => !m.acked_at && senders.has(m.from)).length;
+  }
 
   return {
     state,
@@ -254,17 +293,20 @@ export function createTaskmanStore() {
     recheck,
     stop,
     loadAll,
+    setWorkspace,
     notifyTaskChanged,
     openTask,
     openBox,
+    ackUser,
     clearError,
     guard,
     mutate,
-    unreadUser,
+    agentsFor,
+    unreadForWorkspace,
   };
 }
 
 export type TaskmanStore = ReturnType<typeof createTaskmanStore>;
 
-// The app-wide instance (one app, many consumers — Tasks section + topbar).
+// The app-wide instance (one app, many consumers — board/mail views + sidebar).
 export const taskman = createTaskmanStore();

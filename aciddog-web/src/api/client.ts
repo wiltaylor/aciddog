@@ -32,9 +32,10 @@ import type {
   TaskAgent,
   TaskBoard,
   TaskColumn,
+  TaskColumnStatus,
+  TaskDefaultColumn,
   TaskItem,
   TaskMessage,
-  TaskTemplate,
   WorkspaceAgentsResponse,
   WorkspaceRepo,
 } from './types';
@@ -496,13 +497,22 @@ export const taskdUnavailable = (err: unknown): boolean =>
 
 export const taskInfo = () => apiGet<{ available: boolean }>('/api/task/info', {});
 
-export const taskBoard = () => apiGet<TaskBoard>('/api/task/board', {});
+// A workspace's board snapshot (auto-created from the defaults on first view).
+export const taskBoard = (workspace: string) => apiGet<TaskBoard>('/api/task/board', { workspace });
 
 export const taskGet = (id: string) =>
   apiGet<{ task: TaskItem; children: TaskItem[] }>('/api/task/task', { id });
 
-export const taskTemplates = () =>
-  apiGet<{ templates: TaskTemplate[] }>('/api/task/templates', {}).then((r) => r.templates ?? []);
+// All registered agents, each carrying its `workspace` — mail views and
+// per-workspace unread badges need the global list.
+export const taskAgents = () =>
+  apiGet<{ agents: TaskAgent[] }>('/api/task/agents', {}).then((r) => r.agents ?? []);
+
+export const taskDefaultsGet = () =>
+  apiGet<{ columns: TaskDefaultColumn[] }>('/api/task/defaults', {}).then((r) => r.columns ?? []);
+
+export const taskDefaultsSet = (columns: TaskDefaultColumn[]) =>
+  post<{ columns: TaskDefaultColumn[] }>('/api/task/defaults', { columns });
 
 // Unread counts per mailbox: { user: 2, 'a-…': 1 }.
 export const taskUnread = () =>
@@ -513,6 +523,7 @@ export const taskMailbox = (box: string) =>
   apiGet<{ messages: TaskMessage[] }>('/api/task/mailbox', { box }).then((r) => r.messages ?? []);
 
 export const taskCreate = (args: {
+  workspace: string;
   title: string;
   description?: string;
   parent?: string;
@@ -528,49 +539,32 @@ export const taskDelete = (id: string, recurse = false) =>
 export const taskMove = (id: string, to: string) =>
   post<{ task: TaskItem }>('/api/task/move', { id, to });
 
-export const taskAssign = (id: string, target: { agent?: string; template?: string }) =>
-  post<{ task: TaskItem }>('/api/task/assign', { id, ...target });
+export const taskAssign = (id: string, agent: string) =>
+  post<{ task: TaskItem }>('/api/task/assign', { id, agent });
 
 export const taskUnassign = (id: string) => post<{ task: TaskItem }>('/api/task/unassign', { id });
+
+// Move a task (and its subtasks) to another workspace's board — it lands in
+// the target's first column, unassigned.
+export const taskReassign = (id: string, workspace: string) =>
+  post<{ task: TaskItem }>('/api/task/reassign', { id, workspace });
 
 export const taskWorklog = (id: string, text: string) =>
   post<{ task: TaskItem }>('/api/task/worklog', { id, text });
 
-export const taskColumnCreate = (name: string, opts?: { after?: string; terminal?: boolean }) =>
-  post<{ column: TaskColumn }>('/api/task/column/create', { name, ...opts });
+export const taskColumnCreate = (
+  workspace: string,
+  name: string,
+  opts?: { after?: string; status?: TaskColumnStatus },
+) => post<{ column: TaskColumn }>('/api/task/column/create', { workspace, name, ...opts });
 
 export const taskColumnUpdate = (
   id: string,
-  fields: { name?: string; terminal?: boolean; transitions_to?: string[] },
+  fields: { name?: string; status?: TaskColumnStatus; order?: number },
 ) => post<{ column: TaskColumn }>('/api/task/column/update', { id, ...fields });
 
 export const taskColumnDelete = (id: string) =>
   post<{ column: TaskColumn }>('/api/task/column/delete', { id });
-
-export interface TaskTemplateArgs {
-  name?: string;
-  harness?: string;
-  cwd?: string;
-  args?: string[];
-  env?: Record<string, string>;
-  boot_message?: string | null;
-  restart_on_crash?: boolean;
-}
-
-export const taskTemplateCreate = (tpl: TaskTemplateArgs) =>
-  post<{ template: TaskTemplate }>('/api/task/template/create', tpl);
-
-export const taskTemplateUpdate = (id: string, fields: TaskTemplateArgs) =>
-  post<{ template: TaskTemplate }>('/api/task/template/update', { id, ...fields });
-
-export const taskTemplateDelete = (id: string) =>
-  post<{ template: TaskTemplate }>('/api/task/template/delete', { id });
-
-export const taskAgentDeregister = (id: string) =>
-  post<{ agent: TaskAgent }>('/api/task/agent/deregister', { id });
-
-export const taskAgentRemove = (id: string) =>
-  post<{ agent: TaskAgent }>('/api/task/agent/remove', { id });
 
 export const taskMailSend = (to: string, body: string, task?: string) =>
   post<{ message: TaskMessage }>('/api/task/mailbox/send', { to, body, task });
