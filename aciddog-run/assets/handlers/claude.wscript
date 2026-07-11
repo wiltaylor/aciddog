@@ -132,8 +132,15 @@ fn map_hook_event(event: string, payload: Value) -> Option[Signal] {
             "message": Value::String(payload_str(payload, "message")),
         }))),
         "PreToolUse" => {
-            if payload_str(payload, "tool_name") == "Task" {
+            let tool = payload_str(payload, "tool_name")
+            if tool == "Task" {
                 Some(Signal::SubagentDelta(1))
+            } else if tool == "AskUserQuestion" || tool == "ExitPlanMode" {
+                // Executing these tools means waiting on the user (question
+                // options / plan-approval dialog) — no Notification fires.
+                Some(Signal::ProposeDetail(State::Blocked, Value::Map(#{
+                    "message": Value::String(tool),
+                })))
             } else {
                 Some(Signal::Propose(State::Working))
             }

@@ -352,6 +352,24 @@ mod tests {
             StateSignal::Proposal { proposed, .. } => assert_eq!(proposed, AgentState::Working),
             other => panic!("unexpected {other:?}"),
         }
+        for tool in ["AskUserQuestion", "ExitPlanMode"] {
+            match adapter
+                .map_hook_event("PreToolUse", &json!({"tool_name": tool}))
+                .unwrap()
+            {
+                StateSignal::Proposal {
+                    proposed,
+                    class,
+                    detail,
+                    ..
+                } => {
+                    assert_eq!(proposed, AgentState::Blocked, "{tool} blocks on the user");
+                    assert_eq!(class, SignalClass::Authoritative);
+                    assert_eq!(detail.unwrap()["message"], tool);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
         match adapter.map_hook_event("SubagentStop", &json!({})).unwrap() {
             StateSignal::SubagentDelta { delta, .. } => assert_eq!(delta, -1),
             other => panic!("unexpected {other:?}"),
