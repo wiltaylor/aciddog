@@ -16,7 +16,12 @@ export default function Login() {
     setError(null);
     setBusy(true);
     try {
-      await auth.login(user(), pass());
+      // Clear the live password field while the SPA request is pending. In
+      // Firefox, leaving a populated password control to be unmounted after
+      // an async login can leave 1Password's save/update transaction pending.
+      const pending = auth.login(user(), pass());
+      setPass('');
+      await pending;
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Login failed');
     } finally {
@@ -26,7 +31,7 @@ export default function Login() {
 
   return (
     <div class="login-wrap">
-      <form class="login-card" onSubmit={submit}>
+      <form id="aciddog-login" class="login-card" autocomplete="on" onSubmit={submit}>
         <div class="login-brand">
           <SquareTerminal size={22} strokeWidth={1.5} />
           <span>aciddog</span>
@@ -35,6 +40,8 @@ export default function Login() {
           <div class="login-fields">
             <Input
               label="Username"
+              id="aciddog-username"
+              name="username"
               icon={User}
               value={user()}
               onInput={(e: InputEvent) => setUser((e.currentTarget as HTMLInputElement).value)}
@@ -43,6 +50,8 @@ export default function Login() {
             />
             <Input
               label="Password"
+              id="aciddog-password"
+              name="password"
               icon={Lock}
               type="password"
               value={pass()}
@@ -58,6 +67,7 @@ export default function Login() {
               type="submit"
               disabled={busy()}
               class="login-submit"
+              id="aciddog-login-submit"
             >
               {busy() ? 'Signing in…' : 'Sign in'}
             </Button>

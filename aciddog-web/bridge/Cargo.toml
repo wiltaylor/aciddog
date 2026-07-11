@@ -33,9 +33,11 @@ async-stream.workspace = true
 futures.workspace = true
 reqwest.workspace = true
 regex.workspace = true
+url = "2" # already in the tree via reqwest; used to classify webui-open urls
 base64.workspace = true
 portable-pty = "0.8"
 libc.workspace = true
+wcl_lang.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

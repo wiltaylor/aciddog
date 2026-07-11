@@ -11,9 +11,7 @@ static PANIC_HOOK: OnceLock<()> = OnceLock::new();
 ///
 /// Restoration is idempotent and wired into three paths: this guard's Drop,
 /// a chained panic hook, and the signal-driven shutdown in the session loop.
-pub struct RawGuard {
-    interactive: bool,
-}
+pub struct RawGuard;
 
 impl RawGuard {
     pub fn new() -> Self {
@@ -28,11 +26,7 @@ impl RawGuard {
                 }));
             });
         }
-        RawGuard { interactive }
-    }
-
-    pub fn interactive(&self) -> bool {
-        self.interactive
+        RawGuard
     }
 }
 

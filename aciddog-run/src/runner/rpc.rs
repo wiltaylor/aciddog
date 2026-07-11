@@ -71,6 +71,7 @@ pub async fn dispatch(
             };
             info["size"] = json!({"rows": rows, "cols": cols});
             info["state"] = json!(state.state);
+            info["attachments"] = json!(shared.attachments.count());
             Ok(info)
         }
         "screen.get" => {
@@ -92,6 +93,26 @@ pub async fn dispatch(
             Ok(json!({"lines": lines, "total_available": total}))
         }
         "keys.send" => super::keys::handle_send(shared, params).await,
+        "terminal.input" => {
+            use base64::Engine as _;
+            use std::io::Write as _;
+            let data = params
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::invalid_params("terminal.input needs base64 'data'"))?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|e| RpcError::invalid_params(format!("invalid base64 input: {e}")))?;
+            {
+                let mut writer = shared.pty_writer.lock().unwrap();
+                writer
+                    .write_all(&bytes)
+                    .and_then(|_| writer.flush())
+                    .map_err(|e| RpcError::internal(format!("pty write failed: {e}")))?;
+            }
+            let _ = shared.signals_tx.send(StateSignal::Input).await;
+            Ok(json!({"written": bytes.len()}))
+        }
         "state.get" => {
             let snap = shared.state_rx.borrow().clone();
             serde_json::to_value(&snap).map_err(|e| RpcError::internal(e.to_string()))

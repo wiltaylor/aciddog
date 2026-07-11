@@ -22,6 +22,8 @@ async fn handle_client(stream: UnixStream, shared: SessionShared) -> std::io::Re
     let writer = Arc::new(Mutex::new(write_half));
     let mut lines = BufReader::new(read_half).lines();
     let mut subscribed = false;
+    let mut attachment = None;
+    let mut pending_terminal = None;
 
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
@@ -37,7 +39,41 @@ async fn handle_client(stream: UnixStream, shared: SessionShared) -> std::io::Re
             ),
             Ok(req) => {
                 let params = req.params.unwrap_or(Value::Object(Default::default()));
-                if req.method == "state.subscribe" {
+                if req.method == "terminal.attach" {
+                    let rows = params.get("rows").and_then(Value::as_u64).unwrap_or(24) as u16;
+                    let cols = params.get("cols").and_then(Value::as_u64).unwrap_or(80) as u16;
+                    if let Some(id) = attachment.take() {
+                        shared.attachments.remove(id);
+                    }
+                    let id = shared.attachments.add(rows, cols);
+                    attachment = Some(id);
+                    let output = shared.output_tx.subscribe();
+                    let screen = shared.emu.lock().unwrap().snapshot(0, true);
+                    let snapshot_seq = screen.seq;
+                    pending_terminal = Some((output, snapshot_seq));
+                    rpc::response_ok(req.id, serde_json::json!({"attached":true,"screen":screen}))
+                } else if req.method == "terminal.resize" {
+                    let ok = attachment.is_some_and(|id| {
+                        shared.attachments.resize(
+                            id,
+                            params.get("rows").and_then(Value::as_u64).unwrap_or(24) as u16,
+                            params.get("cols").and_then(Value::as_u64).unwrap_or(80) as u16,
+                        )
+                    });
+                    if ok {
+                        rpc::response_ok(req.id, serde_json::json!({"resized":true}))
+                    } else {
+                        rpc::response_err(
+                            req.id,
+                            rpc::RpcError::invalid_params("terminal is not attached"),
+                        )
+                    }
+                } else if req.method == "terminal.detach" {
+                    if let Some(id) = attachment.take() {
+                        shared.attachments.remove(id);
+                    }
+                    rpc::response_ok(req.id, serde_json::json!({"detached":true}))
+                } else if req.method == "state.subscribe" {
                     if !subscribed {
                         subscribed = true;
                         spawn_subscription(Arc::clone(&writer), &shared);
@@ -51,9 +87,46 @@ async fn handle_client(stream: UnixStream, shared: SessionShared) -> std::io::Re
                 }
             }
         };
-        write_line(&writer, &response).await?;
+        if write_line(&writer, &response).await.is_err() {
+            break;
+        }
+        if let Some((output, snapshot_seq)) = pending_terminal.take() {
+            spawn_terminal_output(Arc::clone(&writer), output, snapshot_seq);
+            if !subscribed {
+                subscribed = true;
+                spawn_subscription(Arc::clone(&writer), &shared);
+            }
+        }
+    }
+    if let Some(id) = attachment {
+        shared.attachments.remove(id);
     }
     Ok(())
+}
+
+fn spawn_terminal_output(
+    writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    mut output: tokio::sync::broadcast::Receiver<super::terminal::OutputChunk>,
+    snapshot_seq: u64,
+) {
+    use base64::Engine as _;
+    tokio::spawn(async move {
+        while let Ok(chunk) = output.recv().await {
+            if chunk.seq <= snapshot_seq {
+                continue;
+            }
+            let note = rpc::notification(
+                "terminal.output",
+                serde_json::json!({
+                    "seq": chunk.seq,
+                    "data": base64::engine::general_purpose::STANDARD.encode(chunk.bytes),
+                }),
+            );
+            if write_line(&writer, &note).await.is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// Forward state.changed events and the final session.exited notification to

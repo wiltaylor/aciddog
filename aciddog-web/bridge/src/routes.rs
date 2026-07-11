@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{DefaultBodyLimit, FromRef, State};
+use axum::extract::{DefaultBodyLimit, FromRef, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,6 +25,7 @@ use crate::files;
 use crate::pkg;
 use crate::sessions::{OpenPane, PaneKind, Sessions, SplitTarget, SubmanLogin};
 use crate::subman;
+use crate::taskman;
 use crate::term;
 
 /// Shared axum state for the bridge's own routes: config, the live
@@ -36,6 +37,8 @@ pub struct AppState {
     pub sessions: Arc<Sessions>,
     pub pkg_lock: pkg::PkgLock,
     pub subman_lock: subman::SubmanLock,
+    /// Whether the aciddog-task daemon connection is currently up.
+    pub taskd_available: tokio::sync::watch::Receiver<bool>,
 }
 
 impl FromRef<AppState> for Arc<Config> {
@@ -57,6 +60,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/workspace/create", post(workspace_create))
         .route("/api/workspace/close", post(workspace_close))
         .route("/api/workspace/rename", post(workspace_rename))
+        .route("/api/workspace/agents", get(workspace_agents))
+        .route("/api/workspace/agent/attach", post(workspace_agent_attach))
         .route("/api/tab/create", post(tab_create))
         .route("/api/tab/close", post(tab_close))
         .route("/api/tab/rename", post(tab_rename))
@@ -108,6 +113,54 @@ pub fn router(state: AppState) -> Router {
         .route("/api/subman/import", post(subman::import_handler))
         .route("/api/subman/remove", post(subman::remove_handler))
         .route("/api/subman/login_key", post(subman::login_key_handler))
+        // Task manager (proxies the aciddog-task daemon's unix socket).
+        .route("/api/task/info", get(taskman::info_handler))
+        .route("/api/task/board", get(taskman::board_handler))
+        .route("/api/task/task", get(taskman::task_get_handler))
+        .route("/api/task/templates", get(taskman::templates_handler))
+        .route("/api/task/mailboxes", get(taskman::mailboxes_handler))
+        .route("/api/task/mailbox", get(taskman::mailbox_handler))
+        .route("/api/task/create", post(taskman::task_create_handler))
+        .route("/api/task/update", post(taskman::task_update_handler))
+        .route("/api/task/delete", post(taskman::task_delete_handler))
+        .route("/api/task/move", post(taskman::task_move_handler))
+        .route("/api/task/assign", post(taskman::task_assign_handler))
+        .route("/api/task/unassign", post(taskman::task_unassign_handler))
+        .route("/api/task/worklog", post(taskman::worklog_handler))
+        .route(
+            "/api/task/column/create",
+            post(taskman::column_create_handler),
+        )
+        .route(
+            "/api/task/column/update",
+            post(taskman::column_update_handler),
+        )
+        .route(
+            "/api/task/column/delete",
+            post(taskman::column_delete_handler),
+        )
+        .route(
+            "/api/task/template/create",
+            post(taskman::template_create_handler),
+        )
+        .route(
+            "/api/task/template/update",
+            post(taskman::template_update_handler),
+        )
+        .route(
+            "/api/task/template/delete",
+            post(taskman::template_delete_handler),
+        )
+        .route(
+            "/api/task/agent/deregister",
+            post(taskman::agent_deregister_handler),
+        )
+        .route(
+            "/api/task/agent/remove",
+            post(taskman::agent_remove_handler),
+        )
+        .route("/api/task/mailbox/send", post(taskman::mail_send_handler))
+        .route("/api/task/mailbox/ack", post(taskman::mail_ack_handler))
         // Web-pane preview proxy (all methods; gated on the preview cookie).
         .route(
             "/preview/{*target}",
@@ -190,10 +243,6 @@ async fn state_snapshot(
 struct WorkspaceCreateReq {
     #[serde(default)]
     name: Option<String>,
-    /// Workspace root directory (validated + confined to fs_root). The old
-    /// `cwd` key is accepted as an alias.
-    #[serde(default, alias = "cwd")]
-    root: Option<String>,
 }
 
 async fn workspace_create(
@@ -201,9 +250,7 @@ async fn workspace_create(
     State(state): State<AppState>,
     Json(req): Json<WorkspaceCreateReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let id = state
-        .sessions
-        .create_workspace(req.name, req.root.map(PathBuf::from))?;
+    let id = state.sessions.create_workspace(req.name, None)?;
     Ok(Json(json!({ "workspace_id": id })))
 }
 
@@ -212,6 +259,8 @@ struct WorkspaceIdReq {
     workspace_id: String,
     #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
+    confirm: bool,
 }
 
 async fn workspace_close(
@@ -219,8 +268,130 @@ async fn workspace_close(
     State(state): State<AppState>,
     Json(req): Json<WorkspaceIdReq>,
 ) -> Result<StatusCode, ApiError> {
+    if !req.confirm {
+        return Err(ApiError::bad_request(
+            "workspace deletion requires confirmation",
+        ));
+    }
     state.sessions.close_workspace(&req.workspace_id)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct WorkspaceAgentsQuery {
+    workspace_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunnerSessionsOutput {
+    sessions: Vec<RunnerSession>,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+struct RunnerSession {
+    pid: u32,
+    harness: String,
+    cwd: String,
+    started_at: String,
+    state: Option<String>,
+    attachments: Option<u64>,
+}
+
+async fn runner_sessions(
+    state: &AppState,
+    workspace_id: &str,
+) -> Result<Vec<RunnerSession>, ApiError> {
+    let root = state
+        .sessions
+        .workspace_root(workspace_id)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {workspace_id}")))?;
+    let root = std::fs::canonicalize(&root)
+        .map_err(|e| ApiError::internal(format!("canonicalize workspace root: {e}")))?;
+    let output = tokio::process::Command::new(&state.cfg.aciddog_run_bin)
+        .args(["sessions", "--json"])
+        .output()
+        .await
+        .map_err(|e| ApiError::internal(format!("run aciddog-run sessions: {e}")))?;
+    if !output.status.success() {
+        return Err(ApiError::internal(format!(
+            "aciddog-run sessions failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let parsed: RunnerSessionsOutput = serde_json::from_slice(&output.stdout)
+        .map_err(|e| ApiError::internal(format!("invalid aciddog-run session output: {e}")))?;
+    Ok(parsed
+        .sessions
+        .into_iter()
+        .filter(|session| cwd_belongs_to_workspace(&root, PathBuf::from(&session.cwd).as_path()))
+        .collect())
+}
+
+fn cwd_belongs_to_workspace(root: &std::path::Path, cwd: &std::path::Path) -> bool {
+    std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(root))
+}
+
+async fn workspace_agents(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(query): Query<WorkspaceAgentsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        json!({"agents": runner_sessions(&state, &query.workspace_id).await?}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct AgentAttachReq {
+    workspace_id: String,
+    pid: u32,
+    #[serde(default)]
+    tab_id: Option<String>,
+}
+
+async fn workspace_agent_attach(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<AgentAttachReq>,
+) -> Result<Json<crate::sessions::Pane>, ApiError> {
+    let agent = runner_sessions(&state, &req.workspace_id)
+        .await?
+        .into_iter()
+        .find(|agent| agent.pid == req.pid)
+        .ok_or_else(|| ApiError::not_found(format!("running agent {} in workspace", req.pid)))?;
+    if let Some(pane) = state
+        .sessions
+        .attached_agent_pane(&req.workspace_id, req.pid)
+    {
+        return Ok(Json(pane));
+    }
+    let tab_id = match req.tab_id {
+        Some(tab) => {
+            let valid =
+                state.sessions.snapshot().tabs.into_iter().any(|candidate| {
+                    candidate.id == tab && candidate.workspace_id == req.workspace_id
+                });
+            if !valid {
+                return Err(ApiError::bad_request(
+                    "attach tab does not belong to workspace",
+                ));
+            }
+            tab
+        }
+        None => state
+            .sessions
+            .create_tab(&req.workspace_id, Some("agents".into()))?,
+    };
+    let pane = state.sessions.open_pane(OpenPane {
+        tab_id,
+        kind: PaneKind::Terminal,
+        cwd: None,
+        url: None,
+        target: None,
+        agent: Some(format!("attach:{}:{}", agent.pid, agent.harness)),
+        subman_login: None,
+    })?;
+    Ok(Json(pane))
 }
 
 async fn workspace_rename(
@@ -509,5 +680,19 @@ mod tests {
             "evil_sh.png"
         );
         assert_eq!(sanitize_filename(Some("a/b/c.jpg")), "c.jpg");
+    }
+
+    #[test]
+    fn agent_cwd_matching_accepts_descendants_not_sibling_prefixes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let child = root.join("crates/app");
+        let sibling = temp.path().join("project-copy");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        assert!(cwd_belongs_to_workspace(&root, &root));
+        assert!(cwd_belongs_to_workspace(&root, &child));
+        assert!(!cwd_belongs_to_workspace(&root, &sibling));
     }
 }

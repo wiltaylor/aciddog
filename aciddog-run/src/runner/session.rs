@@ -6,6 +6,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use super::emu::Emulator;
 use super::state::{StateChanged, StateSnapshot};
+use super::terminal::{Attachments, OutputChunk};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionMeta {
@@ -46,4 +47,8 @@ pub struct SessionShared {
     pub exited_rx: watch::Receiver<Option<i32>>,
     /// Maps raw hook.event calls into state signals.
     pub adapter: Arc<dyn super::state::adapter::HarnessAdapter>,
+    /// Raw PTY output for attached terminals.
+    pub output_tx: broadcast::Sender<OutputChunk>,
+    /// Attached client sizes and PTY resize policy.
+    pub attachments: Arc<Attachments>,
 }

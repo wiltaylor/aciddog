@@ -65,9 +65,10 @@ impl Emulator {
         }
     }
 
-    pub fn feed(&mut self, bytes: &[u8]) {
+    pub fn feed(&mut self, bytes: &[u8]) -> u64 {
         self.parser.advance(&mut self.term, bytes);
         self.seq += 1;
+        self.seq
     }
 
     #[allow(dead_code)]

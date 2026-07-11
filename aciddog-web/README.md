@@ -28,9 +28,12 @@ browser ──/api──▶ Vite proxy ──▶ bridge :8787 (forge-server app)
   bridge. Output streams over a per-pane WebSocket (with a scrollback replay on
   reconnect); keystrokes go back as raw bytes; each pane resizes to its own
   grid cell.
-- **Session:** in-memory. The bridge starts with one workspace (one tab, one
-  shell); closing everything recreates that default. Restarting the bridge
-  starts fresh.
+- **Workspaces:** filesystem-backed under `~/workspaces` (override with
+  `web { workspaces_dir = "…" }` in `~/.config/aciddog-web/config.wcl`). Each
+  workspace is its own working directory with a `workspace.wcl`. The bridge
+  starts with one workspace (one tab, one shell) when the directory is empty.
+  Workspace identity and names survive restarts; tabs and panes remain live
+  session state.
 - **Live updates:** session changes publish on the forge event bus; clients
   subscribe over the auto-reconnecting `/api/ws` socket (SSE also available)
   and re-fetch one `/api/state` snapshot.

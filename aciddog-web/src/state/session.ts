@@ -36,6 +36,7 @@ import type {
   Workspace,
 } from '../api/types';
 import { layoutLeaves, withRatio } from './layout';
+import { taskman } from './taskman';
 
 export interface SessionState {
   connected: boolean;
@@ -50,6 +51,9 @@ export interface SessionState {
   // The pane the user last clicked/focused (paste target + focus ring).
   activePaneId: string | null;
   highlightPaneId: string | null;
+  // External url an agent asked to open when window.open was popup-blocked;
+  // rendered as a clickable banner (a real click is never blocked).
+  externalUrl: string | null;
   // Live agent state per agent pane, fed by `agent_state` events and seeded
   // from the snapshot (late joiners converge on refetch).
   agentStates: Record<string, AgentState>;
@@ -120,6 +124,7 @@ export function createSessionStore() {
     activeTabId: null,
     activePaneId: null,
     highlightPaneId: null,
+    externalUrl: null,
     agentStates: {},
     features: { desktop: false, preview: false },
     previewDefaultUrl: '',
@@ -233,6 +238,10 @@ export function createSessionStore() {
     setState('error', null);
   }
 
+  function dismissExternalUrl() {
+    setState('externalUrl', null);
+  }
+
   // --- selection ----------------------------------------------------------
 
   function selectWorkspace(workspaceId: string) {
@@ -261,8 +270,8 @@ export function createSessionStore() {
     }
   }
 
-  async function addWorkspace(opts?: { name?: string; root?: string }) {
-    const wsId = await guard(() => createWorkspace(opts?.name, opts?.root));
+  async function addWorkspace(opts?: { name?: string }) {
+    const wsId = await guard(() => createWorkspace(opts?.name));
     await doRefresh();
     if (wsId) selectWorkspace(wsId);
   }
@@ -433,6 +442,9 @@ export function createSessionStore() {
       setState('connected', true);
       void loadHealth();
       void doRefresh();
+      // The bridge only publishes taskd availability *transitions*; after a
+      // disconnect (bridge restart, sleep) this client may have missed one.
+      void taskman.recheck();
     });
     socket.on('close', () => {
       // Connection dropped (or never opened). Show it — and if the token has
@@ -461,8 +473,24 @@ export function createSessionStore() {
         setState('agentStates', ev.pane_id, ev.state as AgentState);
       }
     });
+    // Task-manager changes (kanban/mailboxes/agents): the taskman store owns
+    // the debounced, kind-scoped refetch.
+    socket.onEvent('task_changed', (data) => taskman.notifyTaskChanged(data));
     socket.onEvent('ui.open_url', revealFromHint);
     socket.onEvent('ui.open_desktop', revealFromHint);
+    // Non-loopback urls: the bridge opens no pane — hand them to this
+    // browser as a new tab. window.open outside a user gesture is usually
+    // popup-blocked, so fall back to a clickable banner. NOTE: passing
+    // 'noopener' in the features makes window.open return null even on
+    // success, so sever the opener manually to keep block-detection honest.
+    socket.onEvent('ui.open_external', (data) => {
+      const ev = (data ?? {}) as Record<string, unknown>;
+      const url = typeof ev.url === 'string' ? ev.url : '';
+      if (!/^https?:\/\//i.test(url)) return;
+      const w = window.open(url, '_blank');
+      if (w) w.opener = null;
+      else setState('externalUrl', url);
+    });
   }
 
   function stop() {
@@ -497,6 +525,7 @@ export function createSessionStore() {
     updatePaneUrl,
     setActivePane,
     clearError,
+    dismissExternalUrl,
   };
 }
 

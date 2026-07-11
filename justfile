@@ -5,6 +5,7 @@
 mod aciddog-run
 mod aciddog-pkg
 mod aciddog-subman
+mod aciddog-task
 mod aciddog-web
 
 [private]
@@ -18,6 +19,7 @@ check:
 	just aciddog-run check
 	just aciddog-pkg check
 	just aciddog-subman check
+	just aciddog-task check
 	just aciddog-web check
 
 # Run every project's tests
@@ -25,4 +27,5 @@ test:
 	just aciddog-run test
 	just aciddog-pkg test
 	just aciddog-subman test
+	just aciddog-task test
 	just aciddog-web test

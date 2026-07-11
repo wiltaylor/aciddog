@@ -167,6 +167,104 @@ fn screen_text(socket: &Path) -> String {
         .join("\n")
 }
 
+fn attach_terminal(socket: &Path, rows: u16, cols: u16) -> UnixStream {
+    let stream = UnixStream::connect(socket).expect("connect terminal");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    writeln!(
+        writer,
+        "{}",
+        json!({
+            "jsonrpc":"2.0", "id":91, "method":"terminal.attach",
+            "params":{"rows":rows,"cols":cols}
+        })
+    )
+    .unwrap();
+    let mut response = String::new();
+    BufReader::new(stream.try_clone().unwrap())
+        .read_line(&mut response)
+        .unwrap();
+    let value: Value = serde_json::from_str(&response).unwrap();
+    assert_eq!(value["result"]["attached"], true);
+    stream
+}
+
+fn wait_for_attachments(socket: &Path, wanted: u64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if rpc(socket, "session.info", json!({}))["attachments"] == wanted {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "attachment count never became {wanted}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn session_survives_loss_of_original_terminal() {
+    let mut session = start_session(Some("sleep 5000"));
+    let sock = session.socket.clone();
+    session.child.kill().expect("kill initial attach client");
+    let _ = session.child.wait();
+
+    wait_for_attachments(&sock, 0);
+    assert!(screen_text(&sock).contains("FAKE HARNESS READY"));
+    let host_pid = sock
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    unsafe { libc::kill(host_pid, libc::SIGHUP) };
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(screen_text(&sock).contains("FAKE HARNESS READY"));
+    send_line(&sock, "exit 0");
+}
+
+#[test]
+fn mirrored_terminals_use_smallest_size() {
+    let session = start_session(Some("sleep 5000"));
+    wait_for_attachments(&session.socket, 1);
+
+    let first = attach_terminal(&session.socket, 30, 100);
+    wait_for_attachments(&session.socket, 2);
+    let second = attach_terminal(&session.socket, 20, 70);
+    wait_for_attachments(&session.socket, 3);
+    let info = rpc(&session.socket, "session.info", json!({}));
+    assert_eq!(info["size"], json!({"rows":20,"cols":70}));
+
+    drop(second);
+    wait_for_attachments(&session.socket, 2);
+    let info = rpc(&session.socket, "session.info", json!({}));
+    assert_eq!(info["size"], json!({"rows":24,"cols":80}));
+
+    drop(first);
+    send_line(&session.socket, "exit 0");
+}
+
+#[test]
+fn sessions_json_reports_live_state_and_attachments() {
+    let session = start_session(Some("sleep 5000"));
+    wait_for_attachments(&session.socket, 1);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"))
+        .args(["sessions", "--json"])
+        .env("ACIDDOG_RUN_RUNTIME_DIR", session._tmp.path().join("rt"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let row = &value["sessions"][0];
+    assert_eq!(row["harness"], "fake");
+    assert_eq!(row["attachments"], 1);
+    assert!(row["state"].is_string());
+    send_line(&session.socket, "exit 0");
+}
+
 #[test]
 fn screen_keys_and_heuristic_states() {
     let session = start_session(None);

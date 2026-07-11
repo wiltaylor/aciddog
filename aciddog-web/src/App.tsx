@@ -11,6 +11,7 @@ import {
   Copy,
   Check,
   Settings as SettingsIcon,
+  SquareKanban,
 } from 'lucide-solid';
 import { createSignal } from 'solid-js';
 
@@ -26,7 +27,19 @@ import PaneTabs from './components/PaneTabs';
 import PaneGrid from './components/PaneGrid';
 import Settings from './components/Settings';
 import type { SettingsPage } from './components/Settings';
+import Tasks from './components/taskman/Tasks';
+import { taskman } from './state/taskman';
 import UsagePill from './components/subman/UsagePill';
+import Consoles from './components/Consoles';
+import WorkspaceAgents from './components/WorkspaceAgents';
+
+function externalHost(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
 
 export default function App() {
   return (
@@ -54,10 +67,27 @@ function Dashboard() {
   // Full-screen Settings (container-global; replaces the workspace view).
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [settingsPage, setSettingsPage] = createSignal<SettingsPage>('packages');
+  // Full-screen Tasks section (kanban/mailboxes/agents); mutually exclusive
+  // with Settings — only one overlay covers the workspace at a time.
+  const [tasksOpen, setTasksOpen] = createSignal(false);
+  const [workspaceView, setWorkspaceView] = createSignal<'workspace' | 'consoles' | 'agents'>('workspace');
   const openSettings = (page: SettingsPage) => {
+    setTasksOpen(false);
     setSettingsPage(page);
     setSettingsOpen(true);
   };
+  const toggleTasks = () => {
+    if (tasksOpen()) {
+      setTasksOpen(false);
+    } else {
+      setSettingsOpen(false);
+      setTasksOpen(true);
+    }
+  };
+  const overlayOpen = () => settingsOpen() || tasksOpen();
+  // Topbar badge: unread mail in the user's task-manager inbox.
+  const unreadMail = taskman.unreadUser;
+  onMount(() => void taskman.start());
 
   const [dark, setDark] = createSignal(true);
   const toggleTheme = () => {
@@ -104,7 +134,7 @@ function Dashboard() {
   const workspaceTabs = createMemo(() =>
     state.tabs.filter((t) => t.workspace_id === state.activeWorkspaceId),
   );
-  const crumbTail = createMemo(() => activeTab()?.name);
+  const crumbTail = createMemo(() => workspaceView() === 'workspace' ? activeTab()?.name : workspaceView());
 
   const connTone = () => (state.connected ? 'success' : 'danger');
   const connLabel = () => (state.connected ? 'connected' : 'disconnected');
@@ -187,6 +217,18 @@ function Dashboard() {
             <StatusDot tone={connTone()} />
             <span class="conn-label">{connLabel()}</span>
           </span>
+          <button
+            class="ftopbar-icon-btn taskman-topbar-btn"
+            classList={{ 'is-active': tasksOpen() }}
+            onClick={toggleTasks}
+            title="Tasks"
+            aria-label="Tasks"
+          >
+            <SquareKanban size={16} strokeWidth={1.5} />
+            <Show when={unreadMail() > 0}>
+              <span class="topbar-unread">{unreadMail()}</span>
+            </Show>
+          </button>
           {/* On mobile these move into the drawer footer (see Sidebar). */}
           <Show when={!isMobile()}>
             <button
@@ -238,6 +280,8 @@ function Dashboard() {
         onToggleTheme={toggleTheme}
         onLogout={logout}
         onOpenSettings={() => setSettingsOpen(true)}
+        activeView={workspaceView()}
+        onView={setWorkspaceView}
       />
       <Show when={isMobile() && drawerOpen()}>
         <div class="app-backdrop" onClick={() => setDrawerOpen(false)} />
@@ -251,9 +295,12 @@ function Dashboard() {
             initialPage={settingsPage()}
           />
         </Show>
-        {/* The workspace view stays mounted under Settings so VNC/iframe/
-            terminal state survives a visit to the gear. */}
-        <div class="app-workspace" style={{ display: settingsOpen() ? 'none' : 'contents' }}>
+        <Show when={tasksOpen()}>
+          <Tasks onClose={() => setTasksOpen(false)} />
+        </Show>
+        {/* The workspace view stays mounted under the overlays so VNC/iframe/
+            terminal state survives a visit to Settings or Tasks. */}
+        <div class="app-workspace" style={{ display: overlayOpen() ? 'none' : 'contents' }}>
           <Show when={state.error}>
             <div class="main-error">
               <span>{state.error}</span>
@@ -267,12 +314,45 @@ function Dashboard() {
               </button>
             </div>
           </Show>
-          <TabStrip session={session} />
-          {/* Mobile-only per-pane switcher (panes can't sit side-by-side). */}
-          <Show when={isMobile() && tabPanes(state, state.activeTabId).length > 1}>
-            <PaneTabs session={session} />
+          {/* Popup-blocked external open: a real click is never blocked. */}
+          <Show when={state.externalUrl}>
+            <div class="main-external">
+              <span>
+                An agent wants to open{' '}
+                <span class="col-mono">{externalHost(state.externalUrl!)}</span>
+              </span>
+              <a
+                href={state.externalUrl!}
+                target="_blank"
+                rel="noreferrer noopener"
+                onClick={() => session.dismissExternalUrl()}
+              >
+                Open in new tab
+              </a>
+              <button
+                class="main-error-x"
+                title="Dismiss"
+                aria-label="Dismiss"
+                onClick={() => session.dismissExternalUrl()}
+              >
+                <X size={14} strokeWidth={1.5} />
+              </button>
+            </div>
           </Show>
-          <div class="main-body">
+          <Show when={workspaceView() === 'workspace'}>
+            <TabStrip session={session} />
+            {/* Mobile-only per-pane switcher (panes can't sit side-by-side). */}
+            <Show when={isMobile() && tabPanes(state, state.activeTabId).length > 1}>
+              <PaneTabs session={session} />
+            </Show>
+          </Show>
+          <div class="main-body" classList={{ 'is-index': workspaceView() !== 'workspace' }}>
+            <Show when={workspaceView() === 'consoles'}>
+              <Consoles session={session} onOpen={() => setWorkspaceView('workspace')} />
+            </Show>
+            <Show when={workspaceView() === 'agents'}>
+              <WorkspaceAgents session={session} onOpen={() => setWorkspaceView('workspace')} />
+            </Show>
             {/* One grid per tab of the active workspace, keyed by stable tab
                 id and kept mounted so terminal WebSockets, VNC, and iframe
                 state survive tab switches. Switching workspaces unmounts the
@@ -281,7 +361,7 @@ function Dashboard() {
               {(tabId) => (
                 <div
                   class="view-layer"
-                  style={{ display: state.activeTabId === tabId ? 'flex' : 'none' }}
+                  style={{ display: workspaceView() === 'workspace' && state.activeTabId === tabId ? 'flex' : 'none' }}
                 >
                   <PaneGrid session={session} tabId={tabId} />
                 </div>

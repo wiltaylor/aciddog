@@ -142,24 +142,39 @@ pub async fn handle_send(shared: &SessionShared, params: Value) -> Result<Value,
         }
     }
 
+    let written = send_chunks(
+        &shared.pty_writer,
+        &shared.signals_tx,
+        chunks,
+        std::time::Duration::from_millis(delay_ms),
+    )
+    .await
+    .map_err(|e| RpcError::internal(format!("pty write failed: {e}")))?;
+
+    Ok(json!({"written": written}))
+}
+
+/// Write chunks to the PTY with an optional inter-chunk delay, then nudge the
+/// state engine (input while blocked usually means the question was
+/// answered). Shared by `keys.send` and the taskbridge idle driver.
+pub async fn send_chunks(
+    pty_writer: &std::sync::Arc<std::sync::Mutex<Box<dyn Write + Send>>>,
+    signals_tx: &tokio::sync::mpsc::Sender<StateSignal>,
+    chunks: Vec<Vec<u8>>,
+    delay: std::time::Duration,
+) -> std::io::Result<usize> {
     let written = chunks.len();
     for (i, chunk) in chunks.into_iter().enumerate() {
         {
-            let mut w = shared.pty_writer.lock().unwrap();
-            w.write_all(&chunk)
-                .and_then(|_| w.flush())
-                .map_err(|e| RpcError::internal(format!("pty write failed: {e}")))?;
+            let mut w = pty_writer.lock().unwrap();
+            w.write_all(&chunk).and_then(|_| w.flush())?;
         }
-        if delay_ms > 0 && i + 1 < written {
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        if !delay.is_zero() && i + 1 < written {
+            tokio::time::sleep(delay).await;
         }
     }
-
-    // Nudge the state engine: input while blocked usually means the user (or
-    // controller) answered the question.
-    let _ = shared.signals_tx.send(StateSignal::Input).await;
-
-    Ok(json!({"written": written}))
+    let _ = signals_tx.send(StateSignal::Input).await;
+    Ok(written)
 }
 
 #[cfg(test)]

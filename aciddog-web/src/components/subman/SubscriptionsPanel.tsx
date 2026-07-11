@@ -331,7 +331,10 @@ function AddAccountForm(props: {
           <>
             <Input
               label="API key"
+              name="zai-api-key"
               type="password"
+              autocomplete="off"
+              data-1p-ignore=""
               value={key()}
               onInput={(e: InputEvent) => setKey((e.currentTarget as HTMLInputElement).value)}
             />

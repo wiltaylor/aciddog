@@ -28,6 +28,7 @@ pub struct Config {
 pub struct RunnerConfig {
     pub scrollback: usize,
     pub harness: HashMap<String, HarnessOverrides>,
+    pub task: TaskConfig,
 }
 
 impl Default for RunnerConfig {
@@ -35,6 +36,31 @@ impl Default for RunnerConfig {
         RunnerConfig {
             scrollback: 10_000,
             harness: HashMap::new(),
+            task: TaskConfig::default(),
+        }
+    }
+}
+
+/// aciddog-task integration (`runner { task { … } }`). Off by default; the
+/// `--task-agent` flag and the `ACIDDOG_TASK_AGENT` env override it.
+#[derive(Debug, Clone)]
+pub struct TaskConfig {
+    pub enabled: bool,
+    /// Persistent agent name to register interactive sessions under.
+    pub agent_name: Option<String>,
+    /// Minimum gap between task nudges while the agent sits idle.
+    pub nudge_interval_ms: u64,
+    /// Consecutive nudges without a state change before giving up.
+    pub max_nudges: u32,
+}
+
+impl Default for TaskConfig {
+    fn default() -> Self {
+        TaskConfig {
+            enabled: false,
+            agent_name: None,
+            nudge_interval_ms: 60_000,
+            max_nudges: 3,
         }
     }
 }
@@ -80,6 +106,31 @@ impl Config {
 
         if let Some(block) = runner.as_block() {
             for sub in block.blocks() {
+                if sub.kind() == "task" {
+                    for f in sub.fields() {
+                        let Ok(v) = f.value() else { continue };
+                        match f.name() {
+                            "enabled" => {
+                                if let Some(b) = value_as_bool(v) {
+                                    cfg.runner.task.enabled = b;
+                                }
+                            }
+                            "agent_name" => cfg.runner.task.agent_name = value_as_string(v),
+                            "nudge_interval_ms" => {
+                                if let Some(n) = value_as_u64(v) {
+                                    cfg.runner.task.nudge_interval_ms = n;
+                                }
+                            }
+                            "max_nudges" => {
+                                if let Some(n) = value_as_u64(v) {
+                                    cfg.runner.task.max_nudges = n as u32;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
                 if sub.kind() != "harness" {
                     continue;
                 }

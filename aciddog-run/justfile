@@ -42,9 +42,14 @@ crate-test:
 runner-e2e-test:
 	cargo test -p aciddog-run --test e2e_runner
 
+# Run the taskbridge e2e tests (aciddog-task registration + idle driver)
+[group('test')]
+taskbridge-e2e-test:
+	cargo test -p aciddog-run --test e2e_taskbridge
+
 # Run the full test suite (unit + e2e)
 [group('test')]
-test: crate-test runner-e2e-test
+test: crate-test runner-e2e-test taskbridge-e2e-test
 
 # Format all Rust sources
 [group('quality')]

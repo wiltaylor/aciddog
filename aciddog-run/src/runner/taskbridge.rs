@@ -1,0 +1,606 @@
+//! aciddog-task integration: register this session as an agent in the task
+//! daemon, then drive the agent when it idles — deliver unread mailbox
+//! messages into the PTY, and nudge it to continue/complete its assigned
+//! task. Entirely optional: without an identity (env, flag or config) the
+//! module is inert, and a missing daemon never affects the session.
+//!
+//! Identity priority: `ACIDDOG_TASK_AGENT` env (daemon-spawned ephemerals
+//! carry their id) > `--task-agent <name>` > config `runner.task`.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{mpsc, watch};
+
+use super::keys;
+use super::state::{AgentState, StateSignal, StateSnapshot};
+use crate::config::TaskConfig;
+
+/// Minimum continuous idle time before we type anything.
+const IDLE_SETTLE: Duration = Duration::from_secs(3);
+/// Minimum gap between mail deliveries (mail is content, not a nag — the gap
+/// only prevents rapid-fire injections while a TUI is redrawing).
+const MAIL_GATE: Duration = Duration::from_secs(10);
+/// Periodic re-check while connected (covers missed events; local socket
+/// polling is cheap).
+const POLL_TICK: Duration = Duration::from_secs(5);
+/// How long to wait before retrying a daemon that isn't running.
+const RETRY_DAEMON: Duration = Duration::from_secs(60);
+
+/// Where the aciddog-task daemon listens. Mirrors `aciddog-task/src/dirs.rs`:
+/// `$ACIDDOG_TASK_SOCKET`, else `$ACIDDOG_TASK_RUNTIME_DIR`, else
+/// `$XDG_RUNTIME_DIR/aciddog-task`, else `/tmp/aciddog-task-<uid>`.
+pub fn daemon_socket() -> PathBuf {
+    if let Some(p) = std::env::var_os("ACIDDOG_TASK_SOCKET").filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    let dir =
+        if let Some(d) = std::env::var_os("ACIDDOG_TASK_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+            PathBuf::from(d)
+        } else {
+            match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+                Some(d) => PathBuf::from(d).join("aciddog-task"),
+                None => PathBuf::from(format!("/tmp/aciddog-task-{}", unsafe { libc::getuid() })),
+            }
+        };
+    dir.join("daemon.sock")
+}
+
+/// Resolved task-integration identity for this session.
+#[derive(Debug, Clone)]
+pub struct Activation {
+    /// Known agent id (daemon-spawned ephemeral).
+    pub env_id: Option<String>,
+    /// Persistent registration name (flag or config).
+    pub name: Option<String>,
+    pub nudge_interval: Duration,
+    pub max_nudges: u32,
+}
+
+pub fn activation(flag: Option<&str>, cfg: &TaskConfig) -> Option<Activation> {
+    let env_id = std::env::var("ACIDDOG_TASK_AGENT")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let name = flag.map(str::to_owned).or_else(|| {
+        if cfg.enabled {
+            cfg.agent_name.clone()
+        } else {
+            None
+        }
+    });
+    if env_id.is_none() && name.is_none() {
+        return None;
+    }
+    Some(Activation {
+        env_id,
+        name,
+        nudge_interval: Duration::from_millis(cfg.nudge_interval_ms),
+        max_nudges: cfg.max_nudges,
+    })
+}
+
+fn register_params(act: &Activation, meta: &SessionMeta) -> Value {
+    let mut params = json!({
+        "harness": meta.harness,
+        "cwd": meta.cwd,
+        "run_pid": meta.run_pid,
+        "run_socket": meta.run_socket,
+    });
+    match (&act.env_id, &act.name) {
+        (Some(id), _) => params["id"] = json!(id),
+        (None, Some(name)) => params["name"] = json!(name),
+        (None, None) => {}
+    }
+    params
+}
+
+/// Session facts sent along with registration.
+#[derive(Debug, Clone)]
+pub struct SessionMeta {
+    pub harness: String,
+    pub cwd: String,
+    pub run_pid: u32,
+    pub run_socket: String,
+}
+
+/// Best-effort blocking registration before the harness spawns, so the
+/// resolved agent id can be injected into the harness env (the CLI identity).
+/// Returns the agent id; falls back to the env id when the daemon is down.
+pub fn register_blocking(act: &Activation, meta: &SessionMeta) -> Option<String> {
+    let registered = (|| -> anyhow::Result<String> {
+        let stream = std::os::unix::net::UnixStream::connect(daemon_socket())?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let mut writer = stream.try_clone()?;
+        writeln!(
+            writer,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "agent.register",
+                   "params": register_params(act, meta)})
+        )?;
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                anyhow::bail!("daemon closed the connection");
+            }
+            let v: Value = serde_json::from_str(&line)?;
+            if v.get("id").and_then(Value::as_u64) != Some(1) {
+                continue;
+            }
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                anyhow::bail!("register failed: {err}");
+            }
+            return v
+                .pointer("/result/agent/id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("register result missing agent id"));
+        }
+    })();
+    match registered {
+        Ok(id) => Some(id),
+        Err(e) => {
+            tracing::info!("task daemon not reachable at launch: {e:#}");
+            act.env_id.clone()
+        }
+    }
+}
+
+/// Best-effort deregistration on session exit (persistent registrations only;
+/// the daemon owns ephemeral lifecycles).
+pub fn deregister_blocking(agent_id: &str) {
+    let _ = (|| -> anyhow::Result<()> {
+        let stream = std::os::unix::net::UnixStream::connect(daemon_socket())?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let mut writer = stream.try_clone()?;
+        writeln!(
+            writer,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "agent.deregister",
+                   "params": {"id": agent_id}})
+        )?;
+        Ok(())
+    })();
+}
+
+/// Everything the long-running bridge task needs from the session.
+pub struct Bridge {
+    pub activation: Activation,
+    /// Agent id when already known (env or pre-spawn registration).
+    pub agent_id: Option<String>,
+    pub meta: SessionMeta,
+    pub state_rx: watch::Receiver<StateSnapshot>,
+    pub exited_rx: watch::Receiver<Option<i32>>,
+    pub pty_writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    pub signals_tx: mpsc::Sender<StateSignal>,
+}
+
+struct DaemonConn {
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    // Keep the write half open or the daemon sees EOF and drops us.
+    _writer: OwnedWriteHalf,
+    agent_id: String,
+}
+
+/// Registration + event subscription + the idle driver. Reconnects with a
+/// long retry when the daemon is away; exits with the session.
+pub async fn run(mut bridge: Bridge) {
+    let socket = daemon_socket();
+    let mut warned = false;
+    let mut driver = Driver::new(&bridge);
+    'outer: loop {
+        if session_exited(&bridge.exited_rx) {
+            break;
+        }
+        let conn = match connect_register_subscribe(&socket, &bridge).await {
+            Ok(conn) => {
+                warned = false;
+                conn
+            }
+            Err(e) => {
+                if !warned {
+                    tracing::info!("task daemon unavailable ({e:#}); will keep retrying");
+                    warned = true;
+                }
+                if wait_or_exit(&mut bridge.exited_rx, RETRY_DAEMON).await {
+                    break;
+                }
+                continue;
+            }
+        };
+        let agent_id = conn.agent_id.clone();
+        bridge.agent_id = Some(agent_id.clone());
+        tracing::info!(agent = %agent_id, "registered with task daemon");
+        let mut lines = conn.lines;
+        let mut tick = tokio::time::interval(POLL_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let mut wake = false;
+            tokio::select! {
+                line = lines.next_line() => match line {
+                    Ok(Some(l)) => wake = is_my_mail_event(&l, &agent_id),
+                    Ok(None) | Err(_) => continue 'outer, // reconnect
+                },
+                res = bridge.state_rx.changed() => {
+                    if res.is_err() {
+                        break 'outer;
+                    }
+                    driver.on_state_change(bridge.state_rx.borrow().state);
+                }
+                _ = tick.tick() => wake = true,
+                _ = bridge.exited_rx.changed() => {
+                    if session_exited(&bridge.exited_rx) {
+                        break 'outer;
+                    }
+                }
+            }
+            if wake {
+                driver.drive(&socket, &agent_id, &bridge).await;
+            }
+        }
+    }
+}
+
+fn session_exited(exited_rx: &watch::Receiver<Option<i32>>) -> bool {
+    exited_rx.borrow().is_some()
+}
+
+/// Sleep for `dur`, returning early (true) if the session exits.
+async fn wait_or_exit(exited_rx: &mut watch::Receiver<Option<i32>>, dur: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => session_exited(exited_rx),
+        _ = exited_rx.changed() => session_exited(exited_rx),
+    }
+}
+
+async fn connect_register_subscribe(
+    socket: &PathBuf,
+    bridge: &Bridge,
+) -> anyhow::Result<DaemonConn> {
+    let act = refreshed_activation(bridge);
+    let stream = UnixStream::connect(socket).await?;
+    let (read_half, mut write_half) = stream.into_split();
+    let register = json!({"jsonrpc": "2.0", "id": 1, "method": "agent.register",
+                          "params": register_params(&act, &bridge.meta)});
+    let subscribe = json!({"jsonrpc": "2.0", "id": 2, "method": "subscribe", "params": {}});
+    write_half
+        .write_all(format!("{register}\n{subscribe}\n").as_bytes())
+        .await?;
+
+    let mut lines = BufReader::new(read_half).lines();
+    let mut agent_id = None;
+    let mut subscribed = false;
+    let handshake = async {
+        while let Some(line) = lines.next_line().await? {
+            let v: Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            match v.get("id").and_then(Value::as_u64) {
+                Some(1) => {
+                    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                        anyhow::bail!("register failed: {err}");
+                    }
+                    agent_id = v
+                        .pointer("/result/agent/id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+                Some(2) => subscribed = true,
+                _ => {} // event notification — fine to drop during handshake
+            }
+            if agent_id.is_some() && subscribed {
+                break;
+            }
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), handshake)
+        .await
+        .map_err(|_| anyhow::anyhow!("handshake timed out"))??;
+    let agent_id = agent_id.ok_or_else(|| anyhow::anyhow!("register returned no agent id"))?;
+    Ok(DaemonConn {
+        lines,
+        _writer: write_half,
+        agent_id,
+    })
+}
+
+/// Re-registration after the first success should reuse the known id, so a
+/// rename or daemon restart doesn't create a duplicate agent.
+fn refreshed_activation(bridge: &Bridge) -> Activation {
+    let mut act = bridge.activation.clone();
+    if act.env_id.is_none() {
+        act.env_id = bridge.agent_id.clone();
+    }
+    act
+}
+
+fn is_my_mail_event(line: &str, agent_id: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    v.get("method").and_then(Value::as_str) == Some("event")
+        && v.pointer("/params/kind").and_then(Value::as_str) == Some("message.sent")
+        && v.pointer("/params/payload/message/to")
+            .and_then(Value::as_str)
+            == Some(agent_id)
+}
+
+/// One RPC over a fresh short-lived connection.
+async fn call_once(socket: &PathBuf, method: &str, params: Value) -> anyhow::Result<Value> {
+    let work = async {
+        let stream = UnixStream::connect(socket).await?;
+        let (read_half, mut write_half) = stream.into_split();
+        write_half
+            .write_all(
+                format!(
+                    "{}\n",
+                    json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut lines = BufReader::new(read_half).lines();
+        while let Some(line) = lines.next_line().await? {
+            let v: Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if v.get("id").and_then(Value::as_u64) != Some(1) {
+                continue;
+            }
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                anyhow::bail!("{method} failed: {err}");
+            }
+            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+        }
+        anyhow::bail!("daemon closed the connection")
+    };
+    tokio::time::timeout(Duration::from_secs(5), work)
+        .await
+        .map_err(|_| anyhow::anyhow!("{method} timed out"))?
+}
+
+/// The idle-driver state machine: settle debounce, injection gates and the
+/// consecutive-nudge cap.
+struct Driver {
+    last_state_change: tokio::time::Instant,
+    last_injection: Option<tokio::time::Instant>,
+    nudge_count: u32,
+    nudge_interval: Duration,
+    max_nudges: u32,
+}
+
+impl Driver {
+    fn new(bridge: &Bridge) -> Driver {
+        Driver {
+            last_state_change: tokio::time::Instant::now(),
+            last_injection: None,
+            nudge_count: 0,
+            nudge_interval: bridge.activation.nudge_interval,
+            max_nudges: bridge.activation.max_nudges,
+        }
+    }
+
+    fn on_state_change(&mut self, state: AgentState) {
+        self.last_state_change = tokio::time::Instant::now();
+        if state != AgentState::Idle {
+            // The agent went back to work — the nudge (or mail) landed.
+            self.nudge_count = 0;
+        }
+    }
+
+    fn gate_passed(&self, gate: Duration) -> bool {
+        self.last_injection.is_none_or(|t| t.elapsed() >= gate)
+    }
+
+    async fn drive(&mut self, socket: &PathBuf, agent_id: &str, bridge: &Bridge) {
+        if bridge.state_rx.borrow().state != AgentState::Idle {
+            return;
+        }
+        if self.last_state_change.elapsed() < IDLE_SETTLE {
+            return; // let the tick re-check once settled
+        }
+
+        // 1. Unread mail is delivered first (and always resets the nudge cap).
+        let mail = call_once(
+            socket,
+            "mail.list",
+            json!({"mailbox": agent_id, "unread_only": true}),
+        )
+        .await;
+        let messages: Vec<Value> = match &mail {
+            Ok(v) => v["messages"].as_array().cloned().unwrap_or_default(),
+            Err(e) => {
+                tracing::debug!("mail.list failed: {e:#}");
+                return;
+            }
+        };
+        if !messages.is_empty() {
+            if !self.gate_passed(MAIL_GATE) {
+                return;
+            }
+            if self.inject(bridge, &format_mail_prompt(&messages)).await {
+                let ids: Vec<&str> = messages.iter().filter_map(|m| m["id"].as_str()).collect();
+                if let Err(e) = call_once(socket, "mail.ack", json!({"ids": ids})).await {
+                    tracing::warn!("mail.ack failed: {e:#}");
+                }
+                self.last_injection = Some(tokio::time::Instant::now());
+                self.nudge_count = 0;
+            }
+            return;
+        }
+
+        // 2. Otherwise nudge on the assigned task, capped.
+        if self.nudge_count >= self.max_nudges || !self.gate_passed(self.nudge_interval) {
+            return;
+        }
+        let Ok(tasks) = call_once(socket, "task.list", json!({"assignee": agent_id})).await else {
+            return;
+        };
+        let Ok(columns) = call_once(socket, "column.list", json!({})).await else {
+            return;
+        };
+        let terminal: Vec<&str> = columns["columns"]
+            .as_array()
+            .map(|cols| {
+                cols.iter()
+                    .filter(|c| c["terminal"].as_bool().unwrap_or(false))
+                    .filter_map(|c| c["id"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let open_task = tasks["tasks"].as_array().and_then(|ts| {
+            ts.iter()
+                .find(|t| !terminal.contains(&t["column"].as_str().unwrap_or("")))
+        });
+        let Some(task) = open_task else { return };
+        let column_name = columns["columns"]
+            .as_array()
+            .and_then(|cols| {
+                cols.iter()
+                    .find(|c| c["id"] == task["column"])
+                    .and_then(|c| c["name"].as_str())
+            })
+            .unwrap_or("?");
+        if self.inject(bridge, &nudge_prompt(task, column_name)).await {
+            self.last_injection = Some(tokio::time::Instant::now());
+            self.nudge_count += 1;
+        }
+    }
+
+    /// Bracketed-paste the text, then Enter. Re-checks idleness immediately
+    /// before touching the PTY (the user may have started typing).
+    async fn inject(&self, bridge: &Bridge, text: &str) -> bool {
+        if bridge.state_rx.borrow().state != AgentState::Idle {
+            return false;
+        }
+        let mut paste = b"\x1b[200~".to_vec();
+        paste.extend_from_slice(text.as_bytes());
+        paste.extend_from_slice(b"\x1b[201~");
+        let chunks = vec![paste, b"\r".to_vec()];
+        match keys::send_chunks(
+            &bridge.pty_writer,
+            &bridge.signals_tx,
+            chunks,
+            Duration::from_millis(150),
+        )
+        .await
+        {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!("task prompt injection failed: {e}");
+                false
+            }
+        }
+    }
+}
+
+fn format_mail_prompt(messages: &[Value]) -> String {
+    let mut out = format!(
+        "You have {} new message(s) in your task-manager mailbox:\n",
+        messages.len()
+    );
+    for m in messages {
+        let re_task = m["task"]
+            .as_str()
+            .map(|t| format!(" (re task {t})"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- from {} at {}{}: {}\n",
+            m["from"].as_str().unwrap_or("?"),
+            m["sent_at"].as_str().unwrap_or("?"),
+            re_task,
+            m["body"].as_str().unwrap_or(""),
+        ));
+    }
+    out.push_str(
+        "\nHandle these messages now. To reply, run `aciddog-task mail send <recipient> \
+         \"<message>\"` (recipient `user` reaches the human). \
+         `aciddog-task task list --mine` shows your assigned tasks.",
+    );
+    out
+}
+
+fn nudge_prompt(task: &Value, column_name: &str) -> String {
+    let id = task["id"].as_str().unwrap_or("?");
+    format!(
+        "Task check-in: you are assigned task {id} \"{}\" (column: {column_name}). \
+         If it is complete, record a summary with `aciddog-task task log {id} \"<summary>\"` \
+         and run `aciddog-task task done {id}`. Otherwise continue working on it now.",
+        task["title"].as_str().unwrap_or("?"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_socket_honours_env() {
+        unsafe { std::env::set_var("ACIDDOG_TASK_SOCKET", "/tmp/tb-test.sock") };
+        assert_eq!(daemon_socket(), PathBuf::from("/tmp/tb-test.sock"));
+        unsafe { std::env::remove_var("ACIDDOG_TASK_SOCKET") };
+    }
+
+    #[test]
+    fn activation_priority() {
+        let cfg = TaskConfig {
+            enabled: true,
+            agent_name: Some("from-config".into()),
+            nudge_interval_ms: 1000,
+            max_nudges: 2,
+        };
+        // Flag beats config.
+        let act = activation(Some("from-flag"), &cfg).unwrap();
+        assert_eq!(act.name.as_deref(), Some("from-flag"));
+        assert_eq!(act.max_nudges, 2);
+        // Config name applies only when enabled.
+        let act = activation(None, &cfg).unwrap();
+        assert_eq!(act.name.as_deref(), Some("from-config"));
+        let disabled = TaskConfig {
+            enabled: false,
+            ..cfg.clone()
+        };
+        assert!(activation(None, &disabled).is_none());
+    }
+
+    #[test]
+    fn mail_event_filter() {
+        let mine = r#"{"jsonrpc":"2.0","method":"event","params":{"seq":1,"kind":"message.sent","payload":{"message":{"to":"a-1","from":"user"}}}}"#;
+        let other = r#"{"jsonrpc":"2.0","method":"event","params":{"seq":2,"kind":"message.sent","payload":{"message":{"to":"a-2","from":"user"}}}}"#;
+        let move_ev = r#"{"jsonrpc":"2.0","method":"event","params":{"seq":3,"kind":"task.moved","payload":{}}}"#;
+        assert!(is_my_mail_event(mine, "a-1"));
+        assert!(!is_my_mail_event(other, "a-1"));
+        assert!(!is_my_mail_event(move_ev, "a-1"));
+        assert!(!is_my_mail_event("not json", "a-1"));
+    }
+
+    #[test]
+    fn prompts_reference_the_cli() {
+        let msgs = vec![serde_json::json!({
+            "id": "m-1", "from": "user", "sent_at": "t", "body": "please stop",
+            "task": "t-9"
+        })];
+        let p = format_mail_prompt(&msgs);
+        assert!(p.contains("please stop"));
+        assert!(p.contains("re task t-9"));
+        assert!(p.contains("aciddog-task mail send"));
+
+        let task = serde_json::json!({"id": "t-1", "title": "fix it", "column": "c-x"});
+        let n = nudge_prompt(&task, "In Progress");
+        assert!(n.contains("t-1"));
+        assert!(n.contains("aciddog-task task done t-1"));
+        assert!(n.contains("In Progress"));
+    }
+}

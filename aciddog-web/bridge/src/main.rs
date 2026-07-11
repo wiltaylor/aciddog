@@ -18,7 +18,9 @@ mod preview;
 mod routes;
 mod sessions;
 mod subman;
+mod taskman;
 mod term;
+mod workspace_store;
 
 use std::sync::Arc;
 
@@ -63,7 +65,7 @@ async fn main() -> Result<()> {
         .frontend_embedded::<Assets>();
     let bus = app.event_bus();
 
-    let (sessions, mut exit_rx) = sessions::Sessions::new(
+    let (sessions, mut exit_rx) = sessions::Sessions::new_with_workspace_base(
         cfg.shell.clone(),
         cfg.scrollback_bytes,
         cfg.home.clone(),
@@ -74,8 +76,9 @@ async fn main() -> Result<()> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "aciddog-subman".into()),
         bus.clone(),
+        cfg.workspaces_dir.clone(),
     );
-    sessions.bootstrap_default();
+    sessions.bootstrap_persistent();
 
     // Reap pane exits: a shell ending (or being killed) removes its pane.
     {
@@ -94,12 +97,22 @@ async fn main() -> Result<()> {
         desktops.clone(),
     ));
 
+    // Task manager: follow the aciddog-task daemon and re-publish its change
+    // events on the bus (`task_changed`); availability feeds /api/task/info.
+    let (taskd_tx, taskd_available) = tokio::sync::watch::channel(false);
+    tokio::spawn(taskman::subscriber(
+        cfg.taskd_sock.clone(),
+        bus.clone(),
+        taskd_tx,
+    ));
+
     let state = AppState {
         cfg: cfg.clone(),
         desktops,
         sessions,
         pkg_lock: Arc::new(tokio::sync::Mutex::new(())),
         subman_lock: Arc::new(tokio::sync::Mutex::new(())),
+        taskd_available,
     };
 
     // The bridge's routes are merged into forge's router — one app, one port.

@@ -34,6 +34,16 @@ export interface Pane {
   url?: string; // web
   agent?: string; // harness name when the pane runs `aciddog-run run <harness>`
   agent_state?: AgentState;
+  agent_session_pid?: number;
+}
+
+export interface RunnerSession {
+  pid: number;
+  harness: string;
+  cwd: string;
+  started_at: string;
+  state: AgentState | null;
+  attachments: number | null;
 }
 
 export type SplitDir = 'row' | 'col';
@@ -164,6 +174,96 @@ export interface SubmanUsageReport {
   error: string | null;
   fetched_at: string;
 }
+
+// --- aciddog-task (Tasks section) --------------------------------------------
+// Shapes mirror aciddog-task's daemon model (aciddog-task/src/model.rs),
+// proxied by the bridge's /api/task/* routes.
+
+export type TaskAgentKind = 'persistent' | 'ephemeral';
+export type TaskAgentStatus = 'online' | 'offline';
+
+export interface TaskAgent {
+  id: string;
+  name: string;
+  kind: TaskAgentKind;
+  status: TaskAgentStatus;
+  // Ephemeral only: the template this instance was spawned from.
+  template?: string | null;
+  harness?: string | null;
+  cwd?: string | null;
+  run_pid?: number | null;
+  // Live aciddog-run state, mirrored by the daemon (absent = unknown).
+  run_state?: AgentState | null;
+  spawned_pid?: number | null;
+  registered_at: string;
+  last_seen_at: string;
+}
+
+export interface TaskTemplate {
+  id: string;
+  name: string;
+  harness: string;
+  cwd: string;
+  args: string[];
+  env: Record<string, string>;
+  boot_message?: string | null;
+  restart_on_crash: boolean;
+  created_at: string;
+}
+
+export interface TaskColumn {
+  id: string;
+  name: string;
+  order: number;
+  // Columns tasks here may move to. Empty = no moves out.
+  transitions_to: string[];
+  // Entering this column completes the task.
+  terminal: boolean;
+}
+
+export interface TaskWorklogEntry {
+  at: string;
+  // 'user', 'system', or an agent id.
+  author: string;
+  text: string;
+}
+
+export interface TaskItem {
+  id: string;
+  parent?: string | null;
+  title: string;
+  description: string;
+  column: string;
+  assignee?: string | null;
+  origin_template?: string | null;
+  worklog: TaskWorklogEntry[];
+  created_at: string;
+  updated_at: string;
+}
+
+// One consistent snapshot for the board view.
+export interface TaskBoard {
+  columns: TaskColumn[];
+  tasks: TaskItem[];
+  agents: TaskAgent[];
+  seq: number;
+}
+
+export interface TaskMessage {
+  id: string;
+  // 'user', 'system', or an agent id.
+  from: string;
+  // 'user' or an agent id.
+  to: string;
+  task?: string | null;
+  body: string;
+  sent_at: string;
+  // Unread while null/absent.
+  acked_at?: string | null;
+}
+
+// Known harness names for the template form (aciddog-run's allowlist).
+export const TASK_HARNESSES = ['claude', 'codex', 'copilot', 'opencode', 'pi', 'omp'];
 
 export type PkgScope = 'user' | 'project';
 

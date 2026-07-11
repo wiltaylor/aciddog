@@ -24,6 +24,13 @@ import type {
   SplitPosition,
   SubmanAccount,
   SubmanUsageReport,
+  TaskAgent,
+  TaskBoard,
+  TaskColumn,
+  TaskItem,
+  TaskMessage,
+  TaskTemplate,
+  RunnerSession,
 } from './types';
 
 export const api = createClient();
@@ -107,14 +114,23 @@ const post = <T>(path: string, body?: unknown) => api.request<T>('POST', path, b
 
 export const fetchState = () => api.request<BridgeState>('GET', '/api/state');
 
-export const createWorkspace = (name?: string, root?: string) =>
+export const createWorkspace = (name?: string) =>
   post<{ workspace_id: string }>('/api/workspace/create', {
     ...(name ? { name } : {}),
-    ...(root ? { root } : {}),
   }).then((r) => r.workspace_id);
 
 export const closeWorkspace = (workspaceId: string) =>
-  post<void>('/api/workspace/close', { workspace_id: workspaceId });
+  post<void>('/api/workspace/close', { workspace_id: workspaceId, confirm: true });
+
+export const workspaceAgents = (workspaceId: string) =>
+  apiGet<{ agents: RunnerSession[] }>('/api/workspace/agents', { workspace_id: workspaceId });
+
+export const attachWorkspaceAgent = (workspaceId: string, pid: number, tabId?: string) =>
+  post<Pane>('/api/workspace/agent/attach', {
+    workspace_id: workspaceId,
+    pid,
+    ...(tabId ? { tab_id: tabId } : {}),
+  });
 
 export const renameWorkspace = (workspaceId: string, name: string) =>
   post<void>('/api/workspace/rename', { workspace_id: workspaceId, name });
@@ -338,6 +354,98 @@ export const submanRemove = (provider: string, name: string) =>
 
 export const submanLoginKey = (name: string, apiKey: string) =>
   post<{ output: string }>('/api/subman/login_key', { name, api_key: apiKey });
+
+// --- Task manager (aciddog-task) ---------------------------------------------
+// Bridge routes that proxy the aciddog-task daemon's unix socket. When the
+// daemon isn't running the bridge answers 503 `taskd_unavailable` — the store
+// turns that into an offline hint rather than an error banner.
+
+export const taskdUnavailable = (err: unknown): boolean =>
+  err instanceof Error && err.message.includes('taskd_unavailable');
+
+export const taskInfo = () => apiGet<{ available: boolean }>('/api/task/info', {});
+
+export const taskBoard = () => apiGet<TaskBoard>('/api/task/board', {});
+
+export const taskGet = (id: string) =>
+  apiGet<{ task: TaskItem; children: TaskItem[] }>('/api/task/task', { id });
+
+export const taskTemplates = () =>
+  apiGet<{ templates: TaskTemplate[] }>('/api/task/templates', {}).then((r) => r.templates ?? []);
+
+// Unread counts per mailbox: { user: 2, 'a-…': 1 }.
+export const taskUnread = () =>
+  apiGet<{ counts: Record<string, number> }>('/api/task/mailboxes', {}).then((r) => r.counts ?? {});
+
+// `user` → the user's inbox; an agent id → the whole user↔agent thread.
+export const taskMailbox = (box: string) =>
+  apiGet<{ messages: TaskMessage[] }>('/api/task/mailbox', { box }).then((r) => r.messages ?? []);
+
+export const taskCreate = (args: {
+  title: string;
+  description?: string;
+  parent?: string;
+  column?: string;
+}) => post<{ task: TaskItem }>('/api/task/create', args);
+
+export const taskUpdate = (id: string, fields: { title?: string; description?: string }) =>
+  post<{ task: TaskItem }>('/api/task/update', { id, ...fields });
+
+export const taskDelete = (id: string, recurse = false) =>
+  post<{ deleted: string }>('/api/task/delete', { id, recurse });
+
+export const taskMove = (id: string, to: string) =>
+  post<{ task: TaskItem }>('/api/task/move', { id, to });
+
+export const taskAssign = (id: string, target: { agent?: string; template?: string }) =>
+  post<{ task: TaskItem }>('/api/task/assign', { id, ...target });
+
+export const taskUnassign = (id: string) => post<{ task: TaskItem }>('/api/task/unassign', { id });
+
+export const taskWorklog = (id: string, text: string) =>
+  post<{ task: TaskItem }>('/api/task/worklog', { id, text });
+
+export const taskColumnCreate = (name: string, opts?: { after?: string; terminal?: boolean }) =>
+  post<{ column: TaskColumn }>('/api/task/column/create', { name, ...opts });
+
+export const taskColumnUpdate = (
+  id: string,
+  fields: { name?: string; terminal?: boolean; transitions_to?: string[] },
+) => post<{ column: TaskColumn }>('/api/task/column/update', { id, ...fields });
+
+export const taskColumnDelete = (id: string) =>
+  post<{ column: TaskColumn }>('/api/task/column/delete', { id });
+
+export interface TaskTemplateArgs {
+  name?: string;
+  harness?: string;
+  cwd?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  boot_message?: string | null;
+  restart_on_crash?: boolean;
+}
+
+export const taskTemplateCreate = (tpl: TaskTemplateArgs) =>
+  post<{ template: TaskTemplate }>('/api/task/template/create', tpl);
+
+export const taskTemplateUpdate = (id: string, fields: TaskTemplateArgs) =>
+  post<{ template: TaskTemplate }>('/api/task/template/update', { id, ...fields });
+
+export const taskTemplateDelete = (id: string) =>
+  post<{ template: TaskTemplate }>('/api/task/template/delete', { id });
+
+export const taskAgentDeregister = (id: string) =>
+  post<{ agent: TaskAgent }>('/api/task/agent/deregister', { id });
+
+export const taskAgentRemove = (id: string) =>
+  post<{ agent: TaskAgent }>('/api/task/agent/remove', { id });
+
+export const taskMailSend = (to: string, body: string, task?: string) =>
+  post<{ message: TaskMessage }>('/api/task/mailbox/send', { to, body, task });
+
+export const taskMailAck = (ids: string[]) =>
+  post<{ acked: number }>('/api/task/mailbox/ack', { ids });
 
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {

@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
+use wcl_lang::{Document, Value};
 
 pub struct Config {
     /// `host:port` the HTTP server binds to. Localhost only by default.
@@ -48,6 +49,11 @@ pub struct Config {
     /// aciddog-subman binary override for dev (`HERDR_WEB_SUBMAN_BIN`);
     /// default is a locate/PATH lookup like the other helpers.
     pub subman_bin: Option<PathBuf>,
+    /// The aciddog-task daemon socket (`HERDR_WEB_TASKD_SOCK` override; else
+    /// the daemon's own conventions — see `taskman::socket_path`).
+    pub taskd_sock: PathBuf,
+    /// Parent directory containing filesystem-backed workspaces.
+    pub workspaces_dir: PathBuf,
 }
 
 impl Config {
@@ -93,6 +99,7 @@ impl Config {
 
         // Agent control channel + paste scratch dir, under ~/.webui by default.
         let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()));
+        let workspaces_dir = load_workspaces_dir(&home)?;
         let webui_dir = home.join(".webui");
         let agent_socket = crate::agentsock::agent_socket_path();
         let pastes_dir = webui_dir.join("pastes");
@@ -101,7 +108,8 @@ impl Config {
         // files.rs compares like with like (best-effort if the root is missing).
         let fs_root = match std::env::var("HERDR_WEB_FS_ROOT") {
             Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
-            _ => PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into())),
+            _ if workspaces_dir.starts_with(&home) => home.clone(),
+            _ => workspaces_dir.clone(),
         };
         let fs_root = std::fs::canonicalize(&fs_root).unwrap_or(fs_root);
 
@@ -141,7 +149,46 @@ impl Config {
                 Ok(p) if !p.trim().is_empty() => Some(PathBuf::from(p)),
                 _ => locate_helper("aciddog-subman"),
             },
+            taskd_sock: crate::taskman::socket_path(),
+            workspaces_dir,
         })
+    }
+}
+
+fn load_workspaces_dir(home: &Path) -> Result<PathBuf> {
+    let config = home.join(".config/aciddog-web/config.wcl");
+    load_workspaces_dir_at(home, &config)
+}
+
+fn load_workspaces_dir_at(home: &Path, config: &Path) -> Result<PathBuf> {
+    if !config.exists() {
+        return Ok(home.join("workspaces"));
+    }
+    let doc = Document::from_file(config)
+        .map_err(|e| anyhow!("{e:?}"))
+        .with_context(|| format!("failed to parse {}", config.display()))?;
+    let value = doc
+        .get("web")
+        .and_then(|web| web.child("workspaces_dir"))
+        .and_then(|field| field.value().ok());
+    let Some(path) = value.as_ref().and_then(value_as_string) else {
+        return Ok(home.join("workspaces"));
+    };
+    if path == "~" {
+        Ok(home.to_path_buf())
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        Ok(home.join(rest))
+    } else {
+        Ok(PathBuf::from(path))
+    }
+}
+
+fn value_as_string(value: &Value) -> Option<String> {
+    match value {
+        Value::Utf8(s) | Value::Ascii(s) | Value::Identifier(s) | Value::Symbol(s) => {
+            Some(s.clone())
+        }
+        _ => None,
     }
 }
 
@@ -176,4 +223,24 @@ fn env_bool(key: &str) -> bool {
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_directory_defaults_and_expands_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config.wcl");
+        assert_eq!(
+            load_workspaces_dir_at(temp.path(), &config).unwrap(),
+            temp.path().join("workspaces")
+        );
+        std::fs::write(&config, "web { workspaces_dir = \"~/projects\" }\n").unwrap();
+        assert_eq!(
+            load_workspaces_dir_at(temp.path(), &config).unwrap(),
+            temp.path().join("projects")
+        );
+    }
 }

@@ -27,9 +27,18 @@ pub enum Command {
         /// (claude/codex/copilot only)
         #[arg(long)]
         subscription: Option<String>,
+        /// Register this session as an agent in aciddog-task under this name
+        #[arg(long)]
+        task_agent: Option<String>,
         /// Arguments passed through to the harness binary
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Attach this terminal to a running harness session
+    Attach {
+        /// Session pid (default: session in current directory, else newest)
+        #[arg(long)]
+        session: Option<u32>,
     },
     /// Call a JSON-RPC method on a running session
     Rpc {
@@ -45,7 +54,11 @@ pub enum Command {
         follow: bool,
     },
     /// List running aciddog-run sessions
-    Sessions,
+    Sessions {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Install or remove persistent state-reporting integration for a harness
     Integrate {
         /// Harness: codex | opencode

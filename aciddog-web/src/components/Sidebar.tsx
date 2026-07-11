@@ -1,5 +1,5 @@
 import { createSignal, For, Show } from 'solid-js';
-import { Plus, X, RefreshCw, Sun, Moon, LogOut, Settings as SettingsIcon } from 'lucide-solid';
+import { Plus, X, RefreshCw, Sun, Moon, LogOut, Settings as SettingsIcon, PanelsTopLeft, Bot } from 'lucide-solid';
 
 import type { SessionStore } from '../state/session';
 import { useIsMobile } from '../state/mobile';
@@ -16,23 +16,21 @@ export default function Sidebar(props: {
   onToggleTheme?: () => void;
   onLogout?: () => void;
   onOpenSettings?: () => void;
+  activeView?: 'workspace' | 'consoles' | 'agents';
+  onView?: (view: 'workspace' | 'consoles' | 'agents') => void;
 }) {
   const state = props.session.state;
   const isMobile = useIsMobile();
   const [adding, setAdding] = createSignal(false);
   const [newName, setNewName] = createSignal('');
-  const [newRoot, setNewRoot] = createSignal('');
 
   const submitAdd = () => {
     const name = newName().trim();
-    const root = newRoot().trim();
     void props.session.addWorkspace({
       name: name || undefined,
-      root: root || undefined,
     });
     setAdding(false);
     setNewName('');
-    setNewRoot('');
   };
 
   const paneCount = (workspaceId: string) =>
@@ -81,13 +79,6 @@ export default function Sidebar(props: {
             onInput={(e) => setNewName(e.currentTarget.value)}
             onKeyDown={(e) => e.key === 'Escape' && setAdding(false)}
           />
-          <input
-            class="ws-add-input"
-            placeholder="Root directory (~)"
-            value={newRoot()}
-            onInput={(e) => setNewRoot(e.currentTarget.value)}
-            onKeyDown={(e) => e.key === 'Escape' && setAdding(false)}
-          />
           <button class="ws-add-submit" type="submit">
             Create
           </button>
@@ -95,13 +86,13 @@ export default function Sidebar(props: {
       </Show>
 
       <For each={state.workspaces}>
-        {(w) => (
+        {(w) => <>
           <div
             class="side-item"
             classList={{ 'is-active': state.activeWorkspaceId === w.id }}
             role="button"
             tabIndex={0}
-            onClick={() => selectWorkspace(w.id)}
+            onClick={() => { selectWorkspace(w.id); props.onView?.('workspace'); }}
             onKeyDown={keyActivate(() => selectWorkspace(w.id))}
           >
             <InlineEdit
@@ -116,13 +107,29 @@ export default function Sidebar(props: {
               aria-label="Close workspace"
               onClick={(e) => {
                 e.stopPropagation();
-                void props.session.removeWorkspace(w.id);
+                if (window.confirm(`Delete ${w.name} and every file in ${w.root}? This cannot be undone.`)) {
+                  void props.session.removeWorkspace(w.id);
+                }
               }}
             >
               <X size={12} strokeWidth={1.5} />
             </button>
           </div>
-        )}
+          <Show when={state.activeWorkspaceId === w.id}>
+            <div class="workspace-subnav">
+              <button classList={{ 'is-active': props.activeView === 'consoles' }} onClick={() => props.onView?.('consoles')}>
+                <PanelsTopLeft size={13} strokeWidth={1.5} />
+                <span>Consoles</span>
+                <span class="side-count">{state.panes.filter((p) => p.workspace_id === w.id && p.kind !== 'files').length}</span>
+              </button>
+              <button classList={{ 'is-active': props.activeView === 'agents' }} onClick={() => props.onView?.('agents')}>
+                <Bot size={13} strokeWidth={1.5} />
+                <span>Agents</span>
+                <span class="side-count">{state.panes.filter((p) => p.workspace_id === w.id && p.agent).length}</span>
+              </button>
+            </div>
+          </Show>
+        </>}
       </For>
 
       {/* On mobile the topbar collapses, so its actions live here. */}

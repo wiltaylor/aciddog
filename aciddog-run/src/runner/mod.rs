@@ -9,7 +9,9 @@ pub mod script;
 pub mod session;
 pub mod socket;
 pub mod state;
+pub mod taskbridge;
 pub mod term;
+pub mod terminal;
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -22,7 +24,93 @@ use crate::dirs::Dirs;
 
 pub const HARNESSES: &[&str] = &["claude", "codex", "copilot", "opencode", "pi", "omp"];
 
-pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs) -> Result<i32> {
+struct RegistryGuard {
+    dirs: Dirs,
+    pid: u32,
+}
+
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        registry::cleanup(&self.dirs, self.pid);
+    }
+}
+
+pub fn run_session(
+    harness: &str,
+    args: &[String],
+    config: &Config,
+    dirs: &Dirs,
+    task_agent: Option<&str>,
+) -> Result<i32> {
+    dirs.ensure_runtime()
+        .context("failed to create runtime dir")?;
+    let initial_size = term::size();
+    let mut ready_pipe = [0; 2];
+    if unsafe { libc::pipe(ready_pipe.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("failed to create readiness pipe");
+    }
+    // Fork before creating threads or a runtime. The child becomes a session
+    // leader with no controlling terminal and owns the harness for its entire
+    // lifetime; the parent is only the first attach client.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        unsafe {
+            libc::close(ready_pipe[0]);
+            libc::close(ready_pipe[1]);
+        }
+        return Err(std::io::Error::last_os_error()).context("failed to fork session host");
+    }
+    if pid > 0 {
+        unsafe { libc::close(ready_pipe[1]) };
+        let mut status = 0u8;
+        let read = unsafe {
+            libc::read(
+                ready_pipe[0],
+                (&mut status as *mut u8).cast(),
+                std::mem::size_of::<u8>(),
+            )
+        };
+        unsafe { libc::close(ready_pipe[0]) };
+        if read != 1 || status != b'R' {
+            let mut child_status = 0;
+            unsafe { libc::waitpid(pid, &mut child_status, 0) };
+            anyhow::bail!(
+                "session host {pid} failed during startup (see {})",
+                dirs.log_file().display()
+            );
+        }
+        return terminal::attach(dirs, Some(pid as u32));
+    }
+    unsafe { libc::close(ready_pipe[0]) };
+    let result = daemonize_stdio(dirs).and_then(|()| {
+        run_host(
+            harness,
+            args,
+            config,
+            dirs,
+            task_agent,
+            initial_size,
+            ready_pipe[1],
+        )
+    });
+    if result.is_err() {
+        unsafe {
+            libc::write(ready_pipe[1], (b"E" as *const [u8; 1]).cast(), 1);
+            libc::close(ready_pipe[1]);
+        }
+    }
+    result
+}
+
+fn run_host(
+    harness: &str,
+    args: &[String],
+    config: &Config,
+    dirs: &Dirs,
+    task_agent: Option<&str>,
+    initial_size: (u16, u16),
+    ready_fd: libc::c_int,
+) -> Result<i32> {
     let overrides = config.runner.harness.get(harness);
     let bin = match overrides.and_then(|h| h.bin.clone()) {
         Some(bin) => bin,
@@ -34,8 +122,6 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         ),
     };
 
-    dirs.ensure_runtime()
-        .context("failed to create runtime dir")?;
     init_logging(dirs);
     let pid = std::process::id();
     let socket_path = registry::socket_path(dirs, pid);
@@ -59,9 +145,7 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         state::adapter::HeuristicsOnly.prepare_launch(&launch_ctx)?
     };
 
-    // Raw mode before spawn so the child never sees a cooked terminal.
-    let guard = term::RawGuard::new();
-    let (rows, cols) = term::size();
+    let (rows, cols) = initial_size;
 
     let mut envs = vec![
         ("ACIDDOG_RUN".to_string(), "1".to_string()),
@@ -72,6 +156,32 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         ("ACIDDOG_RUN_SESSION".to_string(), pid.to_string()),
     ];
     envs.extend(plan.extra_env.iter().cloned());
+
+    // aciddog-task integration: resolve the agent identity and register
+    // before spawn so the harness env carries the real agent id (the
+    // `aciddog-task` CLI's identity). Daemon absent = identity best-effort;
+    // the bridge task keeps retrying in the background.
+    let session_cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let task_activation = taskbridge::activation(task_agent, &config.runner.task);
+    let task_meta = taskbridge::SessionMeta {
+        harness: harness.to_string(),
+        cwd: session_cwd.clone(),
+        run_pid: pid,
+        run_socket: socket_path.display().to_string(),
+    };
+    let task_agent_id = task_activation
+        .as_ref()
+        .and_then(|act| taskbridge::register_blocking(act, &task_meta));
+    if let Some(id) = &task_agent_id {
+        envs.push(("ACIDDOG_TASK_AGENT".to_string(), id.clone()));
+        envs.push((
+            "ACIDDOG_TASK_SOCKET".to_string(),
+            taskbridge::daemon_socket().display().to_string(),
+        ));
+    }
+
     let pty_session = pty::spawn(&bin, &plan.args, pty::size(rows, cols), &envs)?;
 
     let master = Arc::new(Mutex::new(pty_session.master));
@@ -90,11 +200,10 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
     let (signals_tx, signals_rx) = tokio::sync::mpsc::channel(256);
     let (exited_tx, exited_rx) = tokio::sync::watch::channel(None::<i32>);
     let (activity_tx, activity_rx) = tokio::sync::watch::channel(std::time::Instant::now());
+    let (output_tx, _) = tokio::sync::broadcast::channel(1024);
 
     let started_at = chrono::Utc::now().to_rfc3339();
-    let cwd = std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let cwd = session_cwd;
     let meta = Arc::new(session::SessionMeta {
         harness: harness.to_string(),
         bin: bin.clone(),
@@ -104,10 +213,14 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         started_at: started_at.clone(),
         socket: socket_path.display().to_string(),
         aciddog_run_version: env!("CARGO_PKG_VERSION").to_string(),
-        interactive: guard.interactive(),
+        interactive: true,
         capabilities: plan.capabilities,
     });
 
+    let attachments = Arc::new(terminal::Attachments::new(
+        Arc::clone(&master),
+        Arc::clone(&emu),
+    ));
     let shared = session::SessionShared {
         emu: Arc::clone(&emu),
         pty_writer: Arc::clone(&pty_writer),
@@ -117,6 +230,8 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
         signals_tx: signals_tx.clone(),
         exited_rx: exited_rx.clone(),
         adapter: Arc::clone(&adapter),
+        output_tx: output_tx.clone(),
+        attachments: Arc::clone(&attachments),
     };
 
     // Hand the handler script live session IO and start its automation
@@ -141,44 +256,28 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
             aciddog_run_version: env!("CARGO_PKG_VERSION").to_string(),
         },
     )?;
+    let _registry_guard = RegistryGuard {
+        dirs: dirs.clone(),
+        pid,
+    };
 
-    // stdin -> pty. Detached: blocked on read(2) until process exit.
-    {
-        let pty_writer = Arc::clone(&pty_writer);
-        std::thread::spawn(move || {
-            let mut stdin = std::io::stdin().lock();
-            let mut buf = [0u8; 4096];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let mut w = pty_writer.lock().unwrap();
-                        if w.write_all(&buf[..n]).is_err() {
-                            break;
-                        }
-                        let _ = w.flush();
-                    }
-                }
-            }
-        });
-    }
-
-    // pty -> stdout, then feed the emulator. Real output first for latency.
+    // PTY output feeds the emulator and every attached terminal. The daemon
+    // itself never writes terminal bytes to its inherited stdout.
     let pump = {
         let mut reader = pty_session.reader;
         let emu = Arc::clone(&emu);
+        let output_tx = output_tx.clone();
         std::thread::spawn(move || {
-            let mut stdout = std::io::stdout().lock();
             let mut buf = [0u8; 16384];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if stdout.write_all(&buf[..n]).is_err() {
-                            break;
-                        }
-                        let _ = stdout.flush();
-                        emu.lock().unwrap().feed(&buf[..n]);
+                        let seq = emu.lock().unwrap().feed(&buf[..n]);
+                        let _ = output_tx.send(terminal::OutputChunk {
+                            seq,
+                            bytes: buf[..n].to_vec(),
+                        });
                         let _ = activity_tx.send(std::time::Instant::now());
                     }
                 }
@@ -202,6 +301,10 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
     let status = rt.block_on(async {
         let listener = tokio::net::UnixListener::bind(&socket_path)
             .with_context(|| format!("failed to bind {}", socket_path.display()))?;
+        unsafe {
+            libc::write(ready_fd, (b"R" as *const [u8; 1]).cast(), 1);
+            libc::close(ready_fd);
+        }
         tokio::spawn(socket::serve(listener, shared.clone()));
         let engine_params = state::EngineParams {
             rules: adapter.ruleset(overrides),
@@ -215,22 +318,27 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
             state_tx.clone(),
             events_tx.clone(),
         ));
+        if let Some(activation) = task_activation.clone() {
+            tokio::spawn(taskbridge::run(taskbridge::Bridge {
+                activation,
+                agent_id: task_agent_id.clone(),
+                meta: task_meta.clone(),
+                state_rx: state_rx.clone(),
+                exited_rx: exited_rx.clone(),
+                pty_writer: Arc::clone(&pty_writer),
+                signals_tx: signals_tx.clone(),
+            }));
+        }
 
-        let mut winch = signal(SignalKind::window_change())?;
         let mut sigterm = signal(SignalKind::terminate())?;
         let mut sighup = signal(SignalKind::hangup())?;
         tokio::pin!(exit_rx);
         let status = loop {
             tokio::select! {
-                _ = winch.recv() => {
-                    let (rows, cols) = term::size();
-                    if let Ok(m) = master.lock() {
-                        let _ = m.resize(pty::size(rows, cols));
-                    }
-                    emu.lock().unwrap().resize(rows, cols);
-                }
                 _ = sigterm.recv() => forward_sigterm(child_pid),
-                _ = sighup.recv() => forward_sigterm(child_pid),
+                _ = sighup.recv() => {
+                    // Attachment loss must never terminate the session host.
+                }
                 status = &mut exit_rx => {
                     break status.context("child wait thread died")??;
                 }
@@ -266,10 +374,41 @@ pub fn run_session(harness: &str, args: &[String], config: &Config, dirs: &Dirs)
             let _ = handle.join();
         }
     }
-    registry::cleanup(dirs, pid);
-    drop(guard);
-
+    // Persistent task-agent registrations go offline on exit; ephemeral
+    // lifecycles belong to the aciddog-task daemon.
+    if let (Some(act), Some(id)) = (&task_activation, &task_agent_id)
+        && act.env_id.is_none()
+    {
+        taskbridge::deregister_blocking(id);
+    }
     Ok(status.exit_code() as i32)
+}
+
+fn daemonize_stdio(dirs: &Dirs) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    unsafe {
+        if libc::setsid() < 0 {
+            return Err(std::io::Error::last_os_error()).context("failed to create daemon session");
+        }
+    }
+    std::fs::create_dir_all(&dirs.state)?;
+    let null = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dirs.log_file())?;
+    unsafe {
+        if libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) < 0
+            || libc::dup2(null.as_raw_fd(), libc::STDOUT_FILENO) < 0
+            || libc::dup2(log.as_raw_fd(), libc::STDERR_FILENO) < 0
+        {
+            return Err(std::io::Error::last_os_error()).context("failed to detach daemon stdio");
+        }
+    }
+    Ok(())
 }
 
 /// Log to a file — stdout/stderr belong to the child's screen.

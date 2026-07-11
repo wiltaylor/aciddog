@@ -88,6 +88,34 @@ impl From<PkgError> for ApiError {
     }
 }
 
+impl From<crate::taskman::TaskdError> for ApiError {
+    fn from(e: crate::taskman::TaskdError) -> Self {
+        use crate::taskman::TaskdError;
+        match e {
+            TaskdError::Unavailable => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "taskd_unavailable".into(),
+                message: "aciddog-task daemon is not running".into(),
+            },
+            TaskdError::Timeout => Self {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                code: "taskd_timeout".into(),
+                message: "aciddog-task daemon did not respond in time".into(),
+            },
+            TaskdError::Protocol(m) => Self {
+                status: StatusCode::BAD_GATEWAY,
+                code: "taskd_protocol".into(),
+                message: m,
+            },
+            TaskdError::Rpc { code, message } => Self {
+                status: StatusCode::BAD_REQUEST,
+                code: "taskd_rejected".into(),
+                message: format!("{message} (rpc {code})"),
+            },
+        }
+    }
+}
+
 impl From<SessionError> for ApiError {
     fn from(e: SessionError) -> Self {
         match e {

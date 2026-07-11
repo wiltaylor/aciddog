@@ -41,16 +41,19 @@ COPY Cargo.toml Cargo.lock ./
 COPY aciddog-run/ ./aciddog-run/
 COPY aciddog-pkg/ ./aciddog-pkg/
 COPY aciddog-subman/ ./aciddog-subman/
+COPY aciddog-task/ ./aciddog-task/
 COPY aciddog-web/bridge/ ./aciddog-web/bridge/
 COPY --from=web /work/aciddog/aciddog-web/dist ./aciddog-web/dist
-# aciddog-run (agent PTY runner), aciddog-pkg (package/harness manager) and
-# aciddog-subman (subscription manager) ship in the image too: the bridge
-# spawns them for agent panes and the Settings → Packages/Subscriptions UI.
+# aciddog-run (agent PTY runner), aciddog-pkg (package/harness manager),
+# aciddog-subman (subscription manager) and aciddog-task (task manager
+# daemon behind the Tasks section) ship in the image too: the bridge spawns/
+# proxies them for agent panes and the Settings/Tasks UI.
 # `--bin aciddog-run` keeps the fake test harness out.
 RUN cargo build --release -p aciddog-bridge --bin aciddog-bridge --bin webui \
     && cargo build --release -p aciddog-run --bin aciddog-run \
     && cargo build --release -p aciddog-pkg --bin aciddog-pkg \
-    && cargo build --release -p aciddog-subman --bin aciddog-subman
+    && cargo build --release -p aciddog-subman --bin aciddog-subman \
+    && cargo build --release -p aciddog-task --bin aciddog-task
 
 # ---- runtime ----
 # Pinned by release (not :latest) so rebuilds are reproducible-ish. The
@@ -109,6 +112,7 @@ RUN printf '\n# fastfetch banner on interactive shell start (kept narrow: see Do
       >> /etc/bashrc
 
 RUN useradd -m -s /bin/bash overseer
+RUN mkdir -p /home/overseer/workspaces
 
 # Docker group + membership: with dockerd running inside (dind/sysbox) the socket
 # is root:docker 0660, so overseer's terminals get docker without sudo. The dood
@@ -125,6 +129,7 @@ COPY --from=bridge /work/aciddog/target/release/webui /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-run /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-pkg /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-subman /usr/local/bin/
+COPY --from=bridge /work/aciddog/target/release/aciddog-task /usr/local/bin/
 
 # Make `webui open` the default browser: anything that shells out to xdg-open /
 # $BROWSER / www-browser to open a URL lands in a web tab. /usr/local/bin is

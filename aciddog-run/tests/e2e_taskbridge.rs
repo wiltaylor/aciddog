@@ -1,0 +1,351 @@
+//! taskbridge e2e: run `aciddog-run run fake` under a test PTY with a mock
+//! aciddog-task daemon socket, and assert registration, idle mail delivery
+//! (+ack), task nudges and deregistration on exit.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use serde_json::{Value, json};
+
+/// A minimal aciddog-task daemon: records every call, serves canned data.
+struct MockDaemon {
+    socket: PathBuf,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+    mail: Arc<Mutex<Vec<Value>>>,
+    tasks: Arc<Mutex<Vec<Value>>>,
+}
+
+impl MockDaemon {
+    fn start(dir: &Path) -> MockDaemon {
+        std::fs::create_dir_all(dir).unwrap();
+        let socket = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let daemon = MockDaemon {
+            socket,
+            calls: Arc::new(Mutex::new(Vec::new())),
+            mail: Arc::new(Mutex::new(Vec::new())),
+            tasks: Arc::new(Mutex::new(Vec::new())),
+        };
+        let calls = Arc::clone(&daemon.calls);
+        let mail = Arc::clone(&daemon.mail);
+        let tasks = Arc::clone(&daemon.tasks);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let calls = Arc::clone(&calls);
+                let mail = Arc::clone(&mail);
+                let tasks = Arc::clone(&tasks);
+                std::thread::spawn(move || serve_conn(stream, calls, mail, tasks));
+            }
+        });
+        daemon
+    }
+
+    fn saw(&self, method: &str) -> bool {
+        self.calls.lock().unwrap().iter().any(|(m, _)| m == method)
+    }
+
+    fn call_params(&self, method: &str) -> Option<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == method)
+            .map(|(_, p)| p.clone())
+    }
+
+    fn wait_for(&self, method: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if self.saw(method) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+}
+
+fn serve_conn(
+    stream: UnixStream,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+    mail: Arc<Mutex<Vec<Value>>>,
+    tasks: Arc<Mutex<Vec<Value>>>,
+) {
+    let mut writer = match stream.try_clone() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(stream);
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let method = req["method"].as_str().unwrap_or("").to_string();
+        let params = req["params"].clone();
+        let id = req["id"].clone();
+        calls.lock().unwrap().push((method.clone(), params.clone()));
+        let result = match method.as_str() {
+            "agent.register" => json!({"agent": {"id": "a-test", "name": "tester"}}),
+            "agent.deregister" => json!({"agent": {"id": "a-test"}}),
+            "subscribe" => json!({"subscribed": true, "seq": 0}),
+            "daemon.info" => json!({"version": "test", "pid": 0, "seq": 0}),
+            "mail.list" => json!({"messages": mail.lock().unwrap().clone()}),
+            "mail.ack" => {
+                let acked: Vec<String> = params["ids"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                mail.lock()
+                    .unwrap()
+                    .retain(|m| !acked.iter().any(|id| m["id"] == id.as_str()));
+                json!({"acked": acked.len()})
+            }
+            "task.list" => json!({"tasks": tasks.lock().unwrap().clone()}),
+            "column.list" => json!({"columns": [
+                {"id": "c-in-progress", "name": "In Progress", "order": 0,
+                 "transitions_to": ["c-done"], "terminal": false},
+                {"id": "c-done", "name": "Done", "order": 1,
+                 "transitions_to": [], "terminal": true},
+            ]}),
+            _ => json!({}),
+        };
+        let response = json!({"jsonrpc": "2.0", "id": id, "result": result});
+        if writeln!(writer, "{response}").is_err() {
+            break;
+        }
+    }
+}
+
+struct TestSession {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    _master: Box<dyn portable_pty::MasterPty + Send>,
+    _reader_thread: std::thread::JoinHandle<Vec<u8>>,
+    _tmp: tempfile::TempDir,
+    socket: PathBuf,
+}
+
+/// Start `aciddog-run --task-agent tester run fake` against the mock daemon.
+fn start_session(daemon: &MockDaemon) -> TestSession {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path();
+    for sub in ["rt", "cfg", "cache", "data", "state"] {
+        std::fs::create_dir_all(base.join(sub)).unwrap();
+    }
+    let config_path = base.join("cfg/config.wcl");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+runner {{
+  task {{
+    nudge_interval_ms = 500
+    max_nudges = 3
+  }}
+
+  harness "fake" {{
+    bin = "{}"
+    debounce_ms = 80
+  }}
+}}
+"#,
+            env!("CARGO_BIN_EXE_aciddog-run-fake-harness")
+        ),
+    )
+    .unwrap();
+
+    let pty = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("openpty");
+
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    cmd.args([
+        "--config",
+        config_path.to_str().unwrap(),
+        "run",
+        "fake",
+        "--task-agent",
+        "tester",
+    ]);
+    cmd.env("ACIDDOG_RUN_RUNTIME_DIR", base.join("rt"));
+    cmd.env("ACIDDOG_RUN_CONFIG_DIR", base.join("cfg"));
+    cmd.env("ACIDDOG_RUN_CACHE_DIR", base.join("cache"));
+    cmd.env("ACIDDOG_RUN_DATA_DIR", base.join("data"));
+    cmd.env("ACIDDOG_RUN_STATE_DIR", base.join("state"));
+    cmd.env("ACIDDOG_TASK_SOCKET", &daemon.socket);
+    let child = pty.slave.spawn_command(cmd).expect("spawn aciddog-run");
+    drop(pty.slave);
+
+    let mut reader = pty.master.try_clone_reader().unwrap();
+    let reader_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        buf
+    });
+
+    let rt_dir = base.join("rt");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let socket = loop {
+        if let Some(sock) = find_socket(&rt_dir) {
+            break sock;
+        }
+        assert!(Instant::now() < deadline, "session socket never appeared");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    TestSession {
+        child,
+        _master: pty.master,
+        _reader_thread: reader_thread,
+        _tmp: tmp,
+        socket,
+    }
+}
+
+fn find_socket(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let p = e.path();
+        (p.extension().and_then(|x| x.to_str()) == Some("sock")).then_some(p)
+    })
+}
+
+fn rpc(socket: &Path, method: &str, params: Value) -> Value {
+    let stream = UnixStream::connect(socket).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    writeln!(
+        writer,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    )
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .expect("read response");
+    let v: Value = serde_json::from_str(&line).expect("valid json response");
+    v["result"].clone()
+}
+
+fn screen_text(socket: &Path) -> String {
+    let snap = rpc(socket, "screen.get", json!({}));
+    snap["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l.as_str().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn wait_screen_contains(socket: &Path, needle: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if screen_text(socket).contains(needle) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+#[test]
+fn registers_delivers_mail_and_deregisters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = MockDaemon::start(&tmp.path().join("taskd"));
+    daemon.mail.lock().unwrap().push(json!({
+        "id": "m-1", "from": "user", "to": "a-test", "task": null,
+        "body": "mailcheck please", "sent_at": "2026-01-01T00:00:00Z", "acked_at": null
+    }));
+
+    let mut session = start_session(&daemon);
+
+    // Registration carries the flag name + session facts.
+    assert!(
+        daemon.wait_for("agent.register", Duration::from_secs(10)),
+        "agent.register never arrived"
+    );
+    let reg = daemon.call_params("agent.register").unwrap();
+    assert_eq!(reg["name"], "tester");
+    assert_eq!(reg["harness"], "fake");
+    assert!(reg["run_pid"].as_u64().is_some());
+    assert!(
+        reg["run_socket"].as_str().unwrap_or("").contains(".sock"),
+        "{reg}"
+    );
+    assert!(daemon.wait_for("subscribe", Duration::from_secs(10)));
+
+    // Once the fake harness settles idle, the mail prompt is typed into the
+    // PTY and acked. (settle 3s + poll tick 5s → well under 30s.)
+    assert!(
+        daemon.wait_for("mail.ack", Duration::from_secs(30)),
+        "mail was never delivered+acked; calls: {:?}",
+        daemon.calls.lock().unwrap()
+    );
+    assert!(daemon.mail.lock().unwrap().is_empty(), "mail not acked");
+    // The injected prompt reached the harness's stdin: the fake harness reacts
+    // to each injected line with an "unknown command" display (it clears the
+    // screen per command, so the prompt text itself doesn't persist).
+    assert!(
+        wait_screen_contains(&session.socket, "unknown command", Duration::from_secs(10)),
+        "injection never reached the harness:\n{}",
+        screen_text(&session.socket)
+    );
+
+    // Exit deregisters the persistent (name-based) registration.
+    rpc(
+        &session.socket,
+        "keys.send",
+        json!({"input": [{"text": "exit 0"}, {"key": "Enter"}]}),
+    );
+    assert!(
+        daemon.wait_for("agent.deregister", Duration::from_secs(10)),
+        "no deregister; calls: {:?}",
+        daemon.calls.lock().unwrap()
+    );
+    let _ = session.child.wait();
+}
+
+#[test]
+fn nudges_idle_agent_with_assigned_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = MockDaemon::start(&tmp.path().join("taskd"));
+    daemon.tasks.lock().unwrap().push(json!({
+        "id": "t-42", "title": "finish the report", "column": "c-in-progress",
+        "assignee": "a-test", "parent": null
+    }));
+
+    let mut session = start_session(&daemon);
+    assert!(daemon.wait_for("agent.register", Duration::from_secs(10)));
+
+    // Idle + assigned task + no mail → nudge typed into the PTY.
+    assert!(
+        daemon.wait_for("task.list", Duration::from_secs(30)),
+        "task.list never queried; calls: {:?}",
+        daemon.calls.lock().unwrap()
+    );
+    assert!(
+        wait_screen_contains(&session.socket, "t-42", Duration::from_secs(30)),
+        "nudge never hit the screen:\n{}",
+        screen_text(&session.socket)
+    );
+
+    let _ = session.child.kill();
+    let _ = session.child.wait();
+}

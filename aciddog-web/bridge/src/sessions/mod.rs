@@ -41,6 +41,15 @@ fn is_kebab_name(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+fn parse_attach_agent(spec: &str) -> Option<(String, u32)> {
+    let rest = spec.strip_prefix("attach:")?;
+    let (pid, harness) = rest.split_once(':')?;
+    if !HARNESSES.contains(&harness) {
+        return None;
+    }
+    Some((harness.to_string(), pid.parse().ok()?))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PaneKind {
@@ -89,6 +98,9 @@ pub struct Pane {
     /// kept in the snapshot so late-joining browsers converge.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_state: Option<String>,
+    /// aciddog-run daemon pid when this pane is attached to an existing session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_session_pid: Option<u32>,
 }
 
 /// The `GET /api/state` body (see `src/api/types.ts`).
@@ -179,6 +191,7 @@ pub struct Sessions {
     self_ref: Weak<Sessions>,
     bus: EventBus,
     exit_tx: mpsc::UnboundedSender<String>,
+    workspace_base: Option<PathBuf>,
 }
 
 impl Sessions {
@@ -194,6 +207,52 @@ impl Sessions {
         subman_bin: String,
         bus: EventBus,
     ) -> (Arc<Sessions>, mpsc::UnboundedReceiver<String>) {
+        Self::build(
+            shell,
+            scrollback,
+            home,
+            fs_root,
+            aciddog_run_bin,
+            subman_bin,
+            bus,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_workspace_base(
+        shell: String,
+        scrollback: usize,
+        home: PathBuf,
+        fs_root: PathBuf,
+        aciddog_run_bin: String,
+        subman_bin: String,
+        bus: EventBus,
+        workspace_base: PathBuf,
+    ) -> (Arc<Sessions>, mpsc::UnboundedReceiver<String>) {
+        Self::build(
+            shell,
+            scrollback,
+            home,
+            fs_root,
+            aciddog_run_bin,
+            subman_bin,
+            bus,
+            Some(workspace_base),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        shell: String,
+        scrollback: usize,
+        home: PathBuf,
+        fs_root: PathBuf,
+        aciddog_run_bin: String,
+        subman_bin: String,
+        bus: EventBus,
+        workspace_base: Option<PathBuf>,
+    ) -> (Arc<Sessions>, mpsc::UnboundedReceiver<String>) {
         let (exit_tx, exit_rx) = mpsc::unbounded_channel();
         (
             Arc::new_cyclic(|self_ref| Sessions {
@@ -208,6 +267,7 @@ impl Sessions {
                 self_ref: self_ref.clone(),
                 bus,
                 exit_tx,
+                workspace_base,
             }),
             exit_rx,
         )
@@ -217,6 +277,24 @@ impl Sessions {
     pub fn bootstrap_default(&self) {
         if let Err(e) = self.create_workspace(Some("main".into()), None) {
             tracing::error!("bootstrap default workspace: {e}");
+        }
+    }
+
+    pub fn bootstrap_persistent(&self) {
+        let Some(base) = &self.workspace_base else {
+            self.bootstrap_default();
+            return;
+        };
+        match crate::workspace_store::discover(base) {
+            Ok(workspaces) if !workspaces.is_empty() => {
+                for ws in workspaces {
+                    if let Err(e) = self.register_workspace(ws.id, ws.name, ws.root) {
+                        tracing::warn!("load workspace: {e}");
+                    }
+                }
+            }
+            Ok(_) => self.bootstrap_default(),
+            Err(e) => tracing::error!("discover workspaces: {e:#}"),
         }
     }
 
@@ -237,18 +315,41 @@ impl Sessions {
         name: Option<String>,
         root: Option<PathBuf>,
     ) -> Result<String, SessionError> {
+        if root.is_none() {
+            if let Some(base) = &self.workspace_base {
+                let requested = name.unwrap_or_else(|| "Workspace".into());
+                let ws = crate::workspace_store::create(base, &requested)
+                    .map_err(|e| SessionError::Spawn(format!("create workspace: {e:#}")))?;
+                return self.register_workspace(ws.id, ws.name, ws.root);
+            }
+        }
         let root = match root {
             Some(p) => self.validate_root(&p)?,
             None => self.home.clone(),
         };
+        let mut s = self.state.lock().unwrap();
+        s.next_ws += 1;
+        let id = format!("ws{}", s.next_ws);
+        drop(s);
+        self.register_workspace(id, name.unwrap_or_else(|| "workspace".into()), root)
+    }
+
+    fn register_workspace(
+        &self,
+        ws_id: String,
+        name: String,
+        root: PathBuf,
+    ) -> Result<String, SessionError> {
         let (ws_id, tab_id) = {
             let mut s = self.state.lock().unwrap();
+            if s.workspaces.iter().any(|w| w.id == ws_id) {
+                return Err(SessionError::BadRequest(format!(
+                    "duplicate workspace {ws_id}"
+                )));
+            }
             let number = (1..)
                 .find(|n| !s.workspaces.iter().any(|w| w.number == *n))
                 .unwrap();
-            s.next_ws += 1;
-            let ws_id = format!("ws{}", s.next_ws);
-            let name = name.unwrap_or_else(|| format!("workspace {number}"));
             s.workspaces.push(Workspace {
                 id: ws_id.clone(),
                 number,
@@ -307,11 +408,29 @@ impl Sessions {
     }
 
     pub fn close_workspace(&self, id: &str) -> Result<(), SessionError> {
-        let (doomed, was_last) = {
+        let (doomed, root) = {
+            let s = self.state.lock().unwrap();
+            let root = s
+                .workspaces
+                .iter()
+                .find(|w| w.id == id)
+                .map(|w| PathBuf::from(&w.root))
+                .ok_or_else(|| SessionError::NotFound(format!("workspace {id}")))?;
+            let doomed: Vec<String> = s
+                .panes
+                .iter()
+                .filter(|p| p.workspace_id == id)
+                .map(|p| p.id.clone())
+                .collect();
+            (doomed, root)
+        };
+        self.kill_panes(&doomed);
+        if let Some(base) = &self.workspace_base {
+            crate::workspace_store::delete(base, &root)
+                .map_err(|e| SessionError::Spawn(format!("delete workspace: {e:#}")))?;
+        }
+        let was_last = {
             let mut s = self.state.lock().unwrap();
-            if !s.workspaces.iter().any(|w| w.id == id) {
-                return Err(SessionError::NotFound(format!("workspace {id}")));
-            }
             s.workspaces.retain(|w| w.id != id);
             let tab_ids: Vec<String> = s
                 .tabs
@@ -323,16 +442,9 @@ impl Sessions {
             for tid in &tab_ids {
                 s.layouts.remove(tid);
             }
-            let doomed: Vec<String> = s
-                .panes
-                .iter()
-                .filter(|p| p.workspace_id == id)
-                .map(|p| p.id.clone())
-                .collect();
             s.panes.retain(|p| p.workspace_id != id);
-            (doomed, s.workspaces.is_empty())
+            s.workspaces.is_empty()
         };
-        self.kill_panes(&doomed);
         if was_last {
             self.bootstrap_default();
         }
@@ -349,6 +461,14 @@ impl Sessions {
                 .find(|w| w.id == id)
                 .ok_or_else(|| SessionError::NotFound(format!("workspace {id}")))?;
             ws.name = name;
+            if self.workspace_base.is_some() {
+                crate::workspace_store::write(&crate::workspace_store::StoredWorkspace {
+                    id: ws.id.clone(),
+                    name: ws.name.clone(),
+                    root: PathBuf::from(&ws.root),
+                })
+                .map_err(|e| SessionError::Spawn(format!("save workspace: {e:#}")))?;
+            }
         }
         self.emit_state_changed("workspace_renamed");
         Ok(())
@@ -364,6 +484,22 @@ impl Sessions {
     pub fn workspace_number(&self, id: &str) -> Option<u32> {
         let s = self.state.lock().unwrap();
         s.workspaces.iter().find(|w| w.id == id).map(|w| w.number)
+    }
+
+    pub fn workspace_root(&self, id: &str) -> Option<PathBuf> {
+        let s = self.state.lock().unwrap();
+        s.workspaces
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| PathBuf::from(&w.root))
+    }
+
+    pub fn attached_agent_pane(&self, workspace_id: &str, pid: u32) -> Option<Pane> {
+        let s = self.state.lock().unwrap();
+        s.panes
+            .iter()
+            .find(|pane| pane.workspace_id == workspace_id && pane.agent_session_pid == Some(pid))
+            .cloned()
     }
 
     pub fn workspace_for_number(&self, n: u32) -> Option<String> {
@@ -426,7 +562,20 @@ impl Sessions {
         };
         self.kill_panes(&doomed);
         if ws_now_empty {
-            // The last tab going away closes the workspace too.
+            if self.workspace_base.is_some() {
+                let tab = self.create_tab(&ws_id, Some("shell".into()))?;
+                let _ = self.open_pane(OpenPane {
+                    tab_id: tab,
+                    kind: PaneKind::Terminal,
+                    cwd: None,
+                    url: None,
+                    target: None,
+                    agent: None,
+                    subman_login: None,
+                });
+                return Ok(());
+            }
+            // Legacy transient mode: the last tab closes the workspace.
             let _ = self.close_workspace(&ws_id);
             return Ok(());
         }
@@ -451,8 +600,9 @@ impl Sessions {
     /* ------------------------------- panes ------------------------------- */
 
     pub fn open_pane(&self, req: OpenPane) -> Result<Pane, SessionError> {
+        let attached_agent = req.agent.as_deref().and_then(parse_attach_agent);
         if let Some(agent) = &req.agent {
-            if !HARNESSES.contains(&agent.as_str()) {
+            if attached_agent.is_none() && !HARNESSES.contains(&agent.as_str()) {
                 return Err(SessionError::BadRequest(format!(
                     "unknown agent harness '{agent}'"
                 )));
@@ -517,6 +667,10 @@ impl Sessions {
                 _ => None,
             };
             let title = match (&req.agent, &req.subman_login) {
+                (Some(_), _) if attached_agent.is_some() => {
+                    let (harness, pid) = attached_agent.as_ref().unwrap();
+                    format!("{harness} · {pid}")
+                }
                 (Some(agent), _) => agent.clone(),
                 (None, Some(login)) => format!("login: {}", login.provider),
                 (None, None) => default_title(req.kind, url.as_deref(), &self.shell),
@@ -529,10 +683,14 @@ impl Sessions {
                 title,
                 cwd,
                 url,
-                agent: req.agent.clone(),
+                agent: attached_agent
+                    .as_ref()
+                    .map(|v| v.0.clone())
+                    .or_else(|| req.agent.clone()),
                 // aciddog-run's initial state is `working` until the harness
                 // settles; the monitor task corrects this shortly.
                 agent_state: req.agent.as_ref().map(|_| "working".to_string()),
+                agent_session_pid: attached_agent.as_ref().map(|v| v.1),
             }
         };
 
@@ -540,6 +698,14 @@ impl Sessions {
             let cwd = PathBuf::from(pane.cwd.as_deref().unwrap());
             let cwd = if cwd.is_dir() { cwd } else { self.home.clone() };
             let (program, args) = match (&req.agent, &req.subman_login) {
+                (Some(_), _) if attached_agent.is_some() => (
+                    self.aciddog_run_bin.as_str(),
+                    vec![
+                        "attach".to_string(),
+                        "--session".to_string(),
+                        attached_agent.as_ref().unwrap().1.to_string(),
+                    ],
+                ),
                 (Some(harness), _) => (
                     self.aciddog_run_bin.as_str(),
                     vec!["run".to_string(), harness.clone()],
@@ -625,7 +791,8 @@ impl Sessions {
             // Agent panes get a monitor task that follows the aciddog-run
             // status socket; its lifetime is tied to the PTY's exit watch.
             if pane.agent.is_some() {
-                match (pty.child_pid(), tokio::runtime::Handle::try_current()) {
+                let monitor_pid = pane.agent_session_pid.or_else(|| pty.child_pid());
+                match (monitor_pid, tokio::runtime::Handle::try_current()) {
                     (Some(pid), Ok(handle)) => {
                         if let Some(sessions) = self.self_ref.upgrade() {
                             handle.spawn(crate::agentmon::monitor(
@@ -1109,6 +1276,37 @@ mod tests {
     }
 
     #[test]
+    fn persistent_workspaces_reload_identity_and_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("workspaces");
+        let make_persistent = || {
+            Sessions::new_with_workspace_base(
+                "/bin/sh".into(),
+                4096,
+                temp.path().to_path_buf(),
+                temp.path().to_path_buf(),
+                "aciddog-run".into(),
+                "aciddog-subman".into(),
+                EventBus::new(),
+                base.clone(),
+            )
+            .0
+        };
+        let first = make_persistent();
+        first.bootstrap_persistent();
+        let id = first.snapshot().workspaces[0].id.clone();
+        first.rename_workspace(&id, "Remembered".into()).unwrap();
+        drop(first);
+
+        let second = make_persistent();
+        second.bootstrap_persistent();
+        let workspace = second.snapshot().workspaces[0].clone();
+        assert_eq!(workspace.id, id);
+        assert_eq!(workspace.name, "Remembered");
+        assert!(Path::new(&workspace.root).join("workspace.wcl").is_file());
+    }
+
+    #[test]
     fn workspace_numbers_reuse_the_smallest_free() {
         let s = make();
         let w1 = s.create_workspace(None, None).unwrap();
@@ -1569,6 +1767,26 @@ mod tests {
             s.snapshot().panes[0].agent_state.as_deref(),
             Some("blocked")
         );
+    }
+
+    #[test]
+    fn attached_agent_lookup_is_scoped_by_workspace_and_pid() {
+        let s = make();
+        let ws = s.create_workspace(None, None).unwrap();
+        let pane_id = s.snapshot().panes[0].id.clone();
+        {
+            let mut state = s.state.lock().unwrap();
+            let pane = state
+                .panes
+                .iter_mut()
+                .find(|pane| pane.id == pane_id)
+                .unwrap();
+            pane.agent = Some("claude".into());
+            pane.agent_session_pid = Some(4242);
+        }
+        assert_eq!(s.attached_agent_pane(&ws, 4242).unwrap().id, pane_id);
+        assert!(s.attached_agent_pane(&ws, 9).is_none());
+        assert!(s.attached_agent_pane("another-workspace", 4242).is_none());
     }
 
     #[test]

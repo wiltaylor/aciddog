@@ -24,11 +24,10 @@ env prefix is a legacy naming choice).
   **workspaces → tabs → typed panes**
   (`terminal | desktop | web | files`), with a per-tab **split tree** layout
   (`bridge/src/sessions/layout.rs`; split nodes carry stable numeric ids for
-  ratio updates). Workspaces carry a **root directory** (validated + confined
-  to `fs_root`, default `$HOME`) — the default cwd for terminals/agents and
-  the target of workspace-scope package deploys. All state is in-memory: boot
-  bootstraps one workspace/tab/terminal; closing the last workspace recreates
-  it; restart = fresh.
+  ratio updates). Workspaces are immediate children of the configured
+  `workspaces_dir` (`~/workspaces` by default), and each root contains a
+  `workspace.wcl`. Identity/name persist; tabs, layouts and panes are live
+  session state rebuilt after bridge restart.
   - `bridge/src/sessions/mod.rs` — the `Sessions` store (std mutexes, never
     held across await; PTY spawn happens between two lock sections with
     re-validation). It holds the forge `EventBus`; every mutation publishes on
@@ -212,11 +211,32 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   endpoints) renders as bars in the panel and as the topbar **usage pill**
   (`src/components/subman/UsagePill.tsx`, fed by the shared
   `src/state/subman.ts` store — one fetch, 5-minute client-side interval).
+- **Tasks section** (`src/components/taskman/`, topbar kanban icon → full-screen
+  overlay like Settings, mutually exclusive with it): kanban board, mailboxes,
+  agents and ephemeral-agent templates, backed by the **aciddog-task daemon**
+  (sibling crate) through `bridge/src/taskman.rs` → `/api/task/*`. The bridge
+  is a socket *client*: short-lived NDJSON JSON-RPC connection per HTTP call
+  (`HERDR_WEB_TASKD_SOCK`, default the daemon's own socket convention), plus a
+  long-lived subscriber re-publishing daemon change events on the bus as
+  `task_changed {kind, seq}` (`{kind:"daemon", available}` on connect/drop).
+  Daemon not running = 503 `taskd_unavailable`; the UI shows an offline hint,
+  never an error banner. Frontend: `src/state/taskman.ts` (module singleton
+  like subman.ts; debounced kind-scoped refetch; `canMove` mirrors the
+  transition rules for drag targets — empty `transitions_to` = no moves out),
+  `src/state/taskDrag.ts` (card drag, paneDrag.ts pattern; **no optimistic
+  move** — POST `/api/task/move`, events reconcile; the daemon enforces
+  rules), topbar unread badge from the user mailbox. Mutations POST through
+  `client.ts` task helpers; the bridge stamps `from`/`author` = `user` on
+  mail/worklog writes.
 - **web↔agent channel** (bridge is the daemon): `bridge/src/agent.rs` listens
   on `~/.webui/agent.sock`; the **`webui` CLI** (`bridge/src/bin/webui.rs`)
-  sends commands — `webui open <url>` → the bridge opens/reuses a web pane in
-  the caller's workspace (`HERDR_WORKSPACE_ID`) and broadcasts a `ui.open_url`
-  focus hint; `webui display` ensures the workspace desktop and prints `:N`.
+  sends commands — `webui open <url>` → loopback-hosted urls (localhost/
+  127/8/::1/0.0.0.0) open/reuse a web pane in the caller's workspace
+  (`HERDR_WORKSPACE_ID`) with a `ui.open_url` focus hint; **anything else
+  broadcasts `ui.open_external`** and the user's own browser opens it in a
+  new tab (`window.open`; popup-blocked → clickable `.main-external` banner
+  in App.tsx) — the preview proxy breaks OAuth/frame-hostile sites;
+  `webui display` ensures the workspace desktop and prints `:N`.
   `webui` is also the default browser (`xdg-open` shim + `$BROWSER`).
   **Image paste:** the UI's global paste handler `POST`s the image to
   `/api/agent/image` targeting the active terminal pane.

@@ -2,8 +2,11 @@
 //! `webui` CLI connects to. Local-only (not proxied by nginx), so no auth.
 //!
 //! Two kinds of message:
-//!   * fire-and-forget commands (e.g. `open_url`) → the session store opens or
-//!     focuses a web pane, then a `ui.open_url` hint goes out over SSE.
+//!   * fire-and-forget commands (e.g. `open_url`) → loopback-hosted urls open
+//!     or focus a web pane (`ui.open_url` hint over SSE); anything else is
+//!     handed to the user's own browser via a `ui.open_external` event — the
+//!     preview proxy's iframe breaks OAuth flows and frame-hostile sites, and
+//!     external pages don't need the container-local proxy anyway.
 //!   * request/response queries (e.g. `display`) → answered on the same
 //!     connection (used by shells to learn/ensure their workspace's X display).
 
@@ -80,6 +83,13 @@ async fn handle(stream: tokio::net::UnixStream, sessions: Arc<Sessions>, desktop
                 let Some(url) = cmd.get("url").and_then(Value::as_str) else {
                     continue;
                 };
+                // Non-loopback urls go to the user's own browser as a new
+                // tab: no pane, no proxy. (Broadcast — every connected
+                // browser gets it, same semantics as the reveal hints.)
+                if !is_loopback_url(url) {
+                    sessions.emit_ui(json!({ "type": "ui.open_external", "url": url }));
+                    continue;
+                }
                 let ws = match cmd.get("workspace_id").and_then(Value::as_str) {
                     Some(w) if !w.is_empty() => w.to_string(),
                     _ => match sessions.first_workspace_id() {
@@ -100,6 +110,58 @@ async fn handle(stream: tokio::net::UnixStream, sessions: Arc<Sessions>, desktop
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Is this url served from the container itself? Loopback hosts (localhost
+/// and *.localhost, 127/8, ::1, 0.0.0.0) get a proxied web pane — that's the
+/// dev-server preview case. Unparseable urls also stay on the pane path
+/// (previous behavior; the pane surfaces the load error visibly).
+fn is_loopback_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return true;
+    };
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback() || ip.is_unspecified(),
+        // No host (file:, data:, …): keep the pane path, as before.
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_urls_stay_in_panes() {
+        for u in [
+            "http://localhost:5173/",
+            "https://app.localhost/x",
+            "http://127.0.0.1:8080/preview",
+            "http://127.5.5.5/",
+            "http://[::1]:3000/",
+            "http://0.0.0.0:4000/",
+            "not a url",
+        ] {
+            assert!(is_loopback_url(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn external_urls_go_to_the_host_browser() {
+        for u in [
+            "https://github.com/login/device",
+            "https://claude.ai/oauth/authorize?x=1",
+            "http://192.168.1.10:3000/",
+            "http://myhost.lan/",
+        ] {
+            assert!(!is_loopback_url(u), "{u}");
         }
     }
 }
