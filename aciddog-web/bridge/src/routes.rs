@@ -372,7 +372,7 @@ fn cwd_belongs_to_workspace(root: &std::path::Path, cwd: &std::path::Path) -> bo
 }
 
 /// Agent definitions parsed from the workspace's `workspace.wcl`.
-fn agent_defs(
+pub(crate) fn agent_defs(
     state: &AppState,
     workspace_id: &str,
 ) -> Result<Vec<crate::workspace_store::AgentDef>, ApiError> {
@@ -523,16 +523,44 @@ async fn workspace_agent_spawn(
     )
     .await?;
 
+    let ready = spawn_agent_definition(&state, &req.workspace_id, &def, &cwd, None).await?;
+    Ok(Json(
+        json!({"pid": ready["pid"], "agent": def.name, "cwd": cwd.display().to_string()}),
+    ))
+}
+
+pub(crate) async fn spawn_agent_definition(
+    state: &AppState,
+    workspace_id: &str,
+    def: &crate::workspace_store::AgentDef,
+    cwd: &std::path::Path,
+    ticket: Option<&str>,
+) -> Result<Value, ApiError> {
     // Flags must precede the harness positional (trailing_var_arg).
     // --task-agent + the workspace env register the session with the task
     // daemon as (name, workspace), so it shows on the board and is assignable.
+    let registration_name = ticket.map_or_else(
+        || def.name.clone(),
+        |task| {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let suffix = format!("-{task}-{:08x}", nonce as u32);
+            let keep = 64usize.saturating_sub(suffix.len()).min(def.name.len());
+            format!("{}{}", def.name[..keep].trim_end_matches('-'), suffix)
+        },
+    );
     let mut cmd = tokio::process::Command::new(&state.cfg.aciddog_run_bin);
     cmd.arg("run")
         .args(["--detach", "--agent-name", &def.name])
-        .args(["--task-agent", &def.name])
-        .env("ACIDDOG_TASK_WORKSPACE", &req.workspace_id)
-        .current_dir(&cwd)
+        .args(["--task-agent", &registration_name])
+        .env("ACIDDOG_TASK_WORKSPACE", workspace_id)
+        .current_dir(cwd)
         .stdin(std::process::Stdio::null());
+    if let Some(task) = ticket {
+        cmd.env("ACIDDOG_TASK_TASK", task);
+    }
     // Harness CLIs install into ~/.local/bin (the persistent volume), but the
     // bridge's own PATH under supervisord is the minimal system one. Pane
     // spawns fix this up in pty.rs; the headless spawn needs the same.
@@ -546,7 +574,10 @@ async fn workspace_agent_spawn(
     if let Some(model) = &def.model {
         cmd.args(["--model", model]);
     }
-    if let Some(prompt) = &def.prompt {
+    let prompt = ticket
+        .map(|task| ticket_prompt(def.prompt.as_deref(), task))
+        .or_else(|| def.prompt.clone());
+    if let Some(prompt) = &prompt {
         cmd.args(["--prompt", prompt]);
     }
     cmd.arg(&def.harness);
@@ -563,9 +594,17 @@ async fn workspace_agent_spawn(
     }
     let ready: Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| ApiError::internal(format!("invalid detach output: {e}")))?;
-    Ok(Json(
-        json!({"pid": ready["pid"], "agent": def.name, "cwd": cwd.display().to_string()}),
-    ))
+    Ok(ready)
+}
+
+fn ticket_prompt(base: Option<&str>, task: &str) -> String {
+    let instruction = format!(
+        "You are assigned ticket {task}. Run `aciddog-task task show {task}` now to read the full ticket. Work only on this ticket, record useful progress with `aciddog-task task log {task} \"<summary>\"`, and when complete run `aciddog-task task done {task}`. If handing it off, unassign or reassign the ticket."
+    );
+    match base.filter(|p| !p.trim().is_empty()) {
+        Some(base) => format!("{}\n\n{}", base.trim_end(), instruction),
+        None => instruction,
+    }
 }
 
 #[derive(Deserialize)]
@@ -961,5 +1000,13 @@ mod tests {
         assert!(cwd_belongs_to_workspace(&root, &root));
         assert!(cwd_belongs_to_workspace(&root, &child));
         assert!(!cwd_belongs_to_workspace(&root, &sibling));
+    }
+
+    #[test]
+    fn ticket_prompt_appends_definition_prompt_and_cli_contract() {
+        let prompt = ticket_prompt(Some("You are the backend specialist.\n"), "t-abc123");
+        assert!(prompt.starts_with("You are the backend specialist.\n\n"));
+        assert!(prompt.contains("aciddog-task task show t-abc123"));
+        assert!(prompt.contains("aciddog-task task done t-abc123"));
     }
 }

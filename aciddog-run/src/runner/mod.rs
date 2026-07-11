@@ -200,10 +200,18 @@ fn run_host(
         cwd: session_cwd.clone(),
         run_pid: pid,
         run_socket: socket_path.display().to_string(),
+        definition: params.agent_name.map(str::to_owned),
     };
     let task_agent_id = task_activation
         .as_ref()
         .and_then(|act| taskbridge::register_blocking(act, &task_meta));
+    if task_activation
+        .as_ref()
+        .is_some_and(|act| act.task.is_some())
+        && task_agent_id.is_none()
+    {
+        anyhow::bail!("task-owned agent could not register and claim its ticket");
+    }
     if let Some(id) = &task_agent_id {
         envs.push(("ACIDDOG_TASK_AGENT".to_string(), id.clone()));
         envs.push((
@@ -214,9 +222,24 @@ fn run_host(
         if let Some(ws) = task_activation.as_ref().and_then(|a| a.workspace.clone()) {
             envs.push(("ACIDDOG_TASK_WORKSPACE".to_string(), ws));
         }
+        if let Some(task) = task_activation.as_ref().and_then(|a| a.task.clone()) {
+            envs.push(("ACIDDOG_TASK_TASK".to_string(), task));
+        }
     }
 
-    let pty_session = pty::spawn(&bin, &plan.args, pty::size(rows, cols), &envs)?;
+    let pty_session = match pty::spawn(&bin, &plan.args, pty::size(rows, cols), &envs) {
+        Ok(session) => session,
+        Err(error) => {
+            if let (Some(id), Some(task)) = (
+                task_agent_id.as_deref(),
+                task_activation.as_ref().and_then(|a| a.task.as_deref()),
+            ) {
+                taskbridge::release_task_blocking(id, task);
+                taskbridge::deregister_blocking(id);
+            }
+            return Err(error);
+        }
+    };
 
     let master = Arc::new(Mutex::new(pty_session.master));
     let pty_writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(pty_session.writer));
@@ -414,11 +437,14 @@ fn run_host(
             let _ = handle.join();
         }
     }
-    // Persistent task-agent registrations go offline on exit; ephemeral
-    // lifecycles belong to the aciddog-task daemon.
+    // Task-owned sessions conditionally release their ticket before their
+    // registration goes offline; manual task agents only deregister.
     if let (Some(act), Some(id)) = (&task_activation, &task_agent_id)
         && act.env_id.is_none()
     {
+        if let Some(task) = &act.task {
+            taskbridge::release_task_blocking(id, task);
+        }
         taskbridge::deregister_blocking(id);
     }
     Ok(status.exit_code() as i32)

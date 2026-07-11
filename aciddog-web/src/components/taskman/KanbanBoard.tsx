@@ -28,8 +28,10 @@ export default function KanbanBoard(props: { session: SessionStore; notify: Noti
   const state = taskman.state;
   const [showTaskForm, setShowTaskForm] = createSignal(false);
 
-  const agentName = (id: string | null | undefined) =>
-    id ? (state.agents.find((a) => a.id === id)?.name ?? id) : null;
+  const agentName = (id: string | null | undefined) => {
+    const agent = id ? state.agents.find((a) => a.id === id) : null;
+    return id ? (agent?.definition ?? agent?.name ?? id) : null;
+  };
 
   const move = async (taskId: string, to: string) => {
     const ok = await taskman.mutate(() => taskMove(taskId, to));

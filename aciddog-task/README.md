@@ -12,9 +12,10 @@ mailboxes behind a single-user Unix-socket daemon.
   carry a description, subtasks (by parent), a worklog and one assignee.
 - **Agents** — persistent agents are aciddog-run sessions that register
   themselves (`aciddog-run run claude --task-agent <name>`, or the
-  `runner { task { … } }` config block). Ephemeral agents are spawned by the
-  daemon from a **template** when you `task assign <id> --template <name>`,
-  and destroyed when the task completes / is unassigned.
+  `runner { task { … } }` config block). The web UI can assign a workspace
+  agent definition to a ticket, creating a fresh task-owned instance in the
+  ticket's reusable repository worktree. It stops after completion, unassignment
+  or handoff once it becomes idle.
 - **Mailboxes** — `mail send <user|agent> <body>`; agents' unread mail is typed
   into their terminal by aciddog-run's idle driver, which also nudges an idle
   agent to continue or complete its assigned task.
@@ -25,8 +26,8 @@ mailboxes behind a single-user Unix-socket daemon.
 aciddog-task daemon &                        # start the daemon
 aciddog-task board                           # default Backlog→…→Done board
 aciddog-task task add "fix the login bug" --desc "details…"
-aciddog-task template add worker --harness claude --cwd ~/dev/myrepo
-aciddog-task task assign t-xxxx --template worker   # spawns an agent
+aciddog-run run --detach --task-agent worker claude
+aciddog-task task assign t-xxxx --agent worker      # direct CLI assignment
 aciddog-task mail send worker-xxxx "focus on the tests first"
 aciddog-task watch                           # stream change events
 ```

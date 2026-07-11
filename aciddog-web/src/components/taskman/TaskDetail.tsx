@@ -11,7 +11,9 @@ import {
   taskUnassign,
   taskUpdate,
   taskWorklog,
+  workspaceAgents,
 } from '../../api/client';
+import type { AgentDef } from '../../api/types';
 import { taskman } from '../../state/taskman';
 import type { SessionStore } from '../../state/session';
 import type { Notify } from './notify';
@@ -33,6 +35,8 @@ export default function TaskDetail(props: { session: SessionStore; notify: Notif
   const [logText, setLogText] = createSignal('');
   const [subTitle, setSubTitle] = createSignal('');
   const [assignTarget, setAssignTarget] = createSignal('');
+  const [agentDefs, setAgentDefs] = createSignal<AgentDef[]>([]);
+  const [launching, setLaunching] = createSignal(false);
   const [repository, setRepository] = createSignal('');
   const [tags, setTags] = createSignal<string[]>([]);
   const [metadataDirty, setMetadataDirty] = createSignal(false);
@@ -50,6 +54,13 @@ export default function TaskDetail(props: { session: SessionStore; notify: Notif
       setMetadataDirty(false);
     }
   });
+  createEffect(() => {
+    const workspace = state.workspace;
+    if (!workspace) return;
+    void workspaceAgents(workspace)
+      .then((result) => setAgentDefs(result.defs))
+      .catch(() => setAgentDefs([]));
+  });
 
   const close = () => void taskman.openTask(null);
 
@@ -62,9 +73,7 @@ export default function TaskDetail(props: { session: SessionStore; notify: Notif
   });
 
   const assignee = createMemo(() => state.agents.find((a) => a.id === task()?.assignee));
-  // The board's agents (its workspace's plus unscoped) come straight from the
-  // board snapshot.
-  const assignableAgents = createMemo(() => state.agents);
+  const assignableAgents = createMemo(() => agentDefs());
 
   const otherWorkspaces = createMemo(() =>
     props.session.state.workspaces.filter((w) => w.id !== state.workspace),
@@ -135,8 +144,14 @@ export default function TaskDetail(props: { session: SessionStore; notify: Notif
     const t = task();
     const agent = assignTarget();
     if (!t || !agent) return;
-    await run(() => taskAssign(t.id, agent), 'Task assigned');
-    setAssignTarget('');
+    setLaunching(true);
+    try {
+      if (await run(() => taskAssign(t.id, agent), 'Agent launched and task assigned')) {
+        setAssignTarget('');
+      }
+    } finally {
+      setLaunching(false);
+    }
   };
 
   const reassign = async (workspaceId: string) => {
@@ -205,17 +220,26 @@ export default function TaskDetail(props: { session: SessionStore; notify: Notif
                 >
                   <option value="">Choose an agent…</option>
                   <For each={assignableAgents()}>
-                    {(a) => <option value={a.id}>{a.name}</option>}
+                    {(a) => (
+                      <option value={a.name}>
+                        {a.name} · {a.harness}
+                      </option>
+                    )}
                   </For>
                 </select>
-                <Button variant="secondary" size="sm" onClick={() => void assign()}>
-                  Assign
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={!assignTarget() || launching()}
+                  onClick={() => void assign()}
+                >
+                  {launching() ? 'Launching…' : 'Launch & assign'}
                 </Button>
               </div>
             }
           >
             <div class="task-assign-row">
-              <span>@{assignee()!.name}</span>
+              <span>@{assignee()!.definition ?? assignee()!.name}</span>
               <Button
                 variant="ghost"
                 size="sm"

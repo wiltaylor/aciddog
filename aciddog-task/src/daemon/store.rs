@@ -527,6 +527,7 @@ impl Store {
                 let a = Agent {
                     id: gen_id("a"),
                     name: name.unwrap_or_default().to_string(),
+                    definition: None,
                     workspace,
                     status: AgentStatus::Online,
                     harness,
@@ -543,6 +544,62 @@ impl Store {
         };
         self.emit("agent.changed", json!({"agent": agent}));
         Ok(agent)
+    }
+
+    /// Register a fresh task-owned agent and claim its ticket in the same
+    /// store mutation, so the runner can never become idle between the two.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_agent_for_task(
+        &mut self,
+        id: Option<&str>,
+        name: Option<&str>,
+        workspace: String,
+        harness: Option<String>,
+        cwd: Option<String>,
+        run_pid: Option<u32>,
+        run_socket: Option<String>,
+        task_id: &str,
+        definition: Option<String>,
+    ) -> Result<Agent> {
+        let task = self
+            .task(task_id)
+            .ok_or_else(|| not_found(format!("no task '{task_id}'")))?;
+        if task.board != workspace {
+            return Err(invalid(format!(
+                "task '{task_id}' belongs to board '{}', not '{workspace}'",
+                task.board
+            )));
+        }
+        let existing_assignee = task.assignee.clone();
+        if let Some(existing) = &existing_assignee
+            && id != Some(existing.as_str())
+        {
+            return Err(StoreError::Conflict(format!(
+                "task '{task_id}' is already assigned to {existing}"
+            )));
+        }
+        let mut agent =
+            self.register_agent(id, name, Some(workspace), harness, cwd, run_pid, run_socket)?;
+        if let Some(a) = self.state.agents.iter_mut().find(|a| a.id == agent.id) {
+            a.definition = definition;
+            agent = a.clone();
+        }
+        if existing_assignee.is_none() {
+            self.assign_task(task_id, &agent.id)?;
+        }
+        Ok(agent)
+    }
+
+    /// Release only when the task is still owned by this exact instance.
+    pub fn release_task(&mut self, task_id: &str, agent_id: &str) -> Result<bool> {
+        let task = self
+            .task(task_id)
+            .ok_or_else(|| not_found(format!("no task '{task_id}'")))?;
+        if task.assignee.as_deref() != Some(agent_id) {
+            return Ok(false);
+        }
+        self.clear_assignee(task_id);
+        Ok(true)
     }
 
     pub fn set_agent_run_state(&mut self, agent_id: &str, run_state: Option<String>) -> Result<()> {
@@ -1708,5 +1765,47 @@ mod tests {
         let moved = s.reassign_task(&task.id, "ws2", ACTOR_USER).unwrap();
         assert_eq!(moved.repository, None);
         assert_eq!(moved.tags, vec![target.id]);
+    }
+
+    #[test]
+    fn task_owned_registration_claims_and_conditionally_releases() {
+        let (_tmp, mut s) = store_ws1();
+        let task = s
+            .create_task("ws1", "owned", String::new(), None, None)
+            .unwrap();
+        let agent = s
+            .register_agent_for_task(
+                None,
+                Some("worker-t-1"),
+                "ws1".into(),
+                Some("claude".into()),
+                Some("/tmp".into()),
+                Some(42),
+                Some("/tmp/42.sock".into()),
+                &task.id,
+                Some("worker".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            s.task(&task.id).unwrap().assignee.as_deref(),
+            Some(agent.id.as_str())
+        );
+        assert_eq!(agent.definition.as_deref(), Some("worker"));
+        // Re-registration by id is idempotent while the ticket is still owned.
+        s.register_agent_for_task(
+            Some(&agent.id),
+            None,
+            "ws1".into(),
+            None,
+            None,
+            Some(42),
+            None,
+            &task.id,
+            Some("worker".into()),
+        )
+        .unwrap();
+        assert!(!s.release_task(&task.id, "a-someone-else").unwrap());
+        assert!(s.release_task(&task.id, &agent.id).unwrap());
+        assert_eq!(s.task(&task.id).unwrap().assignee, None);
     }
 }

@@ -120,8 +120,22 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
         "agent.register" => {
             let id = p_str(&params, "id");
             let name = p_str(&params, "name");
-            let agent = shared.mutate(|s| {
-                s.register_agent(
+            let task = p_str(&params, "task");
+            let agent = shared.mutate(|s| match task.as_deref() {
+                Some(task_id) => s.register_agent_for_task(
+                    id.as_deref(),
+                    name.as_deref(),
+                    p_str(&params, "workspace").ok_or_else(|| {
+                        StoreError::Invalid("task-owned registration needs 'workspace'".into())
+                    })?,
+                    p_str(&params, "harness"),
+                    p_str(&params, "cwd"),
+                    p_u64(&params, "run_pid").map(|p| p as u32),
+                    p_str(&params, "run_socket"),
+                    task_id,
+                    p_str(&params, "definition"),
+                ),
+                None => s.register_agent(
                     id.as_deref(),
                     name.as_deref(),
                     p_str(&params, "workspace"),
@@ -129,7 +143,7 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
                     p_str(&params, "cwd"),
                     p_u64(&params, "run_pid").map(|p| p as u32),
                     p_str(&params, "run_socket"),
-                )
+                ),
             })?;
             if let Some(socket) = agent.run_socket.clone() {
                 tokio::spawn(monitor::monitor_state(
@@ -150,6 +164,12 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let agent = shared.read(|s| s.resolve_agent(&key).cloned())?;
             let agent = shared.mutate(|s| s.remove_agent(&agent.id))?;
             Ok(json!({"agent": agent}))
+        }
+        "agent.release_task" => {
+            let id = p_str_req(&params, "id")?;
+            let task = p_str_req(&params, "task")?;
+            let released = shared.mutate(|s| s.release_task(&task, &id))?;
+            Ok(json!({"released": released}))
         }
         "agent.list" => {
             let workspace = p_str(&params, "workspace");

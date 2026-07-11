@@ -260,6 +260,7 @@ export type TaskAgentStatus = 'online' | 'offline';
 export interface TaskAgent {
   id: string;
   name: string;
+  definition?: string | null;
   // Workspace (board) the agent belongs to; null = unscoped CLI registration,
   // assignable on any board.
   workspace?: string | null;

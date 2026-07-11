@@ -913,6 +913,34 @@ pub async fn resolve_spawn_dir(
     }
 }
 
+/// Ticket instances reuse `<repo>/.tree/<ticket>` when present, otherwise
+/// create it once from the repository's default branch.
+pub(crate) async fn resolve_ticket_dir(
+    state: &AppState,
+    root: &Path,
+    repo: Option<&str>,
+    ticket: &str,
+) -> Result<PathBuf, ApiError> {
+    let Some(repo) = repo else {
+        return Ok(root.to_path_buf());
+    };
+    find_repo(root, repo)?;
+    let dir = repo_dir(state, root, repo)?;
+    validate_name(ticket).map_err(|_| ApiError::bad_request("invalid ticket id for worktree"))?;
+    let target = dir.join(".tree").join(ticket);
+    let _repo = state.git_locks.repo(&dir);
+    let _repo = _repo.lock().await;
+    if target.is_dir() {
+        return Ok(target);
+    }
+    if target.exists() {
+        return Err(ApiError::bad_request(format!(
+            "ticket worktree {ticket} is not a directory"
+        )));
+    }
+    Ok(create_worktree(&dir, ticket).await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

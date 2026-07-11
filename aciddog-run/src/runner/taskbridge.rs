@@ -63,6 +63,8 @@ pub struct Activation {
     pub name: Option<String>,
     /// Workspace (board) this agent belongs to.
     pub workspace: Option<String>,
+    /// Present only for instances launched from a ticket assignment.
+    pub task: Option<String>,
     pub nudge_interval: Duration,
     pub max_nudges: u32,
 }
@@ -72,6 +74,9 @@ pub fn activation(flag: Option<&str>, cfg: &TaskConfig) -> Option<Activation> {
         .ok()
         .filter(|v| !v.is_empty());
     let workspace = std::env::var("ACIDDOG_TASK_WORKSPACE")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let task = std::env::var("ACIDDOG_TASK_TASK")
         .ok()
         .filter(|v| !v.is_empty());
     let name = flag.map(str::to_owned).or_else(|| {
@@ -88,6 +93,7 @@ pub fn activation(flag: Option<&str>, cfg: &TaskConfig) -> Option<Activation> {
         env_id,
         name,
         workspace,
+        task,
         nudge_interval: Duration::from_millis(cfg.nudge_interval_ms),
         max_nudges: cfg.max_nudges,
     })
@@ -100,8 +106,14 @@ fn register_params(act: &Activation, meta: &SessionMeta) -> Value {
         "run_pid": meta.run_pid,
         "run_socket": meta.run_socket,
     });
+    if let Some(definition) = &meta.definition {
+        params["definition"] = json!(definition);
+    }
     if let Some(ws) = &act.workspace {
         params["workspace"] = json!(ws);
+    }
+    if let Some(task) = &act.task {
+        params["task"] = json!(task);
     }
     match (&act.env_id, &act.name) {
         (Some(id), _) => params["id"] = json!(id),
@@ -118,6 +130,7 @@ pub struct SessionMeta {
     pub cwd: String,
     pub run_pid: u32,
     pub run_socket: String,
+    pub definition: Option<String>,
 }
 
 /// Best-effort blocking registration before the harness spawns, so the
@@ -161,9 +174,33 @@ pub fn register_blocking(act: &Activation, meta: &SessionMeta) -> Option<String>
         Ok(id) => Some(id),
         Err(e) => {
             tracing::info!("task daemon not reachable at launch: {e:#}");
-            act.env_id.clone()
+            if act.task.is_some() {
+                None
+            } else {
+                act.env_id.clone()
+            }
         }
     }
+}
+
+/// Best-effort conditional ticket release used before a task-owned runner exits.
+pub fn release_task_blocking(agent_id: &str, task_id: &str) {
+    let _ = blocking_notify(
+        "agent.release_task",
+        json!({"id": agent_id, "task": task_id}),
+    );
+}
+
+fn blocking_notify(method: &str, params: Value) -> anyhow::Result<()> {
+    let stream = std::os::unix::net::UnixStream::connect(daemon_socket())?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let mut writer = stream;
+    writeln!(
+        writer,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    )?;
+    Ok(())
 }
 
 /// Best-effort deregistration on session exit (persistent registrations only;
@@ -452,10 +489,7 @@ impl Driver {
             return;
         }
 
-        // 2. Otherwise nudge on the assigned task, capped.
-        if self.nudge_count >= self.max_nudges || !self.gate_passed(self.nudge_interval) {
-            return;
-        }
+        // 2. Otherwise find the assigned open task.
         let Ok(tasks) = call_once(socket, "task.list", json!({"assignee": agent_id})).await else {
             return;
         };
@@ -483,8 +517,25 @@ impl Driver {
             break;
         }
         let Some((task, column_name)) = open else {
+            if let Some(task_id) = &bridge.activation.task
+                && call_once(
+                    socket,
+                    "agent.release_task",
+                    json!({"id": agent_id, "task": task_id}),
+                )
+                .await
+                .is_ok()
+            {
+                tracing::info!(agent = %agent_id, task = %task_id, "ticket instance is idle without an open task; stopping");
+                unsafe { libc::kill(bridge.meta.run_pid as libc::pid_t, libc::SIGTERM) };
+            }
             return;
         };
+        if (bridge.activation.task.is_none() && self.nudge_count >= self.max_nudges)
+            || !self.gate_passed(self.nudge_interval)
+        {
+            return;
+        }
         if self
             .inject(bridge, &nudge_prompt(&task, &column_name))
             .await
@@ -591,6 +642,7 @@ mod tests {
         assert!(activation(None, &disabled).is_none());
         // Workspace comes from the environment and rides into registration.
         unsafe { std::env::set_var("ACIDDOG_TASK_WORKSPACE", "ws7") };
+        unsafe { std::env::set_var("ACIDDOG_TASK_TASK", "t-123") };
         let act = activation(Some("from-flag"), &cfg).unwrap();
         assert_eq!(act.workspace.as_deref(), Some("ws7"));
         let meta = SessionMeta {
@@ -598,11 +650,14 @@ mod tests {
             cwd: "/tmp".into(),
             run_pid: 1,
             run_socket: "/tmp/x.sock".into(),
+            definition: None,
         };
         let params = register_params(&act, &meta);
         assert_eq!(params["workspace"], "ws7");
         assert_eq!(params["name"], "from-flag");
+        assert_eq!(params["task"], "t-123");
         unsafe { std::env::remove_var("ACIDDOG_TASK_WORKSPACE") };
+        unsafe { std::env::remove_var("ACIDDOG_TASK_TASK") };
     }
 
     #[test]

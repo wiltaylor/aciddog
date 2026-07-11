@@ -314,7 +314,6 @@ post_proxy!(
 );
 post_proxy!(task_delete_handler, "task.delete", &["id", "recurse"]);
 post_proxy!(task_move_handler, "task.move", &["id", "to"]);
-post_proxy!(task_assign_handler, "task.assign", &["id", "agent"]);
 post_proxy!(task_unassign_handler, "task.unassign", &["id"]);
 post_proxy!(tag_update_handler, "tag.update", &["id", "name", "color"]);
 post_proxy!(tag_delete_handler, "tag.delete", &["id"]);
@@ -327,6 +326,58 @@ post_proxy!(column_delete_handler, "column.delete", &["id"]);
 post_proxy!(agent_deregister_handler, "agent.deregister", &["id"]);
 post_proxy!(agent_remove_handler, "agent.remove", &["id"]);
 post_proxy!(mail_ack_handler, "mail.ack", &["ids"]);
+
+/// Web assignment launches a fresh instance of a workspace agent definition.
+/// The runner's task-owned registration claims the ticket before its harness
+/// starts, closing the spawn/assign race.
+pub async fn task_assign_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("missing task id"))?;
+    let definition = body
+        .get("agent")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("missing agent definition"))?;
+    let current = call(
+        &state.cfg.taskd_sock,
+        "task.get",
+        json!({"id": id, "with_children": false}),
+    )
+    .await?;
+    let task = &current["task"];
+    if !task["assignee"].is_null() {
+        return Err(ApiError::bad_request(format!(
+            "task {id} is already assigned"
+        )));
+    }
+    let workspace = task["board"]
+        .as_str()
+        .ok_or_else(|| ApiError::internal("task response missing board"))?;
+    let def = crate::routes::agent_defs(&state, workspace)?
+        .into_iter()
+        .find(|def| def.name == definition)
+        .ok_or_else(|| ApiError::not_found(format!("agent definition {definition}")))?;
+    let root = state
+        .sessions
+        .workspace_root(workspace)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {workspace}")))?;
+    let root = std::fs::canonicalize(root)
+        .map_err(|e| ApiError::internal(format!("canonicalize workspace root: {e}")))?;
+    let cwd =
+        crate::gitrepo::resolve_ticket_dir(&state, &root, task["repository"].as_str(), id).await?;
+    crate::routes::spawn_agent_definition(&state, workspace, &def, &cwd, Some(id)).await?;
+    proxy(
+        &state,
+        "task.get",
+        json!({"id": id, "with_children": false}),
+    )
+    .await
+}
 
 /// Workspace-scoped creations: the HTTP body says `workspace`, the daemon
 /// wants `board`.

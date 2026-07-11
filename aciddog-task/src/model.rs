@@ -17,6 +17,9 @@ pub enum AgentStatus {
 pub struct Agent {
     pub id: String,
     pub name: String,
+    /// Workspace agent-definition name for task-launched instances.
+    #[serde(default)]
+    pub definition: Option<String>,
     /// The web workspace (== board id) this agent belongs to. `None` for
     /// manually registered CLI agents, which stay assignable on any board.
     #[serde(default)]
@@ -306,6 +309,7 @@ mod tests {
         let agent = Agent {
             id: "a-1".into(),
             name: "dev".into(),
+            definition: None,
             workspace: Some("ws1".into()),
             status: AgentStatus::Online,
             harness: Some("claude".into()),
