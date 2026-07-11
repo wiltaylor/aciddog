@@ -35,6 +35,7 @@ import UsagePill from './components/subman/UsagePill';
 import Consoles from './components/Consoles';
 import WorkspaceAgents from './components/WorkspaceAgents';
 import RepoView from './components/RepoView';
+import WorkspaceChatLogs from './components/WorkspaceChatLogs';
 
 function externalHost(url: string): string {
   try {
@@ -73,6 +74,7 @@ function Dashboard() {
   const [workspaceView, setWorkspaceView] = createSignal<WorkspaceView>('workspace');
   // The repo shown when workspaceView is 'repo' (a name from workspace.repos).
   const [activeRepo, setActiveRepo] = createSignal<string | null>(null);
+  const [activeChatLog, setActiveChatLog] = createSignal<string | null>(null);
   const selectView = (view: WorkspaceView, repo?: string) => {
     setActiveRepo(view === 'repo' ? (repo ?? null) : null);
     setWorkspaceView(view);
@@ -354,7 +356,20 @@ function Dashboard() {
               />
             </Show>
             <Show when={workspaceView() === 'board'}>
-              <WorkspaceBoard session={session} />
+              <WorkspaceBoard
+                session={session}
+                onOpenChatLog={(id) => {
+                  setActiveChatLog(id);
+                  setWorkspaceView('chatlogs');
+                }}
+              />
+            </Show>
+            <Show when={workspaceView() === 'chatlogs'}>
+              <WorkspaceChatLogs
+                workspaceId={state.activeWorkspaceId!}
+                initialLogId={activeChatLog()}
+                onSelected={() => setActiveChatLog(null)}
+              />
             </Show>
             <Show when={workspaceView() === 'mail'}>
               <WorkspaceMail />

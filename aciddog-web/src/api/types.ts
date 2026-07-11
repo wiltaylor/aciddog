@@ -324,6 +324,34 @@ export interface TaskWorklogEntry {
   // 'user', 'system', or an agent id.
   author: string;
   text: string;
+  attachment?: { kind: 'chat_log'; id: string } | null;
+}
+
+export interface ChatLogManifest {
+  id: string;
+  harness: string;
+  cwd: string;
+  agent?: string | null;
+  task?: string | null;
+  pid: number;
+  started_at: string;
+  ended_at?: string | null;
+  status: 'active' | 'complete';
+  events: number;
+  exit_code?: number | null;
+}
+
+export interface ChatLogRecord {
+  record: 'header' | 'event' | 'footer';
+  seq?: number;
+  at?: string;
+  kind?: 'message' | 'tool' | 'reasoning' | 'system' | 'error';
+  role?: string | null;
+  content?: string | null;
+  source?: string;
+  assets?: Array<{ source: string; file: string }>;
+  raw?: unknown;
+  [key: string]: unknown;
 }
 
 export interface TaskItem {

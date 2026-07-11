@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, Show } from 'solid-js';
-import { CornerDownRight, GitBranch, Trash2, X } from 'lucide-solid';
+import { CornerDownRight, ExternalLink, GitBranch, Trash2, X } from 'lucide-solid';
 
 import { Badge, Button, Input } from '@forge/ui';
 import {
@@ -23,7 +23,11 @@ import TagChip from './TagChip';
 // column moves and cross-workspace reassignment for one task. Data comes from
 // the store's `detail` (task.get with children), which the event-driven
 // refetch keeps current.
-export default function TaskDetail(props: { session: SessionStore; notify: Notify }) {
+export default function TaskDetail(props: {
+  session: SessionStore;
+  notify: Notify;
+  onOpenChatLog?: (id: string) => void;
+}) {
   const state = taskman.state;
   const task = createMemo(() => state.detail?.task);
   const children = createMemo(() => state.detail?.children ?? []);
@@ -347,6 +351,14 @@ export default function TaskDetail(props: { session: SessionStore; notify: Notif
                   <span class="col-mono task-worklog-at">{entry.at}</span>
                   <span class="task-worklog-author">{actorName(entry.author)}</span>
                   <span class="task-worklog-text">{entry.text}</span>
+                  <Show when={entry.attachment?.kind === 'chat_log'}>
+                    <button
+                      class="chatlog-worklog-link"
+                      onClick={() => props.onOpenChatLog?.(entry.attachment!.id)}
+                    >
+                      Review log <ExternalLink size={11} />
+                    </button>
+                  </Show>
                 </div>
               )}
             </For>

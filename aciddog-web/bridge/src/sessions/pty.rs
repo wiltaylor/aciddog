@@ -75,12 +75,14 @@ impl PtySession {
     /// agent panes) on a fresh PTY. The child inherits the bridge's env plus
     /// TERM and HERDR_WORKSPACE_ID (which the container bashrc uses to attach
     /// the shell to its workspace's X display via `webui display`).
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         pane_id: String,
         workspace_id: &str,
         program: &str,
         args: &[String],
         cwd: &Path,
+        chat_log_dir: Option<&Path>,
         scrollback: usize,
         exit_tx: mpsc::UnboundedSender<String>,
     ) -> anyhow::Result<PtySession> {
@@ -96,6 +98,9 @@ impl PtySession {
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("HERDR_WORKSPACE_ID", workspace_id);
+        if let Some(dir) = chat_log_dir {
+            cmd.env("ACIDDOG_CHAT_LOG_DIR", dir);
+        }
         // Harness CLIs install into ~/.local/bin (the persistent volume), but
         // the bridge's own PATH under supervisord is the minimal system one.
         // Interactive shells fix PATH up in their profile; agent panes exec
@@ -270,6 +275,7 @@ mod tests {
             "/bin/sh",
             &[],
             Path::new("/"),
+            None,
             64 * 1024,
             exit_tx,
         )

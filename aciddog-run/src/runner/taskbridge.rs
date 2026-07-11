@@ -191,6 +191,18 @@ pub fn release_task_blocking(agent_id: &str, task_id: &str) {
     );
 }
 
+pub fn attach_chat_log_blocking(task_id: &str, log_id: &str) {
+    let _ = blocking_notify(
+        "task.worklog.attach_chat",
+        json!({
+            "id": task_id,
+            "author": "system",
+            "text": "Agent chat session",
+            "log_id": log_id,
+        }),
+    );
+}
+
 fn blocking_notify(method: &str, params: Value) -> anyhow::Result<()> {
     let stream = std::os::unix::net::UnixStream::connect(daemon_socket())?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;

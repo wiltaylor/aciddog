@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use super::store::StoreError;
 use super::{Shared, monitor};
-use crate::model::{ACTOR_USER, ColumnStatus, DefaultColumn, DefaultTag, now_iso};
+use crate::model::{ACTOR_SYSTEM, ACTOR_USER, ColumnStatus, DefaultColumn, DefaultTag, now_iso};
 
 #[derive(Debug, Deserialize)]
 pub struct Request {
@@ -432,6 +432,14 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let text = p_str_req(&params, "text")?;
             let author = p_str(&params, "author").unwrap_or_else(|| ACTOR_USER.into());
             let task = shared.mutate(|s| s.worklog_append(&id, &author, &text))?;
+            Ok(json!({"task": task}))
+        }
+        "task.worklog.attach_chat" => {
+            let id = p_str_req(&params, "id")?;
+            let text = p_str_req(&params, "text")?;
+            let log_id = p_str_req(&params, "log_id")?;
+            let author = p_str(&params, "author").unwrap_or_else(|| ACTOR_SYSTEM.into());
+            let task = shared.mutate(|s| s.worklog_attach_chat(&id, &author, &text, &log_id))?;
             Ok(json!({"task": task}))
         }
 

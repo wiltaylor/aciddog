@@ -66,7 +66,7 @@ FROM fedora:42 AS runtime
 RUN dnf -y install \
       tigervnc-server-minimal icewm xterm wmctrl xsetroot \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
-      git gh ripgrep nodejs npm golang rust cargo fastfetch \
+      git gh ripgrep sqlite nodejs npm golang rust cargo fastfetch \
       gawk tar gzip xz findutils \
       moby-engine containerd runc fuse-overlayfs iptables-nft \
     && dnf clean all

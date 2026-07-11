@@ -1159,6 +1159,7 @@ impl Store {
                     at: now.clone(),
                     author: author.to_string(),
                     text: format!("reassigned from board '{old_board}' to '{board}'"),
+                    attachment: None,
                 });
             }
             let task = t.clone();
@@ -1207,8 +1208,48 @@ impl Store {
             at: now_iso(),
             author: author.to_string(),
             text: text.to_string(),
+            attachment: None,
         });
         t.updated_at = now_iso();
+        let task = t.clone();
+        self.emit("task.updated", json!({"task": task}));
+        Ok(task)
+    }
+
+    pub fn worklog_attach_chat(
+        &mut self,
+        id: &str,
+        author: &str,
+        text: &str,
+        log_id: &str,
+    ) -> Result<Task> {
+        self.validate_author(author)?;
+        if text.trim().is_empty() || log_id.trim().is_empty() {
+            return Err(invalid("chat worklog text and log id must not be empty"));
+        }
+        let attachment = crate::model::WorklogAttachment::ChatLog {
+            id: log_id.to_string(),
+        };
+        let t = self
+            .state
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or_else(|| not_found(format!("no task '{id}'")))?;
+        if !t
+            .worklog
+            .iter()
+            .any(|entry| entry.attachment.as_ref() == Some(&attachment))
+        {
+            let now = now_iso();
+            t.worklog.push(WorklogEntry {
+                at: now.clone(),
+                author: author.to_string(),
+                text: text.to_string(),
+                attachment: Some(attachment),
+            });
+            t.updated_at = now;
+        }
         let task = t.clone();
         self.emit("task.updated", json!({"task": task}));
         Ok(task)

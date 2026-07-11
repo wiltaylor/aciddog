@@ -756,12 +756,18 @@ impl Sessions {
                 ),
                 (None, None) => (self.shell.as_str(), Vec::new()),
             };
+            let chat_log_dir = req
+                .agent
+                .as_ref()
+                .and_then(|_| self.workspace_root(&pane.workspace_id))
+                .map(|root| root.join(".aciddog/chat-logs"));
             match PtySession::spawn(
                 pane.id.clone(),
                 &pane.workspace_id,
                 program,
                 &args,
                 &cwd,
+                chat_log_dir.as_deref(),
                 self.scrollback,
                 self.exit_tx.clone(),
             ) {

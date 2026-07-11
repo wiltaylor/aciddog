@@ -9,6 +9,45 @@ html,
 body {
   margin: 0;
 }
+
+/* Chat archive: dense, audit-oriented two-pane reader. */
+.chatlogs-page { display: grid; grid-template-columns: minmax(250px, 320px) 1fr; width: 100%; height: 100%; min-height: 0; background: var(--bg-0); }
+.chatlogs-index { min-width: 0; border-right: 1px solid var(--border); background: var(--bg-1); overflow-y: auto; }
+.chatlogs-index > header, .chatlog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 20px; border-bottom: 1px solid var(--border); }
+.chatlogs-index h2, .chatlog-head h2 { margin: 3px 0 0; font-size: 18px; font-weight: 600; }
+.chatlogs-index button, .chatlog-head button { border: 0; color: var(--fg-2); background: transparent; cursor: pointer; }
+.chatlog-row { width: 100%; display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 12px 14px; border: 0; border-bottom: 1px solid var(--border); text-align: left; color: var(--fg-1); background: transparent; cursor: pointer; }
+.chatlog-row:hover, .chatlog-row.is-active { background: var(--bg-2); }
+.chatlog-row.is-active { box-shadow: inset 2px 0 var(--accent); }
+.chatlog-row span:nth-child(2) { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.chatlog-row strong { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chatlog-row small { color: var(--fg-3); font: 10px/1.3 var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chatlog-row em { color: var(--fg-3); font: normal 10px var(--font-mono); }
+.chatlog-status { width: 6px; height: 6px; border-radius: 50%; background: var(--fg-3); }
+.chatlog-status.is-active { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.chatlogs-empty { padding: 20px; color: var(--fg-3); font-size: 12px; }
+.chatlogs-detail { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.chatlogs-blank { height: 100%; display: grid; place-content: center; justify-items: center; gap: 10px; color: var(--fg-3); font-size: 12px; }
+.chatlog-head { flex: 0 0 auto; padding: 18px 24px; }
+.chatlog-head p { max-width: 70vw; margin: 5px 0 0; color: var(--fg-3); font: 10px var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chatlog-head button:disabled { opacity: .35; cursor: not-allowed; }
+.chatlog-filters { display: flex; gap: 4px; padding: 8px 24px; border-bottom: 1px solid var(--border); }
+.chatlog-filters button { padding: 4px 8px; border: 1px solid transparent; border-radius: 3px; color: var(--fg-3); background: transparent; font: 10px var(--font-mono); text-transform: uppercase; cursor: pointer; }
+.chatlog-filters button:hover, .chatlog-filters button.is-active { border-color: var(--border); color: var(--fg-1); background: var(--bg-2); }
+.chatlog-timeline { min-height: 0; overflow-y: auto; padding: 16px 24px 48px; }
+.chatlog-event { position: relative; display: grid; grid-template-columns: 18px 100px minmax(0, 1fr); gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.chatlog-event::before { content: ''; position: absolute; left: 1px; top: 0; bottom: 0; width: 1px; background: var(--border); }
+.chatlog-event-toggle { z-index: 1; align-self: start; width: 18px; height: 18px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; color: var(--fg-3); background: var(--bg-1); cursor: pointer; }
+.chatlog-event-meta { display: flex; flex-direction: column; gap: 4px; color: var(--fg-2); font: 10px var(--font-mono); text-transform: uppercase; }
+.chatlog-event-meta time { color: var(--fg-3); font-size: 9px; text-transform: none; }
+.chatlog-event-body { min-width: 0; color: var(--fg-1); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chatlog-assets { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+.chatlog-assets button { padding: 3px 6px; border: 1px solid var(--border); border-radius: 3px; color: var(--accent); background: var(--bg-1); font: 10px var(--font-mono); cursor: pointer; }
+.chatlog-event pre { grid-column: 3; max-height: 340px; margin: 8px 0 0; padding: 12px; overflow: auto; border: 1px solid var(--border); border-radius: 3px; color: var(--fg-2); background: var(--bg-1); font: 10px/1.5 var(--font-mono); }
+.chatlog-event.is-tool .chatlog-event-toggle { color: var(--accent); }
+.chatlog-event.is-error .chatlog-event-toggle { color: var(--danger); }
+.chatlog-worklog-link { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; padding: 2px 6px; border: 1px solid var(--border); border-radius: 3px; color: var(--accent); background: transparent; font-size: 10px; cursor: pointer; }
+@media (max-width: 720px) { .chatlogs-page { grid-template-columns: 1fr; overflow-y: auto; } .chatlogs-index { max-height: 34vh; border-right: 0; border-bottom: 1px solid var(--border); } .chatlogs-detail { min-height: 60vh; } .chatlog-event { grid-template-columns: 18px 74px minmax(0, 1fr); } }
 #root {
   height: 100vh;
   overflow: hidden;

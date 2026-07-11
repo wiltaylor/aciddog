@@ -111,6 +111,14 @@ pub struct WorklogEntry {
     /// `"user"`, `"system"`, or an agent id.
     pub author: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<WorklogAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorklogAttachment {
+    ChatLog { id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

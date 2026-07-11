@@ -9,6 +9,7 @@ mod agent;
 mod agentmon;
 mod agentsock;
 mod auth;
+mod chatlogs;
 mod config;
 mod desktop;
 mod error;

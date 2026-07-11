@@ -1,3 +1,4 @@
+pub mod chatlog;
 pub mod client;
 pub mod emu;
 pub mod integrate;
@@ -211,6 +212,20 @@ fn run_host(
         && task_agent_id.is_none()
     {
         anyhow::bail!("task-owned agent could not register and claim its ticket");
+    }
+
+    let chat_log = chatlog::Capture::start(chatlog::Start {
+        harness,
+        cwd: &session_cwd,
+        agent: agent_name,
+        task: task_activation.as_ref().and_then(|a| a.task.as_deref()),
+        pid,
+    });
+    if let (Some(capture), Some(task)) = (
+        chat_log.as_ref(),
+        task_activation.as_ref().and_then(|a| a.task.as_deref()),
+    ) {
+        taskbridge::attach_chat_log_blocking(task, capture.id());
     }
     if let Some(id) = &task_agent_id {
         envs.push(("ACIDDOG_TASK_AGENT".to_string(), id.clone()));
@@ -446,6 +461,9 @@ fn run_host(
             taskbridge::release_task_blocking(id, task);
         }
         taskbridge::deregister_blocking(id);
+    }
+    if let Some(capture) = chat_log {
+        capture.finish(status.exit_code() as i32);
     }
     Ok(status.exit_code() as i32)
 }

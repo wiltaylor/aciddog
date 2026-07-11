@@ -12,6 +12,7 @@ import {
   GitBranch,
   SquareKanban,
   Inbox,
+  ScrollText,
 } from 'lucide-solid';
 
 import type { SessionStore } from '../state/session';
@@ -22,7 +23,7 @@ import InlineEdit from './InlineEdit';
 // The active workspace's sub-pages. 'workspace' is the tabbed pane grid;
 // everything else is a full-body index view (App.tsx switches on this).
 export type WorkspaceView =
-  'workspace' | 'consoles' | 'agents' | 'repo' | 'board' | 'mail' | 'settings';
+  'workspace' | 'consoles' | 'agents' | 'repo' | 'board' | 'mail' | 'chatlogs' | 'settings';
 
 // Left nav: the workspace list. On mobile it becomes an off-canvas drawer
 // (open/onClose) and hosts the topbar actions in a footer.
@@ -181,6 +182,13 @@ export default function Sidebar(props: {
                   <Show when={taskman.unreadForWorkspace(w.id) > 0}>
                     <span class="side-unread">{taskman.unreadForWorkspace(w.id)}</span>
                   </Show>
+                </button>
+                <button
+                  classList={{ 'is-active': props.activeView === 'chatlogs' }}
+                  onClick={() => goView('chatlogs')}
+                >
+                  <ScrollText size={13} strokeWidth={1.5} />
+                  <span>Chat Logs</span>
                 </button>
                 <button
                   classList={{ 'is-active': props.activeView === 'consoles' }}

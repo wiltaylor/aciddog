@@ -66,6 +66,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/workspace/agent/attach", post(workspace_agent_attach))
         .route("/api/workspace/agent/spawn", post(workspace_agent_spawn))
         .route("/api/workspace/agent/stop", post(workspace_agent_stop))
+        .route("/api/chatlogs", get(crate::chatlogs::list_handler))
+        .route("/api/chatlogs/read", get(crate::chatlogs::read_handler))
+        .route("/api/chatlogs/asset", get(crate::chatlogs::asset_handler))
+        .route(
+            "/api/chatlogs/delete",
+            post(crate::chatlogs::delete_handler),
+        )
         .route("/api/workspace/agent_def/save", post(agent_def_save))
         .route("/api/workspace/agent_def/delete", post(agent_def_delete))
         .route("/api/tab/create", post(tab_create))
@@ -552,10 +559,18 @@ pub(crate) async fn spawn_agent_definition(
         },
     );
     let mut cmd = tokio::process::Command::new(&state.cfg.aciddog_run_bin);
+    let workspace_root = state
+        .sessions
+        .workspace_root(workspace_id)
+        .ok_or_else(|| ApiError::not_found(format!("workspace '{workspace_id}'")))?;
     cmd.arg("run")
         .args(["--detach", "--agent-name", &def.name])
         .args(["--task-agent", &registration_name])
         .env("ACIDDOG_TASK_WORKSPACE", workspace_id)
+        .env(
+            "ACIDDOG_CHAT_LOG_DIR",
+            workspace_root.join(".aciddog/chat-logs"),
+        )
         .current_dir(cwd)
         .stdin(std::process::Stdio::null());
     if let Some(task) = ticket {

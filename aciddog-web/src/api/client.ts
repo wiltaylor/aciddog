@@ -10,6 +10,8 @@ import type {
   AgentDef,
   AvailablePackage,
   BridgeState,
+  ChatLogManifest,
+  ChatLogRecord,
   FsList,
   FsRead,
   GitBranchStatus,
@@ -561,6 +563,29 @@ export const taskReassign = (id: string, workspace: string) =>
 
 export const taskWorklog = (id: string, text: string) =>
   post<{ task: TaskItem }>('/api/task/worklog', { id, text });
+
+export const chatLogs = (workspaceId: string) =>
+  apiGet<{ logs: ChatLogManifest[] }>('/api/chatlogs', { workspace_id: workspaceId }).then(
+    (r) => r.logs ?? [],
+  );
+
+export const chatLogRead = (workspaceId: string, id: string, after = 0) =>
+  apiGet<{ manifest: ChatLogManifest; records: ChatLogRecord[] }>('/api/chatlogs/read', {
+    workspace_id: workspaceId,
+    id,
+    after: String(after),
+    limit: '2000',
+  });
+
+export const chatLogDelete = (workspaceId: string, id: string) =>
+  post<void>('/api/chatlogs/delete', { workspace_id: workspaceId, id });
+
+export const chatLogAsset = (workspaceId: string, id: string, name: string) =>
+  apiGet<{ name: string; data: string }>('/api/chatlogs/asset', {
+    workspace_id: workspaceId,
+    id,
+    name,
+  });
 
 export const taskColumnCreate = (
   workspace: string,

@@ -9,7 +9,10 @@ import { OfflineHint, ToastHost, createToast } from './notify';
 // The active workspace's kanban board, as a full-width workspace sub-page
 // (sidebar → Board). The taskman store already tracks the active workspace
 // (App.tsx's setWorkspace effect); this is the page shell around KanbanBoard.
-export default function WorkspaceBoard(props: { session: SessionStore }) {
+export default function WorkspaceBoard(props: {
+  session: SessionStore;
+  onOpenChatLog?: (id: string) => void;
+}) {
   const state = taskman.state;
   const { notify, toast } = createToast();
 
@@ -34,7 +37,7 @@ export default function WorkspaceBoard(props: { session: SessionStore }) {
         </div>
       </Show>
       <Show when={state.available} fallback={<OfflineHint />}>
-        <KanbanBoard session={props.session} notify={notify} />
+        <KanbanBoard session={props.session} notify={notify} onOpenChatLog={props.onOpenChatLog} />
       </Show>
       <ToastHost toast={toast} />
     </div>

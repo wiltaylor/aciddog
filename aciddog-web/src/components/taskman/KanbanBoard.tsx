@@ -24,7 +24,11 @@ import TagChip from './TagChip';
 // status carries the workflow meaning. No optimistic move: POST
 // /api/task/move and let the task_changed refetch reconcile. Column editing
 // lives in the workspace settings page.
-export default function KanbanBoard(props: { session: SessionStore; notify: Notify }) {
+export default function KanbanBoard(props: {
+  session: SessionStore;
+  notify: Notify;
+  onOpenChatLog?: (id: string) => void;
+}) {
   const state = taskman.state;
   const [showTaskForm, setShowTaskForm] = createSignal(false);
 
@@ -139,7 +143,11 @@ export default function KanbanBoard(props: { session: SessionStore; notify: Noti
       </Show>
 
       <Show when={state.detailId}>
-        <TaskDetail session={props.session} notify={props.notify} />
+        <TaskDetail
+          session={props.session}
+          notify={props.notify}
+          onOpenChatLog={props.onOpenChatLog}
+        />
       </Show>
       <Show when={showTaskForm()}>
         <TaskForm
