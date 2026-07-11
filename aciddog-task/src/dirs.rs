@@ -66,11 +66,6 @@ impl Dirs {
         self.state.join("daemon.log")
     }
 
-    /// stdout/stderr of spawned ephemeral aciddog-run processes.
-    pub fn agent_log_file(&self, agent_id: &str) -> PathBuf {
-        self.state.join("agents").join(format!("{agent_id}.log"))
-    }
-
     /// Create the runtime dir with 0700 permissions (the socket lives here).
     pub fn ensure_runtime(&self) -> std::io::Result<()> {
         ensure_private_dir(&self.runtime)

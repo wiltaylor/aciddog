@@ -1,11 +1,12 @@
 //! CLI command implementations: thin wrappers over the daemon socket.
-//! Agents run these commands from their shell — `ACIDDOG_TASK_AGENT` (set by
-//! aciddog-run) makes mail/worklog default to the agent's identity.
+//! Agents run these commands from their shell — `ACIDDOG_TASK_AGENT` and
+//! `ACIDDOG_TASK_WORKSPACE` (set by aciddog-run) make mail/worklog default to
+//! the agent's identity and board commands default to its workspace.
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::cli::{AgentCmd, Cli, ColumnCmd, Command, MailCmd, TaskCmd, TemplateCmd};
+use crate::cli::{AgentCmd, Cli, ColumnCmd, Command, DefaultsCmd, MailCmd, TaskCmd};
 use crate::client::Client;
 use crate::dirs::Dirs;
 use crate::model::ACTOR_USER;
@@ -16,6 +17,20 @@ pub fn identity() -> String {
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| ACTOR_USER.to_string())
+}
+
+/// The workspace (board) from the environment, when set.
+fn env_workspace() -> Option<String> {
+    std::env::var("ACIDDOG_TASK_WORKSPACE")
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
+/// Board identity for board-scoped commands: `--board`, else
+/// `$ACIDDOG_TASK_WORKSPACE`, else an error.
+fn board_identity(flag: Option<String>) -> Result<String> {
+    flag.or_else(env_workspace)
+        .ok_or_else(|| anyhow::anyhow!("no board: pass --board or set ACIDDOG_TASK_WORKSPACE"))
 }
 
 pub fn run(cli: Cli, dirs: &Dirs) -> Result<i32> {
@@ -41,10 +56,14 @@ pub fn run(cli: Cli, dirs: &Dirs) -> Result<i32> {
             if json_out {
                 print_json(&json!({
                     "identity": me,
+                    "workspace": env_workspace(),
                     "task": std::env::var("ACIDDOG_TASK_TASK").ok(),
                 }));
             } else {
                 println!("{me}");
+                if let Some(ws) = env_workspace() {
+                    println!("workspace: {ws}");
+                }
                 if let Ok(task) = std::env::var("ACIDDOG_TASK_TASK") {
                     println!("assigned task: {task}");
                 }
@@ -82,16 +101,17 @@ pub fn run(cli: Cli, dirs: &Dirs) -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             }
         }
-        Command::Board => {
-            let result = Client::connect(dirs)?.call("board.get", json!({}))?;
+        Command::Board { board } => {
+            let board = board_identity(board)?;
+            let result = Client::connect(dirs)?.call("board.get", json!({"board": board}))?;
             if json_out {
                 print_json(&result);
             } else {
                 render_board(&result);
             }
         }
+        Command::Defaults(cmd) => run_defaults(cmd, dirs, json_out)?,
         Command::Agent(cmd) => run_agent(cmd, dirs, json_out)?,
-        Command::Template(cmd) => run_template(cmd, dirs, json_out)?,
         Command::Column(cmd) => run_column(cmd, dirs, json_out)?,
         Command::Task(cmd) => run_task(cmd, dirs, json_out)?,
         Command::Mail(cmd) => run_mail(cmd, dirs, json_out)?,
@@ -116,10 +136,16 @@ fn done(json_out: bool, result: &Value, human: impl FnOnce()) {
 fn run_agent(cmd: AgentCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
     let mut client = Client::connect(dirs)?;
     match cmd {
-        AgentCmd::Register { name, harness, cwd } => {
+        AgentCmd::Register {
+            name,
+            harness,
+            cwd,
+            workspace,
+        } => {
+            let workspace = workspace.or_else(env_workspace);
             let result = client.call(
                 "agent.register",
-                json!({"name": name, "harness": harness, "cwd": cwd}),
+                json!({"name": name, "harness": harness, "cwd": cwd, "workspace": workspace}),
             )?;
             done(json_out, &result, || {
                 println!(
@@ -137,8 +163,8 @@ fn run_agent(cmd: AgentCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
             let result = client.call("agent.remove", json!({"id": agent}))?;
             done(json_out, &result, || println!("removed {agent}"));
         }
-        AgentCmd::List => {
-            let result = client.call("agent.list", json!({}))?;
+        AgentCmd::List { workspace } => {
+            let result = client.call("agent.list", json!({"workspace": workspace}))?;
             done(json_out, &result, || {
                 let agents = result["agents"].as_array().cloned().unwrap_or_default();
                 if agents.is_empty() {
@@ -146,15 +172,15 @@ fn run_agent(cmd: AgentCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                     return;
                 }
                 println!(
-                    "{:<16} {:<22} {:<10} {:<8} {:<8} STATE",
-                    "ID", "NAME", "KIND", "STATUS", "HARNESS"
+                    "{:<16} {:<22} {:<14} {:<8} {:<8} STATE",
+                    "ID", "NAME", "WORKSPACE", "STATUS", "HARNESS"
                 );
                 for a in agents {
                     println!(
-                        "{:<16} {:<22} {:<10} {:<8} {:<8} {}",
+                        "{:<16} {:<22} {:<14} {:<8} {:<8} {}",
                         a["id"].as_str().unwrap_or("?"),
                         a["name"].as_str().unwrap_or("?"),
-                        a["kind"].as_str().unwrap_or("?"),
+                        a["workspace"].as_str().unwrap_or("-"),
                         a["status"].as_str().unwrap_or("?"),
                         a["harness"].as_str().unwrap_or("-"),
                         a["run_state"].as_str().unwrap_or("-"),
@@ -166,109 +192,35 @@ fn run_agent(cmd: AgentCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
     Ok(())
 }
 
-// ----- templates --------------------------------------------------------------
+// ----- defaults ---------------------------------------------------------------
 
-fn parse_env(pairs: &[String]) -> Result<serde_json::Map<String, Value>> {
-    let mut map = serde_json::Map::new();
-    for pair in pairs {
-        let Some((k, v)) = pair.split_once('=') else {
-            anyhow::bail!("--env must be KEY=VALUE, got '{pair}'");
-        };
-        map.insert(k.to_string(), json!(v));
-    }
-    Ok(map)
-}
-
-fn run_template(cmd: TemplateCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
+fn run_defaults(cmd: DefaultsCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
     let mut client = Client::connect(dirs)?;
     match cmd {
-        TemplateCmd::Add {
-            name,
-            harness,
-            cwd,
-            args,
-            env,
-            boot_message,
-            restart_on_crash,
-        } => {
-            let result = client.call(
-                "template.create",
-                json!({
-                    "name": name,
-                    "harness": harness,
-                    "cwd": cwd,
-                    "args": args,
-                    "env": parse_env(&env)?,
-                    "boot_message": boot_message,
-                    "restart_on_crash": restart_on_crash,
-                }),
-            )?;
+        DefaultsCmd::Show => {
+            let result = client.call("defaults.get", json!({}))?;
             done(json_out, &result, || {
-                println!(
-                    "created template {} ({})",
-                    result["template"]["name"].as_str().unwrap_or("?"),
-                    result["template"]["id"].as_str().unwrap_or("?")
-                );
-            });
-        }
-        TemplateCmd::List => {
-            let result = client.call("template.list", json!({}))?;
-            done(json_out, &result, || {
-                let templates = result["templates"].as_array().cloned().unwrap_or_default();
-                if templates.is_empty() {
-                    println!("no templates");
-                    return;
-                }
-                println!("{:<18} {:<22} {:<10} CWD", "ID", "NAME", "HARNESS");
-                for t in templates {
+                for c in result["columns"].as_array().cloned().unwrap_or_default() {
                     println!(
-                        "{:<18} {:<22} {:<10} {}",
-                        t["id"].as_str().unwrap_or("?"),
-                        t["name"].as_str().unwrap_or("?"),
-                        t["harness"].as_str().unwrap_or("?"),
-                        t["cwd"].as_str().unwrap_or("?"),
+                        "{} [{}]",
+                        c["name"].as_str().unwrap_or("?"),
+                        c["status"].as_str().unwrap_or("?")
                     );
                 }
             });
         }
-        TemplateCmd::Show { template } => {
-            let result = client.call("template.get", json!({"id": template}))?;
-            print_json(&result); // detail view is JSON either way
-        }
-        TemplateCmd::Edit {
-            template,
-            harness,
-            cwd,
-            args,
-            env,
-            boot_message,
-            restart_on_crash,
-        } => {
-            let mut params = json!({"id": template});
-            if let Some(h) = harness {
-                params["harness"] = json!(h);
-            }
-            if let Some(c) = cwd {
-                params["cwd"] = json!(c);
-            }
-            if let Some(a) = args {
-                params["args"] = json!(a);
-            }
-            if let Some(e) = env {
-                params["env"] = Value::Object(parse_env(&e)?);
-            }
-            if let Some(b) = boot_message {
-                params["boot_message"] = json!(b);
-            }
-            if let Some(r) = restart_on_crash {
-                params["restart_on_crash"] = json!(r);
-            }
-            let result = client.call("template.update", params)?;
-            done(json_out, &result, || println!("updated template"));
-        }
-        TemplateCmd::Rm { template } => {
-            let result = client.call("template.delete", json!({"id": template}))?;
-            done(json_out, &result, || println!("deleted template"));
+        DefaultsCmd::Set { columns } => {
+            let parsed: Vec<Value> = columns
+                .iter()
+                .map(|spec| {
+                    let (name, status) = spec.split_once('=').ok_or_else(|| {
+                        anyhow::anyhow!("expected NAME=todo|in_progress|done, got '{spec}'")
+                    })?;
+                    Ok(json!({"name": name, "status": status}))
+                })
+                .collect::<Result<_>>()?;
+            let result = client.call("defaults.set", json!({"columns": parsed}))?;
+            done(json_out, &result, || println!("defaults updated"));
         }
     }
     Ok(())
@@ -276,37 +228,40 @@ fn run_template(cmd: TemplateCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
 
 // ----- columns ----------------------------------------------------------------
 
+/// Resolve a column key to its id via `column.list` when it isn't already an
+/// id — the daemon's column.update/delete are id-addressed.
+fn resolve_column_id(client: &mut Client, board: &str, key: &str) -> Result<String> {
+    if key.starts_with("c-") {
+        return Ok(key.to_string());
+    }
+    let cols = client.call("column.list", json!({"board": board}))?;
+    cols["columns"]
+        .as_array()
+        .and_then(|a| {
+            a.iter().find(|c| {
+                c["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(key))
+            })
+        })
+        .and_then(|c| c["id"].as_str().map(str::to_owned))
+        .ok_or_else(|| anyhow::anyhow!("no column '{key}' on board '{board}'"))
+}
+
 fn run_column(cmd: ColumnCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
     let mut client = Client::connect(dirs)?;
     match cmd {
-        ColumnCmd::List => {
-            let result = client.call("column.list", json!({}))?;
+        ColumnCmd::List { board } => {
+            let board = board_identity(board)?;
+            let result = client.call("column.list", json!({"board": board}))?;
             done(json_out, &result, || {
-                println!(
-                    "{:<16} {:<16} {:<9} ALLOWED MOVES",
-                    "ID", "NAME", "TERMINAL"
-                );
-                let cols = result["columns"].as_array().cloned().unwrap_or_default();
-                for c in &cols {
-                    let to = c["transitions_to"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                        .unwrap_or_default();
+                println!("{:<16} {:<20} STATUS", "ID", "NAME");
+                for c in result["columns"].as_array().cloned().unwrap_or_default() {
                     println!(
-                        "{:<16} {:<16} {:<9} {}",
+                        "{:<16} {:<20} {}",
                         c["id"].as_str().unwrap_or("?"),
                         c["name"].as_str().unwrap_or("?"),
-                        if c["terminal"].as_bool().unwrap_or(false) {
-                            "yes"
-                        } else {
-                            "no"
-                        },
-                        if to.is_empty() { "(none)" } else { &to },
+                        c["status"].as_str().unwrap_or("?"),
                     );
                 }
             });
@@ -314,11 +269,13 @@ fn run_column(cmd: ColumnCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
         ColumnCmd::Add {
             name,
             after,
-            terminal,
+            status,
+            board,
         } => {
+            let board = board_identity(board)?;
             let result = client.call(
                 "column.create",
-                json!({"name": name, "after": after, "terminal": terminal}),
+                json!({"board": board, "name": name, "after": after, "status": status}),
             )?;
             done(json_out, &result, || {
                 println!(
@@ -328,19 +285,21 @@ fn run_column(cmd: ColumnCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                 );
             });
         }
-        ColumnCmd::Rm { column } => {
-            let result = client.call("column.delete", json!({"id": column}))?;
+        ColumnCmd::Rm { column, board } => {
+            let board = board_identity(board)?;
+            let id = resolve_column_id(&mut client, &board, &column)?;
+            let result = client.call("column.delete", json!({"id": id}))?;
             done(json_out, &result, || println!("deleted column"));
         }
-        ColumnCmd::Rename { column, new_name } => {
-            let result = client.call("column.update", json!({"id": column, "name": new_name}))?;
+        ColumnCmd::Rename {
+            column,
+            new_name,
+            board,
+        } => {
+            let board = board_identity(board)?;
+            let id = resolve_column_id(&mut client, &board, &column)?;
+            let result = client.call("column.update", json!({"id": id, "name": new_name}))?;
             done(json_out, &result, || println!("renamed column"));
-        }
-        ColumnCmd::Allow { from, to } => {
-            let result = client.call("column.update", json!({"id": from, "transitions_to": to}))?;
-            done(json_out, &result, || {
-                println!("updated allowed moves");
-            });
         }
     }
     Ok(())
@@ -356,10 +315,13 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
             desc,
             parent,
             column,
+            board,
         } => {
+            let board = board_identity(board)?;
             let result = client.call(
                 "task.create",
                 json!({
+                    "board": board,
                     "title": title,
                     "description": desc.unwrap_or_default(),
                     "parent": parent,
@@ -383,15 +345,17 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
             }
         }
         TaskCmd::List {
+            board,
             column,
             assignee,
             mine,
             parent,
         } => {
+            let board = board.or_else(env_workspace);
             let assignee = if mine { Some(identity()) } else { assignee };
             let result = client.call(
                 "task.list",
-                json!({"column": column, "assignee": assignee, "parent": parent}),
+                json!({"board": board, "column": column, "assignee": assignee, "parent": parent}),
             )?;
             done(json_out, &result, || {
                 let tasks = result["tasks"].as_array().cloned().unwrap_or_default();
@@ -399,11 +363,15 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                     println!("no tasks");
                     return;
                 }
-                println!("{:<16} {:<16} {:<16} TITLE", "ID", "COLUMN", "ASSIGNEE");
+                println!(
+                    "{:<16} {:<12} {:<16} {:<16} TITLE",
+                    "ID", "BOARD", "COLUMN", "ASSIGNEE"
+                );
                 for t in tasks {
                     println!(
-                        "{:<16} {:<16} {:<16} {}",
+                        "{:<16} {:<12} {:<16} {:<16} {}",
                         t["id"].as_str().unwrap_or("?"),
+                        t["board"].as_str().unwrap_or("?"),
                         t["column"].as_str().unwrap_or("?"),
                         t["assignee"].as_str().unwrap_or("-"),
                         t["title"].as_str().unwrap_or("?"),
@@ -436,18 +404,8 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                 );
             });
         }
-        TaskCmd::Assign {
-            id,
-            agent,
-            template,
-        } => {
-            if agent.is_none() && template.is_none() {
-                anyhow::bail!("task assign needs --agent or --template");
-            }
-            let result = client.call(
-                "task.assign",
-                json!({"id": id, "agent": agent, "template": template}),
-            )?;
+        TaskCmd::Assign { id, agent } => {
+            let result = client.call("task.assign", json!({"id": id, "agent": agent}))?;
             done(json_out, &result, || {
                 println!(
                     "assigned {} to {}",
@@ -461,15 +419,29 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
             done(json_out, &result, || println!("unassigned {id}"));
         }
         TaskCmd::Done { id } => {
-            // Resolve the terminal column and move there.
-            let cols = client.call("column.list", json!({}))?;
-            let terminal = cols["columns"]
+            // Find the task's board, then its first done column, and move.
+            let task = client.call("task.get", json!({"id": id, "with_children": false}))?;
+            let board = task["task"]["board"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("task has no board"))?
+                .to_owned();
+            let cols = client.call("column.list", json!({"board": board}))?;
+            let done_col = cols["columns"]
                 .as_array()
-                .and_then(|a| a.iter().find(|c| c["terminal"].as_bool().unwrap_or(false)))
+                .and_then(|a| a.iter().find(|c| c["status"].as_str() == Some("done")))
                 .and_then(|c| c["id"].as_str().map(str::to_owned))
-                .ok_or_else(|| anyhow::anyhow!("board has no terminal column"))?;
-            let result = client.call("task.move", json!({"id": id, "to": terminal}))?;
+                .ok_or_else(|| anyhow::anyhow!("board '{board}' has no done column"))?;
+            let result = client.call("task.move", json!({"id": id, "to": done_col}))?;
             done(json_out, &result, || println!("completed {id}"));
+        }
+        TaskCmd::Reassign { id, board } => {
+            let result = client.call(
+                "task.reassign",
+                json!({"id": id, "board": board, "author": identity()}),
+            )?;
+            done(json_out, &result, || {
+                println!("reassigned {id} to board {board}");
+            });
         }
         TaskCmd::Log { id, text } => {
             let result = client.call(
@@ -564,8 +536,8 @@ fn render_board(board: &Value) {
             "── {} ({}) {}",
             col["name"].as_str().unwrap_or("?"),
             in_col.len(),
-            if col["terminal"].as_bool().unwrap_or(false) {
-                "[terminal]"
+            if col["status"].as_str() == Some("done") {
+                "[done]"
             } else {
                 ""
             }
@@ -595,7 +567,8 @@ fn render_task(result: &Value) {
         t["title"].as_str().unwrap_or("?")
     );
     println!(
-        "column: {}   assignee: {}",
+        "board: {}   column: {}   assignee: {}",
+        t["board"].as_str().unwrap_or("?"),
         t["column"].as_str().unwrap_or("?"),
         t["assignee"].as_str().unwrap_or("-")
     );

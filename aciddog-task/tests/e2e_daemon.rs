@@ -1,6 +1,5 @@
 //! End-to-end tests: spawn the real daemon binary against a temp tree, then
-//! drive it over the raw socket, through the CLI, and via a stub `aciddog-run`
-//! binary for the ephemeral agent lifecycle.
+//! drive it over the raw socket and through the CLI.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -18,11 +17,11 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Daemon {
-        Self::start_with(|_| {})
+        let tmp = tempfile::TempDir::new().unwrap();
+        Self::start_in(tmp)
     }
 
-    fn start_with(f: impl FnOnce(&mut Command)) -> Daemon {
-        let tmp = tempfile::TempDir::new().unwrap();
+    fn start_in(tmp: tempfile::TempDir) -> Daemon {
         let socket = tmp.path().join("daemon.sock");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_aciddog-task"));
         cmd.arg("daemon")
@@ -33,7 +32,6 @@ impl Daemon {
             .env("ACIDDOG_TASK_SOCKET", &socket)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        f(&mut cmd);
         let child = cmd.spawn().expect("daemon spawns");
         let daemon = Daemon { tmp, child, socket };
         daemon.wait_for(|| UnixStream::connect(&daemon.socket).is_ok(), "socket up");
@@ -84,6 +82,7 @@ impl Daemon {
         let mut cmd = assert_cmd::Command::cargo_bin("aciddog-task").unwrap();
         cmd.env("ACIDDOG_TASK_SOCKET", &self.socket);
         cmd.env_remove("ACIDDOG_TASK_AGENT");
+        cmd.env_remove("ACIDDOG_TASK_WORKSPACE");
         cmd
     }
 }
@@ -95,34 +94,49 @@ impl Drop for Daemon {
     }
 }
 
-fn pid_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+/// Column id of `name` on `board`, via column.list.
+fn col_id(d: &Daemon, board: &str, name: &str) -> String {
+    d.rpc("column.list", json!({"board": board}))["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 #[test]
-fn board_crud_transitions_and_mail() {
+fn board_crud_and_mail() {
     let d = Daemon::start();
 
-    // Default board seeded.
-    let board = d.rpc("board.get", json!({}));
-    assert_eq!(board["columns"].as_array().unwrap().len(), 5);
+    // board.get lazily seeds the board from the defaults.
+    let board = d.rpc("board.get", json!({"board": "ws1"}));
+    assert_eq!(board["board"]["id"], "ws1");
+    let cols = board["columns"].as_array().unwrap();
+    assert_eq!(cols.len(), 5);
+    assert_eq!(cols[0]["name"], "Backlog");
+    assert_eq!(cols[4]["status"], "done");
+    assert_eq!(cols[4]["board"], "ws1");
 
-    // Agent registration + task CRUD.
-    let agent = d.rpc("agent.register", json!({"name": "dev"}))["agent"].clone();
+    // Agent registration (workspace-scoped) + task CRUD.
+    let agent =
+        d.rpc("agent.register", json!({"name": "dev", "workspace": "ws1"}))["agent"].clone();
+    assert_eq!(agent["workspace"], "ws1");
     let task = d.rpc(
         "task.create",
-        json!({"title": "build the thing", "description": "details"}),
+        json!({"board": "ws1", "title": "build the thing", "description": "details"}),
     )["task"]
         .clone();
     let task_id = task["id"].as_str().unwrap();
-    assert_eq!(task["column"], "c-backlog");
+    assert_eq!(task["column"], cols[0]["id"]);
+    assert_eq!(task["board"], "ws1");
 
-    // Transition rules: backlog → done is rejected with -32020.
-    let resp = d.rpc_raw("task.move", json!({"id": task_id, "to": "c-done"}));
-    assert_eq!(resp["error"]["code"], -32020, "{resp}");
-    // Allowed move by column *name*.
-    let moved = d.rpc("task.move", json!({"id": task_id, "to": "Ready"}));
-    assert_eq!(moved["task"]["column"], "c-ready");
+    // Movement is free: straight to Done (by column *name*), and back.
+    let moved = d.rpc("task.move", json!({"id": task_id, "to": "Done"}));
+    assert_eq!(moved["task"]["column"], cols[4]["id"]);
+    d.rpc("task.move", json!({"id": task_id, "to": "Ready"}));
 
     // Assign / worklog / subtask.
     d.rpc("task.assign", json!({"id": task_id, "agent": "dev"}));
@@ -132,7 +146,7 @@ fn board_crud_transitions_and_mail() {
     );
     let sub = d.rpc(
         "task.create",
-        json!({"title": "subtask", "parent": task_id}),
+        json!({"board": "ws1", "title": "subtask", "parent": task_id}),
     )["task"]
         .clone();
     let got = d.rpc("task.get", json!({"id": task_id}));
@@ -163,10 +177,111 @@ fn board_crud_transitions_and_mail() {
             .is_empty()
     );
 
-    // Deregister flips the persistent agent offline but keeps it.
+    // Deregister flips the agent offline but keeps it.
     d.rpc("agent.deregister", json!({"id": "dev"}));
     let agents = d.rpc("agent.list", json!({}));
     assert_eq!(agents["agents"][0]["status"], "offline");
+}
+
+#[test]
+fn boards_are_isolated_and_deletable() {
+    let d = Daemon::start();
+    d.rpc("board.get", json!({"board": "ws1"}));
+    d.rpc("board.get", json!({"board": "ws2"}));
+
+    let t1 = d.rpc("task.create", json!({"board": "ws1", "title": "one"}))["task"].clone();
+    d.rpc("task.create", json!({"board": "ws2", "title": "two"}));
+
+    // Board snapshots are scoped.
+    let b1 = d.rpc("board.get", json!({"board": "ws1"}));
+    assert_eq!(b1["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(b1["tasks"][0]["title"], "one");
+
+    // Cross-board move is rejected (ws2's column id is unknown on ws1).
+    let ws2_done = col_id(&d, "ws2", "Done");
+    let resp = d.rpc_raw(
+        "task.move",
+        json!({"id": t1["id"].as_str().unwrap(), "to": ws2_done}),
+    );
+    assert_eq!(resp["error"]["code"], -32004, "{resp}");
+
+    // Delete cascades; the other board is untouched; re-get reseeds.
+    d.rpc("board.delete", json!({"board": "ws1"}));
+    let resp = d.rpc_raw("task.get", json!({"id": t1["id"].as_str().unwrap()}));
+    assert_eq!(resp["error"]["code"], -32004, "{resp}");
+    let b2 = d.rpc("board.get", json!({"board": "ws2"}));
+    assert_eq!(b2["tasks"].as_array().unwrap().len(), 1);
+    let b1 = d.rpc("board.get", json!({"board": "ws1"}));
+    assert_eq!(b1["columns"].as_array().unwrap().len(), 5);
+    assert!(b1["tasks"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn reassign_moves_task_and_clears_assignee() {
+    let d = Daemon::start();
+    d.rpc("board.get", json!({"board": "ws1"}));
+    d.rpc("agent.register", json!({"name": "dev", "workspace": "ws1"}));
+
+    let root = d.rpc("task.create", json!({"board": "ws1", "title": "root"}))["task"].clone();
+    let root_id = root["id"].as_str().unwrap();
+    let child = d.rpc(
+        "task.create",
+        json!({"board": "ws1", "title": "child", "parent": root_id}),
+    )["task"]
+        .clone();
+    d.rpc("task.assign", json!({"id": root_id, "agent": "dev"}));
+
+    // Reassign to a board that doesn't exist yet — it auto-creates.
+    let moved = d.rpc("task.reassign", json!({"id": root_id, "board": "ws2"}))["task"].clone();
+    assert_eq!(moved["board"], "ws2");
+    assert!(moved["assignee"].is_null());
+    let ws2_first = d.rpc("board.get", json!({"board": "ws2"}))["columns"][0]["id"].clone();
+    assert_eq!(moved["column"], ws2_first);
+    // Subtask came along.
+    let child_now = d.rpc(
+        "task.get",
+        json!({"id": child["id"].as_str().unwrap(), "with_children": false}),
+    )["task"]
+        .clone();
+    assert_eq!(child_now["board"], "ws2");
+    // Worklog records the move.
+    assert!(
+        moved["worklog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["text"].as_str().unwrap_or("").contains("reassigned"))
+    );
+}
+
+#[test]
+fn defaults_roundtrip_and_seed_new_boards() {
+    let d = Daemon::start();
+    let defaults = d.rpc("defaults.get", json!({}));
+    assert_eq!(defaults["columns"].as_array().unwrap().len(), 5);
+
+    d.rpc(
+        "defaults.set",
+        json!({"columns": [
+            {"name": "Now", "status": "in_progress"},
+            {"name": "Done", "status": "done"},
+        ]}),
+    );
+    // Existing boards keep their columns; new boards get the new defaults.
+    let b = d.rpc("board.get", json!({"board": "fresh"}));
+    let cols = b["columns"].as_array().unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[0]["name"], "Now");
+    assert_eq!(cols[0]["status"], "in_progress");
+
+    // Validation errors surface as -32602.
+    let resp = d.rpc_raw("defaults.set", json!({"columns": []}));
+    assert_eq!(resp["error"]["code"], -32602, "{resp}");
+    let resp = d.rpc_raw(
+        "defaults.set",
+        json!({"columns": [{"name": "X", "status": "terminal"}]}),
+    );
+    assert_eq!(resp["error"]["code"], -32602, "{resp}");
 }
 
 #[test]
@@ -190,26 +305,41 @@ fn subscribe_streams_change_events() {
     let ack: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(ack["result"]["subscribed"], true);
 
-    // Mutate from another connection.
-    let task = d.rpc("task.create", json!({"title": "evented"}))["task"].clone();
+    // Mutate from another connection: first view creates the board, then the
+    // task lands on it.
+    d.rpc("board.get", json!({"board": "ws1"}));
+    let task = d.rpc("task.create", json!({"board": "ws1", "title": "evented"}))["task"].clone();
 
     line.clear();
     reader.read_line(&mut line).unwrap();
     let event: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(event["method"], "event");
+    assert_eq!(event["params"]["kind"], "board.created");
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let event: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(event["params"]["kind"], "task.created");
     assert_eq!(event["params"]["payload"]["task"]["id"], task["id"]);
 }
 
 #[test]
-fn state_survives_daemon_restart() {
+fn state_survives_daemon_restart_and_backs_up_old_format() {
     // Keep the tree alive across both daemon lifetimes.
     let root = tempfile::TempDir::new().unwrap();
     let socket = root.path().join("daemon.sock");
+    // A v1-format state file from before the boards rework: backed up, not read.
+    let data_dir = root.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(
+        data_dir.join("state.json"),
+        r#"{"version":1,"seq":42,"columns":[],"agents":[],"templates":[],"tasks":[],"messages":[]}"#,
+    )
+    .unwrap();
+
     let daemon_cmd = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_aciddog-task"));
         cmd.arg("daemon")
-            .env("ACIDDOG_TASK_DATA_DIR", root.path().join("data"))
+            .env("ACIDDOG_TASK_DATA_DIR", &data_dir)
             .env("ACIDDOG_TASK_STATE_DIR", root.path().join("state"))
             .env("ACIDDOG_TASK_RUNTIME_DIR", root.path().join("run"))
             .env("ACIDDOG_TASK_CONFIG_DIR", root.path().join("config"))
@@ -244,13 +374,16 @@ fn state_survives_daemon_restart() {
 
     let mut first = daemon_cmd().spawn().unwrap();
     wait_socket();
-    rpc("task.create", json!({"title": "persisted"}));
+    // The incompatible file was moved aside and we started fresh.
+    assert!(data_dir.join("state.json.bak").exists());
+    rpc("board.get", json!({"board": "ws1"}));
+    rpc("task.create", json!({"board": "ws1", "title": "persisted"}));
     let _ = first.kill();
     let _ = first.wait();
 
     let mut second = daemon_cmd().spawn().unwrap();
     wait_socket();
-    let tasks = rpc("task.list", json!({}));
+    let tasks = rpc("task.list", json!({"board": "ws1"}));
     assert_eq!(tasks["tasks"][0]["title"], "persisted");
     let _ = second.kill();
     let _ = second.wait();
@@ -259,21 +392,32 @@ fn state_survives_daemon_restart() {
 #[test]
 fn cli_end_to_end() {
     let d = Daemon::start();
+    d.rpc("board.get", json!({"board": "ws1"}));
 
+    // Board identity comes from the env…
     d.cli()
+        .env("ACIDDOG_TASK_WORKSPACE", "ws1")
         .args(["task", "add", "from the cli", "--desc", "cli made this"])
         .assert()
         .success()
         .stdout(predicates::str::contains("created task t-"));
+    // …or the --board flag.
     d.cli()
-        .arg("board")
+        .args(["board", "--board", "ws1"])
         .assert()
         .success()
         .stdout(predicates::str::contains("from the cli"));
+    // Without either, board-scoped commands fail fast.
+    d.cli()
+        .arg("board")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("ACIDDOG_TASK_WORKSPACE"));
+
     // --json output is machine-parseable.
     let out = d
         .cli()
-        .args(["--json", "task", "list"])
+        .args(["--json", "task", "list", "--board", "ws1"])
         .assert()
         .success()
         .get_output()
@@ -283,7 +427,11 @@ fn cli_end_to_end() {
     let task_id = parsed["tasks"][0]["id"].as_str().unwrap().to_string();
 
     // Identity: with ACIDDOG_TASK_AGENT set, worklog author is the agent.
-    let agent = d.rpc("agent.register", json!({"name": "worker"}))["agent"].clone();
+    let agent = d.rpc(
+        "agent.register",
+        json!({"name": "worker", "workspace": "ws1"}),
+    )["agent"]
+        .clone();
     let agent_id = agent["id"].as_str().unwrap();
     d.cli()
         .env("ACIDDOG_TASK_AGENT", agent_id)
@@ -305,17 +453,28 @@ fn cli_end_to_end() {
         .success()
         .stdout(predicates::str::contains("ping"));
 
-    // task done resolves the terminal column (walk there legally first).
-    for col in ["Ready", "In Progress", "Review"] {
-        d.rpc("task.move", json!({"id": task_id, "to": col}));
-    }
+    // task done finds the board's done column — movement is free.
     d.cli()
         .args(["task", "done", &task_id])
         .assert()
         .success()
         .stdout(predicates::str::contains("completed"));
     let got = d.rpc("task.get", json!({"id": task_id}));
-    assert_eq!(got["task"]["column"], "c-done");
+    assert_eq!(got["task"]["column"], col_id(&d, "ws1", "Done"));
+
+    // task reassign moves boards; defaults show lists the blueprint.
+    d.cli()
+        .args(["task", "reassign", &task_id, "--board", "ws2"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("reassigned"));
+    let got = d.rpc("task.get", json!({"id": task_id}));
+    assert_eq!(got["task"]["board"], "ws2");
+    d.cli()
+        .args(["defaults", "show"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Backlog [todo]"));
 }
 
 #[test]
@@ -347,169 +506,5 @@ fn second_daemon_is_refused() {
         String::from_utf8_lossy(&out.stderr).contains("already running"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-// ----- ephemeral lifecycle ----------------------------------------------------
-
-/// Write a stub `aciddog-run` that records its env/cwd and then sleeps.
-fn write_stub(dir: &std::path::Path) -> PathBuf {
-    let path = dir.join("stub-run");
-    std::fs::write(
-        &path,
-        "#!/bin/sh\n\
-         echo \"$1 $2 agent=$ACIDDOG_TASK_AGENT task=$ACIDDOG_TASK_TASK cwd=$PWD sock=$ACIDDOG_TASK_SOCKET\" > \"$STUB_OUT\"\n\
-         exec sleep 300\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path
-}
-
-fn setup_ephemeral(d: &Daemon, restart_on_crash: bool) -> (String, PathBuf) {
-    let workdir = d.tmp.path().join("workdir");
-    std::fs::create_dir_all(&workdir).unwrap();
-    let stub_out = d.tmp.path().join("stub-out.txt");
-    d.rpc(
-        "template.create",
-        json!({
-            "name": "worker-tpl",
-            "harness": "claude",
-            "cwd": workdir.to_str().unwrap(),
-            "args": ["--extra"],
-            "env": {"STUB_OUT": stub_out.to_str().unwrap()},
-            "boot_message": "you are working on this task",
-            "restart_on_crash": restart_on_crash,
-        }),
-    );
-    let task = d.rpc("task.create", json!({"title": "ephemeral work"}))["task"].clone();
-    let task_id = task["id"].as_str().unwrap().to_string();
-    d.rpc(
-        "task.assign",
-        json!({"id": task_id, "template": "worker-tpl"}),
-    );
-    (task_id, stub_out)
-}
-
-fn spawned_pid(d: &Daemon) -> Option<u32> {
-    d.rpc("agent.list", json!({}))["agents"]
-        .as_array()?
-        .iter()
-        .find(|a| a["kind"] == "ephemeral")
-        .and_then(|a| a["spawned_pid"].as_u64())
-        .map(|p| p as u32)
-}
-
-#[test]
-fn ephemeral_spawn_and_teardown_on_unassign() {
-    let stub_dir = tempfile::TempDir::new().unwrap();
-    let stub = write_stub(stub_dir.path());
-    let d = Daemon::start_with(|cmd| {
-        cmd.env("ACIDDOG_TASK_RUN_BIN", &stub);
-    });
-    let (task_id, stub_out) = setup_ephemeral(&d, false);
-
-    // The stub runs with the right argv/env/cwd.
-    d.wait_for(|| stub_out.exists(), "stub to start");
-    std::thread::sleep(Duration::from_millis(100)); // let the write land
-    let recorded = std::fs::read_to_string(&stub_out).unwrap();
-    assert!(recorded.starts_with("run claude"), "{recorded}");
-    assert!(recorded.contains("agent=a-"), "{recorded}");
-    assert!(recorded.contains(&format!("task={task_id}")), "{recorded}");
-    assert!(recorded.contains("cwd="), "{recorded}");
-
-    // Agent record: ephemeral, assigned, spawned pid recorded; boot message queued.
-    d.wait_for(|| spawned_pid(&d).is_some(), "spawned pid recorded");
-    let pid = spawned_pid(&d).unwrap();
-    assert!(pid_alive(pid));
-    let agents = d.rpc("agent.list", json!({}));
-    let agent_id = agents["agents"][0]["id"].as_str().unwrap().to_string();
-    let boot = d.rpc(
-        "mail.list",
-        json!({"mailbox": agent_id, "unread_only": true}),
-    );
-    assert_eq!(boot["messages"][0]["body"], "you are working on this task");
-
-    // Unassign destroys the agent and kills the process.
-    d.rpc("task.unassign", json!({"id": task_id}));
-    d.wait_for(
-        || {
-            d.rpc("agent.list", json!({}))["agents"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        },
-        "agent removed",
-    );
-    d.wait_for(|| !pid_alive(pid), "stub process killed");
-    // Teardown is worklogged (lands after the graceful kill completes).
-    d.wait_for(
-        || {
-            d.rpc("task.get", json!({"id": task_id}))["task"]["worklog"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|e| e["text"].as_str().unwrap_or("").contains("destroyed"))
-        },
-        "teardown worklog entry",
-    );
-}
-
-#[test]
-fn ephemeral_crash_unassigns_and_mails_user() {
-    let stub_dir = tempfile::TempDir::new().unwrap();
-    let stub = write_stub(stub_dir.path());
-    let d = Daemon::start_with(|cmd| {
-        cmd.env("ACIDDOG_TASK_RUN_BIN", &stub);
-    });
-    let (task_id, _stub_out) = setup_ephemeral(&d, false);
-
-    d.wait_for(|| spawned_pid(&d).is_some(), "spawned pid recorded");
-    let pid = spawned_pid(&d).unwrap();
-    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-
-    // Crash path: task unassigned, agent removed, user mailed.
-    d.wait_for(
-        || d.rpc("task.get", json!({"id": task_id}))["task"]["assignee"].is_null(),
-        "task unassigned after crash",
-    );
-    let user_mail = d.rpc("mail.list", json!({"mailbox": "user", "unread_only": true}));
-    let bodies: Vec<String> = user_mail["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["body"].as_str().unwrap_or("").to_string())
-        .collect();
-    assert!(bodies.iter().any(|b| b.contains("died")), "{bodies:?}");
-}
-
-#[test]
-fn ephemeral_crash_respawns_once_when_configured() {
-    let stub_dir = tempfile::TempDir::new().unwrap();
-    let stub = write_stub(stub_dir.path());
-    let d = Daemon::start_with(|cmd| {
-        cmd.env("ACIDDOG_TASK_RUN_BIN", &stub);
-    });
-    let (task_id, _stub_out) = setup_ephemeral(&d, true);
-
-    d.wait_for(|| spawned_pid(&d).is_some(), "first spawn");
-    let first_pid = spawned_pid(&d).unwrap();
-    unsafe { libc::kill(first_pid as i32, libc::SIGKILL) };
-
-    // Respawned once: still assigned, new pid.
-    d.wait_for(
-        || spawned_pid(&d).is_some_and(|p| p != first_pid),
-        "respawn with a new pid",
-    );
-    let got = d.rpc("task.get", json!({"id": task_id}));
-    assert!(!got["task"]["assignee"].is_null());
-
-    // A second crash gives up.
-    let second_pid = spawned_pid(&d).unwrap();
-    unsafe { libc::kill(second_pid as i32, libc::SIGKILL) };
-    d.wait_for(
-        || d.rpc("task.get", json!({"id": task_id}))["task"]["assignee"].is_null(),
-        "unassigned after second crash",
     );
 }

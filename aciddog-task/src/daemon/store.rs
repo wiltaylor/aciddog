@@ -6,20 +6,28 @@ use serde_json::{Value, json};
 
 use crate::dirs::ensure_private_dir;
 use crate::model::{
-    ACTOR_SYSTEM, ACTOR_USER, Agent, AgentKind, AgentStatus, AgentTemplate, Column, Message, Task,
-    WorklogEntry, can_move, default_board, gen_id, now_iso, validate_name,
+    ACTOR_SYSTEM, ACTOR_USER, Agent, AgentStatus, Board, Column, ColumnStatus, DefaultColumn,
+    Message, Task, WorklogEntry, default_column_seed, gen_id, now_iso, validate_board_id,
+    validate_name,
 };
 
+/// Bump when the persisted shape changes incompatibly. There is no migration:
+/// an old file is renamed to `state.json.bak` and the daemon starts fresh.
+const STATE_VERSION: u32 = 2;
+
 /// The entire persisted document. One file, one atomic write per mutation:
-/// the daemon is the sole writer and a board is human-scale.
+/// the daemon is the sole writer and the boards are human-scale.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
     pub version: u32,
     /// Monotonic change counter; every event carries the seq it produced.
     pub seq: u64,
+    /// One board per web workspace, created lazily by `board.get`.
+    pub boards: Vec<Board>,
+    /// Column blueprint copied into newly created boards.
+    pub default_columns: Vec<DefaultColumn>,
     pub columns: Vec<Column>,
     pub agents: Vec<Agent>,
-    pub templates: Vec<AgentTemplate>,
     pub tasks: Vec<Task>,
     pub messages: Vec<Message>,
 }
@@ -27,11 +35,12 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         State {
-            version: 1,
+            version: STATE_VERSION,
             seq: 0,
-            columns: default_board(),
+            boards: Vec::new(),
+            default_columns: default_column_seed(),
+            columns: Vec::new(),
             agents: Vec::new(),
-            templates: Vec::new(),
             tasks: Vec::new(),
             messages: Vec::new(),
         }
@@ -46,21 +55,10 @@ pub struct Event {
     pub payload: Value,
 }
 
-/// An ephemeral agent that must be destroyed as a consequence of a mutation
-/// (unassign, terminal-column move, task delete, deregister).
-#[derive(Debug, Clone)]
-pub struct Teardown {
-    pub agent_id: String,
-    pub reason: String,
-    /// Task to worklog the destruction against, when it still exists.
-    pub task_id: Option<String>,
-}
-
 #[derive(Debug)]
 pub enum StoreError {
     NotFound(String),
     Invalid(String),
-    Transition(String),
     Conflict(String),
     Io(String),
 }
@@ -70,7 +68,6 @@ impl std::fmt::Display for StoreError {
         match self {
             StoreError::NotFound(m)
             | StoreError::Invalid(m)
-            | StoreError::Transition(m)
             | StoreError::Conflict(m)
             | StoreError::Io(m) => write!(f, "{m}"),
         }
@@ -92,25 +89,38 @@ pub struct Store {
     path: PathBuf,
     /// Events emitted by the current mutation, drained by `commit`.
     pending: Vec<Event>,
-    /// Ephemeral agents the daemon must destroy, drained by `take_teardowns`.
-    teardowns: Vec<Teardown>,
 }
 
 impl Store {
-    /// Load `state.json`, seeding the default board when absent.
+    /// Load `state.json`. A file that fails to parse or carries a different
+    /// version is renamed to `state.json.bak` and replaced with fresh state —
+    /// pre-release format changes never brick the daemon.
     pub fn load_or_init(path: &Path) -> anyhow::Result<Store> {
-        let state = if path.exists() {
-            let bytes = std::fs::read(path)?;
-            serde_json::from_slice(&bytes)
-                .map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", path.display()))?
-        } else {
-            State::default()
+        let state = match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<State>(&bytes) {
+                Ok(s) if s.version == STATE_VERSION => s,
+                parsed => {
+                    let why = match parsed {
+                        Ok(s) => format!("version {} != {STATE_VERSION}", s.version),
+                        Err(e) => format!("parse error: {e}"),
+                    };
+                    let bak = path.with_extension("json.bak");
+                    std::fs::rename(path, &bak)?;
+                    eprintln!(
+                        "aciddog-task: incompatible {} ({why}); moved to {} and starting fresh",
+                        path.display(),
+                        bak.display()
+                    );
+                    State::default()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+            Err(e) => return Err(e.into()),
         };
         Ok(Store {
             state,
             path: path.to_path_buf(),
             pending: Vec::new(),
-            teardowns: Vec::new(),
         })
     }
 
@@ -127,14 +137,9 @@ impl Store {
         Ok(std::mem::take(&mut self.pending))
     }
 
-    /// Discard uncommitted events/teardowns after a failed mutation.
+    /// Discard uncommitted events after a failed mutation.
     pub fn rollback_pending(&mut self) {
         self.pending.clear();
-        self.teardowns.clear();
-    }
-
-    pub fn take_teardowns(&mut self) -> Vec<Teardown> {
-        std::mem::take(&mut self.teardowns)
     }
 
     fn save(&self) -> anyhow::Result<()> {
@@ -163,31 +168,43 @@ impl Store {
         self.state.agents.iter().find(|a| a.id == id)
     }
 
-    /// Resolve an agent by id or (persistent) name.
-    pub fn resolve_agent(&self, key: &str) -> Option<&Agent> {
-        self.state
-            .agents
-            .iter()
-            .find(|a| a.id == key)
-            .or_else(|| self.state.agents.iter().find(|a| a.name == key))
+    /// Resolve an agent by id or unique name. Names can collide across
+    /// workspaces, so an ambiguous name is a Conflict, not a pick.
+    pub fn resolve_agent(&self, key: &str) -> Result<&Agent> {
+        if let Some(a) = self.state.agents.iter().find(|a| a.id == key) {
+            return Ok(a);
+        }
+        let mut by_name = self.state.agents.iter().filter(|a| a.name == key);
+        match (by_name.next(), by_name.next()) {
+            (Some(a), None) => Ok(a),
+            (Some(_), Some(_)) => Err(StoreError::Conflict(format!(
+                "ambiguous agent name '{key}'; use its id"
+            ))),
+            _ => Err(not_found(format!("no agent '{key}'"))),
+        }
     }
 
-    pub fn resolve_template(&self, key: &str) -> Option<&AgentTemplate> {
-        self.state
-            .templates
-            .iter()
-            .find(|t| t.id == key)
-            .or_else(|| self.state.templates.iter().find(|t| t.name == key))
+    pub fn board_exists(&self, id: &str) -> bool {
+        self.state.boards.iter().any(|b| b.id == id)
     }
 
-    /// Resolve a column by id or case-insensitive name.
-    pub fn resolve_column(&self, key: &str) -> Option<&Column> {
-        self.state.columns.iter().find(|c| c.id == key).or_else(|| {
-            self.state
-                .columns
-                .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(key))
-        })
+    /// Resolve a column within a board by id or case-insensitive name.
+    pub fn resolve_column(&self, board: &str, key: &str) -> Option<&Column> {
+        self.state
+            .columns
+            .iter()
+            .find(|c| c.board == board && c.id == key)
+            .or_else(|| {
+                self.state
+                    .columns
+                    .iter()
+                    .find(|c| c.board == board && c.name.eq_ignore_ascii_case(key))
+            })
+    }
+
+    /// A column anywhere, by id (for id-addressed column.update/delete).
+    pub fn column(&self, id: &str) -> Option<&Column> {
+        self.state.columns.iter().find(|c| c.id == id)
     }
 
     pub fn task(&self, id: &str) -> Option<&Task> {
@@ -198,12 +215,15 @@ impl Store {
         &self.state.agents
     }
 
-    pub fn templates(&self) -> &[AgentTemplate] {
-        &self.state.templates
-    }
-
-    pub fn columns(&self) -> Vec<Column> {
-        let mut cols = self.state.columns.clone();
+    /// A board's columns, in board order.
+    pub fn columns(&self, board: &str) -> Vec<Column> {
+        let mut cols: Vec<Column> = self
+            .state
+            .columns
+            .iter()
+            .filter(|c| c.board == board)
+            .cloned()
+            .collect();
         cols.sort_by_key(|c| c.order);
         cols
     }
@@ -212,31 +232,114 @@ impl Store {
         &self.state.tasks
     }
 
-    /// One consistent snapshot for the web UI.
-    pub fn board(&self) -> Value {
+    // ----- boards ----------------------------------------------------------
+
+    /// Create the board if it doesn't exist, seeding columns from the
+    /// defaults. Called by `board.get`, so boards appear lazily the first
+    /// time a workspace's board is viewed.
+    pub fn ensure_board(&mut self, id: &str) -> Result<()> {
+        validate_board_id(id).map_err(invalid)?;
+        if self.board_exists(id) {
+            return Ok(());
+        }
+        self.state.boards.push(Board {
+            id: id.to_string(),
+            created_at: now_iso(),
+        });
+        for (idx, def) in self.state.default_columns.clone().iter().enumerate() {
+            self.state.columns.push(Column {
+                id: gen_id("c"),
+                board: id.to_string(),
+                name: def.name.clone(),
+                order: idx as u32,
+                status: def.status,
+            });
+        }
+        self.emit("board.created", json!({"board": id}));
+        Ok(())
+    }
+
+    /// Delete a board with everything on it (columns and tasks).
+    pub fn delete_board(&mut self, id: &str) -> Result<()> {
+        if !self.board_exists(id) {
+            return Err(not_found(format!("no board '{id}'")));
+        }
+        self.state.boards.retain(|b| b.id != id);
+        self.state.columns.retain(|c| c.board != id);
+        self.state.tasks.retain(|t| t.board != id);
+        self.emit("board.deleted", json!({"board": id}));
+        Ok(())
+    }
+
+    /// One consistent board snapshot for the web UI. Agents included are the
+    /// board's workspace agents plus unscoped (CLI-registered) ones.
+    pub fn board(&self, id: &str) -> Value {
+        let agents: Vec<&Agent> = self
+            .state
+            .agents
+            .iter()
+            .filter(|a| a.workspace.as_deref().is_none_or(|w| w == id))
+            .collect();
+        let tasks: Vec<&Task> = self.state.tasks.iter().filter(|t| t.board == id).collect();
         json!({
-            "columns": self.columns(),
-            "tasks": self.state.tasks,
-            "agents": self.state.agents,
+            "board": {"id": id},
+            "columns": self.columns(id),
+            "tasks": tasks,
+            "agents": agents,
             "seq": self.state.seq,
         })
     }
 
+    // ----- defaults --------------------------------------------------------
+
+    pub fn default_columns(&self) -> &[DefaultColumn] {
+        &self.state.default_columns
+    }
+
+    pub fn set_default_columns(&mut self, columns: Vec<DefaultColumn>) -> Result<()> {
+        if columns.is_empty() {
+            return Err(invalid("at least one default column is required"));
+        }
+        for c in &columns {
+            if c.name.trim().is_empty() || c.name.len() > 64 {
+                return Err(invalid("column name must be 1-64 chars"));
+            }
+        }
+        for (i, c) in columns.iter().enumerate() {
+            if columns[..i]
+                .iter()
+                .any(|o| o.name.eq_ignore_ascii_case(&c.name))
+            {
+                return Err(invalid(format!("duplicate column name '{}'", c.name)));
+            }
+        }
+        self.state.default_columns = columns;
+        self.emit(
+            "defaults.changed",
+            json!({"columns": self.state.default_columns}),
+        );
+        Ok(())
+    }
+
     // ----- agents ----------------------------------------------------------
 
-    /// Upsert. With `id` an existing (typically ephemeral) agent re-announces
-    /// itself and goes Online; with `name` only, a persistent agent is
-    /// created or refreshed.
+    /// Upsert. With `id` an existing agent re-announces itself and goes
+    /// Online; with `name`, identity is (name, workspace) — the same
+    /// definition name in two workspaces is two agents.
     #[allow(clippy::too_many_arguments)]
     pub fn register_agent(
         &mut self,
         id: Option<&str>,
         name: Option<&str>,
+        workspace: Option<String>,
         harness: Option<String>,
         cwd: Option<String>,
         run_pid: Option<u32>,
         run_socket: Option<String>,
     ) -> Result<Agent> {
+        if let Some(w) = &workspace {
+            validate_board_id(w).map_err(invalid)?;
+        }
         let now = now_iso();
         let idx = match (id, name) {
             (Some(id), _) => Some(
@@ -248,7 +351,10 @@ impl Store {
             ),
             (None, Some(name)) => {
                 validate_name(name).map_err(invalid)?;
-                self.state.agents.iter().position(|a| a.name == name)
+                self.state
+                    .agents
+                    .iter()
+                    .position(|a| a.name == name && a.workspace == workspace)
             }
             (None, None) => return Err(invalid("agent.register needs 'id' or 'name'")),
         };
@@ -257,6 +363,9 @@ impl Store {
                 let a = &mut self.state.agents[i];
                 a.status = AgentStatus::Online;
                 a.last_seen_at = now;
+                if workspace.is_some() {
+                    a.workspace = workspace;
+                }
                 if harness.is_some() {
                     a.harness = harness;
                 }
@@ -275,16 +384,13 @@ impl Store {
                 let a = Agent {
                     id: gen_id("a"),
                     name: name.unwrap_or_default().to_string(),
-                    kind: AgentKind::Persistent,
+                    workspace,
                     status: AgentStatus::Online,
-                    template: None,
                     harness,
                     cwd,
                     run_pid,
                     run_socket,
                     run_state: None,
-                    spawned_pid: None,
-                    respawned: false,
                     registered_at: now.clone(),
                     last_seen_at: now,
                 };
@@ -294,53 +400,6 @@ impl Store {
         };
         self.emit("agent.changed", json!({"agent": agent}));
         Ok(agent)
-    }
-
-    /// Create the record for a template-spawned ephemeral agent (Offline until
-    /// its aciddog-run session registers).
-    pub fn create_ephemeral_agent(&mut self, template: &AgentTemplate) -> Agent {
-        let now = now_iso();
-        let id = gen_id("a");
-        let agent = Agent {
-            id: id.clone(),
-            // Instance names are template-name + id suffix; not user-chosen,
-            // so uniqueness comes from the id.
-            name: format!("{}-{}", template.name, &id[2..8.min(id.len())]),
-            kind: AgentKind::Ephemeral,
-            status: AgentStatus::Offline,
-            template: Some(template.id.clone()),
-            harness: Some(template.harness.clone()),
-            cwd: Some(template.cwd.clone()),
-            run_pid: None,
-            run_socket: None,
-            run_state: None,
-            spawned_pid: None,
-            respawned: false,
-            registered_at: now.clone(),
-            last_seen_at: now,
-        };
-        self.state.agents.push(agent.clone());
-        self.emit("agent.changed", json!({"agent": agent}));
-        agent
-    }
-
-    pub fn set_spawned_pid(&mut self, agent_id: &str, pid: u32) -> Result<()> {
-        let a = self
-            .state
-            .agents
-            .iter_mut()
-            .find(|a| a.id == agent_id)
-            .ok_or_else(|| not_found(format!("no agent with id '{agent_id}'")))?;
-        a.spawned_pid = Some(pid);
-        let agent = a.clone();
-        self.emit("agent.changed", json!({"agent": agent}));
-        Ok(())
-    }
-
-    pub fn mark_respawned(&mut self, agent_id: &str) {
-        if let Some(a) = self.state.agents.iter_mut().find(|a| a.id == agent_id) {
-            a.respawned = true;
-        }
     }
 
     pub fn set_agent_run_state(&mut self, agent_id: &str, run_state: Option<String>) -> Result<()> {
@@ -377,29 +436,10 @@ impl Store {
         Ok(())
     }
 
-    /// Deregister: persistent agents go Offline (registration kept); ephemeral
-    /// agents are queued for teardown.
+    /// Deregister: the agent goes Offline; its registration is kept.
     pub fn deregister_agent(&mut self, key: &str) -> Result<Agent> {
-        let agent = self
-            .resolve_agent(key)
-            .ok_or_else(|| not_found(format!("no agent '{key}'")))?
-            .clone();
-        match agent.kind {
-            AgentKind::Persistent => self.set_agent_offline(&agent.id)?,
-            AgentKind::Ephemeral => {
-                let task_id = self
-                    .state
-                    .tasks
-                    .iter()
-                    .find(|t| t.assignee.as_deref() == Some(agent.id.as_str()))
-                    .map(|t| t.id.clone());
-                self.teardowns.push(Teardown {
-                    agent_id: agent.id.clone(),
-                    reason: "deregistered".into(),
-                    task_id,
-                });
-            }
-        }
+        let agent = self.resolve_agent(key)?.clone();
+        self.set_agent_offline(&agent.id)?;
         Ok(agent)
     }
 
@@ -429,118 +469,18 @@ impl Store {
         Ok(agent)
     }
 
-    // ----- templates -------------------------------------------------------
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_template(
-        &mut self,
-        name: &str,
-        harness: String,
-        cwd: String,
-        args: Vec<String>,
-        env: std::collections::BTreeMap<String, String>,
-        boot_message: Option<String>,
-        restart_on_crash: bool,
-    ) -> Result<AgentTemplate> {
-        validate_name(name).map_err(invalid)?;
-        if self.state.templates.iter().any(|t| t.name == name) {
-            return Err(StoreError::Conflict(format!(
-                "template '{name}' already exists"
-            )));
-        }
-        let tpl = AgentTemplate {
-            id: gen_id("tpl"),
-            name: name.to_string(),
-            harness,
-            cwd,
-            args,
-            env,
-            boot_message,
-            restart_on_crash,
-            created_at: now_iso(),
-        };
-        self.state.templates.push(tpl.clone());
-        self.emit("template.changed", json!({"template": tpl}));
-        Ok(tpl)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_template(
-        &mut self,
-        key: &str,
-        harness: Option<String>,
-        cwd: Option<String>,
-        args: Option<Vec<String>>,
-        env: Option<std::collections::BTreeMap<String, String>>,
-        boot_message: Option<Option<String>>,
-        restart_on_crash: Option<bool>,
-    ) -> Result<AgentTemplate> {
-        let id = self
-            .resolve_template(key)
-            .ok_or_else(|| not_found(format!("no template '{key}'")))?
-            .id
-            .clone();
-        let t = self
-            .state
-            .templates
-            .iter_mut()
-            .find(|t| t.id == id)
-            .expect("template resolved above");
-        if let Some(h) = harness {
-            t.harness = h;
-        }
-        if let Some(c) = cwd {
-            t.cwd = c;
-        }
-        if let Some(a) = args {
-            t.args = a;
-        }
-        if let Some(e) = env {
-            t.env = e;
-        }
-        if let Some(b) = boot_message {
-            t.boot_message = b;
-        }
-        if let Some(r) = restart_on_crash {
-            t.restart_on_crash = r;
-        }
-        let tpl = t.clone();
-        self.emit("template.changed", json!({"template": tpl}));
-        Ok(tpl)
-    }
-
-    pub fn delete_template(&mut self, key: &str) -> Result<AgentTemplate> {
-        let tpl = self
-            .resolve_template(key)
-            .ok_or_else(|| not_found(format!("no template '{key}'")))?
-            .clone();
-        if self
-            .state
-            .agents
-            .iter()
-            .any(|a| a.template.as_deref() == Some(tpl.id.as_str()))
-        {
-            return Err(StoreError::Conflict(format!(
-                "template '{}' has a live ephemeral agent",
-                tpl.name
-            )));
-        }
-        self.state.templates.retain(|t| t.id != tpl.id);
-        self.emit(
-            "template.changed",
-            json!({"template_id": tpl.id, "removed": true}),
-        );
-        Ok(tpl)
-    }
-
     // ----- columns ---------------------------------------------------------
 
     pub fn create_column(
         &mut self,
+        board: &str,
         name: &str,
         after: Option<&str>,
-        terminal: bool,
+        status: ColumnStatus,
     ) -> Result<Column> {
+        if !self.board_exists(board) {
+            return Err(not_found(format!("no board '{board}'")));
+        }
         if name.trim().is_empty() || name.len() > 64 {
             return Err(invalid("column name must be 1-64 chars"));
         }
@@ -548,7 +488,7 @@ impl Store {
             .state
             .columns
             .iter()
-            .any(|c| c.name.eq_ignore_ascii_case(name))
+            .any(|c| c.board == board && c.name.eq_ignore_ascii_case(name))
         {
             return Err(StoreError::Conflict(format!(
                 "column '{name}' already exists"
@@ -557,12 +497,12 @@ impl Store {
         let order = match after {
             Some(key) => {
                 let after_order = self
-                    .resolve_column(key)
+                    .resolve_column(board, key)
                     .ok_or_else(|| not_found(format!("no column '{key}'")))?
                     .order;
-                // Shift everything after the anchor right.
+                // Shift everything after the anchor right (this board only).
                 for c in &mut self.state.columns {
-                    if c.order > after_order {
+                    if c.board == board && c.order > after_order {
                         c.order += 1;
                     }
                 }
@@ -572,71 +512,90 @@ impl Store {
                 .state
                 .columns
                 .iter()
+                .filter(|c| c.board == board)
                 .map(|c| c.order + 1)
                 .max()
                 .unwrap_or(0),
         };
         let col = Column {
             id: gen_id("c"),
+            board: board.to_string(),
             name: name.to_string(),
             order,
-            transitions_to: Vec::new(),
-            terminal,
+            status,
         };
         self.state.columns.push(col.clone());
         self.emit("column.changed", json!({"column": col}));
         Ok(col)
     }
 
+    /// Update a column by id. `order` repositions it within its board
+    /// (0-based index into the board's column sequence, clamped).
     pub fn update_column(
         &mut self,
-        key: &str,
+        id: &str,
         name: Option<String>,
-        terminal: Option<bool>,
-        transitions_to: Option<Vec<String>>,
+        status: Option<ColumnStatus>,
+        order: Option<u32>,
     ) -> Result<Column> {
-        let id = self
-            .resolve_column(key)
-            .ok_or_else(|| not_found(format!("no column '{key}'")))?
-            .id
+        let board = self
+            .column(id)
+            .ok_or_else(|| not_found(format!("no column '{id}'")))?
+            .board
             .clone();
-        if let Some(ts) = &transitions_to {
-            for t in ts {
-                if !self.state.columns.iter().any(|c| &c.id == t) {
-                    return Err(invalid(format!("unknown transition target '{t}'")));
-                }
-                if t == &id {
-                    return Err(invalid("a column cannot transition to itself"));
-                }
-            }
-        }
-        let c = self
-            .state
-            .columns
-            .iter_mut()
-            .find(|c| c.id == id)
-            .expect("column resolved above");
-        if let Some(n) = name {
+        if let Some(n) = &name {
             if n.trim().is_empty() || n.len() > 64 {
                 return Err(invalid("column name must be 1-64 chars"));
             }
-            c.name = n;
+            if self
+                .state
+                .columns
+                .iter()
+                .any(|c| c.board == board && c.id != id && c.name.eq_ignore_ascii_case(n))
+            {
+                return Err(StoreError::Conflict(format!("column '{n}' already exists")));
+            }
         }
-        if let Some(t) = terminal {
-            c.terminal = t;
+        {
+            let c = self
+                .state
+                .columns
+                .iter_mut()
+                .find(|c| c.id == id)
+                .expect("column resolved above");
+            if let Some(n) = name {
+                c.name = n;
+            }
+            if let Some(s) = status {
+                c.status = s;
+            }
         }
-        if let Some(ts) = transitions_to {
-            c.transitions_to = ts;
+        if let Some(target) = order {
+            // Reposition: rebuild the board's sequence with the column at
+            // `target` (clamped) and renumber densely.
+            let mut seq: Vec<String> = self
+                .columns(&board)
+                .iter()
+                .map(|c| c.id.clone())
+                .filter(|cid| cid != id)
+                .collect();
+            let at = (target as usize).min(seq.len());
+            seq.insert(at, id.to_string());
+            for (idx, cid) in seq.iter().enumerate() {
+                if let Some(c) = self.state.columns.iter_mut().find(|c| &c.id == cid) {
+                    c.order = idx as u32;
+                }
+            }
         }
-        let col = c.clone();
+        let col = self.column(id).expect("column exists").clone();
         self.emit("column.changed", json!({"column": col}));
         Ok(col)
     }
 
-    pub fn delete_column(&mut self, key: &str) -> Result<Column> {
+    pub fn delete_column(&mut self, id: &str) -> Result<Column> {
         let col = self
-            .resolve_column(key)
-            .ok_or_else(|| not_found(format!("no column '{key}'")))?
+            .column(id)
+            .ok_or_else(|| not_found(format!("no column '{id}'")))?
             .clone();
         if self.state.tasks.iter().any(|t| t.column == col.id) {
             return Err(StoreError::Conflict(format!(
@@ -645,9 +604,6 @@ impl Store {
             )));
         }
         self.state.columns.retain(|c| c.id != col.id);
-        for c in &mut self.state.columns {
-            c.transitions_to.retain(|t| t != &col.id);
-        }
         self.emit(
             "column.changed",
             json!({"column_id": col.id, "removed": true}),
@@ -659,27 +615,37 @@ impl Store {
 
     pub fn create_task(
         &mut self,
+        board: &str,
         title: &str,
         description: String,
         parent: Option<String>,
         column: Option<&str>,
     ) -> Result<Task> {
+        if !self.board_exists(board) {
+            return Err(not_found(format!("no board '{board}'")));
+        }
         if title.trim().is_empty() {
             return Err(invalid("task title must not be empty"));
         }
-        if let Some(p) = &parent
-            && self.task(p).is_none()
-        {
-            return Err(not_found(format!("no parent task '{p}'")));
+        if let Some(p) = &parent {
+            let parent_task = self
+                .task(p)
+                .ok_or_else(|| not_found(format!("no parent task '{p}'")))?;
+            if parent_task.board != board {
+                return Err(invalid(format!(
+                    "parent task '{p}' is on board '{}'",
+                    parent_task.board
+                )));
+            }
         }
         let column = match column {
             Some(key) => self
-                .resolve_column(key)
+                .resolve_column(board, key)
                 .ok_or_else(|| not_found(format!("no column '{key}'")))?
                 .id
                 .clone(),
             None => self
-                .columns()
+                .columns(board)
                 .first()
                 .map(|c| c.id.clone())
                 .ok_or_else(|| invalid("board has no columns"))?,
@@ -687,12 +653,12 @@ impl Store {
         let now = now_iso();
         let task = Task {
             id: gen_id("t"),
+            board: board.to_string(),
             parent,
             title: title.to_string(),
             description,
             column,
             assignee: None,
-            origin_template: None,
             worklog: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
@@ -729,69 +695,50 @@ impl Store {
         Ok(task)
     }
 
-    /// Move a task, enforcing the board's transition rules. Entering a
-    /// terminal column queues teardown of an ephemeral assignee.
+    /// Move a task to another column on its board. Movement is free; the
+    /// column's `status` carries the workflow meaning.
     pub fn move_task(&mut self, id: &str, to_key: &str) -> Result<Task> {
-        let to = self
-            .resolve_column(to_key)
-            .ok_or_else(|| not_found(format!("no column '{to_key}'")))?
-            .clone();
         let task = self
             .task(id)
             .ok_or_else(|| not_found(format!("no task '{id}'")))?
             .clone();
-        can_move(&self.state.columns, &task.column, &to.id).map_err(StoreError::Transition)?;
+        let to = self
+            .resolve_column(&task.board, to_key)
+            .ok_or_else(|| not_found(format!("no column '{to_key}' on board '{}'", task.board)))?
+            .id
+            .clone();
         let t = self
             .state
             .tasks
             .iter_mut()
             .find(|t| t.id == id)
             .expect("task resolved above");
-        t.column = to.id.clone();
+        t.column = to;
         t.updated_at = now_iso();
-        let mut task = t.clone();
+        let task = t.clone();
         self.emit("task.moved", json!({"task": task}));
-        if to.terminal
-            && let Some(assignee) = task.assignee.clone()
-            && let Some(agent) = self.agent(&assignee)
-            && agent.kind == AgentKind::Ephemeral
-        {
-            self.clear_assignee(id);
-            self.teardowns.push(Teardown {
-                agent_id: assignee,
-                reason: format!("task {id} completed"),
-                task_id: Some(id.to_string()),
-            });
-            task = self.task(id).expect("task exists").clone();
-        }
         Ok(task)
     }
 
-    /// Assign to an existing agent (manual targeting of ephemerals is refused;
-    /// they belong to their spawning task).
+    /// Assign to an agent. Names resolve within the task's board scope
+    /// (workspace == board or unscoped); an agent bound to another workspace
+    /// is refused.
     pub fn assign_task(&mut self, id: &str, agent_key: &str) -> Result<Task> {
-        let agent = self
-            .resolve_agent(agent_key)
-            .ok_or_else(|| not_found(format!("no agent '{agent_key}'")))?
-            .clone();
-        if agent.kind == AgentKind::Ephemeral {
-            return Err(invalid(
-                "ephemeral agents cannot be assigned manually; assign a template instead",
-            ));
-        }
-        self.assign_to_agent(id, &agent.id, None)
-    }
-
-    /// Low-level assignment used by both manual and template flows.
-    pub fn assign_to_agent(
-        &mut self,
-        id: &str,
-        agent_id: &str,
-        origin_template: Option<String>,
-    ) -> Result<Task> {
-        let task = self
+        let board = self
             .task(id)
-            .ok_or_else(|| not_found(format!("no task '{id}'")))?;
+            .ok_or_else(|| not_found(format!("no task '{id}'")))?
+            .board
+            .clone();
+        let agent = self.resolve_agent_scoped(agent_key, &board)?.clone();
+        if let Some(w) = &agent.workspace
+            && w != &board
+        {
+            return Err(invalid(format!(
+                "agent '{}' belongs to workspace '{w}', not '{board}'",
+                agent.name
+            )));
+        }
+        let task = self.task(id).expect("checked above");
         if let Some(existing) = &task.assignee {
             return Err(StoreError::Conflict(format!(
                 "task '{id}' is already assigned to {existing}; unassign first"
@@ -803,44 +750,114 @@ impl Store {
             .iter_mut()
             .find(|t| t.id == id)
             .expect("task resolved above");
-        t.assignee = Some(agent_id.to_string());
-        t.origin_template = origin_template;
+        t.assignee = Some(agent.id.clone());
         t.updated_at = now_iso();
         let task = t.clone();
         self.emit("task.assigned", json!({"task": task}));
         Ok(task)
     }
 
-    /// Unassign; queues teardown when the assignee was ephemeral.
+    /// Like `resolve_agent`, but name matches prefer the board's scope: an
+    /// unambiguous match among (workspace == board or unscoped) agents wins
+    /// even when the name also exists in other workspaces.
+    fn resolve_agent_scoped(&self, key: &str, board: &str) -> Result<&Agent> {
+        if let Some(a) = self.state.agents.iter().find(|a| a.id == key) {
+            return Ok(a);
+        }
+        let mut scoped = self
+            .state
+            .agents
+            .iter()
+            .filter(|a| a.name == key && a.workspace.as_deref().is_none_or(|w| w == board));
+        match (scoped.next(), scoped.next()) {
+            (Some(a), None) => Ok(a),
+            (Some(_), Some(_)) => Err(StoreError::Conflict(format!(
+                "ambiguous agent name '{key}'; use its id"
+            ))),
+            _ => self.resolve_agent(key), // fall back for a precise error
+        }
+    }
+
+    /// Unassign; idempotent.
     pub fn unassign_task(&mut self, id: &str) -> Result<Task> {
         let task = self
             .task(id)
             .ok_or_else(|| not_found(format!("no task '{id}'")))?
             .clone();
-        let Some(assignee) = task.assignee.clone() else {
-            return Ok(task); // already unassigned — idempotent
-        };
-        self.clear_assignee(id);
-        if let Some(agent) = self.agent(&assignee)
-            && agent.kind == AgentKind::Ephemeral
-        {
-            self.teardowns.push(Teardown {
-                agent_id: assignee,
-                reason: format!("unassigned from task {id}"),
-                task_id: Some(id.to_string()),
-            });
+        if task.assignee.is_none() {
+            return Ok(task);
         }
+        self.clear_assignee(id);
         Ok(self.task(id).expect("task exists").clone())
     }
 
     fn clear_assignee(&mut self, id: &str) {
         if let Some(t) = self.state.tasks.iter_mut().find(|t| t.id == id) {
             t.assignee = None;
-            t.origin_template = None;
             t.updated_at = now_iso();
             let task = t.clone();
             self.emit("task.assigned", json!({"task": task}));
         }
+    }
+
+    /// Move a task (and its subtasks) to another workspace's board. Everything
+    /// lands in the target's first column, unassigned; the root loses its
+    /// parent pointer so no cross-board nesting survives.
+    pub fn reassign_task(&mut self, id: &str, board: &str, author: &str) -> Result<Task> {
+        let task = self
+            .task(id)
+            .ok_or_else(|| not_found(format!("no task '{id}'")))?
+            .clone();
+        if task.board == board {
+            return Ok(task);
+        }
+        self.ensure_board(board)?;
+        let first_column = self
+            .columns(board)
+            .first()
+            .map(|c| c.id.clone())
+            .ok_or_else(|| invalid(format!("board '{board}' has no columns")))?;
+
+        // The task plus all descendants move together.
+        let mut moving = vec![id.to_string()];
+        let mut i = 0;
+        while i < moving.len() {
+            let parent = moving[i].clone();
+            moving.extend(
+                self.state
+                    .tasks
+                    .iter()
+                    .filter(|t| t.parent.as_deref() == Some(parent.as_str()))
+                    .map(|t| t.id.clone()),
+            );
+            i += 1;
+        }
+
+        let now = now_iso();
+        let old_board = task.board.clone();
+        for tid in &moving {
+            let t = self
+                .state
+                .tasks
+                .iter_mut()
+                .find(|t| &t.id == tid)
+                .expect("collected above");
+            t.board = board.to_string();
+            t.column = first_column.clone();
+            t.assignee = None;
+            t.updated_at = now.clone();
+            if tid == id {
+                t.parent = None;
+                t.worklog.push(WorklogEntry {
+                    at: now.clone(),
+                    author: author.to_string(),
+                    text: format!("reassigned from board '{old_board}' to '{board}'"),
+                });
+            }
+            let task = t.clone();
+            self.emit("task.updated", json!({"task": task}));
+        }
+        Ok(self.task(id).expect("task exists").clone())
     }
 
     pub fn delete_task(&mut self, id: &str, recurse: bool) -> Result<()> {
@@ -862,17 +879,6 @@ impl Store {
         }
         for child in children {
             self.delete_task(&child, true)?;
-        }
-        let task = self.task(id).expect("checked above").clone();
-        if let Some(assignee) = &task.assignee
-            && let Some(agent) = self.agent(assignee)
-            && agent.kind == AgentKind::Ephemeral
-        {
-            self.teardowns.push(Teardown {
-                agent_id: assignee.clone(),
-                reason: format!("task {id} deleted"),
-                task_id: None, // the task is being deleted; nothing to worklog
-            });
         }
         self.state.tasks.retain(|t| t.id != id);
         self.emit("task.deleted", json!({"task_id": id}));
@@ -1026,101 +1032,342 @@ mod tests {
         (tmp, store)
     }
 
+    /// A store with board "ws1" already seeded.
+    fn store_ws1() -> (tempfile::TempDir, Store) {
+        let (tmp, mut s) = store();
+        s.ensure_board("ws1").unwrap();
+        s.commit().unwrap();
+        (tmp, s)
+    }
+
     #[test]
-    fn seeds_default_board_and_persists() {
+    fn boards_seed_from_defaults_and_persist() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("state.json");
         let mut s = Store::load_or_init(&path).unwrap();
-        assert_eq!(s.columns().len(), 5);
-        let t = s.create_task("hello", String::new(), None, None).unwrap();
-        assert_eq!(t.column, "c-backlog");
+        assert!(s.columns("ws1").is_empty());
+        s.ensure_board("ws1").unwrap();
+        let cols = s.columns("ws1");
+        assert_eq!(cols.len(), 5);
+        assert_eq!(cols[0].name, "Backlog");
+        assert_eq!(cols[4].status, ColumnStatus::Done);
+        // Idempotent.
+        s.ensure_board("ws1").unwrap();
+        assert_eq!(s.columns("ws1").len(), 5);
+        let t = s
+            .create_task("ws1", "hello", String::new(), None, None)
+            .unwrap();
+        assert_eq!(t.column, cols[0].id);
+        assert_eq!(t.board, "ws1");
         let events = s.commit().unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, "task.created");
-        // Reload sees the task and the seq.
+        assert_eq!(events[0].kind, "board.created");
+        assert_eq!(events.last().unwrap().kind, "task.created");
+        // Reload sees everything.
         let s2 = Store::load_or_init(&path).unwrap();
         assert_eq!(s2.tasks().len(), 1);
-        assert_eq!(s2.seq(), 1);
+        assert_eq!(s2.columns("ws1").len(), 5);
     }
 
     #[test]
-    fn seq_is_monotonic_across_mutations() {
-        let (_tmp, mut s) = store();
-        let t = s.create_task("a", String::new(), None, None).unwrap();
-        s.move_task(&t.id, "c-ready").unwrap();
-        let events = s.commit().unwrap();
-        let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
-        assert_eq!(seqs, vec![1, 2]);
+    fn incompatible_state_file_is_backed_up() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("state.json");
+        std::fs::write(&path, r#"{"version":1,"seq":9,"columns":[]}"#).unwrap();
+        let s = Store::load_or_init(&path).unwrap();
+        assert_eq!(s.seq(), 0, "fresh state");
+        assert!(tmp.path().join("state.json.bak").exists());
     }
 
     #[test]
-    fn transition_rules_are_enforced() {
-        let (_tmp, mut s) = store();
-        let t = s.create_task("a", String::new(), None, None).unwrap();
-        let err = s.move_task(&t.id, "c-done").unwrap_err();
-        assert!(matches!(err, StoreError::Transition(_)), "{err}");
-        // Column resolution by name works too.
-        s.move_task(&t.id, "Ready").unwrap();
-        assert_eq!(s.task(&t.id).unwrap().column, "c-ready");
-    }
-
-    #[test]
-    fn assign_and_unassign_persistent() {
-        let (_tmp, mut s) = store();
-        let agent = s
-            .register_agent(None, Some("dev"), None, None, Some(1), None)
+    fn boards_are_isolated_and_deletable() {
+        let (_tmp, mut s) = store_ws1();
+        s.ensure_board("ws2").unwrap();
+        let t1 = s
+            .create_task("ws1", "one", String::new(), None, None)
             .unwrap();
-        let t = s.create_task("a", String::new(), None, None).unwrap();
-        s.assign_task(&t.id, "dev").unwrap();
-        let err = s.assign_task(&t.id, &agent.id).unwrap_err();
-        assert!(matches!(err, StoreError::Conflict(_)));
-        s.unassign_task(&t.id).unwrap();
-        assert!(s.task(&t.id).unwrap().assignee.is_none());
-        assert!(s.take_teardowns().is_empty());
+        let t2 = s
+            .create_task("ws2", "two", String::new(), None, None)
+            .unwrap();
+        // Columns are per-board: ws1's column ids don't resolve on ws2.
+        assert!(s.resolve_column("ws2", &t1.column).is_none());
+        // Cross-board move rejected (column not on task's board).
+        assert!(matches!(
+            s.move_task(&t1.id, &t2.column).unwrap_err(),
+            StoreError::NotFound(_)
+        ));
+        // Delete cascades.
+        s.delete_board("ws1").unwrap();
+        assert!(s.task(&t1.id).is_none());
+        assert!(s.columns("ws1").is_empty());
+        assert!(s.task(&t2.id).is_some(), "other board untouched");
+        // Recreating reseeds fresh columns.
+        s.ensure_board("ws1").unwrap();
+        assert_eq!(s.columns("ws1").len(), 5);
     }
 
     #[test]
-    fn terminal_move_tears_down_ephemeral_assignee() {
+    fn movement_is_free_within_a_board() {
+        let (_tmp, mut s) = store_ws1();
+        let t = s
+            .create_task("ws1", "a", String::new(), None, None)
+            .unwrap();
+        // Straight from Backlog to Done — no transition rules.
+        s.move_task(&t.id, "Done").unwrap();
+        let done = s.resolve_column("ws1", "Done").unwrap();
+        assert_eq!(s.task(&t.id).unwrap().column, done.id);
+        assert_eq!(done.status, ColumnStatus::Done);
+        // And back.
+        s.move_task(&t.id, "Backlog").unwrap();
+    }
+
+    #[test]
+    fn reassign_moves_subtree_and_clears_assignment() {
+        let (_tmp, mut s) = store_ws1();
+        s.register_agent(
+            None,
+            Some("dev"),
+            Some("ws1".into()),
+            None,
+            None,
+            Some(1),
+            None,
+        )
+        .unwrap();
+        let root = s
+            .create_task("ws1", "root", String::new(), None, None)
+            .unwrap();
+        let child = s
+            .create_task("ws1", "child", String::new(), Some(root.id.clone()), None)
+            .unwrap();
+        s.assign_task(&root.id, "dev").unwrap();
+        // Target board auto-created.
+        let moved = s.reassign_task(&root.id, "ws2", ACTOR_USER).unwrap();
+        assert_eq!(moved.board, "ws2");
+        assert!(moved.assignee.is_none());
+        assert_eq!(moved.column, s.columns("ws2")[0].id);
+        assert!(
+            moved
+                .worklog
+                .iter()
+                .any(|w| w.text.contains("reassigned from board 'ws1'"))
+        );
+        let child = s.task(&child.id).unwrap();
+        assert_eq!(child.board, "ws2");
+        assert_eq!(child.parent.as_deref(), Some(root.id.as_str()));
+        // Same-board reassign is a no-op.
+        let again = s.reassign_task(&root.id, "ws2", ACTOR_USER).unwrap();
+        assert_eq!(again.updated_at, moved.updated_at);
+    }
+
+    #[test]
+    fn defaults_roundtrip_and_seed_new_boards() {
         let (_tmp, mut s) = store();
-        let tpl = s
-            .create_template(
-                "worker",
-                "claude".into(),
-                "/tmp".into(),
-                vec![],
-                Default::default(),
+        s.set_default_columns(vec![
+            DefaultColumn {
+                name: "Now".into(),
+                status: ColumnStatus::InProgress,
+            },
+            DefaultColumn {
+                name: "Later".into(),
+                status: ColumnStatus::Todo,
+            },
+        ])
+        .unwrap();
+        s.ensure_board("ws9").unwrap();
+        let cols = s.columns("ws9");
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].name, "Now");
+        assert_eq!(cols[0].status, ColumnStatus::InProgress);
+        // Validation.
+        assert!(s.set_default_columns(vec![]).is_err());
+        assert!(
+            s.set_default_columns(vec![
+                DefaultColumn {
+                    name: "A".into(),
+                    status: ColumnStatus::Todo
+                },
+                DefaultColumn {
+                    name: "a".into(),
+                    status: ColumnStatus::Todo
+                },
+            ])
+            .is_err(),
+            "case-insensitive duplicate"
+        );
+    }
+
+    #[test]
+    fn agent_identity_is_name_and_workspace() {
+        let (_tmp, mut s) = store_ws1();
+        s.ensure_board("ws2").unwrap();
+        let a1 = s
+            .register_agent(
                 None,
-                false,
+                Some("dev"),
+                Some("ws1".into()),
+                None,
+                None,
+                None,
+                None,
             )
             .unwrap();
-        let agent = s.create_ephemeral_agent(&tpl);
-        let t = s.create_task("a", String::new(), None, None).unwrap();
-        s.assign_to_agent(&t.id, &agent.id, Some(tpl.id.clone()))
+        let a2 = s
+            .register_agent(
+                None,
+                Some("dev"),
+                Some("ws2".into()),
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
-        // Template delete refused while the instance lives.
+        assert_ne!(a1.id, a2.id, "same name, different workspaces");
+        // Re-register upserts the same record.
+        let again = s
+            .register_agent(
+                None,
+                Some("dev"),
+                Some("ws1".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(again.id, a1.id);
+        // Ambiguous bare-name resolution is a conflict…
         assert!(matches!(
-            s.delete_template("worker").unwrap_err(),
+            s.resolve_agent("dev").unwrap_err(),
             StoreError::Conflict(_)
         ));
-        // Walk to done.
-        s.move_task(&t.id, "c-ready").unwrap();
-        s.move_task(&t.id, "c-in-progress").unwrap();
-        s.move_task(&t.id, "c-review").unwrap();
-        s.move_task(&t.id, "c-done").unwrap();
-        let teardowns = s.take_teardowns();
-        assert_eq!(teardowns.len(), 1);
-        assert_eq!(teardowns[0].agent_id, agent.id);
-        assert!(s.task(&t.id).unwrap().assignee.is_none());
-        // Once the daemon removes the agent, the template can go.
-        s.remove_agent(&agent.id).unwrap();
-        s.delete_template("worker").unwrap();
+        // …but assignment scoped to a board resolves.
+        let t = s
+            .create_task("ws1", "a", String::new(), None, None)
+            .unwrap();
+        let assigned = s.assign_task(&t.id, "dev").unwrap();
+        assert_eq!(assigned.assignee.as_deref(), Some(a1.id.as_str()));
+        // Assigning an agent from another workspace is refused.
+        s.unassign_task(&t.id).unwrap();
+        assert!(matches!(
+            s.assign_task(&t.id, &a2.id).unwrap_err(),
+            StoreError::Invalid(_)
+        ));
+        // Unscoped agents are assignable anywhere.
+        s.register_agent(None, Some("roamer"), None, None, None, None, None)
+            .unwrap();
+        s.assign_task(&t.id, "roamer").unwrap();
+    }
+
+    #[test]
+    fn board_snapshot_scopes_agents_and_tasks() {
+        let (_tmp, mut s) = store_ws1();
+        s.ensure_board("ws2").unwrap();
+        s.register_agent(
+            None,
+            Some("one"),
+            Some("ws1".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        s.register_agent(
+            None,
+            Some("two"),
+            Some("ws2".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        s.register_agent(None, Some("free"), None, None, None, None, None)
+            .unwrap();
+        s.create_task("ws2", "other", String::new(), None, None)
+            .unwrap();
+        let b = s.board("ws1");
+        assert_eq!(b["board"]["id"], "ws1");
+        assert_eq!(b["tasks"].as_array().unwrap().len(), 0);
+        let names: Vec<&str> = b["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["one", "free"]);
+    }
+
+    #[test]
+    fn column_crud_scoped_to_board() {
+        let (_tmp, mut s) = store_ws1();
+        s.ensure_board("ws2").unwrap();
+        let col = s
+            .create_column("ws1", "Blocked", Some("Ready"), ColumnStatus::Todo)
+            .unwrap();
+        assert_eq!(col.order, 2); // after Ready
+        let names: Vec<String> = s.columns("ws1").iter().map(|c| c.name.clone()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Backlog",
+                "Ready",
+                "Blocked",
+                "In Progress",
+                "Review",
+                "Done"
+            ]
+        );
+        // ws2 untouched.
+        assert_eq!(s.columns("ws2").len(), 5);
+        // Same name is fine on another board.
+        s.create_column("ws2", "Blocked", None, ColumnStatus::Todo)
+            .unwrap();
+        // Duplicate within the board is not.
+        assert!(matches!(
+            s.create_column("ws1", "blocked", None, ColumnStatus::Todo)
+                .unwrap_err(),
+            StoreError::Conflict(_)
+        ));
+        // Reorder: move Blocked to the front.
+        s.update_column(&col.id, None, None, Some(0)).unwrap();
+        let names: Vec<String> = s.columns("ws1").iter().map(|c| c.name.clone()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Blocked",
+                "Backlog",
+                "Ready",
+                "In Progress",
+                "Review",
+                "Done"
+            ]
+        );
+        // Status edit.
+        let updated = s
+            .update_column(&col.id, None, Some(ColumnStatus::InProgress), None)
+            .unwrap();
+        assert_eq!(updated.status, ColumnStatus::InProgress);
+        // Occupied columns can't be deleted.
+        let t = s
+            .create_task("ws1", "x", String::new(), None, Some("Blocked"))
+            .unwrap();
+        assert!(matches!(
+            s.delete_column(&col.id).unwrap_err(),
+            StoreError::Conflict(_)
+        ));
+        s.delete_task(&t.id, false).unwrap();
+        s.delete_column(&col.id).unwrap();
     }
 
     #[test]
     fn subtasks_block_delete_unless_recursive() {
-        let (_tmp, mut s) = store();
-        let parent = s.create_task("p", String::new(), None, None).unwrap();
-        s.create_task("c", String::new(), Some(parent.id.clone()), None)
+        let (_tmp, mut s) = store_ws1();
+        let parent = s
+            .create_task("ws1", "p", String::new(), None, None)
+            .unwrap();
+        s.create_task("ws1", "c", String::new(), Some(parent.id.clone()), None)
             .unwrap();
         assert!(matches!(
             s.delete_task(&parent.id, false).unwrap_err(),
@@ -1128,13 +1375,22 @@ mod tests {
         ));
         s.delete_task(&parent.id, true).unwrap();
         assert!(s.tasks().is_empty());
+        // Cross-board parenting is rejected at creation.
+        s.ensure_board("ws2").unwrap();
+        let p2 = s
+            .create_task("ws2", "p2", String::new(), None, None)
+            .unwrap();
+        assert!(
+            s.create_task("ws1", "c2", String::new(), Some(p2.id), None)
+                .is_err()
+        );
     }
 
     #[test]
     fn mail_flow() {
         let (_tmp, mut s) = store();
         let agent = s
-            .register_agent(None, Some("dev"), None, None, None, None)
+            .register_agent(None, Some("dev"), None, None, None, None, None)
             .unwrap();
         let msg = s.send_mail("user", &agent.id, None, "hello").unwrap();
         assert_eq!(s.list_mail(&agent.id, true).len(), 1);
@@ -1151,52 +1407,5 @@ mod tests {
         // Prune removes acked mail with an old cutoff of 0 days.
         let removed = s.prune_mail(0).unwrap();
         assert_eq!(removed, 1);
-    }
-
-    #[test]
-    fn column_crud_and_rules() {
-        let (_tmp, mut s) = store();
-        let col = s.create_column("Blocked", Some("c-ready"), false).unwrap();
-        assert_eq!(col.order, 2); // after ready
-        // in-progress shifted right
-        let cols = s.columns();
-        let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "Backlog",
-                "Ready",
-                "Blocked",
-                "In Progress",
-                "Review",
-                "Done"
-            ]
-        );
-        // Wire it into the rules.
-        s.update_column(
-            "c-ready",
-            None,
-            None,
-            Some(vec![
-                "c-in-progress".into(),
-                "c-backlog".into(),
-                col.id.clone(),
-            ]),
-        )
-        .unwrap();
-        let t = s
-            .create_task("a", String::new(), None, Some("Ready"))
-            .unwrap();
-        s.move_task(&t.id, "Blocked").unwrap();
-        // Occupied columns can't be deleted.
-        assert!(matches!(
-            s.delete_column("Blocked").unwrap_err(),
-            StoreError::Conflict(_)
-        ));
-        // Self-transitions rejected.
-        assert!(
-            s.update_column(&col.id, None, None, Some(vec![col.id.clone()]))
-                .is_err()
-        );
     }
 }

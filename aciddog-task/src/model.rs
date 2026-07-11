@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
 /// Actor strings used in `from`/`to`/`author` fields on the wire:
@@ -7,13 +5,6 @@ use serde::{Deserialize, Serialize};
 /// three are unambiguous in one string field.
 pub const ACTOR_USER: &str = "user";
 pub const ACTOR_SYSTEM: &str = "system";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentKind {
-    Persistent,
-    Ephemeral,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,11 +17,11 @@ pub enum AgentStatus {
 pub struct Agent {
     pub id: String,
     pub name: String,
-    pub kind: AgentKind,
-    pub status: AgentStatus,
-    /// Ephemeral only: the template this instance was spawned from.
+    /// The web workspace (== board id) this agent belongs to. `None` for
+    /// manually registered CLI agents, which stay assignable on any board.
     #[serde(default)]
-    pub template: Option<String>,
+    pub workspace: Option<String>,
+    pub status: AgentStatus,
     #[serde(default)]
     pub harness: Option<String>,
     #[serde(default)]
@@ -44,46 +35,55 @@ pub struct Agent {
     /// mirrored by the daemon's monitor.
     #[serde(default)]
     pub run_state: Option<String>,
-    /// Ephemeral only: pid of the detached `aciddog-run` process the daemon spawned.
-    #[serde(default)]
-    pub spawned_pid: Option<u32>,
-    /// Ephemeral only: set once the crash path has respawned this assignment.
-    #[serde(default)]
-    pub respawned: bool,
     pub registered_at: String,
     pub last_seen_at: String,
 }
 
+/// One kanban board per web workspace; the id IS the workspace id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentTemplate {
+pub struct Board {
     pub id: String,
-    pub name: String,
-    pub harness: String,
-    /// Working directory for spawned sessions.
-    pub cwd: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    /// Delivered to the new agent's mailbox on spawn.
-    #[serde(default)]
-    pub boot_message: Option<String>,
-    #[serde(default)]
-    pub restart_on_crash: bool,
     pub created_at: String,
+}
+
+/// The core workflow status a column maps to. Custom column names stay purely
+/// cosmetic for agent automation: entering a `done` column completes the task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnStatus {
+    Todo,
+    InProgress,
+    Done,
+}
+
+impl ColumnStatus {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "todo" => Ok(ColumnStatus::Todo),
+            "in_progress" => Ok(ColumnStatus::InProgress),
+            "done" => Ok(ColumnStatus::Done),
+            other => Err(format!(
+                "invalid status '{other}' (todo | in_progress | done)"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Column {
     pub id: String,
+    /// The board (workspace) this column belongs to.
+    pub board: String,
     pub name: String,
     pub order: u32,
-    /// Columns tasks here may move to. Empty = no moves out.
-    #[serde(default)]
-    pub transitions_to: Vec<String>,
-    /// Entering this column completes the task (tears down an ephemeral assignee).
-    #[serde(default)]
-    pub terminal: bool,
+    pub status: ColumnStatus,
+}
+
+/// A column blueprint applied to newly created boards.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DefaultColumn {
+    pub name: String,
+    pub status: ColumnStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,7 +97,9 @@ pub struct WorklogEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
-    /// Subtask nesting by parent pointer.
+    /// The board (workspace) this task lives on.
+    pub board: String,
+    /// Subtask nesting by parent pointer (same board only).
     #[serde(default)]
     pub parent: Option<String>,
     pub title: String,
@@ -107,9 +109,6 @@ pub struct Task {
     /// Assigned agent id.
     #[serde(default)]
     pub assignee: Option<String>,
-    /// Set when the assignee was spawned from a template.
-    #[serde(default)]
-    pub origin_template: Option<String>,
     #[serde(default)]
     pub worklog: Vec<WorklogEntry>,
     pub created_at: String,
@@ -137,7 +136,7 @@ pub fn now_iso() -> String {
 }
 
 /// `<prefix>-<12 hex chars>` from /dev/urandom: `t-` task, `a-` agent,
-/// `tpl-` template, `c-` column, `m-` message.
+/// `c-` column, `m-` message.
 pub fn gen_id(prefix: &str) -> String {
     use std::io::Read;
     let mut buf = [0u8; 6];
@@ -176,55 +175,33 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Enforce the board's transition rules. Moving a task to its own column is a
-/// no-op and always allowed.
-pub fn can_move(columns: &[Column], from: &str, to: &str) -> Result<(), String> {
-    if from == to {
-        return Ok(());
-    }
-    let from_col = columns
-        .iter()
-        .find(|c| c.id == from)
-        .ok_or_else(|| format!("unknown column '{from}'"))?;
-    if !columns.iter().any(|c| c.id == to) {
-        return Err(format!("unknown column '{to}'"));
-    }
-    if !from_col.transitions_to.iter().any(|t| t == to) {
+/// Board ids are web workspace ids (`ws3`, store slugs, …) — not kebab-cased,
+/// so only structural safety is enforced.
+pub fn validate_board_id(id: &str) -> Result<(), String> {
+    let ok = !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id.chars().all(|c| !c.is_control());
+    if !ok {
         return Err(format!(
-            "transition not allowed: '{}' does not allow moves to '{to}'",
-            from_col.name
+            "invalid board id '{id}' (1-128 chars, no control characters, no leading '-')"
         ));
     }
     Ok(())
 }
 
-/// Default board seeded on first run.
-pub fn default_board() -> Vec<Column> {
-    let col = |id: &str, name: &str, order: u32, to: &[&str], terminal: bool| Column {
-        id: id.into(),
+/// Default-columns blueprint seeded into fresh daemon state.
+pub fn default_column_seed() -> Vec<DefaultColumn> {
+    let col = |name: &str, status: ColumnStatus| DefaultColumn {
         name: name.into(),
-        order,
-        transitions_to: to.iter().map(|s| s.to_string()).collect(),
-        terminal,
+        status,
     };
     vec![
-        col("c-backlog", "Backlog", 0, &["c-ready"], false),
-        col(
-            "c-ready",
-            "Ready",
-            1,
-            &["c-in-progress", "c-backlog"],
-            false,
-        ),
-        col(
-            "c-in-progress",
-            "In Progress",
-            2,
-            &["c-review", "c-ready"],
-            false,
-        ),
-        col("c-review", "Review", 3, &["c-done", "c-in-progress"], false),
-        col("c-done", "Done", 4, &[], true),
+        col("Backlog", ColumnStatus::Todo),
+        col("Ready", ColumnStatus::Todo),
+        col("In Progress", ColumnStatus::InProgress),
+        col("Review", ColumnStatus::InProgress),
+        col("Done", ColumnStatus::Done),
     ]
 }
 
@@ -260,25 +237,26 @@ mod tests {
     }
 
     #[test]
-    fn default_board_transitions() {
-        let cols = default_board();
-        // Forward path.
-        assert!(can_move(&cols, "c-backlog", "c-ready").is_ok());
-        assert!(can_move(&cols, "c-ready", "c-in-progress").is_ok());
-        assert!(can_move(&cols, "c-in-progress", "c-review").is_ok());
-        assert!(can_move(&cols, "c-review", "c-done").is_ok());
-        // Backward steps that are allowed.
-        assert!(can_move(&cols, "c-review", "c-in-progress").is_ok());
-        // Skips and exits from terminal are rejected.
-        assert!(can_move(&cols, "c-backlog", "c-done").is_err());
-        assert!(can_move(&cols, "c-done", "c-backlog").is_err());
-        // Same column is a no-op.
-        assert!(can_move(&cols, "c-done", "c-done").is_ok());
-        // Unknown columns are rejected.
-        assert!(can_move(&cols, "c-nope", "c-done").is_err());
-        assert!(can_move(&cols, "c-backlog", "c-nope").is_err());
-        // Exactly one terminal column.
-        assert_eq!(cols.iter().filter(|c| c.terminal).count(), 1);
+    fn board_id_validation() {
+        for ok in ["ws1", "my workspace", "a-b_c.d", &"x".repeat(128)] {
+            assert!(validate_board_id(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "-x", "a\nb", "a\tb", &"x".repeat(129)] {
+            assert!(validate_board_id(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn default_seed_shape() {
+        let seed = default_column_seed();
+        assert_eq!(seed.len(), 5);
+        assert_eq!(seed[0].name, "Backlog");
+        assert_eq!(
+            seed.iter()
+                .filter(|c| c.status == ColumnStatus::Done)
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -286,22 +264,33 @@ mod tests {
         let agent = Agent {
             id: "a-1".into(),
             name: "dev".into(),
-            kind: AgentKind::Ephemeral,
+            workspace: Some("ws1".into()),
             status: AgentStatus::Online,
-            template: Some("tpl-1".into()),
             harness: Some("claude".into()),
             cwd: None,
             run_pid: Some(42),
             run_socket: None,
             run_state: Some("idle".into()),
-            spawned_pid: None,
-            respawned: false,
             registered_at: now_iso(),
             last_seen_at: now_iso(),
         };
         let v = serde_json::to_value(&agent).unwrap();
-        assert_eq!(v["kind"], "ephemeral");
+        assert_eq!(v["workspace"], "ws1");
         assert_eq!(v["status"], "online");
         assert_eq!(v["run_pid"], 42);
+
+        let col = Column {
+            id: "c-1".into(),
+            board: "ws1".into(),
+            name: "In Progress".into(),
+            order: 2,
+            status: ColumnStatus::InProgress,
+        };
+        let v = serde_json::to_value(&col).unwrap();
+        assert_eq!(v["board"], "ws1");
+        assert_eq!(v["status"], "in_progress");
+
+        assert_eq!(ColumnStatus::parse("done"), Ok(ColumnStatus::Done));
+        assert!(ColumnStatus::parse("terminal").is_err());
     }
 }

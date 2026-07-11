@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "aciddog-task",
     version,
-    about = "Agent task manager: kanban board, mailboxes and ephemeral agents"
+    about = "Agent task manager: per-workspace kanban boards and mailboxes"
 )]
 pub struct Cli {
     /// Path to config file (default: ~/.config/aciddog-task/config.wcl)
@@ -30,14 +30,18 @@ pub enum Command {
     /// Manage agent registrations
     #[command(subcommand)]
     Agent(AgentCmd),
-    /// Manage ephemeral agent templates
-    #[command(subcommand)]
-    Template(TemplateCmd),
-    /// Manage kanban columns and transition rules
+    /// Manage a board's kanban columns
     #[command(subcommand)]
     Column(ColumnCmd),
-    /// Show the kanban board (columns × tasks)
-    Board,
+    /// Show a workspace's kanban board (columns × tasks)
+    Board {
+        /// Board (workspace) id; default: $ACIDDOG_TASK_WORKSPACE
+        #[arg(long)]
+        board: Option<String>,
+    },
+    /// Manage the default columns applied to new boards
+    #[command(subcommand)]
+    Defaults(DefaultsCmd),
     /// Manage tasks
     #[command(subcommand)]
     Task(TaskCmd),
@@ -66,7 +70,7 @@ pub enum Command {
 
 #[derive(Subcommand, Debug)]
 pub enum AgentCmd {
-    /// Register (or re-announce) a persistent agent
+    /// Register (or re-announce) an agent
     Register {
         /// Agent name (lowercase kebab-case)
         name: String,
@@ -74,15 +78,23 @@ pub enum AgentCmd {
         harness: Option<String>,
         #[arg(long)]
         cwd: Option<String>,
+        /// Workspace (board) this agent belongs to;
+        /// default: $ACIDDOG_TASK_WORKSPACE when set
+        #[arg(long)]
+        workspace: Option<String>,
     },
-    /// Mark an agent offline (persistent) or tear it down (ephemeral)
+    /// Mark an agent offline (registration kept)
     Deregister {
         /// Agent id or name
         agent: String,
     },
     /// List registered agents
-    List,
-    /// Delete a persistent agent registration
+    List {
+        /// Only agents of this workspace
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+    /// Delete an agent registration
     Remove {
         /// Agent id or name
         agent: String,
@@ -90,95 +102,54 @@ pub enum AgentCmd {
 }
 
 #[derive(Subcommand, Debug)]
-pub enum TemplateCmd {
-    /// Create an ephemeral agent template
-    Add {
-        /// Template name (lowercase kebab-case)
-        name: String,
-        /// Harness to run (claude | codex | copilot | opencode | pi | omp)
-        #[arg(long)]
-        harness: String,
-        /// Working directory for spawned sessions
-        #[arg(long)]
-        cwd: String,
-        /// Extra argument passed to the harness (repeatable)
-        #[arg(long = "arg")]
-        args: Vec<String>,
-        /// Extra environment variable KEY=VALUE (repeatable)
-        #[arg(long = "env")]
-        env: Vec<String>,
-        /// Message delivered to the agent's mailbox on spawn
-        #[arg(long)]
-        boot_message: Option<String>,
-        /// Respawn once if the agent crashes mid-task
-        #[arg(long)]
-        restart_on_crash: bool,
-    },
-    /// List templates
-    List,
-    /// Show one template
-    Show {
-        /// Template id or name
-        template: String,
-    },
-    /// Edit template fields
-    Edit {
-        /// Template id or name
-        template: String,
-        #[arg(long)]
-        harness: Option<String>,
-        #[arg(long)]
-        cwd: Option<String>,
-        /// Replace the argument list (repeatable)
-        #[arg(long = "arg")]
-        args: Option<Vec<String>>,
-        /// Replace the env list KEY=VALUE (repeatable)
-        #[arg(long = "env")]
-        env: Option<Vec<String>>,
-        #[arg(long)]
-        boot_message: Option<String>,
-        #[arg(long)]
-        restart_on_crash: Option<bool>,
-    },
-    /// Delete a template
-    Rm {
-        /// Template id or name
-        template: String,
+pub enum DefaultsCmd {
+    /// Show the default columns for new boards
+    Show,
+    /// Replace the default columns: NAME=todo|in_progress|done …
+    Set {
+        /// Columns in order, e.g. "Backlog=todo" "Doing=in_progress" "Done=done"
+        columns: Vec<String>,
     },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum ColumnCmd {
-    /// List columns in board order
-    List,
-    /// Add a column
+    /// List a board's columns in order
+    List {
+        /// Board (workspace) id; default: $ACIDDOG_TASK_WORKSPACE
+        #[arg(long)]
+        board: Option<String>,
+    },
+    /// Add a column to a board
     Add {
         /// Column name
         name: String,
         /// Place after this column (id or name); default: end of board
         #[arg(long)]
         after: Option<String>,
-        /// Entering this column completes the task (tears down ephemeral agents)
+        /// Workflow status this column maps to
+        #[arg(long, default_value = "todo")]
+        status: String,
+        /// Board (workspace) id; default: $ACIDDOG_TASK_WORKSPACE
         #[arg(long)]
-        terminal: bool,
+        board: Option<String>,
     },
     /// Remove a column (must be empty)
     Rm {
         /// Column id or name
         column: String,
+        /// Board (workspace) id; default: $ACIDDOG_TASK_WORKSPACE
+        #[arg(long)]
+        board: Option<String>,
     },
     /// Rename a column
     Rename {
         /// Column id or name
         column: String,
         new_name: String,
-    },
-    /// Replace which columns tasks may move to from a column
-    Allow {
-        /// Source column (id or name)
-        from: String,
-        /// Destination columns (ids or names); empty = no moves out
-        to: Vec<String>,
+        /// Board (workspace) id; default: $ACIDDOG_TASK_WORKSPACE
+        #[arg(long)]
+        board: Option<String>,
     },
 }
 
@@ -195,12 +166,18 @@ pub enum TaskCmd {
         /// Column (id or name); default: first column
         #[arg(long)]
         column: Option<String>,
+        /// Board (workspace) id; default: $ACIDDOG_TASK_WORKSPACE
+        #[arg(long)]
+        board: Option<String>,
     },
     /// Show a task with worklog and subtasks
     Show { id: String },
     /// List tasks
     List {
-        /// Filter by column (id or name)
+        /// Filter by board (workspace) id
+        #[arg(long)]
+        board: Option<String>,
+        /// Filter by column (id or name; needs --board for names)
         #[arg(long)]
         column: Option<String>,
         /// Filter by assignee (agent id or name)
@@ -228,26 +205,30 @@ pub enum TaskCmd {
         #[arg(long)]
         recurse: bool,
     },
-    /// Move a task to another column (transition rules apply)
+    /// Move a task to another column on its board
     Move {
         id: String,
         /// Destination column (id or name)
         to: String,
     },
-    /// Assign a task to an agent or spawn an ephemeral agent from a template
+    /// Assign a task to an agent
     Assign {
         id: String,
         /// Agent (id or name)
-        #[arg(long, conflicts_with = "template")]
-        agent: Option<String>,
-        /// Template (id or name) — spawns an ephemeral agent for this task
         #[arg(long)]
-        template: Option<String>,
+        agent: String,
     },
-    /// Unassign a task (tears down an ephemeral assignee)
+    /// Unassign a task
     Unassign { id: String },
-    /// Move a task to the terminal column (complete it)
+    /// Move a task to its board's first done column (complete it)
     Done { id: String },
+    /// Move a task (and its subtasks) to another workspace's board
+    Reassign {
+        id: String,
+        /// Target board (workspace) id
+        #[arg(long)]
+        board: String,
+    },
     /// Append a worklog entry
     Log { id: String, text: String },
 }

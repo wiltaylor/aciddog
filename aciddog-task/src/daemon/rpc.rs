@@ -2,8 +2,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::store::StoreError;
-use super::{Shared, spawn};
-use crate::model::{ACTOR_USER, now_iso};
+use super::{Shared, monitor};
+use crate::model::{ACTOR_USER, ColumnStatus, DefaultColumn, now_iso};
 
 #[derive(Debug, Deserialize)]
 pub struct Request {
@@ -40,7 +40,6 @@ impl From<StoreError> for RpcError {
         let code = match &e {
             StoreError::NotFound(_) => -32004,
             StoreError::Invalid(_) => -32602,
-            StoreError::Transition(_) => -32020,
             StoreError::Conflict(_) => -32009,
             StoreError::Io(_) => -32603,
         };
@@ -88,12 +87,13 @@ fn p_str_vec(params: &Value, key: &str) -> Option<Vec<String>> {
     })
 }
 
-fn p_env(params: &Value, key: &str) -> Option<std::collections::BTreeMap<String, String>> {
-    params.get(key).and_then(Value::as_object).map(|o| {
-        o.iter()
-            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-            .collect()
-    })
+fn p_status(params: &Value, key: &str) -> Result<Option<ColumnStatus>, RpcError> {
+    match p_str(params, key) {
+        Some(s) => ColumnStatus::parse(&s)
+            .map(Some)
+            .map_err(RpcError::invalid_params),
+        None => Ok(None),
+    }
 }
 
 fn to_value<T: serde::Serialize>(v: &T) -> Value {
@@ -120,6 +120,7 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
                 s.register_agent(
                     id.as_deref(),
                     name.as_deref(),
+                    p_str(&params, "workspace"),
                     p_str(&params, "harness"),
                     p_str(&params, "cwd"),
                     p_u64(&params, "run_pid").map(|p| p as u32),
@@ -127,7 +128,7 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
                 )
             })?;
             if let Some(socket) = agent.run_socket.clone() {
-                tokio::spawn(spawn::monitor_state(
+                tokio::spawn(monitor::monitor_state(
                     shared.clone(),
                     agent.id.clone(),
                     socket,
@@ -142,127 +143,97 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
         }
         "agent.remove" => {
             let key = p_str_req(&params, "id")?;
-            let agent = shared
-                .read(|s| s.resolve_agent(&key).cloned())
-                .ok_or_else(|| RpcError::from(StoreError::NotFound(format!("no agent '{key}'"))))?;
+            let agent = shared.read(|s| s.resolve_agent(&key).cloned())?;
             let agent = shared.mutate(|s| s.remove_agent(&agent.id))?;
             Ok(json!({"agent": agent}))
         }
-        "agent.list" => Ok(json!({"agents": shared.read(|s| s.agents().to_vec())})),
+        "agent.list" => {
+            let workspace = p_str(&params, "workspace");
+            let agents = shared.read(|s| {
+                s.agents()
+                    .iter()
+                    .filter(|a| {
+                        workspace
+                            .as_deref()
+                            .is_none_or(|w| a.workspace.as_deref() == Some(w))
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+            Ok(json!({"agents": agents}))
+        }
         "agent.get" => {
             let key = p_str_req(&params, "id")?;
-            let agent = shared
-                .read(|s| s.resolve_agent(&key).cloned())
-                .ok_or_else(|| RpcError::from(StoreError::NotFound(format!("no agent '{key}'"))))?;
+            let agent = shared.read(|s| s.resolve_agent(&key).cloned())?;
             Ok(json!({"agent": agent}))
         }
 
-        // ----- templates ---------------------------------------------------
-        "template.create" => {
-            let name = p_str_req(&params, "name")?;
-            let harness = p_str_req(&params, "harness")?;
-            let cwd = p_str_req(&params, "cwd")?;
-            let tpl = shared.mutate(|s| {
-                s.create_template(
-                    &name,
-                    harness.clone(),
-                    cwd.clone(),
-                    p_str_vec(&params, "args").unwrap_or_default(),
-                    p_env(&params, "env").unwrap_or_default(),
-                    p_str(&params, "boot_message"),
-                    p_bool(&params, "restart_on_crash").unwrap_or(false),
-                )
+        // ----- boards --------------------------------------------------------
+        "board.get" => {
+            let board = p_str_req(&params, "board")?;
+            // Lazily create the board on first view; a no-op mutate when it
+            // already exists (commit only saves when events are pending).
+            shared.mutate(|s| s.ensure_board(&board))?;
+            Ok(shared.read(|s| s.board(&board)))
+        }
+        "board.delete" => {
+            let board = p_str_req(&params, "board")?;
+            shared.mutate(|s| s.delete_board(&board))?;
+            Ok(json!({"deleted": board}))
+        }
+
+        // ----- defaults ------------------------------------------------------
+        "defaults.get" => Ok(json!({"columns": shared.read(|s| s.default_columns().to_vec())})),
+        "defaults.set" => {
+            let raw = params
+                .get("columns")
+                .cloned()
+                .ok_or_else(|| RpcError::invalid_params("missing 'columns'"))?;
+            let columns: Vec<DefaultColumn> = serde_json::from_value(raw).map_err(|e| {
+                RpcError::invalid_params(format!(
+                    "invalid 'columns' (want [{{name, status}}]): {e}"
+                ))
             })?;
-            Ok(json!({"template": tpl}))
+            shared.mutate(|s| s.set_default_columns(columns))?;
+            Ok(json!({"columns": shared.read(|s| s.default_columns().to_vec())}))
         }
-        "template.update" => {
-            let key = p_str_req(&params, "id")?;
-            // `boot_message: null` clears; absent leaves untouched.
-            let boot = match params.get("boot_message") {
-                None => None,
-                Some(Value::Null) => Some(None),
-                Some(v) => Some(v.as_str().map(str::to_owned)),
-            };
-            let tpl = shared.mutate(|s| {
-                s.update_template(
-                    &key,
-                    p_str(&params, "harness"),
-                    p_str(&params, "cwd"),
-                    p_str_vec(&params, "args"),
-                    p_env(&params, "env"),
-                    boot,
-                    p_bool(&params, "restart_on_crash"),
-                )
-            })?;
-            Ok(json!({"template": tpl}))
-        }
-        "template.delete" => {
-            let key = p_str_req(&params, "id")?;
-            let tpl = shared.mutate(|s| s.delete_template(&key))?;
-            Ok(json!({"template": tpl}))
-        }
-        "template.get" => {
-            let key = p_str_req(&params, "id")?;
-            let tpl = shared
-                .read(|s| s.resolve_template(&key).cloned())
-                .ok_or_else(|| {
-                    RpcError::from(StoreError::NotFound(format!("no template '{key}'")))
-                })?;
-            Ok(json!({"template": tpl}))
-        }
-        "template.list" => Ok(json!({"templates": shared.read(|s| s.templates().to_vec())})),
 
         // ----- columns -----------------------------------------------------
-        "column.list" => Ok(json!({"columns": shared.read(|s| s.columns())})),
+        "column.list" => {
+            let board = p_str_req(&params, "board")?;
+            Ok(json!({"columns": shared.read(|s| s.columns(&board))}))
+        }
         "column.create" => {
+            let board = p_str_req(&params, "board")?;
             let name = p_str_req(&params, "name")?;
             let after = p_str(&params, "after");
-            let col = shared.mutate(|s| {
-                s.create_column(
-                    &name,
-                    after.as_deref(),
-                    p_bool(&params, "terminal").unwrap_or(false),
-                )
-            })?;
+            let status = p_status(&params, "status")?.unwrap_or(ColumnStatus::Todo);
+            let col =
+                shared.mutate(|s| s.create_column(&board, &name, after.as_deref(), status))?;
             Ok(json!({"column": col}))
         }
         "column.update" => {
-            let key = p_str_req(&params, "id")?;
-            // Transition keys may be names; resolve before updating.
-            let transitions = p_str_vec(&params, "transitions_to").map(|keys| {
-                shared.read(|s| {
-                    keys.iter()
-                        .map(|k| {
-                            s.resolve_column(k)
-                                .map(|c| c.id.clone())
-                                .unwrap_or_else(|| k.clone())
-                        })
-                        .collect::<Vec<_>>()
-                })
-            });
-            let col = shared.mutate(|s| {
-                s.update_column(
-                    &key,
-                    p_str(&params, "name"),
-                    p_bool(&params, "terminal"),
-                    transitions,
-                )
-            })?;
+            let id = p_str_req(&params, "id")?;
+            let status = p_status(&params, "status")?;
+            let order = p_u64(&params, "order").map(|o| o as u32);
+            let col =
+                shared.mutate(|s| s.update_column(&id, p_str(&params, "name"), status, order))?;
             Ok(json!({"column": col}))
         }
         "column.delete" => {
-            let key = p_str_req(&params, "id")?;
-            let col = shared.mutate(|s| s.delete_column(&key))?;
+            let id = p_str_req(&params, "id")?;
+            let col = shared.mutate(|s| s.delete_column(&id))?;
             Ok(json!({"column": col}))
         }
 
-        // ----- board / tasks -------------------------------------------------
-        "board.get" => Ok(shared.read(|s| s.board())),
+        // ----- tasks ---------------------------------------------------------
         "task.create" => {
+            let board = p_str_req(&params, "board")?;
             let title = p_str_req(&params, "title")?;
             let column = p_str(&params, "column");
             let task = shared.mutate(|s| {
                 s.create_task(
+                    &board,
                     &title,
                     p_str(&params, "description").unwrap_or_default(),
                     p_str(&params, "parent"),
@@ -293,18 +264,27 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             })
         }
         "task.list" => {
+            let board = p_str(&params, "board");
             let column = p_str(&params, "column");
             let assignee = p_str(&params, "assignee");
             let parent = p_str(&params, "parent");
             let tasks = shared.read(|s| {
-                let column_id = column
-                    .as_deref()
-                    .and_then(|k| s.resolve_column(k).map(|c| c.id.clone()).or(Some(k.into())));
-                let assignee_id = assignee
-                    .as_deref()
-                    .and_then(|k| s.resolve_agent(k).map(|a| a.id.clone()).or(Some(k.into())));
+                // Column keys may be names; they only make sense with a board.
+                let column_id = column.as_deref().map(|k| {
+                    board
+                        .as_deref()
+                        .and_then(|b| s.resolve_column(b, k))
+                        .map(|c| c.id.clone())
+                        .unwrap_or_else(|| k.to_string())
+                });
+                let assignee_id = assignee.as_deref().map(|k| {
+                    s.resolve_agent(k)
+                        .map(|a| a.id.clone())
+                        .unwrap_or_else(|_| k.to_string())
+                });
                 s.tasks()
                     .iter()
+                    .filter(|t| board.as_deref().is_none_or(|b| t.board == b))
                     .filter(|t| column_id.as_deref().is_none_or(|c| t.column == c))
                     .filter(|t| {
                         assignee_id
@@ -336,20 +316,20 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
         }
         "task.assign" => {
             let id = p_str_req(&params, "id")?;
-            match (p_str(&params, "agent"), p_str(&params, "template")) {
-                (Some(agent), None) => {
-                    let task = shared.mutate(|s| s.assign_task(&id, &agent))?;
-                    Ok(json!({"task": task}))
-                }
-                (None, Some(template)) => assign_template(shared, &id, &template).await,
-                _ => Err(RpcError::invalid_params(
-                    "task.assign needs exactly one of 'agent' or 'template'",
-                )),
-            }
+            let agent = p_str_req(&params, "agent")?;
+            let task = shared.mutate(|s| s.assign_task(&id, &agent))?;
+            Ok(json!({"task": task}))
         }
         "task.unassign" => {
             let id = p_str_req(&params, "id")?;
             let task = shared.mutate(|s| s.unassign_task(&id))?;
+            Ok(json!({"task": task}))
+        }
+        "task.reassign" => {
+            let id = p_str_req(&params, "id")?;
+            let board = p_str_req(&params, "board")?;
+            let author = p_str(&params, "author").unwrap_or_else(|| ACTOR_USER.into());
+            let task = shared.mutate(|s| s.reassign_task(&id, &board, &author))?;
             Ok(json!({"task": task}))
         }
         "task.delete" => {
@@ -408,57 +388,5 @@ fn resolve_mailbox(shared: &Shared, key: &str) -> Result<String, RpcError> {
     }
     shared
         .read(|s| s.resolve_agent(key).map(|a| a.id.clone()))
-        .ok_or_else(|| {
-            RpcError::from(StoreError::NotFound(format!(
-                "unknown mailbox '{key}' (use 'user' or an agent id/name)"
-            )))
-        })
-}
-
-/// Assign via a template: create the ephemeral agent record, assign the task,
-/// queue the boot message, then spawn the detached aciddog-run session.
-async fn assign_template(shared: &Shared, task_id: &str, tpl_key: &str) -> Result<Value, RpcError> {
-    let tpl = shared
-        .read(|s| s.resolve_template(tpl_key).cloned())
-        .ok_or_else(|| RpcError::from(StoreError::NotFound(format!("no template '{tpl_key}'"))))?;
-    if !std::path::Path::new(&tpl.cwd).is_dir() {
-        return Err(RpcError::invalid_params(format!(
-            "template cwd '{}' is not a directory",
-            tpl.cwd
-        )));
-    }
-    let tpl_for_mutate = tpl.clone();
-    let task_id_owned = task_id.to_string();
-    let (task, agent) = shared.mutate(move |s| {
-        // Validate the assignment before creating any records so a failure
-        // leaves nothing behind.
-        let task = s
-            .task(&task_id_owned)
-            .ok_or_else(|| StoreError::NotFound(format!("no task '{task_id_owned}'")))?;
-        if let Some(existing) = &task.assignee {
-            return Err(StoreError::Conflict(format!(
-                "task '{task_id_owned}' is already assigned to {existing}; unassign first"
-            )));
-        }
-        let agent = s.create_ephemeral_agent(&tpl_for_mutate);
-        let task = s.assign_to_agent(&task_id_owned, &agent.id, Some(tpl_for_mutate.id.clone()))?;
-        if let Some(msg) = &tpl_for_mutate.boot_message
-            && !msg.trim().is_empty()
-        {
-            s.send_mail(
-                crate::model::ACTOR_SYSTEM,
-                &agent.id,
-                Some(task.id.clone()),
-                msg,
-            )?;
-        }
-        Ok((task, agent))
-    })?;
-    tokio::spawn(spawn::run_ephemeral(
-        shared.clone(),
-        agent.id.clone(),
-        tpl,
-        task.id.clone(),
-    ));
-    Ok(json!({"task": task, "agent": agent}))
+        .map_err(RpcError::from)
 }
