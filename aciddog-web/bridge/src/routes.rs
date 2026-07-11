@@ -144,7 +144,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/task/info", get(taskman::info_handler))
         .route("/api/task/board", get(taskman::board_handler))
         .route("/api/task/task", get(taskman::task_get_handler))
-        .route("/api/task/templates", get(taskman::templates_handler))
+        .route("/api/task/agents", get(taskman::agents_handler))
+        .route(
+            "/api/task/defaults",
+            get(taskman::defaults_get_handler).post(taskman::defaults_set_handler),
+        )
         .route("/api/task/mailboxes", get(taskman::mailboxes_handler))
         .route("/api/task/mailbox", get(taskman::mailbox_handler))
         .route("/api/task/create", post(taskman::task_create_handler))
@@ -153,6 +157,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/task/move", post(taskman::task_move_handler))
         .route("/api/task/assign", post(taskman::task_assign_handler))
         .route("/api/task/unassign", post(taskman::task_unassign_handler))
+        .route("/api/task/reassign", post(taskman::task_reassign_handler))
         .route("/api/task/worklog", post(taskman::worklog_handler))
         .route(
             "/api/task/column/create",
@@ -165,18 +170,6 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/task/column/delete",
             post(taskman::column_delete_handler),
-        )
-        .route(
-            "/api/task/template/create",
-            post(taskman::template_create_handler),
-        )
-        .route(
-            "/api/task/template/update",
-            post(taskman::template_update_handler),
-        )
-        .route(
-            "/api/task/template/delete",
-            post(taskman::template_delete_handler),
         )
         .route(
             "/api/task/agent/deregister",
@@ -301,6 +294,16 @@ async fn workspace_close(
         ));
     }
     state.sessions.close_workspace(&req.workspace_id)?;
+    // Cascade: the workspace's task board (columns + tasks) goes with it.
+    // Best-effort — the daemon may be down or never have seen this board.
+    // Legacy in-memory workspaces closed internally (sessions/mod.rs
+    // last-tab close) bypass this handler by design.
+    let _ = crate::taskman::call(
+        &state.cfg.taskd_sock,
+        "board.delete",
+        serde_json::json!({"board": req.workspace_id}),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -514,9 +517,13 @@ async fn workspace_agent_spawn(
     .await?;
 
     // Flags must precede the harness positional (trailing_var_arg).
+    // --task-agent + the workspace env register the session with the task
+    // daemon as (name, workspace), so it shows on the board and is assignable.
     let mut cmd = tokio::process::Command::new(&state.cfg.aciddog_run_bin);
     cmd.arg("run")
         .args(["--detach", "--agent-name", &def.name])
+        .args(["--task-agent", &def.name])
+        .env("ACIDDOG_TASK_WORKSPACE", &req.workspace_id)
         .current_dir(&cwd)
         .stdin(std::process::Stdio::null());
     // Harness CLIs install into ~/.local/bin (the persistent volume), but the

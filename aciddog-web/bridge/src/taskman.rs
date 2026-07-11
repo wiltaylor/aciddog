@@ -175,6 +175,16 @@ fn pick(body: &Value, fields: &[&str]) -> Value {
     Value::Object(out)
 }
 
+/// Like `pick`, plus the HTTP body's `workspace` travelling as the daemon's
+/// `board` param (the bridge API speaks "workspace" consistently).
+fn pick_with_board(body: &Value, fields: &[&str]) -> Value {
+    let mut out = pick(body, fields);
+    if let Some(ws) = body.get("workspace") {
+        out["board"] = ws.clone();
+    }
+    out
+}
+
 async fn proxy(state: &AppState, method: &str, params: Value) -> Result<Json<Value>, ApiError> {
     Ok(Json(call(&state.cfg.taskd_sock, method, params).await?))
 }
@@ -183,11 +193,41 @@ pub async fn info_handler(_auth: AuthUser, State(state): State<AppState>) -> Jso
     Json(json!({"available": *state.taskd_available.borrow()}))
 }
 
+#[derive(Deserialize)]
+pub struct WorkspaceQuery {
+    workspace: String,
+}
+
 pub async fn board_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
+    Query(q): Query<WorkspaceQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    proxy(&state, "board.get", json!({})).await
+    proxy(&state, "board.get", json!({"board": q.workspace})).await
+}
+
+/// All registered agents (each carrying its `workspace`) — the mail views
+/// and per-workspace unread badges need the global list.
+pub async fn agents_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    proxy(&state, "agent.list", json!({})).await
+}
+
+pub async fn defaults_get_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    proxy(&state, "defaults.get", json!({})).await
+}
+
+pub async fn defaults_set_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    proxy(&state, "defaults.set", pick(&body, &["columns"])).await
 }
 
 #[derive(Deserialize)]
@@ -206,13 +246,6 @@ pub async fn task_get_handler(
         json!({"id": q.id, "with_children": true}),
     )
     .await
-}
-
-pub async fn templates_handler(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-) -> Result<Json<Value>, ApiError> {
-    proxy(&state, "template.list", json!({})).await
 }
 
 pub async fn mailboxes_handler(
@@ -255,64 +288,54 @@ macro_rules! post_proxy {
 }
 
 post_proxy!(
-    task_create_handler,
-    "task.create",
-    &["title", "description", "parent", "column"]
-);
-post_proxy!(
     task_update_handler,
     "task.update",
     &["id", "title", "description"]
 );
 post_proxy!(task_delete_handler, "task.delete", &["id", "recurse"]);
 post_proxy!(task_move_handler, "task.move", &["id", "to"]);
-post_proxy!(
-    task_assign_handler,
-    "task.assign",
-    &["id", "agent", "template"]
-);
+post_proxy!(task_assign_handler, "task.assign", &["id", "agent"]);
 post_proxy!(task_unassign_handler, "task.unassign", &["id"]);
-post_proxy!(
-    column_create_handler,
-    "column.create",
-    &["name", "after", "terminal"]
-);
 post_proxy!(
     column_update_handler,
     "column.update",
-    &["id", "name", "terminal", "transitions_to"]
+    &["id", "name", "status", "order"]
 );
 post_proxy!(column_delete_handler, "column.delete", &["id"]);
-post_proxy!(
-    template_create_handler,
-    "template.create",
-    &[
-        "name",
-        "harness",
-        "cwd",
-        "args",
-        "env",
-        "boot_message",
-        "restart_on_crash"
-    ]
-);
-post_proxy!(
-    template_update_handler,
-    "template.update",
-    &[
-        "id",
-        "harness",
-        "cwd",
-        "args",
-        "env",
-        "boot_message",
-        "restart_on_crash"
-    ]
-);
-post_proxy!(template_delete_handler, "template.delete", &["id"]);
 post_proxy!(agent_deregister_handler, "agent.deregister", &["id"]);
 post_proxy!(agent_remove_handler, "agent.remove", &["id"]);
 post_proxy!(mail_ack_handler, "mail.ack", &["ids"]);
+
+/// Workspace-scoped creations: the HTTP body says `workspace`, the daemon
+/// wants `board`.
+pub async fn task_create_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let params = pick_with_board(&body, &["title", "description", "parent", "column"]);
+    proxy(&state, "task.create", params).await
+}
+
+pub async fn column_create_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let params = pick_with_board(&body, &["name", "after", "status"]);
+    proxy(&state, "column.create", params).await
+}
+
+/// Move a task to another workspace's board. Always attributed to the human.
+pub async fn task_reassign_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let mut params = pick_with_board(&body, &["id"]);
+    params["author"] = json!("user");
+    proxy(&state, "task.reassign", params).await
+}
 
 /// Worklog entries and messages written from the web are always authored by
 /// the human — the browser never speaks for an agent.
@@ -365,6 +388,15 @@ mod tests {
         let body = json!({"title": "x", "evil": true, "column": "c-1"});
         let picked = pick(&body, &["title", "column"]);
         assert_eq!(picked, json!({"title": "x", "column": "c-1"}));
+    }
+
+    #[test]
+    fn pick_with_board_maps_workspace() {
+        let body = json!({"title": "x", "workspace": "ws1", "evil": true});
+        let picked = pick_with_board(&body, &["title"]);
+        assert_eq!(picked, json!({"title": "x", "board": "ws1"}));
+        // Absent workspace stays absent — the daemon reports the missing param.
+        assert_eq!(pick_with_board(&json!({}), &["title"]), json!({}));
     }
 
     #[tokio::test]
