@@ -210,6 +210,10 @@ fn run_host(
             "ACIDDOG_TASK_SOCKET".to_string(),
             taskbridge::daemon_socket().display().to_string(),
         ));
+        // The workspace scopes the CLI's default board inside the harness.
+        if let Some(ws) = task_activation.as_ref().and_then(|a| a.workspace.clone()) {
+            envs.push(("ACIDDOG_TASK_WORKSPACE".to_string(), ws));
+        }
     }
 
     let pty_session = pty::spawn(&bin, &plan.args, pty::size(rows, cols), &envs)?;

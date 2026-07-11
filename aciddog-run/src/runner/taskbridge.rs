@@ -4,8 +4,10 @@
 //! task. Entirely optional: without an identity (env, flag or config) the
 //! module is inert, and a missing daemon never affects the session.
 //!
-//! Identity priority: `ACIDDOG_TASK_AGENT` env (daemon-spawned ephemerals
-//! carry their id) > `--task-agent <name>` > config `runner.task`.
+//! Identity priority: `ACIDDOG_TASK_AGENT` env (a known agent id, e.g. on
+//! reconnect) > `--task-agent <name>` > config `runner.task`. The optional
+//! `ACIDDOG_TASK_WORKSPACE` env (set by the web bridge when spawning
+//! workspace agents) scopes the registration to that workspace's board.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -55,16 +57,21 @@ pub fn daemon_socket() -> PathBuf {
 /// Resolved task-integration identity for this session.
 #[derive(Debug, Clone)]
 pub struct Activation {
-    /// Known agent id (daemon-spawned ephemeral).
+    /// Known agent id (reconnect identity).
     pub env_id: Option<String>,
     /// Persistent registration name (flag or config).
     pub name: Option<String>,
+    /// Workspace (board) this agent belongs to.
+    pub workspace: Option<String>,
     pub nudge_interval: Duration,
     pub max_nudges: u32,
 }
 
 pub fn activation(flag: Option<&str>, cfg: &TaskConfig) -> Option<Activation> {
     let env_id = std::env::var("ACIDDOG_TASK_AGENT")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let workspace = std::env::var("ACIDDOG_TASK_WORKSPACE")
         .ok()
         .filter(|v| !v.is_empty());
     let name = flag.map(str::to_owned).or_else(|| {
@@ -80,6 +87,7 @@ pub fn activation(flag: Option<&str>, cfg: &TaskConfig) -> Option<Activation> {
     Some(Activation {
         env_id,
         name,
+        workspace,
         nudge_interval: Duration::from_millis(cfg.nudge_interval_ms),
         max_nudges: cfg.max_nudges,
     })
@@ -92,6 +100,9 @@ fn register_params(act: &Activation, meta: &SessionMeta) -> Value {
         "run_pid": meta.run_pid,
         "run_socket": meta.run_socket,
     });
+    if let Some(ws) = &act.workspace {
+        params["workspace"] = json!(ws);
+    }
     match (&act.env_id, &act.name) {
         (Some(id), _) => params["id"] = json!(id),
         (None, Some(name)) => params["name"] = json!(name),
@@ -448,32 +459,33 @@ impl Driver {
         let Ok(tasks) = call_once(socket, "task.list", json!({"assignee": agent_id})).await else {
             return;
         };
-        let Ok(columns) = call_once(socket, "column.list", json!({})).await else {
+        // Find the first assigned task whose column isn't done. Columns are
+        // board-scoped, so resolve them per task board (an agent's tasks are
+        // effectively on one board — this is one extra RPC per nudge).
+        let mut open: Option<(Value, String)> = None;
+        for task in tasks["tasks"].as_array().cloned().unwrap_or_default() {
+            let Some(board) = task["board"].as_str() else {
+                continue;
+            };
+            let Ok(columns) = call_once(socket, "column.list", json!({"board": board})).await
+            else {
+                return;
+            };
+            let column = columns["columns"]
+                .as_array()
+                .and_then(|cols| cols.iter().find(|c| c["id"] == task["column"]).cloned());
+            let Some(column) = column else { continue };
+            if column["status"].as_str() == Some("done") {
+                continue;
+            }
+            let name = column["name"].as_str().unwrap_or("?").to_string();
+            open = Some((task, name));
+            break;
+        }
+        let Some((task, column_name)) = open else {
             return;
         };
-        let terminal: Vec<&str> = columns["columns"]
-            .as_array()
-            .map(|cols| {
-                cols.iter()
-                    .filter(|c| c["terminal"].as_bool().unwrap_or(false))
-                    .filter_map(|c| c["id"].as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let open_task = tasks["tasks"].as_array().and_then(|ts| {
-            ts.iter()
-                .find(|t| !terminal.contains(&t["column"].as_str().unwrap_or("")))
-        });
-        let Some(task) = open_task else { return };
-        let column_name = columns["columns"]
-            .as_array()
-            .and_then(|cols| {
-                cols.iter()
-                    .find(|c| c["id"] == task["column"])
-                    .and_then(|c| c["name"].as_str())
-            })
-            .unwrap_or("?");
-        if self.inject(bridge, &nudge_prompt(task, column_name)).await {
+        if self.inject(bridge, &nudge_prompt(&task, &column_name)).await {
             self.last_injection = Some(tokio::time::Instant::now());
             self.nudge_count += 1;
         }
@@ -565,6 +577,7 @@ mod tests {
         let act = activation(Some("from-flag"), &cfg).unwrap();
         assert_eq!(act.name.as_deref(), Some("from-flag"));
         assert_eq!(act.max_nudges, 2);
+        assert_eq!(act.workspace, None);
         // Config name applies only when enabled.
         let act = activation(None, &cfg).unwrap();
         assert_eq!(act.name.as_deref(), Some("from-config"));
@@ -573,6 +586,20 @@ mod tests {
             ..cfg.clone()
         };
         assert!(activation(None, &disabled).is_none());
+        // Workspace comes from the environment and rides into registration.
+        unsafe { std::env::set_var("ACIDDOG_TASK_WORKSPACE", "ws7") };
+        let act = activation(Some("from-flag"), &cfg).unwrap();
+        assert_eq!(act.workspace.as_deref(), Some("ws7"));
+        let meta = SessionMeta {
+            harness: "claude".into(),
+            cwd: "/tmp".into(),
+            run_pid: 1,
+            run_socket: "/tmp/x.sock".into(),
+        };
+        let params = register_params(&act, &meta);
+        assert_eq!(params["workspace"], "ws7");
+        assert_eq!(params["name"], "from-flag");
+        unsafe { std::env::remove_var("ACIDDOG_TASK_WORKSPACE") };
     }
 
     #[test]

@@ -112,10 +112,10 @@ fn serve_conn(
             }
             "task.list" => json!({"tasks": tasks.lock().unwrap().clone()}),
             "column.list" => json!({"columns": [
-                {"id": "c-in-progress", "name": "In Progress", "order": 0,
-                 "transitions_to": ["c-done"], "terminal": false},
-                {"id": "c-done", "name": "Done", "order": 1,
-                 "transitions_to": [], "terminal": true},
+                {"id": "c-in-progress", "board": "ws1", "name": "In Progress",
+                 "order": 0, "status": "in_progress"},
+                {"id": "c-done", "board": "ws1", "name": "Done",
+                 "order": 1, "status": "done"},
             ]}),
             _ => json!({}),
         };
@@ -187,6 +187,7 @@ runner {{
     cmd.env("ACIDDOG_RUN_DATA_DIR", base.join("data"));
     cmd.env("ACIDDOG_RUN_STATE_DIR", base.join("state"));
     cmd.env("ACIDDOG_TASK_SOCKET", &daemon.socket);
+    cmd.env("ACIDDOG_TASK_WORKSPACE", "ws1");
     let child = pty.slave.spawn_command(cmd).expect("spawn aciddog-run");
     drop(pty.slave);
 
@@ -284,6 +285,7 @@ fn registers_delivers_mail_and_deregisters() {
     let reg = daemon.call_params("agent.register").unwrap();
     assert_eq!(reg["name"], "tester");
     assert_eq!(reg["harness"], "fake");
+    assert_eq!(reg["workspace"], "ws1");
     assert!(reg["run_pid"].as_u64().is_some());
     assert!(
         reg["run_socket"].as_str().unwrap_or("").contains(".sock"),
@@ -327,8 +329,8 @@ fn nudges_idle_agent_with_assigned_task() {
     let tmp = tempfile::tempdir().unwrap();
     let daemon = MockDaemon::start(&tmp.path().join("taskd"));
     daemon.tasks.lock().unwrap().push(json!({
-        "id": "t-42", "title": "finish the report", "column": "c-in-progress",
-        "assignee": "a-test", "parent": null
+        "id": "t-42", "board": "ws1", "title": "finish the report",
+        "column": "c-in-progress", "assignee": "a-test", "parent": null
     }));
 
     let mut session = start_session(&daemon);
