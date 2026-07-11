@@ -18,7 +18,7 @@ import {
   taskUnread,
   taskdUnavailable,
 } from '../api/client';
-import type { TaskAgent, TaskColumn, TaskItem, TaskMessage } from '../api/types';
+import type { TaskAgent, TaskColumn, TaskItem, TaskMessage, TaskTag } from '../api/types';
 
 export interface TaskmanState {
   // Daemon reachable (from /api/task/info + `daemon` events). While false the
@@ -30,6 +30,7 @@ export interface TaskmanState {
   workspace: string | null;
   // Board-scoped data (this workspace's agents + unscoped ones).
   columns: TaskColumn[];
+  tags: TaskTag[];
   tasks: TaskItem[];
   agents: TaskAgent[];
   // Every registered agent, for mail grouping and per-workspace badges.
@@ -76,6 +77,7 @@ export function createTaskmanStore() {
     error: null,
     workspace: null,
     columns: [],
+    tags: [],
     tasks: [],
     agents: [],
     allAgents: [],
@@ -119,6 +121,7 @@ export function createTaskmanStore() {
     if (board && state.workspace === ws) {
       setState({
         columns: board.columns ?? [],
+        tags: board.tags ?? [],
         tasks: board.tasks ?? [],
         agents: board.agents ?? [],
         loaded: true,
@@ -173,6 +176,7 @@ export function createTaskmanStore() {
     setState({
       workspace: id,
       columns: [],
+      tags: [],
       tasks: [],
       agents: [],
       loaded: false,
@@ -221,7 +225,7 @@ export function createTaskmanStore() {
       pendingKinds.clear();
       const wants = (prefix: string) => kinds.some((k) => k.startsWith(prefix) || k === 'daemon');
       const jobs: Promise<void>[] = [];
-      if (wants('task.') || wants('column.') || wants('board.') || wants('agent.'))
+      if (wants('task.') || wants('column.') || wants('tag.') || wants('board.') || wants('agent.'))
         jobs.push(loadBoard());
       if (wants('agent.')) jobs.push(loadAgents());
       if (wants('message.')) jobs.push(loadUnread(), loadUserInbox(), loadThread());

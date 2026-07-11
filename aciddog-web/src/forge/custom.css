@@ -1510,6 +1510,66 @@ body.pane-dragging .pane-frame-head {
 .task-card-assignee {
   color: var(--info-fg);
 }
+.task-card-labels {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 7px;
+}
+.task-card-repo,
+.task-repo-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.task-card-repo {
+  color: var(--fg-2);
+  font: 10px/1.2 var(--font-mono);
+  border-right: 1px solid var(--border);
+  padding-right: 5px;
+}
+.task-tag {
+  display: inline-flex;
+  align-items: center;
+  min-height: 17px;
+  padding: 1px 6px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: 0.015em;
+}
+.task-tag-slate { color: #9ca3af; background: rgb(156 163 175 / 0.12); }
+.task-tag-blue { color: #60a5fa; background: rgb(96 165 250 / 0.12); }
+.task-tag-cyan { color: #22d3ee; background: rgb(34 211 238 / 0.12); }
+.task-tag-green { color: #4ade80; background: rgb(74 222 128 / 0.12); }
+.task-tag-amber { color: #fbbf24; background: rgb(251 191 36 / 0.12); }
+.task-tag-orange { color: #fb923c; background: rgb(251 146 60 / 0.12); }
+.task-tag-red { color: #f87171; background: rgb(248 113 113 / 0.12); }
+.task-tag-pink { color: #f472b6; background: rgb(244 114 182 / 0.12); }
+.task-tag-violet { color: #a78bfa; background: rgb(167 139 250 / 0.12); }
+.task-tag-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.task-tag-picker button {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: none;
+  cursor: pointer;
+  opacity: 0.42;
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+.task-tag-picker button:hover { opacity: 0.78; transform: translateY(-1px); }
+.task-tag-picker button.is-selected { opacity: 1; }
+.task-tag-picker button.is-selected .task-tag { box-shadow: 0 0 0 1px currentColor; }
+.task-tag-row { grid-template-columns: 16px minmax(120px, 1fr) 120px 28px; }
+.task-tag-swatch { width: 10px; height: 10px; border-radius: 50%; border: 1px solid currentColor; }
+.task-default-divider { height: 1px; background: var(--border); margin: var(--sp-4) 0; }
 
 /* Detail drawer over the board. */
 .task-detail {

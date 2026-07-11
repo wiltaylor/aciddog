@@ -595,6 +595,20 @@ pub async fn remove_handler(
             .map_err(|e| ApiError::internal(format!("delete repo files: {e}")))?;
     }
     state.sessions.refresh_workspace_repos(&req.workspace_id);
+    let repositories: Vec<String> = state
+        .sessions
+        .snapshot()
+        .workspaces
+        .iter()
+        .find(|w| w.id == req.workspace_id)
+        .map(|w| w.repos.iter().map(|r| r.name.clone()).collect())
+        .unwrap_or_default();
+    let _ = crate::taskman::call(
+        &state.cfg.taskd_sock,
+        "repository.reconcile",
+        json!({"board": req.workspace_id, "repositories": repositories}),
+    )
+    .await;
     Ok(Json(json!({ "removed": req.name })))
 }
 

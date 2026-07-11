@@ -291,6 +291,33 @@ export interface TaskDefaultColumn {
   status: TaskColumnStatus;
 }
 
+export type TaskTagColor =
+  'slate' | 'blue' | 'cyan' | 'green' | 'amber' | 'orange' | 'red' | 'pink' | 'violet';
+
+export interface TaskTag {
+  id: string;
+  board: string;
+  name: string;
+  color: TaskTagColor;
+}
+
+export interface TaskDefaultTag {
+  name: string;
+  color: TaskTagColor;
+}
+
+export const TASK_TAG_COLORS: TaskTagColor[] = [
+  'slate',
+  'blue',
+  'cyan',
+  'green',
+  'amber',
+  'orange',
+  'red',
+  'pink',
+  'violet',
+];
+
 export interface TaskWorklogEntry {
   at: string;
   // 'user', 'system', or an agent id.
@@ -306,6 +333,8 @@ export interface TaskItem {
   description: string;
   column: string;
   assignee?: string | null;
+  repository?: string | null;
+  tags: string[];
   worklog: TaskWorklogEntry[];
   created_at: string;
   updated_at: string;
@@ -316,6 +345,7 @@ export interface TaskItem {
 export interface TaskBoard {
   board: { id: string };
   columns: TaskColumn[];
+  tags: TaskTag[];
   tasks: TaskItem[];
   agents: TaskAgent[];
   seq: number;

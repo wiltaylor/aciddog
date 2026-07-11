@@ -12,10 +12,14 @@ import {
   taskColumnCreate,
   taskColumnDelete,
   taskColumnUpdate,
+  taskTagCreate,
+  taskTagDelete,
+  taskTagsAddDefaults,
+  taskTagUpdate,
   workspaceAgents,
 } from '../api/client';
-import type { AgentDef, GitCredential, TaskColumnStatus } from '../api/types';
-import { TASK_HARNESSES } from '../api/types';
+import type { AgentDef, GitCredential, TaskColumnStatus, TaskTagColor } from '../api/types';
+import { TASK_HARNESSES, TASK_TAG_COLORS } from '../api/types';
 import type { SessionStore } from '../state/session';
 import { taskman } from '../state/taskman';
 import { OfflineHint, ToastHost, createToast, type Notify } from './taskman/notify';
@@ -46,6 +50,7 @@ export default function WorkspaceSettings(props: { session: SessionStore }) {
           <>
             <GeneralSection session={props.session} workspaceId={w().id} name={w().name} />
             <ColumnsSection notify={notify} />
+            <TagsSection notify={notify} />
             <ReposSection
               session={props.session}
               workspaceId={w().id}
@@ -58,6 +63,105 @@ export default function WorkspaceSettings(props: { session: SessionStore }) {
       </Show>
       <ToastHost toast={toast} />
     </section>
+  );
+}
+
+function TagsSection(props: { notify: Notify }) {
+  const state = taskman.state;
+  const [name, setName] = createSignal('');
+  const [color, setColor] = createSignal<TaskTagColor>('blue');
+  const run = async (fn: () => Promise<unknown>, ok: string) => {
+    const result = await taskman.mutate(fn);
+    if (result !== undefined) props.notify('success', ok);
+    return result;
+  };
+  const add = async () => {
+    if (!state.workspace || !name().trim()) return;
+    if (await run(() => taskTagCreate(state.workspace!, name().trim(), color()), 'Tag added'))
+      setName('');
+  };
+  return (
+    <div class="ws-settings-section">
+      <h2>Tags</h2>
+      <p class="ws-settings-hint">Colored labels available to tasks in this workspace.</p>
+      <Show when={state.available} fallback={<OfflineHint />}>
+        <div class="column-rows">
+          <For each={state.tags}>
+            {(tag) => (
+              <div class="column-row task-tag-row">
+                <span class={`task-tag-swatch task-tag-${tag.color}`} />
+                <input
+                  class="ws-add-input"
+                  value={tag.name}
+                  onChange={(e) => {
+                    const next = e.currentTarget.value.trim();
+                    if (next && next !== tag.name)
+                      void run(() => taskTagUpdate(tag.id, { name: next }), 'Tag renamed');
+                  }}
+                />
+                <select
+                  class="ws-add-input"
+                  value={tag.color}
+                  onInput={(e) =>
+                    void run(
+                      () => taskTagUpdate(tag.id, { color: e.currentTarget.value as TaskTagColor }),
+                      'Tag color updated',
+                    )
+                  }
+                >
+                  <For each={TASK_TAG_COLORS}>{(c) => <option value={c}>{c}</option>}</For>
+                </select>
+                <button
+                  class="column-row-btn"
+                  title="Delete tag"
+                  aria-label={`Delete ${tag.name}`}
+                  onClick={() => {
+                    if (window.confirm(`Delete tag "${tag.name}"? It will be removed from tasks.`))
+                      void run(() => taskTagDelete(tag.id), 'Tag deleted');
+                  }}
+                >
+                  <Trash2 size={13} strokeWidth={1.5} />
+                </button>
+              </div>
+            )}
+          </For>
+        </div>
+        <form
+          class="ws-settings-row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void add();
+          }}
+        >
+          <input
+            class="ws-add-input"
+            placeholder="New tag name"
+            value={name()}
+            onInput={(e) => setName(e.currentTarget.value)}
+          />
+          <select
+            class="ws-add-input"
+            value={color()}
+            onInput={(e) => setColor(e.currentTarget.value as TaskTagColor)}
+          >
+            <For each={TASK_TAG_COLORS}>{(c) => <option value={c}>{c}</option>}</For>
+          </select>
+          <Button size="sm" variant="secondary" type="submit" disabled={!name().trim()}>
+            <Plus size={13} /> Add tag
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            type="button"
+            onClick={() =>
+              void run(() => taskTagsAddDefaults(state.workspace!), 'Default tags added')
+            }
+          >
+            Add defaults
+          </Button>
+        </form>
+      </Show>
+    </div>
   );
 }
 

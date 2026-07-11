@@ -34,8 +34,11 @@ import type {
   TaskColumn,
   TaskColumnStatus,
   TaskDefaultColumn,
+  TaskDefaultTag,
   TaskItem,
   TaskMessage,
+  TaskTag,
+  TaskTagColor,
   WorkspaceAgentsResponse,
   WorkspaceRepo,
 } from './types';
@@ -509,10 +512,13 @@ export const taskAgents = () =>
   apiGet<{ agents: TaskAgent[] }>('/api/task/agents', {}).then((r) => r.agents ?? []);
 
 export const taskDefaultsGet = () =>
-  apiGet<{ columns: TaskDefaultColumn[] }>('/api/task/defaults', {}).then((r) => r.columns ?? []);
+  apiGet<{ columns: TaskDefaultColumn[]; tags: TaskDefaultTag[] }>('/api/task/defaults', {});
 
 export const taskDefaultsSet = (columns: TaskDefaultColumn[]) =>
   post<{ columns: TaskDefaultColumn[] }>('/api/task/defaults', { columns });
+
+export const taskDefaultTagsSet = (tags: TaskDefaultTag[]) =>
+  post<{ tags: TaskDefaultTag[] }>('/api/task/defaults', { tags });
 
 // Unread counts per mailbox: { user: 2, 'a-…': 1 }.
 export const taskUnread = () =>
@@ -528,10 +534,14 @@ export const taskCreate = (args: {
   description?: string;
   parent?: string;
   column?: string;
+  repository?: string;
+  tags?: string[];
 }) => post<{ task: TaskItem }>('/api/task/create', args);
 
-export const taskUpdate = (id: string, fields: { title?: string; description?: string }) =>
-  post<{ task: TaskItem }>('/api/task/update', { id, ...fields });
+export const taskUpdate = (
+  id: string,
+  fields: { title?: string; description?: string; repository?: string | null; tags?: string[] },
+) => post<{ task: TaskItem }>('/api/task/update', { id, ...fields });
 
 export const taskDelete = (id: string, recurse = false) =>
   post<{ deleted: string }>('/api/task/delete', { id, recurse });
@@ -565,6 +575,14 @@ export const taskColumnUpdate = (
 
 export const taskColumnDelete = (id: string) =>
   post<{ column: TaskColumn }>('/api/task/column/delete', { id });
+
+export const taskTagCreate = (workspace: string, name: string, color: TaskTagColor) =>
+  post<{ tag: TaskTag }>('/api/task/tag/create', { workspace, name, color });
+export const taskTagUpdate = (id: string, fields: { name?: string; color?: TaskTagColor }) =>
+  post<{ tag: TaskTag }>('/api/task/tag/update', { id, ...fields });
+export const taskTagDelete = (id: string) => post<{ tag: TaskTag }>('/api/task/tag/delete', { id });
+export const taskTagsAddDefaults = (workspace: string) =>
+  post<{ tags: TaskTag[] }>('/api/task/tag/add_defaults', { workspace });
 
 export const taskMailSend = (to: string, body: string, task?: string) =>
   post<{ message: TaskMessage }>('/api/task/mailbox/send', { to, body, task });

@@ -171,6 +171,13 @@ pub fn router(state: AppState) -> Router {
             "/api/task/column/delete",
             post(taskman::column_delete_handler),
         )
+        .route("/api/task/tag/create", post(taskman::tag_create_handler))
+        .route("/api/task/tag/update", post(taskman::tag_update_handler))
+        .route("/api/task/tag/delete", post(taskman::tag_delete_handler))
+        .route(
+            "/api/task/tag/add_defaults",
+            post(taskman::tag_add_defaults_handler),
+        )
         .route(
             "/api/task/agent/deregister",
             post(taskman::agent_deregister_handler),

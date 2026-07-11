@@ -79,7 +79,7 @@ export default function Settings(props: {
             classList={{ 'is-active': page() === 'taskdefaults' }}
             onClick={() => setPage('taskdefaults')}
           >
-            <SquareKanban size={14} strokeWidth={1.5} /> Default columns
+            <SquareKanban size={14} strokeWidth={1.5} /> Task defaults
           </a>
         </nav>
 

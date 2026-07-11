@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::dirs::ensure_private_dir;
 use crate::model::{
     ACTOR_SYSTEM, ACTOR_USER, Agent, AgentStatus, Board, Column, ColumnStatus, DefaultColumn,
-    Message, Task, WorklogEntry, default_column_seed, gen_id, now_iso, validate_board_id,
-    validate_name,
+    DefaultTag, Message, Tag, Task, WorklogEntry, default_column_seed, default_tag_seed, gen_id,
+    now_iso, validate_board_id, validate_name, validate_tag,
 };
 
 /// Bump when the persisted shape changes incompatibly. There is no migration:
@@ -26,7 +26,11 @@ pub struct State {
     pub boards: Vec<Board>,
     /// Column blueprint copied into newly created boards.
     pub default_columns: Vec<DefaultColumn>,
+    #[serde(default = "default_tag_seed")]
+    pub default_tags: Vec<DefaultTag>,
     pub columns: Vec<Column>,
+    #[serde(default)]
+    pub tags: Vec<Tag>,
     pub agents: Vec<Agent>,
     pub tasks: Vec<Task>,
     pub messages: Vec<Message>,
@@ -39,7 +43,9 @@ impl Default for State {
             seq: 0,
             boards: Vec::new(),
             default_columns: default_column_seed(),
+            default_tags: default_tag_seed(),
             columns: Vec::new(),
+            tags: Vec::new(),
             agents: Vec::new(),
             tasks: Vec::new(),
             messages: Vec::new(),
@@ -211,6 +217,19 @@ impl Store {
         self.state.tasks.iter().find(|t| t.id == id)
     }
 
+    pub fn tag(&self, id: &str) -> Option<&Tag> {
+        self.state.tags.iter().find(|t| t.id == id)
+    }
+
+    pub fn tags(&self, board: &str) -> Vec<Tag> {
+        self.state
+            .tags
+            .iter()
+            .filter(|t| t.board == board)
+            .cloned()
+            .collect()
+    }
+
     pub fn agents(&self) -> &[Agent] {
         &self.state.agents
     }
@@ -255,6 +274,14 @@ impl Store {
                 status: def.status,
             });
         }
+        for def in self.state.default_tags.clone() {
+            self.state.tags.push(Tag {
+                id: gen_id("g"),
+                board: id.to_string(),
+                name: def.name,
+                color: def.color,
+            });
+        }
         self.emit("board.created", json!({"board": id}));
         Ok(())
     }
@@ -266,6 +293,7 @@ impl Store {
         }
         self.state.boards.retain(|b| b.id != id);
         self.state.columns.retain(|c| c.board != id);
+        self.state.tags.retain(|t| t.board != id);
         self.state.tasks.retain(|t| t.board != id);
         self.emit("board.deleted", json!({"board": id}));
         Ok(())
@@ -284,6 +312,7 @@ impl Store {
         json!({
             "board": {"id": id},
             "columns": self.columns(id),
+            "tags": self.tags(id),
             "tasks": tasks,
             "agents": agents,
             "seq": self.state.seq,
@@ -319,6 +348,120 @@ impl Store {
             json!({"columns": self.state.default_columns}),
         );
         Ok(())
+    }
+
+    pub fn default_tags(&self) -> &[DefaultTag] {
+        &self.state.default_tags
+    }
+
+    pub fn set_default_tags(&mut self, tags: Vec<DefaultTag>) -> Result<()> {
+        for (i, tag) in tags.iter().enumerate() {
+            validate_tag(&tag.name, &tag.color).map_err(invalid)?;
+            if tags[..i]
+                .iter()
+                .any(|other| other.name.eq_ignore_ascii_case(&tag.name))
+            {
+                return Err(invalid(format!("duplicate tag name '{}'", tag.name)));
+            }
+        }
+        self.state.default_tags = tags;
+        self.emit("defaults.changed", json!({"tags": self.state.default_tags}));
+        Ok(())
+    }
+
+    // ----- tags -----------------------------------------------------------
+
+    pub fn create_tag(&mut self, board: &str, name: &str, color: &str) -> Result<Tag> {
+        if !self.board_exists(board) {
+            return Err(not_found(format!("no board '{board}'")));
+        }
+        validate_tag(name, color).map_err(invalid)?;
+        if self
+            .state
+            .tags
+            .iter()
+            .any(|t| t.board == board && t.name.eq_ignore_ascii_case(name))
+        {
+            return Err(StoreError::Conflict(format!("tag '{name}' already exists")));
+        }
+        let tag = Tag {
+            id: gen_id("g"),
+            board: board.into(),
+            name: name.trim().into(),
+            color: color.into(),
+        };
+        self.state.tags.push(tag.clone());
+        self.emit("tag.changed", json!({"tag": tag}));
+        Ok(tag)
+    }
+
+    pub fn update_tag(
+        &mut self,
+        id: &str,
+        name: Option<String>,
+        color: Option<String>,
+    ) -> Result<Tag> {
+        let current = self
+            .tag(id)
+            .cloned()
+            .ok_or_else(|| not_found(format!("no tag '{id}'")))?;
+        let next_name = name.as_deref().unwrap_or(&current.name);
+        let next_color = color.as_deref().unwrap_or(&current.color);
+        validate_tag(next_name, next_color).map_err(invalid)?;
+        if self.state.tags.iter().any(|t| {
+            t.board == current.board && t.id != id && t.name.eq_ignore_ascii_case(next_name)
+        }) {
+            return Err(StoreError::Conflict(format!(
+                "tag '{next_name}' already exists"
+            )));
+        }
+        let tag = self.state.tags.iter_mut().find(|t| t.id == id).unwrap();
+        tag.name = next_name.trim().into();
+        tag.color = next_color.into();
+        let tag = tag.clone();
+        self.emit("tag.changed", json!({"tag": tag}));
+        Ok(tag)
+    }
+
+    pub fn delete_tag(&mut self, id: &str) -> Result<Tag> {
+        let tag = self
+            .tag(id)
+            .cloned()
+            .ok_or_else(|| not_found(format!("no tag '{id}'")))?;
+        self.state.tags.retain(|t| t.id != id);
+        for task in &mut self.state.tasks {
+            task.tags.retain(|tag_id| tag_id != id);
+        }
+        self.emit("tag.changed", json!({"tag_id": id, "removed": true}));
+        Ok(tag)
+    }
+
+    pub fn add_default_tags(&mut self, board: &str) -> Result<Vec<Tag>> {
+        if !self.board_exists(board) {
+            return Err(not_found(format!("no board '{board}'")));
+        }
+        let mut added = Vec::new();
+        for def in self.state.default_tags.clone() {
+            if !self
+                .state
+                .tags
+                .iter()
+                .any(|t| t.board == board && t.name.eq_ignore_ascii_case(&def.name))
+            {
+                let tag = Tag {
+                    id: gen_id("g"),
+                    board: board.into(),
+                    name: def.name,
+                    color: def.color,
+                };
+                self.state.tags.push(tag.clone());
+                added.push(tag);
+            }
+        }
+        if !added.is_empty() {
+            self.emit("tag.changed", json!({"board": board, "added": added}));
+        }
+        Ok(added)
     }
 
     // ----- agents ----------------------------------------------------------
@@ -613,6 +756,7 @@ impl Store {
 
     // ----- tasks -----------------------------------------------------------
 
+    #[cfg(test)]
     pub fn create_task(
         &mut self,
         board: &str,
@@ -620,6 +764,19 @@ impl Store {
         description: String,
         parent: Option<String>,
         column: Option<&str>,
+    ) -> Result<Task> {
+        self.create_task_with_metadata(board, title, description, parent, column, None, Vec::new())
+    }
+
+    pub fn create_task_with_metadata(
+        &mut self,
+        board: &str,
+        title: &str,
+        description: String,
+        parent: Option<String>,
+        column: Option<&str>,
+        repository: Option<String>,
+        tags: Vec<String>,
     ) -> Result<Task> {
         if !self.board_exists(board) {
             return Err(not_found(format!("no board '{board}'")));
@@ -650,6 +807,7 @@ impl Store {
                 .map(|c| c.id.clone())
                 .ok_or_else(|| invalid("board has no columns"))?,
         };
+        self.validate_task_metadata(board, repository.as_deref(), &tags)?;
         let now = now_iso();
         let task = Task {
             id: gen_id("t"),
@@ -659,6 +817,8 @@ impl Store {
             description,
             column,
             assignee: None,
+            repository,
+            tags,
             worklog: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
@@ -673,7 +833,21 @@ impl Store {
         id: &str,
         title: Option<String>,
         description: Option<String>,
+        repository: Option<Option<String>>,
+        tags: Option<Vec<String>>,
     ) -> Result<Task> {
+        let board = self
+            .task(id)
+            .ok_or_else(|| not_found(format!("no task '{id}'")))?
+            .board
+            .clone();
+        let current_repo = self.task(id).and_then(|t| t.repository.as_deref());
+        let current_tags = self.task(id).map(|t| t.tags.as_slice()).unwrap_or(&[]);
+        self.validate_task_metadata(
+            &board,
+            repository.as_ref().map_or(current_repo, |r| r.as_deref()),
+            tags.as_deref().unwrap_or(current_tags),
+        )?;
         let t = self
             .state
             .tasks
@@ -689,10 +863,64 @@ impl Store {
         if let Some(d) = description {
             t.description = d;
         }
+        if let Some(repo) = repository {
+            t.repository = repo;
+        }
+        if let Some(tags) = tags {
+            t.tags = tags;
+        }
         t.updated_at = now_iso();
         let task = t.clone();
         self.emit("task.updated", json!({"task": task}));
         Ok(task)
+    }
+
+    fn validate_task_metadata(
+        &self,
+        board: &str,
+        repository: Option<&str>,
+        tags: &[String],
+    ) -> Result<()> {
+        if repository.is_some_and(|r| r.trim().is_empty() || r.len() > 128) {
+            return Err(invalid("repository name must be 1-128 chars"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for id in tags {
+            if !seen.insert(id) {
+                return Err(invalid(format!("duplicate task tag '{id}'")));
+            }
+            let tag = self
+                .tag(id)
+                .ok_or_else(|| not_found(format!("no tag '{id}'")))?;
+            if tag.board != board {
+                return Err(invalid(format!("tag '{id}' is not on board '{board}'")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop repository values that are no longer declared in workspace.wcl.
+    pub fn reconcile_repositories(&mut self, board: &str, allowed: &[String]) -> Result<u32> {
+        if !self.board_exists(board) {
+            return Err(not_found(format!("no board '{board}'")));
+        }
+        let mut changed = Vec::new();
+        for task in &mut self.state.tasks {
+            if task.board == board
+                && task
+                    .repository
+                    .as_ref()
+                    .is_some_and(|r| !allowed.iter().any(|a| a == r))
+            {
+                task.repository = None;
+                task.updated_at = now_iso();
+                changed.push(task.id.clone());
+            }
+        }
+        for id in &changed {
+            self.emit("task.updated", json!({"task_id": id}));
+        }
+        Ok(changed.len() as u32)
     }
 
     /// Move a task to another column on its board. Movement is free; the
@@ -835,7 +1063,27 @@ impl Store {
 
         let now = now_iso();
         let old_board = task.board.clone();
+        let target_tags = self.tags(board);
         for tid in &moving {
+            let old_tag_names: Vec<String> = self
+                .state
+                .tasks
+                .iter()
+                .find(|t| &t.id == tid)
+                .unwrap()
+                .tags
+                .iter()
+                .filter_map(|id| self.tag(id).map(|tag| tag.name.clone()))
+                .collect();
+            let mapped_tags: Vec<String> = target_tags
+                .iter()
+                .filter(|tag| {
+                    old_tag_names
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&tag.name))
+                })
+                .map(|tag| tag.id.clone())
+                .collect();
             let t = self
                 .state
                 .tasks
@@ -845,6 +1093,8 @@ impl Store {
             t.board = board.to_string();
             t.column = first_column.clone();
             t.assignee = None;
+            t.repository = None;
+            t.tags = mapped_tags;
             t.updated_at = now.clone();
             if tid == id {
                 t.parent = None;
@@ -1407,5 +1657,56 @@ mod tests {
         // Prune removes acked mail with an old cutoff of 0 days.
         let removed = s.prune_mail(0).unwrap();
         assert_eq!(removed, 1);
+    }
+
+    #[test]
+    fn task_tags_validate_and_delete_cleanly() {
+        let (_tmp, mut s) = store_ws1();
+        let tag = s.create_tag("ws1", "Bug", "red").unwrap();
+        let task = s
+            .create_task_with_metadata(
+                "ws1",
+                "fix it",
+                String::new(),
+                None,
+                None,
+                Some("aciddog".into()),
+                vec![tag.id.clone()],
+            )
+            .unwrap();
+        assert_eq!(task.repository.as_deref(), Some("aciddog"));
+        assert_eq!(task.tags, vec![tag.id.clone()]);
+        s.delete_tag(&tag.id).unwrap();
+        assert!(s.task(&task.id).unwrap().tags.is_empty());
+        assert_eq!(s.reconcile_repositories("ws1", &[]).unwrap(), 1);
+        assert_eq!(s.task(&task.id).unwrap().repository, None);
+    }
+
+    #[test]
+    fn defaults_seed_tags_and_reassign_maps_by_name() {
+        let (_tmp, mut s) = store();
+        s.set_default_tags(vec![DefaultTag {
+            name: "Backend".into(),
+            color: "blue".into(),
+        }])
+        .unwrap();
+        s.ensure_board("ws1").unwrap();
+        s.ensure_board("ws2").unwrap();
+        let source = s.tags("ws1").remove(0);
+        let target = s.tags("ws2").remove(0);
+        let task = s
+            .create_task_with_metadata(
+                "ws1",
+                "move me",
+                String::new(),
+                None,
+                None,
+                Some("repo-a".into()),
+                vec![source.id],
+            )
+            .unwrap();
+        let moved = s.reassign_task(&task.id, "ws2", ACTOR_USER).unwrap();
+        assert_eq!(moved.repository, None);
+        assert_eq!(moved.tags, vec![target.id]);
     }
 }

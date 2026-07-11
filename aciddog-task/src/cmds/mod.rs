@@ -207,6 +207,13 @@ fn run_defaults(cmd: DefaultsCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                         c["status"].as_str().unwrap_or("?")
                     );
                 }
+                for tag in result["tags"].as_array().cloned().unwrap_or_default() {
+                    println!(
+                        "#{} [{}]",
+                        tag["name"].as_str().unwrap_or("?"),
+                        tag["color"].as_str().unwrap_or("?")
+                    );
+                }
             });
         }
         DefaultsCmd::Set { columns } => {
@@ -221,6 +228,19 @@ fn run_defaults(cmd: DefaultsCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                 .collect::<Result<_>>()?;
             let result = client.call("defaults.set", json!({"columns": parsed}))?;
             done(json_out, &result, || println!("defaults updated"));
+        }
+        DefaultsCmd::SetTags { tags } => {
+            let parsed: Vec<Value> = tags
+                .iter()
+                .map(|spec| {
+                    let (name, color) = spec
+                        .split_once('=')
+                        .ok_or_else(|| anyhow::anyhow!("expected NAME=COLOR, got '{spec}'"))?;
+                    Ok(json!({"name": name, "color": color}))
+                })
+                .collect::<Result<_>>()?;
+            let result = client.call("defaults.tags.set", json!({"tags": parsed}))?;
+            done(json_out, &result, || println!("default tags updated"));
         }
     }
     Ok(())
@@ -316,8 +336,11 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
             parent,
             column,
             board,
+            repo,
+            tags,
         } => {
             let board = board_identity(board)?;
+            let tags = resolve_tag_ids(&mut client, &board, &tags)?;
             let result = client.call(
                 "task.create",
                 json!({
@@ -326,6 +349,8 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                     "description": desc.unwrap_or_default(),
                     "parent": parent,
                     "column": column,
+                    "repository": repo,
+                    "tags": tags,
                 }),
             )?;
             done(json_out, &result, || {
@@ -379,13 +404,35 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                 }
             });
         }
-        TaskCmd::Edit { id, title, desc } => {
+        TaskCmd::Edit {
+            id,
+            title,
+            desc,
+            repo,
+            clear_repo,
+            tags,
+            clear_tags,
+        } => {
             let mut params = json!({"id": id});
             if let Some(t) = title {
                 params["title"] = json!(t);
             }
             if let Some(d) = desc {
                 params["description"] = json!(d);
+            }
+            if clear_repo {
+                params["repository"] = Value::Null;
+            } else if let Some(repo) = repo {
+                params["repository"] = json!(repo);
+            }
+            if clear_tags {
+                params["tags"] = json!([]);
+            } else if !tags.is_empty() {
+                let task = client.call("task.get", json!({"id": id, "with_children": false}))?;
+                let board = task["task"]["board"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("task missing board"))?;
+                params["tags"] = json!(resolve_tag_ids(&mut client, board, &tags)?);
             }
             let result = client.call("task.update", params)?;
             done(json_out, &result, || println!("updated task"));
@@ -452,6 +499,29 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn resolve_tag_ids(client: &mut Client, board: &str, keys: &[String]) -> Result<Vec<String>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let result = client.call("tag.list", json!({"board": board}))?;
+    let available = result["tags"].as_array().cloned().unwrap_or_default();
+    keys.iter()
+        .map(|key| {
+            available
+                .iter()
+                .find(|tag| {
+                    tag["id"].as_str() == Some(key)
+                        || tag["name"]
+                            .as_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(key))
+                })
+                .and_then(|tag| tag["id"].as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("no tag '{key}' on board '{board}'"))
+        })
+        .collect()
 }
 
 // ----- mail -------------------------------------------------------------------
@@ -572,6 +642,18 @@ fn render_task(result: &Value) {
         t["column"].as_str().unwrap_or("?"),
         t["assignee"].as_str().unwrap_or("-")
     );
+    if let Some(repo) = t["repository"].as_str() {
+        println!("repository: {repo}");
+    }
+    if let Some(tags) = t["tags"].as_array().filter(|tags| !tags.is_empty()) {
+        println!(
+            "tags: {}",
+            tags.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     if let Some(parent) = t["parent"].as_str() {
         println!("parent: {parent}");
     }

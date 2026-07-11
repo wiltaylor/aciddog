@@ -1,5 +1,5 @@
 import { createSignal, For, Show } from 'solid-js';
-import { CornerDownRight, Plus } from 'lucide-solid';
+import { CornerDownRight, GitBranch, Plus } from 'lucide-solid';
 
 import { Badge, Button } from '@forge/ui';
 import { taskMove } from '../../api/client';
@@ -17,6 +17,7 @@ import {
 import type { Notify } from './notify';
 import TaskDetail from './TaskDetail';
 import TaskForm from './TaskForm';
+import TagChip from './TagChip';
 
 // The kanban board: one scrollable row of columns, cards draggable between
 // them. Movement is free — any other column is a legal drop; the column's
@@ -87,15 +88,6 @@ export default function KanbanBoard(props: { session: SessionStore; notify: Noti
         </div>
       </div>
 
-      <Show when={state.tasks.length === 0 && state.loaded}>
-        <div class="empty">
-          <p>No tasks yet.</p>
-          <Button variant="secondary" size="sm" onClick={() => setShowTaskForm(true)}>
-            Add task
-          </Button>
-        </div>
-      </Show>
-
       <div class="kanban-board">
         <For each={state.columns}>
           {(col) => (
@@ -124,6 +116,7 @@ export default function KanbanBoard(props: { session: SessionStore; notify: Noti
                       assignee={agentName(task.assignee)}
                       subtasks={state.tasks.filter((t) => t.parent === task.id)}
                       doneIds={doneIds()}
+                      tags={state.tags.filter((tag) => task.tags?.includes(tag.id))}
                       onPointerDown={onCardPointerDown(task)}
                     />
                   )}
@@ -147,7 +140,11 @@ export default function KanbanBoard(props: { session: SessionStore; notify: Noti
         <TaskDetail session={props.session} notify={props.notify} />
       </Show>
       <Show when={showTaskForm()}>
-        <TaskForm notify={props.notify} onClose={() => setShowTaskForm(false)} />
+        <TaskForm
+          session={props.session}
+          notify={props.notify}
+          onClose={() => setShowTaskForm(false)}
+        />
       </Show>
     </div>
   );
@@ -159,6 +156,7 @@ function TaskCard(props: {
   assignee: string | null;
   subtasks: TaskItem[];
   doneIds: string[];
+  tags: import('../../api/types').TaskTag[];
   onPointerDown: (e: PointerEvent) => void;
 }) {
   const doneCount = () => props.subtasks.filter((t) => props.doneIds.includes(t.column)).length;
@@ -174,6 +172,17 @@ function TaskCard(props: {
         </div>
       </Show>
       <div class="task-card-title">{props.task.title}</div>
+      <Show when={props.task.repository || props.tags.length > 0}>
+        <div class="task-card-labels">
+          <Show when={props.task.repository}>
+            <span class="task-card-repo">
+              <GitBranch size={11} />
+              {props.task.repository}
+            </span>
+          </Show>
+          <For each={props.tags}>{(tag) => <TagChip tag={tag} />}</For>
+        </div>
+      </Show>
       <Show when={props.assignee || props.subtasks.length > 0}>
         <div class="task-card-meta">
           <Show when={props.assignee}>

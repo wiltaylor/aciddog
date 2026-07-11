@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, Show } from 'solid-js';
-import { CornerDownRight, Trash2, X } from 'lucide-solid';
+import { CornerDownRight, GitBranch, Trash2, X } from 'lucide-solid';
 
 import { Badge, Button, Input } from '@forge/ui';
 import {
@@ -15,6 +15,7 @@ import {
 import { taskman } from '../../state/taskman';
 import type { SessionStore } from '../../state/session';
 import type { Notify } from './notify';
+import TagChip from './TagChip';
 
 // Right-side drawer over the board: description, subtasks, worklog, assignee,
 // column moves and cross-workspace reassignment for one task. Data comes from
@@ -32,6 +33,9 @@ export default function TaskDetail(props: { session: SessionStore; notify: Notif
   const [logText, setLogText] = createSignal('');
   const [subTitle, setSubTitle] = createSignal('');
   const [assignTarget, setAssignTarget] = createSignal('');
+  const [repository, setRepository] = createSignal('');
+  const [tags, setTags] = createSignal<string[]>([]);
+  const [metadataDirty, setMetadataDirty] = createSignal(false);
 
   // Reset the edit buffers whenever another task is opened.
   createEffect(() => {
@@ -39,8 +43,11 @@ export default function TaskDetail(props: { session: SessionStore; notify: Notif
     if (t) {
       setDesc(t.description);
       setTitle(t.title);
+      setRepository(t.repository ?? '');
+      setTags(t.tags ?? []);
       setDescDirty(false);
       setTitleDirty(false);
+      setMetadataDirty(false);
     }
   });
 
@@ -62,6 +69,15 @@ export default function TaskDetail(props: { session: SessionStore; notify: Notif
   const otherWorkspaces = createMemo(() =>
     props.session.state.workspaces.filter((w) => w.id !== state.workspace),
   );
+  const repos = createMemo(
+    () => props.session.state.workspaces.find((w) => w.id === state.workspace)?.repos ?? [],
+  );
+  const toggleTag = (id: string) => {
+    setTags((current) =>
+      current.includes(id) ? current.filter((tag) => tag !== id) : [...current, id],
+    );
+    setMetadataDirty(true);
+  };
 
   const actorName = (actor: string) => {
     if (actor === 'user' || actor === 'system') return actor;
@@ -77,13 +93,23 @@ export default function TaskDetail(props: { session: SessionStore; notify: Notif
   const saveEdits = async () => {
     const t = task();
     if (!t) return;
-    const fields: { title?: string; description?: string } = {};
+    const fields: {
+      title?: string;
+      description?: string;
+      repository?: string | null;
+      tags?: string[];
+    } = {};
     if (titleDirty()) fields.title = title();
     if (descDirty()) fields.description = desc();
+    if (metadataDirty()) {
+      fields.repository = repository() || null;
+      fields.tags = tags();
+    }
     if (Object.keys(fields).length === 0) return;
     await run(() => taskUpdate(t.id, fields), 'Task updated');
     setDescDirty(false);
     setTitleDirty(false);
+    setMetadataDirty(false);
   };
 
   const addSubtask = async () => {
@@ -198,6 +224,42 @@ export default function TaskDetail(props: { session: SessionStore; notify: Notif
                 Unassign
               </Button>
             </div>
+          </Show>
+        </div>
+
+        <div class="task-detail-section">
+          <div class="eyebrow">Repository &amp; tags</div>
+          <label class="task-repo-select">
+            <GitBranch size={13} strokeWidth={1.5} />
+            <select
+              class="task-select"
+              value={repository()}
+              onInput={(e) => {
+                setRepository(e.currentTarget.value);
+                setMetadataDirty(true);
+              }}
+            >
+              <option value="">No repository</option>
+              <For each={repos()}>{(repo) => <option value={repo.name}>{repo.name}</option>}</For>
+            </select>
+          </label>
+          <div class="task-tag-picker">
+            <For each={state.tags}>
+              {(tag) => (
+                <button
+                  type="button"
+                  classList={{ 'is-selected': tags().includes(tag.id) }}
+                  onClick={() => toggleTag(tag.id)}
+                >
+                  <TagChip tag={tag} />
+                </button>
+              )}
+            </For>
+          </div>
+          <Show when={metadataDirty()}>
+            <Button variant="secondary" size="sm" onClick={() => void saveEdits()}>
+              Save metadata
+            </Button>
           </Show>
         </div>
 

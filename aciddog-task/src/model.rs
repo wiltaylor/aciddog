@@ -86,6 +86,22 @@ pub struct DefaultColumn {
     pub status: ColumnStatus,
 }
 
+/// A colored label available to tasks on one workspace board.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tag {
+    pub id: String,
+    pub board: String,
+    pub name: String,
+    pub color: String,
+}
+
+/// A tag blueprint copied into newly created boards.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DefaultTag {
+    pub name: String,
+    pub color: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorklogEntry {
     pub at: String,
@@ -109,6 +125,13 @@ pub struct Task {
     /// Assigned agent id.
     #[serde(default)]
     pub assignee: Option<String>,
+    /// Workspace repo name from workspace.wcl. The daemon reconciles this
+    /// against names supplied by the web bridge.
+    #[serde(default)]
+    pub repository: Option<String>,
+    /// Stable ids of tags belonging to this task's board.
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub worklog: Vec<WorklogEntry>,
     pub created_at: String,
@@ -203,6 +226,25 @@ pub fn default_column_seed() -> Vec<DefaultColumn> {
         col("Review", ColumnStatus::InProgress),
         col("Done", ColumnStatus::Done),
     ]
+}
+
+pub fn default_tag_seed() -> Vec<DefaultTag> {
+    Vec::new()
+}
+
+/// Deliberately constrained so tag chips remain legible in both themes.
+pub const TAG_COLORS: &[&str] = &[
+    "slate", "blue", "cyan", "green", "amber", "orange", "red", "pink", "violet",
+];
+
+pub fn validate_tag(name: &str, color: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.len() > 32 {
+        return Err("tag name must be 1-32 chars".into());
+    }
+    if !TAG_COLORS.contains(&color) {
+        return Err(format!("invalid tag color '{color}'"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

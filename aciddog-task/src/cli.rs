@@ -110,6 +110,11 @@ pub enum DefaultsCmd {
         /// Columns in order, e.g. "Backlog=todo" "Doing=in_progress" "Done=done"
         columns: Vec<String>,
     },
+    /// Replace the default tags: NAME=COLOR …
+    SetTags {
+        /// Colors: slate, blue, cyan, green, amber, orange, red, pink, violet
+        tags: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -169,6 +174,12 @@ pub enum TaskCmd {
         /// Board (workspace) id; default: $ACIDDOG_TASK_WORKSPACE
         #[arg(long)]
         board: Option<String>,
+        /// Workspace repository name
+        #[arg(long)]
+        repo: Option<String>,
+        /// Tag id or name; may be repeated
+        #[arg(long = "tag")]
+        tags: Vec<String>,
     },
     /// Show a task with worklog and subtasks
     Show { id: String },
@@ -190,13 +201,23 @@ pub enum TaskCmd {
         #[arg(long)]
         parent: Option<String>,
     },
-    /// Edit title/description
+    /// Edit task fields
     Edit {
         id: String,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
         desc: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        clear_repo: bool,
+        /// Replace tags with these tag ids/names; repeat as needed
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Remove every tag
+        #[arg(long)]
+        clear_tags: bool,
     },
     /// Delete a task
     Rm {

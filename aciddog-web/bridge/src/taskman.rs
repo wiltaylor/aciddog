@@ -203,6 +203,22 @@ pub async fn board_handler(
     State(state): State<AppState>,
     Query(q): Query<WorkspaceQuery>,
 ) -> Result<Json<Value>, ApiError> {
+    let repos: Vec<String> = state
+        .sessions
+        .snapshot()
+        .workspaces
+        .iter()
+        .find(|w| w.id == q.workspace)
+        .map(|w| w.repos.iter().map(|r| r.name.clone()).collect())
+        .unwrap_or_default();
+    let _ = call(
+        &state.cfg.taskd_sock,
+        "repository.reconcile",
+        json!({
+            "board": q.workspace, "repositories": repos
+        }),
+    )
+    .await;
     proxy(&state, "board.get", json!({"board": q.workspace})).await
 }
 
@@ -227,7 +243,11 @@ pub async fn defaults_set_handler(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    proxy(&state, "defaults.set", pick(&body, &["columns"])).await
+    if body.get("columns").is_some() {
+        proxy(&state, "defaults.set", pick(&body, &["columns"])).await
+    } else {
+        proxy(&state, "defaults.tags.set", pick(&body, &["tags"])).await
+    }
 }
 
 #[derive(Deserialize)]
@@ -290,12 +310,14 @@ macro_rules! post_proxy {
 post_proxy!(
     task_update_handler,
     "task.update",
-    &["id", "title", "description"]
+    &["id", "title", "description", "repository", "tags"]
 );
 post_proxy!(task_delete_handler, "task.delete", &["id", "recurse"]);
 post_proxy!(task_move_handler, "task.move", &["id", "to"]);
 post_proxy!(task_assign_handler, "task.assign", &["id", "agent"]);
 post_proxy!(task_unassign_handler, "task.unassign", &["id"]);
+post_proxy!(tag_update_handler, "tag.update", &["id", "name", "color"]);
+post_proxy!(tag_delete_handler, "tag.delete", &["id"]);
 post_proxy!(
     column_update_handler,
     "column.update",
@@ -313,8 +335,39 @@ pub async fn task_create_handler(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let params = pick_with_board(&body, &["title", "description", "parent", "column"]);
+    let params = pick_with_board(
+        &body,
+        &[
+            "title",
+            "description",
+            "parent",
+            "column",
+            "repository",
+            "tags",
+        ],
+    );
     proxy(&state, "task.create", params).await
+}
+
+pub async fn tag_create_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    proxy(
+        &state,
+        "tag.create",
+        pick_with_board(&body, &["name", "color"]),
+    )
+    .await
+}
+
+pub async fn tag_add_defaults_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    proxy(&state, "tag.add_defaults", pick_with_board(&body, &[])).await
 }
 
 pub async fn column_create_handler(

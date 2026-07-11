@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use super::store::StoreError;
 use super::{Shared, monitor};
-use crate::model::{ACTOR_USER, ColumnStatus, DefaultColumn, now_iso};
+use crate::model::{ACTOR_USER, ColumnStatus, DefaultColumn, DefaultTag, now_iso};
 
 #[derive(Debug, Deserialize)]
 pub struct Request {
@@ -85,6 +85,10 @@ fn p_str_vec(params: &Value, key: &str) -> Option<Vec<String>> {
             .map(str::to_owned)
             .collect()
     })
+}
+
+fn p_nullable_str(params: &Value, key: &str) -> Option<Option<String>> {
+    params.get(key).map(|v| v.as_str().map(str::to_owned))
 }
 
 fn p_status(params: &Value, key: &str) -> Result<Option<ColumnStatus>, RpcError> {
@@ -183,7 +187,10 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
         }
 
         // ----- defaults ------------------------------------------------------
-        "defaults.get" => Ok(json!({"columns": shared.read(|s| s.default_columns().to_vec())})),
+        "defaults.get" => Ok(json!({
+            "columns": shared.read(|s| s.default_columns().to_vec()),
+            "tags": shared.read(|s| s.default_tags().to_vec()),
+        })),
         "defaults.set" => {
             let raw = params
                 .get("columns")
@@ -195,7 +202,26 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
                 ))
             })?;
             shared.mutate(|s| s.set_default_columns(columns))?;
-            Ok(json!({"columns": shared.read(|s| s.default_columns().to_vec())}))
+            if let Some(raw) = params.get("tags") {
+                let tags: Vec<DefaultTag> = serde_json::from_value(raw.clone())
+                    .map_err(|e| RpcError::invalid_params(format!("invalid 'tags': {e}")))?;
+                shared.mutate(|s| s.set_default_tags(tags))?;
+            }
+            Ok(json!({
+                "columns": shared.read(|s| s.default_columns().to_vec()),
+                "tags": shared.read(|s| s.default_tags().to_vec()),
+            }))
+        }
+
+        "defaults.tags.set" => {
+            let raw = params
+                .get("tags")
+                .cloned()
+                .ok_or_else(|| RpcError::invalid_params("missing 'tags'"))?;
+            let tags: Vec<DefaultTag> = serde_json::from_value(raw)
+                .map_err(|e| RpcError::invalid_params(format!("invalid 'tags': {e}")))?;
+            shared.mutate(|s| s.set_default_tags(tags))?;
+            Ok(json!({"tags": shared.read(|s| s.default_tags().to_vec())}))
         }
 
         // ----- columns -----------------------------------------------------
@@ -226,18 +252,55 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             Ok(json!({"column": col}))
         }
 
+        // ----- tags --------------------------------------------------------
+        "tag.list" => {
+            let board = p_str_req(&params, "board")?;
+            Ok(json!({"tags": shared.read(|s| s.tags(&board))}))
+        }
+        "tag.create" => {
+            let board = p_str_req(&params, "board")?;
+            let name = p_str_req(&params, "name")?;
+            let color = p_str_req(&params, "color")?;
+            let tag = shared.mutate(|s| s.create_tag(&board, &name, &color))?;
+            Ok(json!({"tag": tag}))
+        }
+        "tag.update" => {
+            let id = p_str_req(&params, "id")?;
+            let tag = shared
+                .mutate(|s| s.update_tag(&id, p_str(&params, "name"), p_str(&params, "color")))?;
+            Ok(json!({"tag": tag}))
+        }
+        "tag.delete" => {
+            let id = p_str_req(&params, "id")?;
+            let tag = shared.mutate(|s| s.delete_tag(&id))?;
+            Ok(json!({"tag": tag}))
+        }
+        "tag.add_defaults" => {
+            let board = p_str_req(&params, "board")?;
+            let tags = shared.mutate(|s| s.add_default_tags(&board))?;
+            Ok(json!({"tags": tags}))
+        }
+        "repository.reconcile" => {
+            let board = p_str_req(&params, "board")?;
+            let repositories = p_str_vec(&params, "repositories").unwrap_or_default();
+            let cleared = shared.mutate(|s| s.reconcile_repositories(&board, &repositories))?;
+            Ok(json!({"cleared": cleared}))
+        }
+
         // ----- tasks ---------------------------------------------------------
         "task.create" => {
             let board = p_str_req(&params, "board")?;
             let title = p_str_req(&params, "title")?;
             let column = p_str(&params, "column");
             let task = shared.mutate(|s| {
-                s.create_task(
+                s.create_task_with_metadata(
                     &board,
                     &title,
                     p_str(&params, "description").unwrap_or_default(),
                     p_str(&params, "parent"),
                     column.as_deref(),
+                    p_str(&params, "repository"),
+                    p_str_vec(&params, "tags").unwrap_or_default(),
                 )
             })?;
             Ok(json!({"task": task}))
@@ -304,7 +367,13 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
         "task.update" => {
             let id = p_str_req(&params, "id")?;
             let task = shared.mutate(|s| {
-                s.update_task(&id, p_str(&params, "title"), p_str(&params, "description"))
+                s.update_task(
+                    &id,
+                    p_str(&params, "title"),
+                    p_str(&params, "description"),
+                    p_nullable_str(&params, "repository"),
+                    p_str_vec(&params, "tags"),
+                )
             })?;
             Ok(json!({"task": task}))
         }
