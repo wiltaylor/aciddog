@@ -485,7 +485,10 @@ impl Driver {
         let Some((task, column_name)) = open else {
             return;
         };
-        if self.inject(bridge, &nudge_prompt(&task, &column_name)).await {
+        if self
+            .inject(bridge, &nudge_prompt(&task, &column_name))
+            .await
+        {
             self.last_injection = Some(tokio::time::Instant::now());
             self.nudge_count += 1;
         }
