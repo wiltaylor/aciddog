@@ -1196,6 +1196,10 @@ body.pane-dragging .pane-frame-head {
 .workspace-empty strong { color: var(--fg-1); }
 .workspace-empty span { font-size: 12px; }
 .workspace-inline-error { margin-bottom: 12px; color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent); border-radius: 6px; padding: 8px 10px; font-size: 12px; }
+.workspace-inline-error.is-dismissable { display: flex; align-items: flex-start; gap: 10px; }
+.workspace-inline-error.is-dismissable > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.workspace-inline-error-dismiss { display: grid; place-items: center; flex-shrink: 0; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; color: var(--danger); background: transparent; cursor: pointer; }
+.workspace-inline-error-dismiss:hover { background: color-mix(in srgb, var(--danger) 15%, transparent); }
 .agent-runtime-mark { width: 40px; height: 40px; display: grid; place-items: center; color: var(--accent); border: 1px solid var(--border); border-radius: 50%; background: var(--bg-0); }
 
 /* ----- Workspace agents: definitions + instances -------------------------- */

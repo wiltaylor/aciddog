@@ -477,6 +477,16 @@ async fn workspace_agent_spawn(
         .args(["--detach", "--agent-name", &def.name])
         .current_dir(&root)
         .stdin(std::process::Stdio::null());
+    // Harness CLIs install into ~/.local/bin (the persistent volume), but the
+    // bridge's own PATH under supervisord is the minimal system one. Pane
+    // spawns fix this up in pty.rs; the headless spawn needs the same.
+    if let Ok(home) = std::env::var("HOME") {
+        let local_bin = format!("{home}/.local/bin");
+        let path = std::env::var("PATH").unwrap_or_default();
+        if !path.split(':').any(|p| p == local_bin) {
+            cmd.env("PATH", format!("{local_bin}:{path}"));
+        }
+    }
     if let Some(model) = &def.model {
         cmd.args(["--model", model]);
     }

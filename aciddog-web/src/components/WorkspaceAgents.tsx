@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js';
-import { Bot, Cable, Pencil, Play, Plus, RefreshCw, Square, Trash2 } from 'lucide-solid';
+import { Bot, Cable, Pencil, Play, Plus, RefreshCw, Square, Trash2, X } from 'lucide-solid';
 import { Badge, Button, Input } from '@forge/ui';
 
 import {
@@ -30,7 +30,11 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
   const [defs, setDefs] = createSignal<AgentDef[]>([]);
   const [sessions, setSessions] = createSignal<RunnerSession[]>([]);
   const [loading, setLoading] = createSignal(false);
-  const [error, setError] = createSignal('');
+  // Poll/fetch errors: cleared by the next successful poll.
+  const [loadError, setLoadError] = createSignal('');
+  // Action errors (spawn/stop/attach/save): sticky until dismissed or
+  // replaced — the 2s poll must not wipe them before they can be read.
+  const [actionError, setActionError] = createSignal('');
   const [editor, setEditor] = createSignal<EditorState | null>(null);
   const [saving, setSaving] = createSignal(false);
   // Pids with a spawn/stop in flight; def names with a spawn in flight.
@@ -58,9 +62,9 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
       const r = await workspaceAgents(workspace);
       setDefs(r.defs);
       setSessions(r.sessions);
-      setError('');
+      setLoadError('');
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setLoadError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
@@ -103,7 +107,7 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
       props.session.setActivePane(pane.id);
       props.onOpen();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setActionError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -115,7 +119,7 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
       await spawnWorkspaceAgent(workspace, def.name);
       await load();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setActionError(e instanceof Error ? e.message : String(e));
     } finally {
       markBusy(`spawn:${def.name}`, false);
     }
@@ -129,7 +133,7 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
       await stopWorkspaceAgent(workspace, pid);
       await load();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setActionError(e instanceof Error ? e.message : String(e));
     } finally {
       markBusy(`pid:${pid}`, false);
     }
@@ -142,7 +146,7 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
     try {
       setDefs(await deleteAgentDef(workspace, def.name));
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setActionError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -183,9 +187,9 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
       );
       setDefs(next);
       setEditor(null);
-      setError('');
+      setActionError('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -245,8 +249,21 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
           </Button>
         </div>
       </header>
-      <Show when={error()}>
-        <div class="workspace-inline-error">{error()}</div>
+      <Show when={actionError()}>
+        <div class="workspace-inline-error is-dismissable">
+          <span>{actionError()}</span>
+          <button
+            type="button"
+            class="workspace-inline-error-dismiss"
+            aria-label="Dismiss error"
+            onClick={() => setActionError('')}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      </Show>
+      <Show when={loadError()}>
+        <div class="workspace-inline-error">{loadError()}</div>
       </Show>
 
       <Show when={editor()}>
