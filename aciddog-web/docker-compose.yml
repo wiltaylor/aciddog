@@ -49,7 +49,9 @@ services:
       #          connector token below. The token is saved into the home volume
       #          on first run, so it can be removed from this file afterwards.
       #   off    no tunnel
-      TUNNEL_MODE: temp
+      # Off by default so local testing doesn't hammer TryCloudflare; set to
+      # "temp" or "token" when the UI actually needs to be reachable publicly.
+      TUNNEL_MODE: "off"
       # TUNNEL_TOKEN: ""
       # Token mode only, optional: the tunnel's public hostname, so the UI can
       # show the link (the container can't discover it from the token).
