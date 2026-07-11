@@ -179,6 +179,12 @@ fn run_host(
         ),
         ("ACIDDOG_RUN_SESSION".to_string(), pid.to_string()),
     ];
+    // Headless spawns (bridge/task daemon) have no TERM, and harnesses read
+    // it once at startup to decide on color — the emulator and every attach
+    // client speak 256color, so guarantee it.
+    if std::env::var("TERM").map_or(true, |t| t.is_empty() || t == "dumb") {
+        envs.push(("TERM".to_string(), "xterm-256color".to_string()));
+    }
     envs.extend(plan.extra_env.iter().cloned());
 
     // aciddog-task integration: resolve the agent identity and register

@@ -568,6 +568,7 @@ fn detach_spawns_headless_and_stop_cleans_up() {
         "fake",
     ])
     .env("FAKE_SCRIPT", "sleep 30000")
+    .env_remove("TERM") // headless spawner env, like the bridge under supervisord
     .stdin(std::process::Stdio::null());
     for (k, v) in &envs {
         cmd.env(k, v);
@@ -588,6 +589,15 @@ fn detach_spawns_headless_and_stop_cleans_up() {
     assert_eq!(info["harness"], "fake");
     assert_eq!(info["agent_name"], "web-1");
     assert_eq!(info["attachments"], 0);
+
+    // With no TERM in the spawner's env, the host must set a color-capable
+    // one — harnesses read TERM once at startup to decide on color output.
+    let child_pid = info["child_pid"].as_u64().expect("child pid") as u32;
+    let environ = std::fs::read(format!("/proc/{child_pid}/environ")).expect("read child environ");
+    let has_term = environ
+        .split(|b| *b == 0)
+        .any(|kv| kv.starts_with(b"TERM=xterm-256color"));
+    assert!(has_term, "harness TERM not defaulted to xterm-256color");
 
     // sessions --json exposes the tag too.
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
