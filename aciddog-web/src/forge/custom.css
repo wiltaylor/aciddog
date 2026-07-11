@@ -618,6 +618,10 @@ body.pane-dragging .pane-frame-head {
 .settings-view .settings-layout {
   max-width: 1100px;
 }
+/* The kanban board fills the page width; its strip scrolls only past that. */
+.settings-view .settings-layout.is-wide {
+  max-width: none;
+}
 .settings-nav a {
   cursor: pointer;
   display: flex;
@@ -1420,14 +1424,12 @@ body.pane-dragging .pane-frame-head {
   margin-left: auto;
 }
 
-/* Topbar Tasks button: unread-mail count chip. */
-.taskman-topbar-btn {
-  position: relative;
+/* Sidebar Tasks entry: unread-mail count chip. */
+.side-tasks {
+  margin-top: 8px;
 }
-.topbar-unread {
-  position: absolute;
-  top: -3px;
-  right: -3px;
+.side-unread {
+  margin-left: auto;
   min-width: 14px;
   height: 14px;
   padding: 0 3px;

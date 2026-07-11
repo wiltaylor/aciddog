@@ -11,7 +11,6 @@ import {
   Copy,
   Check,
   Settings as SettingsIcon,
-  SquareKanban,
 } from 'lucide-solid';
 import { createSignal } from 'solid-js';
 
@@ -94,8 +93,7 @@ function Dashboard() {
     }
   };
   const overlayOpen = () => settingsOpen() || tasksOpen();
-  // Topbar badge: unread mail in the user's task-manager inbox.
-  const unreadMail = taskman.unreadUser;
+  // Keep the taskman store live for the sidebar unread badge + Tasks overlay.
   onMount(() => void taskman.start());
 
   const [dark, setDark] = createSignal(true);
@@ -238,18 +236,6 @@ function Dashboard() {
             <StatusDot tone={connTone()} />
             <span class="conn-label">{connLabel()}</span>
           </span>
-          <button
-            class="ftopbar-icon-btn taskman-topbar-btn"
-            classList={{ 'is-active': tasksOpen() }}
-            onClick={toggleTasks}
-            title="Tasks"
-            aria-label="Tasks"
-          >
-            <SquareKanban size={16} strokeWidth={1.5} />
-            <Show when={unreadMail() > 0}>
-              <span class="topbar-unread">{unreadMail()}</span>
-            </Show>
-          </button>
           {/* On mobile these move into the drawer footer (see Sidebar). */}
           <Show when={!isMobile()}>
             <button
@@ -304,6 +290,8 @@ function Dashboard() {
         activeView={workspaceView()}
         activeRepo={activeRepo()}
         onView={selectView}
+        tasksActive={tasksOpen()}
+        onOpenTasks={toggleTasks}
       />
       <Show when={isMobile() && drawerOpen()}>
         <div class="app-backdrop" onClick={() => setDrawerOpen(false)} />

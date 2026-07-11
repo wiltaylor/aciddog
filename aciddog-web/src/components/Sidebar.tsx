@@ -10,11 +10,13 @@ import {
   PanelsTopLeft,
   Bot,
   GitBranch,
+  SquareKanban,
 } from 'lucide-solid';
 
 import { gitCreds, repoAdd } from '../api/client';
 import type { GitCredential } from '../api/types';
 import type { SessionStore } from '../state/session';
+import { taskman } from '../state/taskman';
 import { useIsMobile } from '../state/mobile';
 import InlineEdit from './InlineEdit';
 
@@ -34,6 +36,8 @@ export default function Sidebar(props: {
   activeView?: SidebarView;
   activeRepo?: string | null;
   onView?: (view: SidebarView, repo?: string) => void;
+  tasksActive?: boolean;
+  onOpenTasks?: () => void;
 }) {
   const state = props.session.state;
   const isMobile = useIsMobile();
@@ -107,8 +111,28 @@ export default function Sidebar(props: {
     }
   };
 
+  const openTasks = () => {
+    props.onOpenTasks?.();
+    props.onClose?.();
+  };
+
   return (
     <nav class="fsidebar" classList={{ 'is-open': props.open }}>
+      <div
+        class="side-item side-tasks"
+        classList={{ 'is-active': props.tasksActive }}
+        role="button"
+        tabIndex={0}
+        onClick={() => openTasks()}
+        onKeyDown={keyActivate(() => openTasks())}
+      >
+        <SquareKanban size={14} strokeWidth={1.5} />
+        <span class="side-label">Tasks</span>
+        <Show when={taskman.unreadUser() > 0}>
+          <span class="side-unread">{taskman.unreadUser()}</span>
+        </Show>
+      </div>
+
       <div class="side-head">
         <span class="fsidebar-section">Workspaces</span>
         <button

@@ -64,7 +64,7 @@ export default function Tasks(props: { onClose: () => void; initialPage?: TasksP
       </Show>
 
       <Show when={state.available} fallback={<OfflineHint />}>
-        <div class="settings-layout">
+        <div class="settings-layout" classList={{ 'is-wide': page() === 'board' }}>
           <nav class="settings-nav">
             <div class="eyebrow">Work</div>
             <a classList={{ 'is-active': page() === 'board' }} onClick={() => setPage('board')}>

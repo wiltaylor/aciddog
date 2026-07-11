@@ -127,6 +127,28 @@ check: web-typecheck web-lint web-fmt-check web-test bridge-fmt-check bridge-lin
 demo:
 	docker compose up --build
 
+# Rebuild and run the container detached; prints the URL once the bridge is up
+[group('demo')]
+demo-up:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	docker compose up --build -d
+	printf 'waiting for the bridge'
+	up=
+	for _ in $(seq 60); do
+		if curl -sf http://localhost:8080/api/health >/dev/null 2>&1; then up=1; break; fi
+		printf '.'
+		sleep 1
+	done
+	echo
+	if [ -z "$up" ]; then
+		echo 'bridge did not come up within 60s — check `docker compose logs`' >&2
+		exit 1
+	fi
+	tunnel=$(docker compose exec -T aciddog-web cat /home/overseer/.webui/cloudflared/url 2>/dev/null || true)
+	echo "aciddog-web: http://localhost:8080"
+	if [ -n "$tunnel" ]; then echo "tunnel:      $tunnel"; fi
+
 # Stop and remove the container (keeps the home volume)
 [group('demo')]
 demo-down:
