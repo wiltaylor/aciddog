@@ -16,6 +16,12 @@ pub struct LaunchCtx<'a> {
     /// Config/state dirs of the harness's own installation (real $HOME).
     pub home: &'a Path,
     pub user_args: &'a [String],
+    /// Model to launch with; empty = unset. Handlers map it to the
+    /// harness's own flag.
+    pub model: &'a str,
+    /// Initial interactive prompt; empty = unset. Handlers map it to the
+    /// harness's flag or trailing positional.
+    pub prompt: &'a str,
 }
 
 #[derive(Debug)]
@@ -67,6 +73,9 @@ impl HarnessAdapter for HeuristicsOnly {
     }
 
     fn prepare_launch(&self, ctx: &LaunchCtx) -> Result<LaunchPlan> {
+        if !ctx.model.is_empty() || !ctx.prompt.is_empty() {
+            tracing::warn!("--model/--prompt ignored: no handler for this harness maps them");
+        }
         Ok(LaunchPlan {
             args: ctx.user_args.to_vec(),
             extra_env: vec![],

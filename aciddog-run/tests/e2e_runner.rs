@@ -24,9 +24,18 @@ fn start_session(fake_script: Option<&str>) -> TestSession {
     start_session_ext(fake_script, None)
 }
 
-/// `handler` installs a user handler script for the fake harness at
-/// `<config>/handlers/fake.wscript`.
 fn start_session_ext(fake_script: Option<&str>, handler: Option<&str>) -> TestSession {
+    start_session_full(fake_script, handler, &[])
+}
+
+/// `handler` installs a user handler script for the fake harness at
+/// `<config>/handlers/fake.wscript`. `run_flags` go between `run` and the
+/// harness positional (e.g. `--model`).
+fn start_session_full(
+    fake_script: Option<&str>,
+    handler: Option<&str>,
+    run_flags: &[&str],
+) -> TestSession {
     let tmp = tempfile::tempdir().expect("tempdir");
     let base = tmp.path();
     for sub in ["rt", "cfg", "cache", "data", "state"] {
@@ -63,7 +72,9 @@ runner {{
         .expect("openpty");
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_aciddog-run"));
-    cmd.args(["--config", config_path.to_str().unwrap(), "run", "fake"]);
+    cmd.args(["--config", config_path.to_str().unwrap(), "run"]);
+    cmd.args(run_flags.iter().copied());
+    cmd.arg("fake");
     cmd.env("ACIDDOG_RUN_RUNTIME_DIR", base.join("rt"));
     cmd.env("ACIDDOG_RUN_CONFIG_DIR", base.join("cfg"));
     cmd.env("ACIDDOG_RUN_CACHE_DIR", base.join("cache"));
@@ -516,6 +527,145 @@ fn main() -> Result[unit, string] {
         "idle after script"
     );
     assert!(!screen_text(sock).contains("Do you want to proceed?"));
+}
+
+/// Headless spawn: `run --detach` needs no tty, prints ready JSON on stdout
+/// and exits; the session answers RPC with the agent-name tag; `stop` tears
+/// it down and the registry self-cleans.
+#[test]
+fn detach_spawns_headless_and_stop_cleans_up() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path();
+    for sub in ["rt", "cfg", "cache", "data", "state"] {
+        std::fs::create_dir_all(base.join(sub)).unwrap();
+    }
+    let config_path = base.join("cfg/config.wcl");
+    std::fs::write(
+        &config_path,
+        format!(
+            "runner {{\n  harness \"fake\" {{\n    bin = \"{}\"\n  }}\n}}\n",
+            env!("CARGO_BIN_EXE_aciddog-run-fake-harness")
+        ),
+    )
+    .unwrap();
+    let envs = [
+        ("ACIDDOG_RUN_RUNTIME_DIR", base.join("rt")),
+        ("ACIDDOG_RUN_CONFIG_DIR", base.join("cfg")),
+        ("ACIDDOG_RUN_CACHE_DIR", base.join("cache")),
+        ("ACIDDOG_RUN_DATA_DIR", base.join("data")),
+        ("ACIDDOG_RUN_STATE_DIR", base.join("state")),
+    ];
+
+    // Plain process, no PTY — this is exactly the bridge's spawn path.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    cmd.args([
+        "--config",
+        config_path.to_str().unwrap(),
+        "run",
+        "--detach",
+        "--agent-name",
+        "web-1",
+        "fake",
+    ])
+    .env("FAKE_SCRIPT", "sleep 30000")
+    .stdin(std::process::Stdio::null());
+    for (k, v) in &envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().expect("run --detach");
+    assert!(
+        output.status.success(),
+        "detach failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ready: Value = serde_json::from_slice(&output.stdout).expect("ready JSON on stdout");
+    let pid = ready["pid"].as_u64().expect("pid") as u32;
+    let socket = PathBuf::from(ready["socket"].as_str().expect("socket path"));
+    assert!(socket.exists(), "socket missing at {}", socket.display());
+
+    // The session answers immediately (readiness gate) and carries the tag.
+    let info = rpc(&socket, "session.info", json!({}));
+    assert_eq!(info["harness"], "fake");
+    assert_eq!(info["agent_name"], "web-1");
+    assert_eq!(info["attachments"], 0);
+
+    // sessions --json exposes the tag too.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    cmd.args(["sessions", "--json"]);
+    for (k, v) in &envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let row = &value["sessions"][0];
+    assert_eq!(row["pid"], pid);
+    assert_eq!(row["agent_name"], "web-1");
+
+    // stop: clean SIGTERM teardown, registry entry + socket gone.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    cmd.args(["stop", "--session", &pid.to_string()]);
+    for (k, v) in &envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "stop failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let gone = !socket.exists() && !base.join(format!("rt/{pid}.json")).exists();
+        if gone {
+            break;
+        }
+        assert!(Instant::now() < deadline, "registry never cleaned up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `run --model/--prompt` cross the wscript boundary and land in the harness
+/// argv the way the handler maps them — including a newline in the prompt.
+#[test]
+fn model_and_prompt_reach_the_harness_argv() {
+    let handler = r#"
+fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
+    let args = ctx.user_args.clone()
+    if ctx.model != "" {
+        args.push("--model")
+        args.push(ctx.model)
+    }
+    if ctx.prompt != "" {
+        args.push(ctx.prompt)
+    }
+    Ok(Plan {
+        args: args,
+        env: [],
+        hooks: false,
+        waiting_subagents: false,
+        trust_blocked_from_hooks: false,
+    })
+}
+"#;
+    let session = start_session_full(
+        None,
+        Some(handler),
+        &["--model", "m-test", "--prompt", "hi\nthere"],
+    );
+    let sock = &session.socket;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = screen_text(sock);
+        if text.contains("ARGS: --model | m-test | hi\\nthere") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mapped argv never appeared:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    send_line(sock, "exit 0");
 }
 
 #[test]

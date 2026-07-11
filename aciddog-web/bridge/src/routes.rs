@@ -62,6 +62,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/workspace/rename", post(workspace_rename))
         .route("/api/workspace/agents", get(workspace_agents))
         .route("/api/workspace/agent/attach", post(workspace_agent_attach))
+        .route("/api/workspace/agent/spawn", post(workspace_agent_spawn))
+        .route("/api/workspace/agent/stop", post(workspace_agent_stop))
+        .route("/api/workspace/agent_def/save", post(agent_def_save))
+        .route("/api/workspace/agent_def/delete", post(agent_def_delete))
         .route("/api/tab/create", post(tab_create))
         .route("/api/tab/close", post(tab_close))
         .route("/api/tab/rename", post(tab_rename))
@@ -293,6 +297,9 @@ struct RunnerSession {
     harness: String,
     cwd: String,
     started_at: String,
+    /// Workspace agent-definition tag from `run --agent-name`.
+    #[serde(default)]
+    agent_name: Option<String>,
     state: Option<String>,
     attachments: Option<u64>,
 }
@@ -331,14 +338,206 @@ fn cwd_belongs_to_workspace(root: &std::path::Path, cwd: &std::path::Path) -> bo
     std::fs::canonicalize(cwd).is_ok_and(|cwd| cwd.starts_with(root))
 }
 
+/// Agent definitions parsed from the workspace's `workspace.wcl`.
+fn agent_defs(
+    state: &AppState,
+    workspace_id: &str,
+) -> Result<Vec<crate::workspace_store::AgentDef>, ApiError> {
+    let root = state
+        .sessions
+        .workspace_root(workspace_id)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {workspace_id}")))?;
+    if !root.join("workspace.wcl").is_file() {
+        // Workspaces without a persistent store (tests, fallback mode).
+        return Ok(Vec::new());
+    }
+    Ok(crate::workspace_store::read(&root)
+        .map_err(|e| ApiError::internal(format!("read workspace.wcl: {e:#}")))?
+        .agents)
+}
+
 async fn workspace_agents(
     _auth: AuthUser,
     State(state): State<AppState>,
     Query(query): Query<WorkspaceAgentsQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        json!({"agents": runner_sessions(&state, &query.workspace_id).await?}),
-    ))
+    let defs = agent_defs(&state, &query.workspace_id)?;
+    let sessions = runner_sessions(&state, &query.workspace_id).await?;
+    Ok(Json(json!({"defs": defs, "sessions": sessions})))
+}
+
+#[derive(Deserialize)]
+struct AgentDefSaveReq {
+    workspace_id: String,
+    name: String,
+    harness: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    /// Present when renaming: the definition being replaced.
+    #[serde(default)]
+    prev_name: Option<String>,
+}
+
+async fn agent_def_save(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<AgentDefSaveReq>,
+) -> Result<Json<Value>, ApiError> {
+    if !crate::workspace_store::valid_slug(&req.name) {
+        return Err(ApiError::bad_request(
+            "agent name must be a kebab-case slug (lowercase letters, digits, hyphens)",
+        ));
+    }
+    if !crate::sessions::HARNESSES.contains(&req.harness.as_str()) {
+        return Err(ApiError::bad_request(format!(
+            "unknown harness (expected one of {})",
+            crate::sessions::HARNESSES.join(", ")
+        )));
+    }
+    let root = state
+        .sessions
+        .workspace_root(&req.workspace_id)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
+    let def = crate::workspace_store::AgentDef {
+        name: req.name,
+        harness: req.harness,
+        model: req
+            .model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty()),
+        prompt: req
+            .prompt
+            .map(|p| p.trim_end().to_string())
+            .filter(|p| !p.is_empty()),
+    };
+    let defs = tokio::task::spawn_blocking(move || {
+        crate::workspace_store::upsert_agent(&root, def, req.prev_name.as_deref())?;
+        Ok::<_, anyhow::Error>(crate::workspace_store::read(&root)?.agents)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("save agent: {e}")))?
+    .map_err(|e| ApiError::bad_request(format!("save agent: {e:#}")))?;
+    Ok(Json(json!({"defs": defs})))
+}
+
+#[derive(Deserialize)]
+struct AgentDefDeleteReq {
+    workspace_id: String,
+    name: String,
+}
+
+async fn agent_def_delete(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<AgentDefDeleteReq>,
+) -> Result<Json<Value>, ApiError> {
+    let root = state
+        .sessions
+        .workspace_root(&req.workspace_id)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
+    let defs = tokio::task::spawn_blocking(move || {
+        crate::workspace_store::delete_agent(&root, &req.name)?;
+        Ok::<_, anyhow::Error>(crate::workspace_store::read(&root)?.agents)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("delete agent: {e}")))?
+    .map_err(|e| ApiError::bad_request(format!("delete agent: {e:#}")))?;
+    Ok(Json(json!({"defs": defs})))
+}
+
+#[derive(Deserialize)]
+struct AgentSpawnReq {
+    workspace_id: String,
+    /// Agent-definition name from workspace.wcl.
+    agent: String,
+}
+
+/// Spawn a headless instance of an agent definition: `aciddog-run run
+/// --detach` prints ready JSON once the session socket is bound. No pane is
+/// opened — attach is an explicit follow-up action.
+async fn workspace_agent_spawn(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<AgentSpawnReq>,
+) -> Result<Json<Value>, ApiError> {
+    let def = agent_defs(&state, &req.workspace_id)?
+        .into_iter()
+        .find(|d| d.name == req.agent)
+        .ok_or_else(|| ApiError::not_found(format!("agent definition {}", req.agent)))?;
+    let root = state
+        .sessions
+        .workspace_root(&req.workspace_id)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
+
+    // Flags must precede the harness positional (trailing_var_arg).
+    let mut cmd = tokio::process::Command::new(&state.cfg.aciddog_run_bin);
+    cmd.arg("run")
+        .args(["--detach", "--agent-name", &def.name])
+        .current_dir(&root)
+        .stdin(std::process::Stdio::null());
+    if let Some(model) = &def.model {
+        cmd.args(["--model", model]);
+    }
+    if let Some(prompt) = &def.prompt {
+        cmd.args(["--prompt", prompt]);
+    }
+    cmd.arg(&def.harness);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| ApiError::internal("agent spawn timed out"))?
+        .map_err(|e| ApiError::internal(format!("run aciddog-run: {e}")))?;
+    if !output.status.success() {
+        return Err(ApiError::internal(format!(
+            "aciddog-run run --detach failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let ready: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| ApiError::internal(format!("invalid detach output: {e}")))?;
+    Ok(Json(json!({"pid": ready["pid"], "agent": def.name})))
+}
+
+#[derive(Deserialize)]
+struct AgentStopReq {
+    workspace_id: String,
+    pid: u32,
+}
+
+async fn workspace_agent_stop(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<AgentStopReq>,
+) -> Result<StatusCode, ApiError> {
+    // Only sessions rooted in this workspace may be stopped through it.
+    let known = runner_sessions(&state, &req.workspace_id)
+        .await?
+        .into_iter()
+        .any(|s| s.pid == req.pid);
+    if !known {
+        return Err(ApiError::not_found(format!(
+            "running agent {} in workspace",
+            req.pid
+        )));
+    }
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::process::Command::new(&state.cfg.aciddog_run_bin)
+            .args(["stop", "--session", &req.pid.to_string()])
+            .output(),
+    )
+    .await
+    .map_err(|_| ApiError::internal("agent stop timed out"))?
+    .map_err(|e| ApiError::internal(format!("run aciddog-run stop: {e}")))?;
+    if !output.status.success() {
+        return Err(ApiError::internal(format!(
+            "aciddog-run stop failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

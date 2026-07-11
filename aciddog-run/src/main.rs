@@ -53,12 +53,28 @@ fn run(cli: Cli) -> Result<i32> {
             harness,
             subscription,
             task_agent,
+            detach,
+            agent_name,
+            model,
+            prompt,
             args,
         } => {
             if let Some(name) = subscription {
                 select_subscription(&harness, &name)?;
             }
-            runner::run_session(&harness, &args, &config, &dirs, task_agent.as_deref())
+            runner::run_session(
+                &runner::RunParams {
+                    harness: &harness,
+                    args: &args,
+                    task_agent: task_agent.as_deref(),
+                    agent_name: agent_name.as_deref(),
+                    model: model.as_deref().unwrap_or(""),
+                    prompt: prompt.as_deref().unwrap_or(""),
+                    detach,
+                },
+                &config,
+                &dirs,
+            )
         }
         Command::Attach { session } => runner::terminal::attach(&dirs, session),
         Command::Rpc {
@@ -72,6 +88,13 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::Sessions { json } => {
             runner::client::list_sessions(&dirs, json)?;
+            Ok(0)
+        }
+        Command::Stop {
+            session,
+            timeout_ms,
+        } => {
+            runner::client::stop(&dirs, session, timeout_ms)?;
             Ok(0)
         }
         Command::Integrate { harness, remove } => {

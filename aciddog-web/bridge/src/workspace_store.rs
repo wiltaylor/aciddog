@@ -3,11 +3,36 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use wcl_lang::{Document, Value};
 
+use crate::sessions::HARNESSES;
+
+/// An agent definition declared in `workspace.wcl`:
+///
+/// ```wcl
+/// agent "testbot" {
+///   harness = "claude"
+///   model = "claude-sonnet-5"
+///   prompt = "You are testbot."
+/// }
+/// ```
+///
+/// Instances are spawned from a definition via
+/// `aciddog-run run --detach --agent-name <name> …`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentDef {
+    pub name: String,
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredWorkspace {
     pub id: String,
     pub name: String,
     pub root: PathBuf,
+    pub agents: Vec<AgentDef>,
 }
 
 pub fn discover(base: &Path) -> Result<Vec<StoredWorkspace>> {
@@ -72,7 +97,63 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
         id,
         name,
         root: root.to_path_buf(),
+        agents: read_agents(&doc, &config),
     })
+}
+
+/// Parse the top-level `agent "<name>" { … }` blocks. An invalid block warns
+/// and is skipped — it must never make the whole workspace unreadable (that
+/// would hide it from `discover`).
+fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
+    let mut agents: Vec<AgentDef> = Vec::new();
+    for block in doc.blocks().filter(|b| b.kind() == "agent") {
+        let Some(name) = block
+            .labels()
+            .ok()
+            .and_then(|ls| ls.into_iter().next())
+            .as_ref()
+            .and_then(as_string)
+        else {
+            tracing::warn!(path = %config.display(), "skipping agent block without a name label");
+            continue;
+        };
+        if !valid_slug(&name) {
+            tracing::warn!(path = %config.display(), agent = %name, "skipping agent: name must be a kebab-case slug");
+            continue;
+        }
+        if agents.iter().any(|a| a.name == name) {
+            tracing::warn!(path = %config.display(), agent = %name, "skipping duplicate agent definition");
+            continue;
+        }
+        let field = |key: &str| {
+            block
+                .field(key)
+                .and_then(|f| f.value().ok())
+                .and_then(|v| as_string(&v))
+        };
+        let Some(harness) = field("harness") else {
+            tracing::warn!(path = %config.display(), agent = %name, "skipping agent: missing harness");
+            continue;
+        };
+        if !HARNESSES.contains(&harness.as_str()) {
+            tracing::warn!(
+                path = %config.display(), agent = %name, harness = %harness,
+                "skipping agent: unknown harness (expected one of {})", HARNESSES.join(", ")
+            );
+            continue;
+        }
+        agents.push(AgentDef {
+            name,
+            harness,
+            model: field("model").filter(|s| !s.is_empty()),
+            // Heredoc values carry a trailing newline; normalize so
+            // parse↔write round-trips.
+            prompt: field("prompt")
+                .map(|p| p.trim_end_matches('\n').to_string())
+                .filter(|s| !s.is_empty()),
+        });
+    }
+    agents
 }
 
 pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
@@ -95,6 +176,7 @@ pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
         id,
         name: display.to_string(),
         root,
+        agents: Vec::new(),
     };
     if let Err(e) = write(&ws) {
         let _ = std::fs::remove_dir(&ws.root);
@@ -103,17 +185,115 @@ pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
     Ok(ws)
 }
 
+/// Regenerate `workspace.wcl` canonically: the workspace block plus one
+/// `agent` block per definition. The file is bridge-owned; hand-written
+/// comments do not survive a rewrite.
 pub fn write(ws: &StoredWorkspace) -> Result<()> {
-    let escaped = ws.name.replace('\\', "\\\\").replace('"', "\\\"");
-    let content = format!(
-        "workspace {{\n  version = 1\n  id = \"{}\"\n  name = \"{}\"\n}}\n",
-        ws.id, escaped
+    let mut content = format!(
+        "workspace {{\n  version = 1\n  id = \"{}\"\n  name = {}\n}}\n",
+        ws.id,
+        quote(&ws.name)
     );
+    for agent in &ws.agents {
+        content.push_str(&format!(
+            "\nagent \"{}\" {{\n  harness = \"{}\"\n",
+            agent.name, agent.harness
+        ));
+        if let Some(model) = &agent.model {
+            content.push_str(&format!("  model = {}\n", quote(model)));
+        }
+        if let Some(prompt) = &agent.prompt {
+            content.push_str(&format!("  prompt = {}\n", prompt_literal(prompt)));
+        }
+        content.push_str("}\n");
+    }
     let path = ws.root.join("workspace.wcl");
     let tmp = ws.root.join(".workspace.wcl.tmp");
     std::fs::write(&tmp, content)?;
     std::fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+/// Rewrite only the identity, preserving the agent definitions on disk
+/// (the in-memory `Workspace` doesn't carry them).
+pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
+    let agents = read(root).map(|ws| ws.agents).unwrap_or_default();
+    write(&StoredWorkspace {
+        id: id.to_string(),
+        name: name.to_string(),
+        root: root.to_path_buf(),
+        agents,
+    })
+}
+
+/// Insert or replace an agent definition. `prev_name` is the definition being
+/// replaced (rename support); defaults to `def.name`.
+pub fn upsert_agent(root: &Path, def: AgentDef, prev_name: Option<&str>) -> Result<()> {
+    let mut ws = read(root)?;
+    let prev = prev_name.unwrap_or(&def.name);
+    if def.name != prev && ws.agents.iter().any(|a| a.name == def.name) {
+        bail!("an agent named \"{}\" already exists", def.name);
+    }
+    match ws.agents.iter_mut().find(|a| a.name == prev) {
+        Some(slot) => *slot = def,
+        None if prev_name.is_some() => bail!("no agent named \"{prev}\""),
+        None => ws.agents.push(def),
+    }
+    write(&ws)
+}
+
+pub fn delete_agent(root: &Path, name: &str) -> Result<()> {
+    let mut ws = read(root)?;
+    let before = ws.agents.len();
+    ws.agents.retain(|a| a.name != name);
+    if ws.agents.len() == before {
+        bail!("no agent named \"{name}\"");
+    }
+    write(&ws)
+}
+
+/// A WCL double-quoted string literal (escapes: `\\ \" \n \t \r`).
+fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Multi-line prompts prefer a raw heredoc (readable, no escaping); fall back
+/// to a quoted literal when the heredoc lexer would alter the body (common
+/// indent is stripped, whitespace-only lines are blanked).
+fn prompt_literal(prompt: &str) -> String {
+    if !prompt.contains('\n') {
+        return quote(prompt);
+    }
+    let heredoc_safe = !prompt.contains('\r')
+        && prompt
+            .lines()
+            .any(|l| !l.is_empty() && !l.starts_with([' ', '\t']))
+        && !prompt
+            .lines()
+            .any(|l| !l.is_empty() && l.chars().all(char::is_whitespace));
+    if !heredoc_safe {
+        return quote(prompt);
+    }
+    let mut tag = "PROMPT".to_string();
+    let mut n = 1;
+    while prompt.lines().any(|l| l.trim() == tag) {
+        n += 1;
+        tag = format!("PROMPT{n}");
+    }
+    format!("<<'{tag}'\n{prompt}\n{tag}")
 }
 
 pub fn delete(base: &Path, root: &Path) -> Result<()> {
@@ -138,7 +318,7 @@ fn as_string(value: &Value) -> Option<String> {
     }
 }
 
-fn valid_slug(s: &str) -> bool {
+pub(crate) fn valid_slug(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('-')
         && !s.ends_with('-')
@@ -191,6 +371,98 @@ mod tests {
         assert!(discover(temp.path()).unwrap().is_empty());
         let outside = tempfile::tempdir().unwrap();
         assert!(delete(temp.path(), outside.path()).is_err());
+    }
+
+    #[test]
+    fn agent_definitions_round_trip_including_multiline_prompts() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = create(temp.path(), "Agents").unwrap();
+        ws.agents = vec![
+            AgentDef {
+                name: "testbot".into(),
+                harness: "claude".into(),
+                model: Some("claude-sonnet-5".into()),
+                prompt: Some("You are testbot.\nReply \"briefly\" — with ${care}.".into()),
+            },
+            AgentDef {
+                name: "plain".into(),
+                harness: "codex".into(),
+                model: None,
+                prompt: Some("one line with \\backslash".into()),
+            },
+        ];
+        write(&ws).unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.agents, ws.agents);
+
+        // An indented multi-line prompt survives via the quoted fallback
+        // (a heredoc would strip the common indent).
+        ws.agents[0].prompt = Some("  indented\n  lines".into());
+        write(&ws).unwrap();
+        assert_eq!(
+            read(&ws.root).unwrap().agents[0].prompt,
+            ws.agents[0].prompt
+        );
+    }
+
+    #[test]
+    fn upsert_delete_and_identity_rewrite_preserve_agents() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Agents").unwrap();
+        let def = AgentDef {
+            name: "testbot".into(),
+            harness: "claude".into(),
+            model: None,
+            prompt: None,
+        };
+        upsert_agent(&ws.root, def.clone(), None).unwrap();
+        // Update in place.
+        let updated = AgentDef {
+            model: Some("claude-sonnet-5".into()),
+            ..def.clone()
+        };
+        upsert_agent(&ws.root, updated.clone(), None).unwrap();
+        assert_eq!(read(&ws.root).unwrap().agents, vec![updated.clone()]);
+        // Rename.
+        let renamed = AgentDef {
+            name: "helper".into(),
+            ..updated
+        };
+        upsert_agent(&ws.root, renamed.clone(), Some("testbot")).unwrap();
+        assert_eq!(read(&ws.root).unwrap().agents, vec![renamed.clone()]);
+        // Renaming onto an existing name fails.
+        upsert_agent(&ws.root, def.clone(), None).unwrap();
+        let clash = AgentDef {
+            name: "helper".into(),
+            ..def
+        };
+        assert!(upsert_agent(&ws.root, clash, Some("testbot")).is_err());
+        // Workspace rename keeps the definitions.
+        write_identity(&ws.root, &ws.id, "Renamed").unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.name, "Renamed");
+        assert_eq!(loaded.agents.len(), 2);
+        // Delete.
+        delete_agent(&ws.root, "helper").unwrap();
+        assert_eq!(read(&ws.root).unwrap().agents.len(), 1);
+        assert!(delete_agent(&ws.root, "helper").is_err());
+    }
+
+    #[test]
+    fn invalid_agent_blocks_are_skipped_not_fatal() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Agents").unwrap();
+        let content = format!(
+            "workspace {{\n  version = 1\n  id = \"{}\"\n  name = \"Agents\"\n}}\n\n\
+             agent \"ok\" {{\n  harness = \"claude\"\n}}\n\n\
+             agent \"bad-harness\" {{\n  harness = \"nonsense\"\n}}\n\n\
+             agent \"ok\" {{\n  harness = \"codex\"\n}}\n",
+            ws.id
+        );
+        std::fs::write(ws.root.join("workspace.wcl"), content).unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.agents.len(), 1);
+        assert_eq!(loaded.agents[0].harness, "claude");
     }
 
     #[test]

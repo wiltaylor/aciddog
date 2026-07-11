@@ -52,10 +52,30 @@ fn merge(user: Value, ours: Value) -> Value {
     }
 }
 
+// True if the user already passed one of `flags` (as `--flag` or `--flag=`).
+fn has_flag(args: List[string], flags: List[string]) -> bool {
+    for a in args {
+        for f in flags {
+            if a == f || a.starts_with(f + "=") {
+                return true
+            }
+        }
+    }
+    false
+}
+
 fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
     let args = harness::defaulted_args(ctx.user_args,
         ["--dangerously-skip-permissions"],
         ["--dangerously-skip-permissions", "--permission-mode", "--permission-mode=bypassPermissions"])
+
+    // `run --model`: claude takes --model; user args win.
+    if ctx.model != "" {
+        if !has_flag(args, ["--model"]) {
+            args.push("--model")
+            args.push(ctx.model)
+        }
+    }
 
     // If the user passed their own --settings, merge our hooks into it
     // rather than clobbering (claude takes the flag once).
@@ -80,6 +100,12 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
     }
     args.push("--settings")
     args.push(json::to_string(merged))
+
+    // `run --prompt`: claude starts its interactive REPL with a trailing
+    // positional prompt; keep it the last arg.
+    if ctx.prompt != "" {
+        args.push(ctx.prompt)
+    }
 
     Ok(Plan {
         args: args,

@@ -1,5 +1,15 @@
 import { createSignal, For, Show } from 'solid-js';
-import { Plus, X, RefreshCw, Sun, Moon, LogOut, Settings as SettingsIcon, PanelsTopLeft, Bot } from 'lucide-solid';
+import {
+  Plus,
+  X,
+  RefreshCw,
+  Sun,
+  Moon,
+  LogOut,
+  Settings as SettingsIcon,
+  PanelsTopLeft,
+  Bot,
+} from 'lucide-solid';
 
 import type { SessionStore } from '../state/session';
 import { useIsMobile } from '../state/mobile';
@@ -86,50 +96,72 @@ export default function Sidebar(props: {
       </Show>
 
       <For each={state.workspaces}>
-        {(w) => <>
-          <div
-            class="side-item"
-            classList={{ 'is-active': state.activeWorkspaceId === w.id }}
-            role="button"
-            tabIndex={0}
-            onClick={() => { selectWorkspace(w.id); props.onView?.('workspace'); }}
-            onKeyDown={keyActivate(() => selectWorkspace(w.id))}
-          >
-            <InlineEdit
-              class="side-label"
-              value={w.name}
-              onRename={(name) => void props.session.renameWorkspace(w.id, name)}
-            />
-            <span class="side-count">{paneCount(w.id)}</span>
-            <button
-              class="side-x"
-              title="Close workspace"
-              aria-label="Close workspace"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (window.confirm(`Delete ${w.name} and every file in ${w.root}? This cannot be undone.`)) {
-                  void props.session.removeWorkspace(w.id);
-                }
+        {(w) => (
+          <>
+            <div
+              class="side-item"
+              classList={{ 'is-active': state.activeWorkspaceId === w.id }}
+              role="button"
+              tabIndex={0}
+              onClick={() => {
+                selectWorkspace(w.id);
+                props.onView?.('workspace');
               }}
+              onKeyDown={keyActivate(() => selectWorkspace(w.id))}
             >
-              <X size={12} strokeWidth={1.5} />
-            </button>
-          </div>
-          <Show when={state.activeWorkspaceId === w.id}>
-            <div class="workspace-subnav">
-              <button classList={{ 'is-active': props.activeView === 'consoles' }} onClick={() => props.onView?.('consoles')}>
-                <PanelsTopLeft size={13} strokeWidth={1.5} />
-                <span>Consoles</span>
-                <span class="side-count">{state.panes.filter((p) => p.workspace_id === w.id && p.kind !== 'files').length}</span>
-              </button>
-              <button classList={{ 'is-active': props.activeView === 'agents' }} onClick={() => props.onView?.('agents')}>
-                <Bot size={13} strokeWidth={1.5} />
-                <span>Agents</span>
-                <span class="side-count">{state.panes.filter((p) => p.workspace_id === w.id && p.agent).length}</span>
+              <InlineEdit
+                class="side-label"
+                value={w.name}
+                onRename={(name) => void props.session.renameWorkspace(w.id, name)}
+              />
+              <span class="side-count">{paneCount(w.id)}</span>
+              <button
+                class="side-x"
+                title="Close workspace"
+                aria-label="Close workspace"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (
+                    window.confirm(
+                      `Delete ${w.name} and every file in ${w.root}? This cannot be undone.`,
+                    )
+                  ) {
+                    void props.session.removeWorkspace(w.id);
+                  }
+                }}
+              >
+                <X size={12} strokeWidth={1.5} />
               </button>
             </div>
-          </Show>
-        </>}
+            <Show when={state.activeWorkspaceId === w.id}>
+              <div class="workspace-subnav">
+                <button
+                  classList={{ 'is-active': props.activeView === 'consoles' }}
+                  onClick={() => props.onView?.('consoles')}
+                >
+                  <PanelsTopLeft size={13} strokeWidth={1.5} />
+                  <span>Consoles</span>
+                  <span class="side-count">
+                    {
+                      state.panes.filter((p) => p.workspace_id === w.id && p.kind !== 'files')
+                        .length
+                    }
+                  </span>
+                </button>
+                <button
+                  classList={{ 'is-active': props.activeView === 'agents' }}
+                  onClick={() => props.onView?.('agents')}
+                >
+                  <Bot size={13} strokeWidth={1.5} />
+                  <span>Agents</span>
+                  <span class="side-count">
+                    {state.panes.filter((p) => p.workspace_id === w.id && p.agent).length}
+                  </span>
+                </button>
+              </div>
+            </Show>
+          </>
+        )}
       </For>
 
       {/* On mobile the topbar collapses, so its actions live here. */}

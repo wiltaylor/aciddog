@@ -154,6 +154,8 @@ mod tests {
             cache_dir: cache,
             home,
             user_args: args,
+            model: "",
+            prompt: "",
         }
     }
 
@@ -161,8 +163,89 @@ mod tests {
         HarnessAdapter::prepare_launch(adapter, &launch_ctx(home, cache, args)).unwrap()
     }
 
+    /// Plan with model/prompt set, for the handler mapping tests.
+    fn plan_mp(
+        adapter: &ScriptAdapter,
+        home: &Path,
+        args: &[String],
+        model: &str,
+        prompt: &str,
+    ) -> LaunchPlan {
+        let ctx = LaunchCtx {
+            socket_path: Path::new("/tmp/aciddog-run-test.sock"),
+            cache_dir: home,
+            home,
+            user_args: args,
+            model,
+            prompt,
+        };
+        HarnessAdapter::prepare_launch(adapter, &ctx).unwrap()
+    }
+
     fn rows(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn model_and_prompt_map_per_harness() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // claude: --model + trailing positional prompt (after --settings).
+        let p = plan_mp(&embedded("claude"), tmp.path(), &[], "sonnet", "go");
+        let i = p.args.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(p.args[i + 1], "sonnet");
+        assert_eq!(p.args.last().map(String::as_str), Some("go"));
+
+        // codex: --model + trailing positional prompt.
+        let p = plan_mp(&embedded("codex"), tmp.path(), &[], "gpt-5", "go");
+        let i = p.args.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(p.args[i + 1], "gpt-5");
+        assert_eq!(p.args.last().map(String::as_str), Some("go"));
+
+        // copilot: --model + `--interactive <prompt>` (interactive mode).
+        let p = plan_mp(&embedded("copilot"), tmp.path(), &[], "gpt-5", "go");
+        let i = p.args.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(p.args[i + 1], "gpt-5");
+        let i = p.args.iter().position(|a| a == "--interactive").unwrap();
+        assert_eq!(p.args[i + 1], "go");
+
+        // opencode: --model (provider/model verbatim) + `--prompt <prompt>`.
+        let p = plan_mp(&embedded("opencode"), tmp.path(), &[], "anthropic/x", "go");
+        let i = p.args.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(p.args[i + 1], "anthropic/x");
+        let i = p.args.iter().position(|a| a == "--prompt").unwrap();
+        assert_eq!(p.args[i + 1], "go");
+
+        // pi/omp: extension flag stays first; --model + trailing prompt.
+        for name in ["pi", "omp"] {
+            let p = plan_mp(&embedded(name), tmp.path(), &[], "m1", "go");
+            let i = p.args.iter().position(|a| a == "--model").unwrap();
+            assert_eq!(p.args[i + 1], "m1", "{name}");
+            assert_eq!(p.args.last().map(String::as_str), Some("go"), "{name}");
+        }
+    }
+
+    #[test]
+    fn user_model_flag_wins_over_run_model() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let user = vec!["--model".to_string(), "user-pick".to_string()];
+        let p = plan_mp(&embedded("claude"), tmp.path(), &user, "other", "");
+        assert_eq!(p.args.iter().filter(|a| *a == "--model").count(), 1);
+        let i = p.args.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(p.args[i + 1], "user-pick");
+
+        // `-m` and `--model=` forms count as user-provided too.
+        let user = vec!["-m".to_string(), "user-pick".to_string()];
+        let p = plan_mp(&embedded("codex"), tmp.path(), &user, "other", "");
+        assert!(!p.args.iter().any(|a| a == "--model"));
+
+        let user = vec!["--model=user-pick".to_string()];
+        let p = plan_mp(&embedded("opencode"), tmp.path(), &user, "other", "");
+        assert_eq!(
+            p.args.iter().filter(|a| a.starts_with("--model")).count(),
+            1
+        );
     }
 
     #[test]

@@ -20,6 +20,9 @@ pub struct SessionMeta {
     pub aciddog_run_version: String,
     pub interactive: bool,
     pub capabilities: Capabilities,
+    /// Workspace agent-definition tag from `run --agent-name`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

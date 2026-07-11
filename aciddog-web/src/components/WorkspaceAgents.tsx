@@ -1,41 +1,90 @@
 import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js';
-import { Bot, Cable, RefreshCw } from 'lucide-solid';
-import { Badge, Button } from '@forge/ui';
+import { Bot, Cable, Pencil, Play, Plus, RefreshCw, Square, Trash2 } from 'lucide-solid';
+import { Badge, Button, Input } from '@forge/ui';
 
-import { attachWorkspaceAgent, workspaceAgents } from '../api/client';
-import type { RunnerSession } from '../api/types';
+import {
+  attachWorkspaceAgent,
+  deleteAgentDef,
+  pkgHarnesses,
+  saveAgentDef,
+  spawnWorkspaceAgent,
+  stopWorkspaceAgent,
+  workspaceAgents,
+} from '../api/client';
+import type { AgentDef, RunnerSession } from '../api/types';
+import { TASK_HARNESSES } from '../api/types';
 import type { SessionStore } from '../state/session';
 import { agentBadge } from '../state/session';
 
+interface EditorState {
+  // Definition name being edited; null = creating a new one.
+  prevName: string | null;
+  name: string;
+  harness: string;
+  model: string;
+  prompt: string;
+}
+
 export default function WorkspaceAgents(props: { session: SessionStore; onOpen: () => void }) {
   const state = props.session.state;
-  const [agents, setAgents] = createSignal<RunnerSession[]>([]);
+  const [defs, setDefs] = createSignal<AgentDef[]>([]);
+  const [sessions, setSessions] = createSignal<RunnerSession[]>([]);
   const [loading, setLoading] = createSignal(false);
   const [error, setError] = createSignal('');
+  const [editor, setEditor] = createSignal<EditorState | null>(null);
+  const [saving, setSaving] = createSignal(false);
+  // Pids with a spawn/stop in flight; def names with a spawn in flight.
+  const [busy, setBusy] = createSignal<Set<string>>(new Set());
+  const [harnessOptions, setHarnessOptions] = createSignal<string[]>(TASK_HARNESSES);
   let timer: number | undefined;
-  const relativeCwd = (cwd: string) => {
-    const root = state.workspaces.find((w) => w.id === state.activeWorkspaceId)?.root ?? '';
-    return cwd === root ? '.' : cwd.startsWith(`${root}/`) ? cwd.slice(root.length + 1) : cwd;
+
+  const markBusy = (key: string, on: boolean) => {
+    const next = new Set(busy());
+    if (on) next.add(key);
+    else next.delete(key);
+    setBusy(next);
   };
-  const attachedPane = (pid: number) => state.panes.find((pane) =>
-    pane.workspace_id === state.activeWorkspaceId && pane.agent_session_pid === pid,
-  );
+
+  const attachedPane = (pid: number) =>
+    state.panes.find(
+      (pane) => pane.workspace_id === state.activeWorkspaceId && pane.agent_session_pid === pid,
+    );
 
   const load = async () => {
     const workspace = state.activeWorkspaceId;
     if (!workspace) return;
     setLoading(true);
-    try { setAgents((await workspaceAgents(workspace)).agents); setError(''); }
-    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { setLoading(false); }
+    try {
+      const r = await workspaceAgents(workspace);
+      setDefs(r.defs);
+      setSessions(r.sessions);
+      setError('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
   };
   createEffect(() => {
-    state.activeWorkspaceId;
-    void load();
+    const workspace = state.activeWorkspaceId;
+    setEditor(null);
     window.clearInterval(timer);
+    if (!workspace) return;
+    void load();
     timer = window.setInterval(() => void load(), 2000);
   });
   onCleanup(() => window.clearInterval(timer));
+  // Detected harnesses for the editor select; fall back to the static list.
+  void pkgHarnesses()
+    .then((hs) => {
+      const detected = hs.filter((h) => h.detected).map((h) => h.harness);
+      if (detected.length) setHarnessOptions(detected);
+    })
+    .catch(() => {});
+
+  const instancesOf = (def: AgentDef) => sessions().filter((s) => s.agent_name === def.name);
+  const otherSessions = () =>
+    sessions().filter((s) => !s.agent_name || !defs().some((d) => d.name === s.agent_name));
 
   const attach = async (agent: RunnerSession) => {
     const workspace = state.activeWorkspaceId;
@@ -53,27 +102,308 @@ export default function WorkspaceAgents(props: { session: SessionStore; onOpen: 
       props.session.selectTab(pane.tab_id);
       props.session.setActivePane(pane.id);
       props.onOpen();
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
   };
 
-  return <section class="workspace-index">
-    <header class="workspace-index-head">
-      <div><span class="eyebrow">Daemon registry</span><h1>Agents</h1><p>Running aciddog-run sessions rooted anywhere inside this workspace.</p></div>
-      <Button size="sm" variant="secondary" disabled={loading()} onClick={() => void load()}><RefreshCw size={13} /> Refresh</Button>
-    </header>
-    <Show when={error()}><div class="workspace-inline-error">{error()}</div></Show>
-    <div class="agent-runtime-grid">
-      <Show when={agents().length} fallback={<div class="workspace-empty"><Bot size={28} /><strong>No running agents</strong><span>Launch one from the workspace tab bar or a terminal.</span></div>}>
-        <For each={agents()}>{(agent) => {
-          const badge = () => agent.state ? agentBadge(agent.state) : { label: 'online', tone: 'neutral' as const };
-          return <article class="agent-runtime-card">
-            <div class="agent-runtime-mark"><Bot size={20} /></div>
-            <div class="agent-runtime-main"><div><strong>{agent.harness}</strong><span>PID {agent.pid}</span></div><code>{relativeCwd(agent.cwd)}</code></div>
-            <div class="agent-runtime-meta"><Badge tone={badge().tone} dot>{badge().label}</Badge><span>{agent.attachments ?? 0} attached</span><time>{new Date(agent.started_at).toLocaleString()}</time></div>
-            <Button size="sm" onClick={() => void attach(agent)}><Cable size={13} /> {attachedPane(agent.pid) ? 'Open' : 'Attach'}</Button>
-          </article>;
-        }}</For>
+  const spawn = async (def: AgentDef) => {
+    const workspace = state.activeWorkspaceId;
+    if (!workspace) return;
+    markBusy(`spawn:${def.name}`, true);
+    try {
+      await spawnWorkspaceAgent(workspace, def.name);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      markBusy(`spawn:${def.name}`, false);
+    }
+  };
+
+  const stop = async (pid: number) => {
+    const workspace = state.activeWorkspaceId;
+    if (!workspace) return;
+    markBusy(`pid:${pid}`, true);
+    try {
+      await stopWorkspaceAgent(workspace, pid);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      markBusy(`pid:${pid}`, false);
+    }
+  };
+
+  const remove = async (def: AgentDef) => {
+    const workspace = state.activeWorkspaceId;
+    if (!workspace) return;
+    if (!window.confirm(`Delete agent "${def.name}"? Running instances keep running.`)) return;
+    try {
+      setDefs(await deleteAgentDef(workspace, def.name));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const openEditor = (def?: AgentDef) =>
+    setEditor(
+      def
+        ? {
+            prevName: def.name,
+            name: def.name,
+            harness: def.harness,
+            model: def.model ?? '',
+            prompt: def.prompt ?? '',
+          }
+        : {
+            prevName: null,
+            name: '',
+            harness: harnessOptions()[0] ?? 'claude',
+            model: '',
+            prompt: '',
+          },
+    );
+
+  const save = async () => {
+    const workspace = state.activeWorkspaceId;
+    const e = editor();
+    if (!workspace || !e) return;
+    setSaving(true);
+    try {
+      const next = await saveAgentDef(
+        workspace,
+        {
+          name: e.name.trim(),
+          harness: e.harness,
+          model: e.model.trim() || null,
+          prompt: e.prompt || null,
+        },
+        e.prevName ?? undefined,
+      );
+      setDefs(next);
+      setEditor(null);
+      setError('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const instanceRow = (agent: RunnerSession, extra?: { harness?: boolean }) => {
+    const badge = () =>
+      agent.state ? agentBadge(agent.state) : { label: 'online', tone: 'neutral' as const };
+    return (
+      <div class="agent-instance-row">
+        <Badge tone={badge().tone} dot>
+          {badge().label}
+        </Badge>
+        <span class="agent-instance-id">
+          <Show when={extra?.harness}>
+            <strong>{agent.harness}</strong>
+          </Show>
+          PID {agent.pid}
+        </span>
+        <span class="agent-instance-meta">
+          {agent.attachments ?? 0} attached · started{' '}
+          {new Date(agent.started_at).toLocaleTimeString()}
+        </span>
+        <span class="agent-instance-actions">
+          <Button size="sm" variant="secondary" onClick={() => void attach(agent)}>
+            <Cable size={13} /> {attachedPane(agent.pid) ? 'Open' : 'Attach'}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={busy().has(`pid:${agent.pid}`)}
+            onClick={() => void stop(agent.pid)}
+          >
+            <Square size={13} /> Stop
+          </Button>
+        </span>
+      </div>
+    );
+  };
+
+  return (
+    <section class="workspace-index">
+      <header class="workspace-index-head">
+        <div>
+          <span class="eyebrow">workspace.wcl</span>
+          <h1>Agents</h1>
+          <p>
+            Agent definitions for this workspace. Spawn instances headless, then attach a console.
+          </p>
+        </div>
+        <div class="workspace-index-actions">
+          <Button size="sm" variant="secondary" disabled={loading()} onClick={() => void load()}>
+            <RefreshCw size={13} /> Refresh
+          </Button>
+          <Button size="sm" variant="primary" onClick={() => openEditor()}>
+            <Plus size={13} /> New agent
+          </Button>
+        </div>
+      </header>
+      <Show when={error()}>
+        <div class="workspace-inline-error">{error()}</div>
       </Show>
-    </div>
-  </section>;
+
+      <Show when={editor()}>
+        {(e) => (
+          <form
+            class="agent-def-editor"
+            onSubmit={(ev) => {
+              ev.preventDefault();
+              void save();
+            }}
+          >
+            <div class="agent-def-editor-grid">
+              <Input
+                label="Name"
+                placeholder="kebab-case-slug"
+                value={e().name}
+                disabled={saving()}
+                onInput={(ev: InputEvent & { currentTarget: HTMLInputElement }) =>
+                  setEditor({ ...e(), name: ev.currentTarget.value })
+                }
+              />
+              <label class="agent-def-field">
+                <span>Harness</span>
+                <select
+                  class="agent-def-select"
+                  value={e().harness}
+                  disabled={saving()}
+                  onInput={(ev) => setEditor({ ...e(), harness: ev.currentTarget.value })}
+                >
+                  <For each={harnessOptions()}>{(h) => <option value={h}>{h}</option>}</For>
+                </select>
+              </label>
+              <Input
+                label="Model"
+                placeholder="optional, e.g. claude-sonnet-5"
+                value={e().model}
+                disabled={saving()}
+                onInput={(ev: InputEvent & { currentTarget: HTMLInputElement }) =>
+                  setEditor({ ...e(), model: ev.currentTarget.value })
+                }
+              />
+            </div>
+            <label class="agent-def-field">
+              <span>Initial prompt</span>
+              <textarea
+                class="agent-def-prompt"
+                rows={5}
+                placeholder="Submitted to the harness when an instance starts (optional)"
+                value={e().prompt}
+                disabled={saving()}
+                onInput={(ev) => setEditor({ ...e(), prompt: ev.currentTarget.value })}
+              />
+            </label>
+            <div class="agent-def-editor-actions">
+              <Button
+                size="sm"
+                variant="ghost"
+                type="button"
+                disabled={saving()}
+                onClick={() => setEditor(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                type="submit"
+                disabled={saving() || !e().name.trim()}
+              >
+                {e().prevName ? 'Save agent' : 'Create agent'}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Show>
+
+      <div class="agent-def-list">
+        <Show
+          when={defs().length || editor()}
+          fallback={
+            <div class="workspace-empty">
+              <Bot size={28} />
+              <strong>No agents defined</strong>
+              <span>Define one to spawn harness instances from it.</span>
+              <Button size="sm" variant="secondary" onClick={() => openEditor()}>
+                <Plus size={13} /> New agent
+              </Button>
+            </div>
+          }
+        >
+          <For each={defs()}>
+            {(def) => (
+              <article class="agent-def-card">
+                <div class="agent-def-head">
+                  <div class="agent-runtime-mark">
+                    <Bot size={20} />
+                  </div>
+                  <div class="agent-def-title">
+                    <div>
+                      <strong>{def.name}</strong>
+                      <Badge tone="neutral">{def.harness}</Badge>
+                      <Show when={def.model}>
+                        <code>{def.model}</code>
+                      </Show>
+                    </div>
+                    <Show when={def.prompt}>
+                      <p class="agent-def-prompt-preview">{def.prompt}</p>
+                    </Show>
+                  </div>
+                  <div class="agent-def-actions">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={busy().has(`spawn:${def.name}`)}
+                      onClick={() => void spawn(def)}
+                    >
+                      <Play size={13} /> New instance
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => openEditor(def)}>
+                      <Pencil size={13} />
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => void remove(def)}>
+                      <Trash2 size={13} />
+                    </Button>
+                  </div>
+                </div>
+                <div class="agent-instance-list">
+                  <Show
+                    when={instancesOf(def).length}
+                    fallback={<span class="agent-instance-none">No running instances</span>}
+                  >
+                    <For each={instancesOf(def)}>{(agent) => instanceRow(agent)}</For>
+                  </Show>
+                </div>
+              </article>
+            )}
+          </For>
+        </Show>
+      </div>
+
+      <Show when={otherSessions().length}>
+        <h2 class="agent-section-title">Other sessions</h2>
+        <p class="agent-section-sub">
+          Running aciddog-run sessions in this workspace that no definition claims.
+        </p>
+        <div class="agent-def-list">
+          <For each={otherSessions()}>
+            {(agent) => (
+              <article class="agent-def-card">
+                <div class="agent-instance-list is-bare">
+                  {instanceRow(agent, { harness: true })}
+                </div>
+              </article>
+            )}
+          </For>
+        </div>
+      </Show>
+    </section>
+  );
 }

@@ -462,12 +462,10 @@ impl Sessions {
                 .ok_or_else(|| SessionError::NotFound(format!("workspace {id}")))?;
             ws.name = name;
             if self.workspace_base.is_some() {
-                crate::workspace_store::write(&crate::workspace_store::StoredWorkspace {
-                    id: ws.id.clone(),
-                    name: ws.name.clone(),
-                    root: PathBuf::from(&ws.root),
-                })
-                .map_err(|e| SessionError::Spawn(format!("save workspace: {e:#}")))?;
+                // Identity-only rewrite: agent definitions live on disk, not
+                // in the in-memory Workspace, and must survive a rename.
+                crate::workspace_store::write_identity(Path::new(&ws.root), &ws.id, &ws.name)
+                    .map_err(|e| SessionError::Spawn(format!("save workspace: {e:#}")))?;
             }
         }
         self.emit_state_changed("workspace_renamed");

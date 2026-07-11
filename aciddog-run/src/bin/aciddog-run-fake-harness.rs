@@ -69,7 +69,15 @@ fn run_command(cmd: &str) {
 }
 
 fn main() {
-    display("FAKE HARNESS READY\n❯ ");
+    // Echo argv in the banner so e2e tests can assert what the handler's
+    // prepare_launch produced (newlines flattened — the screen is line-based).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        display("FAKE HARNESS READY\n❯ ");
+    } else {
+        let joined = args.join(" | ").replace('\n', "\\n");
+        display(&format!("FAKE HARNESS READY\nARGS: {joined}\n❯ "));
+    }
 
     if let Ok(script) = std::env::var("FAKE_SCRIPT") {
         for cmd in script.split(';') {

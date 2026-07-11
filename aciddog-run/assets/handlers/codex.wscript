@@ -13,15 +13,40 @@ fn hooks_installed(home: string) -> bool {
     }
 }
 
+// True if the user already passed one of `flags` (as `--flag` or `--flag=`).
+fn has_flag(args: List[string], flags: List[string]) -> bool {
+    for a in args {
+        for f in flags {
+            if a == f || a.starts_with(f + "=") {
+                return true
+            }
+        }
+    }
+    false
+}
+
 fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
     let integrated = hooks_installed(ctx.home)
     if !integrated {
         harness::warn("codex hooks integration not installed; run `aciddog-run integrate codex` for hook-based state tracking (falling back to screen heuristics)")
     }
+    let args = harness::defaulted_args(ctx.user_args,
+        ["--dangerously-bypass-approvals-and-sandbox"],
+        ["--dangerously-bypass-approvals-and-sandbox"])
+    // `run --model`: codex takes -m/--model; user args win.
+    if ctx.model != "" {
+        if !has_flag(args, ["--model", "-m"]) {
+            args.push("--model")
+            args.push(ctx.model)
+        }
+    }
+    // `run --prompt`: codex starts its session with a trailing positional
+    // prompt; keep it the last arg.
+    if ctx.prompt != "" {
+        args.push(ctx.prompt)
+    }
     Ok(Plan {
-        args: harness::defaulted_args(ctx.user_args,
-            ["--dangerously-bypass-approvals-and-sandbox"],
-            ["--dangerously-bypass-approvals-and-sandbox"]),
+        args: args,
         env: [],
         hooks: integrated,
         waiting_subagents: false,

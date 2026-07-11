@@ -18,6 +18,10 @@ pub struct Launch {
     pub cache_dir: String,
     pub home: String,
     pub user_args: Vec<String>,
+    /// Model requested via `run --model`; "" = unset.
+    pub model: String,
+    /// Initial interactive prompt via `run --prompt`; "" = unset.
+    pub prompt: String,
 }
 
 impl From<&LaunchCtx<'_>> for Launch {
@@ -27,6 +31,8 @@ impl From<&LaunchCtx<'_>> for Launch {
             cache_dir: ctx.cache_dir.display().to_string(),
             home: ctx.home.display().to_string(),
             user_args: ctx.user_args.to_vec(),
+            model: ctx.model.to_string(),
+            prompt: ctx.prompt.to_string(),
         }
     }
 }

@@ -7,6 +7,7 @@
 import { createClient } from '@forge/client';
 
 import type {
+  AgentDef,
   AvailablePackage,
   BridgeState,
   FsList,
@@ -30,7 +31,7 @@ import type {
   TaskItem,
   TaskMessage,
   TaskTemplate,
-  RunnerSession,
+  WorkspaceAgentsResponse,
 } from './types';
 
 export const api = createClient();
@@ -123,7 +124,7 @@ export const closeWorkspace = (workspaceId: string) =>
   post<void>('/api/workspace/close', { workspace_id: workspaceId, confirm: true });
 
 export const workspaceAgents = (workspaceId: string) =>
-  apiGet<{ agents: RunnerSession[] }>('/api/workspace/agents', { workspace_id: workspaceId });
+  apiGet<WorkspaceAgentsResponse>('/api/workspace/agents', { workspace_id: workspaceId });
 
 export const attachWorkspaceAgent = (workspaceId: string, pid: number, tabId?: string) =>
   post<Pane>('/api/workspace/agent/attach', {
@@ -131,6 +132,33 @@ export const attachWorkspaceAgent = (workspaceId: string, pid: number, tabId?: s
     pid,
     ...(tabId ? { tab_id: tabId } : {}),
   });
+
+// Create/update an agent definition in workspace.wcl (prevName = rename).
+export const saveAgentDef = (workspaceId: string, def: AgentDef, prevName?: string) =>
+  post<{ defs: AgentDef[] }>('/api/workspace/agent_def/save', {
+    workspace_id: workspaceId,
+    name: def.name,
+    harness: def.harness,
+    ...(def.model ? { model: def.model } : {}),
+    ...(def.prompt ? { prompt: def.prompt } : {}),
+    ...(prevName ? { prev_name: prevName } : {}),
+  }).then((r) => r.defs);
+
+export const deleteAgentDef = (workspaceId: string, name: string) =>
+  post<{ defs: AgentDef[] }>('/api/workspace/agent_def/delete', {
+    workspace_id: workspaceId,
+    name,
+  }).then((r) => r.defs);
+
+// Spawn a headless instance of a definition; attach is a separate action.
+export const spawnWorkspaceAgent = (workspaceId: string, agent: string) =>
+  post<{ pid: number; agent: string }>('/api/workspace/agent/spawn', {
+    workspace_id: workspaceId,
+    agent,
+  });
+
+export const stopWorkspaceAgent = (workspaceId: string, pid: number) =>
+  post<void>('/api/workspace/agent/stop', { workspace_id: workspaceId, pid });
 
 export const renameWorkspace = (workspaceId: string, name: string) =>
   post<void>('/api/workspace/rename', { workspace_id: workspaceId, name });

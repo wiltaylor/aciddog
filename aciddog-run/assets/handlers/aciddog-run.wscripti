@@ -7,6 +7,8 @@ struct Launch {
     cache_dir: string,
     home: string,
     user_args: List[string],
+    model: string,
+    prompt: string,
 }
 
 struct EnvVar {

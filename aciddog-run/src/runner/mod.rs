@@ -35,13 +35,24 @@ impl Drop for RegistryGuard {
     }
 }
 
-pub fn run_session(
-    harness: &str,
-    args: &[String],
-    config: &Config,
-    dirs: &Dirs,
-    task_agent: Option<&str>,
-) -> Result<i32> {
+/// Everything `run` was invoked with. Flags must precede the harness
+/// positional on the CLI (trailing_var_arg swallows them otherwise).
+pub struct RunParams<'a> {
+    pub harness: &'a str,
+    pub args: &'a [String],
+    pub task_agent: Option<&'a str>,
+    /// Workspace agent-definition tag (registry + session.info). Distinct
+    /// from the aciddog-task agent identity in `task_agent`.
+    pub agent_name: Option<&'a str>,
+    /// Model for the harness handler to map; empty = unset.
+    pub model: &'a str,
+    /// Initial interactive prompt for the handler to map; empty = unset.
+    pub prompt: &'a str,
+    /// Print ready JSON on stdout and exit instead of attaching.
+    pub detach: bool,
+}
+
+pub fn run_session(params: &RunParams, config: &Config, dirs: &Dirs) -> Result<i32> {
     dirs.ensure_runtime()
         .context("failed to create runtime dir")?;
     let initial_size = term::size();
@@ -79,20 +90,24 @@ pub fn run_session(
                 dirs.log_file().display()
             );
         }
+        if params.detach {
+            // The readiness byte arrives after the socket binds, so the
+            // session is connectable the moment this prints.
+            println!(
+                "{}",
+                serde_json::json!({
+                    "pid": pid as u32,
+                    "socket": registry::socket_path(dirs, pid as u32),
+                    "harness": params.harness,
+                })
+            );
+            return Ok(0);
+        }
         return terminal::attach(dirs, Some(pid as u32));
     }
     unsafe { libc::close(ready_pipe[0]) };
-    let result = daemonize_stdio(dirs).and_then(|()| {
-        run_host(
-            harness,
-            args,
-            config,
-            dirs,
-            task_agent,
-            initial_size,
-            ready_pipe[1],
-        )
-    });
+    let result = daemonize_stdio(dirs)
+        .and_then(|()| run_host(params, config, dirs, initial_size, ready_pipe[1]));
     if result.is_err() {
         unsafe {
             libc::write(ready_pipe[1], (b"E" as *const [u8; 1]).cast(), 1);
@@ -103,14 +118,21 @@ pub fn run_session(
 }
 
 fn run_host(
-    harness: &str,
-    args: &[String],
+    params: &RunParams,
     config: &Config,
     dirs: &Dirs,
-    task_agent: Option<&str>,
     initial_size: (u16, u16),
     ready_fd: libc::c_int,
 ) -> Result<i32> {
+    let RunParams {
+        harness,
+        args,
+        task_agent,
+        agent_name,
+        model,
+        prompt,
+        ..
+    } = *params;
     let overrides = config.runner.harness.get(harness);
     let bin = match overrides.and_then(|h| h.bin.clone()) {
         Some(bin) => bin,
@@ -137,6 +159,8 @@ fn run_host(
         cache_dir: &dirs.ext_cache(),
         home: &dirs.home,
         user_args: args,
+        model,
+        prompt,
     };
     let plan = if hooks_wanted {
         adapter.prepare_launch(&launch_ctx)?
@@ -215,6 +239,7 @@ fn run_host(
         aciddog_run_version: env!("CARGO_PKG_VERSION").to_string(),
         interactive: true,
         capabilities: plan.capabilities,
+        agent_name: agent_name.map(str::to_string),
     });
 
     let attachments = Arc::new(terminal::Attachments::new(
@@ -254,6 +279,7 @@ fn run_host(
             socket: socket_path.display().to_string(),
             started_at,
             aciddog_run_version: env!("CARGO_PKG_VERSION").to_string(),
+            agent_name: agent_name.map(str::to_string),
         },
     )?;
     let _registry_guard = RegistryGuard {
@@ -301,6 +327,12 @@ fn run_host(
     let status = rt.block_on(async {
         let listener = tokio::net::UnixListener::bind(&socket_path)
             .with_context(|| format!("failed to bind {}", socket_path.display()))?;
+        // Register signal handling before signalling readiness: a client may
+        // `stop` (SIGTERM) the session the moment the ready byte lands, and
+        // the default action would kill the host without running the
+        // registry cleanup guard.
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sighup = signal(SignalKind::hangup())?;
         unsafe {
             libc::write(ready_fd, (b"R" as *const [u8; 1]).cast(), 1);
             libc::close(ready_fd);
@@ -330,8 +362,6 @@ fn run_host(
             }));
         }
 
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sighup = signal(SignalKind::hangup())?;
         tokio::pin!(exit_rx);
         let status = loop {
             tokio::select! {

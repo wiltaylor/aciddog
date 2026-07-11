@@ -42,8 +42,24 @@ export interface RunnerSession {
   harness: string;
   cwd: string;
   started_at: string;
+  // Workspace agent-definition tag (`aciddog-run run --agent-name`).
+  agent_name?: string | null;
   state: AgentState | null;
   attachments: number | null;
+}
+
+// An agent definition from the workspace's workspace.wcl (bridge-owned).
+// Instances are aciddog-run sessions spawned headless from a definition.
+export interface AgentDef {
+  name: string;
+  harness: string;
+  model?: string | null;
+  prompt?: string | null;
+}
+
+export interface WorkspaceAgentsResponse {
+  defs: AgentDef[];
+  sessions: RunnerSession[];
 }
 
 export type SplitDir = 'row' | 'col';

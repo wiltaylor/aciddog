@@ -70,7 +70,9 @@ function Dashboard() {
   // Full-screen Tasks section (kanban/mailboxes/agents); mutually exclusive
   // with Settings — only one overlay covers the workspace at a time.
   const [tasksOpen, setTasksOpen] = createSignal(false);
-  const [workspaceView, setWorkspaceView] = createSignal<'workspace' | 'consoles' | 'agents'>('workspace');
+  const [workspaceView, setWorkspaceView] = createSignal<'workspace' | 'consoles' | 'agents'>(
+    'workspace',
+  );
   const openSettings = (page: SettingsPage) => {
     setTasksOpen(false);
     setSettingsPage(page);
@@ -134,7 +136,9 @@ function Dashboard() {
   const workspaceTabs = createMemo(() =>
     state.tabs.filter((t) => t.workspace_id === state.activeWorkspaceId),
   );
-  const crumbTail = createMemo(() => workspaceView() === 'workspace' ? activeTab()?.name : workspaceView());
+  const crumbTail = createMemo(() =>
+    workspaceView() === 'workspace' ? activeTab()?.name : workspaceView(),
+  );
 
   const connTone = () => (state.connected ? 'success' : 'danger');
   const connLabel = () => (state.connected ? 'connected' : 'disconnected');
@@ -361,7 +365,12 @@ function Dashboard() {
               {(tabId) => (
                 <div
                   class="view-layer"
-                  style={{ display: workspaceView() === 'workspace' && state.activeTabId === tabId ? 'flex' : 'none' }}
+                  style={{
+                    display:
+                      workspaceView() === 'workspace' && state.activeTabId === tabId
+                        ? 'flex'
+                        : 'none',
+                  }}
                 >
                   <PaneGrid session={session} tabId={tabId} />
                 </div>

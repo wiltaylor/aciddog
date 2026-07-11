@@ -72,6 +72,7 @@ pub fn list_sessions(dirs: &Dirs, json_output: bool) -> Result<()> {
                     "socket": s.socket,
                     "started_at": s.started_at,
                     "version": s.aciddog_run_version,
+                    "agent_name": s.agent_name,
                     "state": info.as_ref().and_then(|v| v["state"].as_str()),
                     "attachments": info.as_ref().and_then(|v| v["attachments"].as_u64()),
                 })
@@ -88,18 +89,47 @@ pub fn list_sessions(dirs: &Dirs, json_output: bool) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<8} {:<10} {:<8} {:<28} CWD",
-        "PID", "HARNESS", "ATTACHED", "STARTED"
+        "{:<8} {:<10} {:<12} {:<8} {:<28} CWD",
+        "PID", "HARNESS", "AGENT", "ATTACHED", "STARTED"
     );
     for s in sessions {
         let attached = session_info(&s)
             .and_then(|v| v["attachments"].as_u64())
             .map_or_else(|| "?".into(), |n| n.to_string());
         println!(
-            "{:<8} {:<10} {:<8} {:<28} {}",
-            s.pid, s.harness, attached, s.started_at, s.cwd
+            "{:<8} {:<10} {:<12} {:<8} {:<28} {}",
+            s.pid,
+            s.harness,
+            s.agent_name.as_deref().unwrap_or("-"),
+            attached,
+            s.started_at,
+            s.cwd
         );
     }
+    Ok(())
+}
+
+/// Stop a session: SIGTERM the daemon (it forwards to the harness), poll for
+/// exit, escalate to SIGKILL of harness + daemon on timeout. The registry
+/// self-heals from SIGKILL via the pid sweep in `registry::list`.
+pub fn stop(dirs: &Dirs, session: Option<u32>, timeout_ms: u64) -> Result<()> {
+    let entry = registry::pick(dirs, session)?;
+    let pid = entry.pid as libc::pid_t;
+    // Harness child pid, fetched before SIGTERM while the socket still answers.
+    let child_pid = session_info(&entry).and_then(|v| v["child_pid"].as_u64());
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    while std::time::Instant::now() < deadline {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if let Some(child) = child_pid {
+        unsafe { libc::kill(child as libc::pid_t, libc::SIGKILL) };
+    }
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    registry::cleanup(dirs, entry.pid);
     Ok(())
 }
 
