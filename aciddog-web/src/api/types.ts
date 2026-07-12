@@ -55,6 +55,7 @@ export interface RunnerSession {
   // Workspace agent-definition tag (`aciddog-run run --agent-name`).
   agent_name?: string | null;
   pinned: boolean;
+  mail_worker: boolean;
   state: AgentState | null;
   attachments: number | null;
 }
@@ -66,7 +67,20 @@ export interface AgentDef {
   harness: string;
   model?: string | null;
   prompt?: string | null;
+  vaults: VaultGrant[];
   pinned: boolean;
+}
+
+export interface VaultGrant {
+  vault: string;
+  access: 'read' | 'write';
+}
+export interface MemoryVault {
+  id: string;
+  name: string;
+  scope: 'global' | 'workspace';
+  workspace?: string | null;
+  path: string;
 }
 
 export interface WorkspaceAgentsResponse {
@@ -263,6 +277,7 @@ export interface TaskAgent {
   id: string;
   name: string;
   definition?: string | null;
+  mailbox_status?: 'active' | 'archived' | null;
   // Workspace (board) the agent belongs to; null = unscoped CLI registration,
   // assignable on any board.
   workspace?: string | null;

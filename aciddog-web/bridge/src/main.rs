@@ -16,6 +16,7 @@ mod error;
 mod files;
 mod gitcred;
 mod gitrepo;
+mod memory;
 mod pkg;
 mod preview;
 mod routes;
@@ -103,10 +104,12 @@ async fn main() -> Result<()> {
     // Task manager: follow the aciddog-task daemon and re-publish its change
     // events on the bus (`task_changed`); availability feeds /api/task/info.
     let (taskd_tx, taskd_available) = tokio::sync::watch::channel(false);
+    let agent_supervisor_notify = Arc::new(tokio::sync::Notify::new());
     tokio::spawn(taskman::subscriber(
         cfg.taskd_sock.clone(),
         bus.clone(),
         taskd_tx,
+        agent_supervisor_notify.clone(),
     ));
 
     let state = AppState {
@@ -117,7 +120,8 @@ async fn main() -> Result<()> {
         subman_lock: Arc::new(tokio::sync::Mutex::new(())),
         git_locks: gitrepo::GitLocks::default(),
         taskd_available,
-        pinned_spawns: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
+        agent_supervisor: Arc::new(tokio::sync::Mutex::new(Default::default())),
+        agent_supervisor_notify,
     };
 
     // Pinned definitions are desired state, not one-shot launches. Reconcile
@@ -127,8 +131,11 @@ async fn main() -> Result<()> {
         let state = state.clone();
         tokio::spawn(async move {
             loop {
-                routes::reconcile_pinned_agents(&state).await;
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                routes::reconcile_agents(&state).await;
+                tokio::select! {
+                    _ = state.agent_supervisor_notify.notified() => {},
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {},
+                }
             }
         });
     }

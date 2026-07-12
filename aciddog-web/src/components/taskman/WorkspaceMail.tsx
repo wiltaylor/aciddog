@@ -1,5 +1,5 @@
 import { createEffect, createMemo, createSignal, For, onMount, Show } from 'solid-js';
-import { Send, User, X } from 'lucide-solid';
+import { Archive, Bot, Send, User, X } from 'lucide-solid';
 
 import { Badge, Button } from '@forge/ui';
 import { taskMailSend } from '../../api/client';
@@ -27,17 +27,38 @@ export default function WorkspaceMail() {
   );
   const inboxUnread = createMemo(() => inboxMessages().filter((m) => !m.acked_at));
 
+  const boxFor = (a: (typeof state.allAgents)[number]) => ({
+    id: a.id,
+    name: a.name,
+    unread: state.unread[a.id] ?? 0,
+    archived: a.mailbox_status === 'archived',
+    online: a.status === 'online',
+  });
+  const activeBoxes = createMemo(() =>
+    wsAgents()
+      .filter((a) => a.mailbox_status === 'active')
+      .map(boxFor),
+  );
+  const sessionBoxes = createMemo(() =>
+    wsAgents()
+      .filter((a) => !a.mailbox_status)
+      .map(boxFor),
+  );
+  const archivedBoxes = createMemo(() =>
+    wsAgents()
+      .filter((a) => a.mailbox_status === 'archived')
+      .map(boxFor),
+  );
   const boxes = createMemo(() => [
-    { id: 'user', name: 'You', unread: inboxUnread().length },
-    ...wsAgents().map((a) => ({
-      id: a.id,
-      name: a.name,
-      unread: state.unread[a.id] ?? 0,
-    })),
+    { id: 'user', name: 'You', unread: inboxUnread().length, archived: false, online: true },
+    ...activeBoxes(),
+    ...sessionBoxes(),
+    ...archivedBoxes(),
   ]);
 
   const selected = () => state.selectedBox;
   const selectedName = () => boxes().find((b) => b.id === selected())?.name ?? '';
+  const selectedArchived = () => boxes().find((b) => b.id === selected())?.archived ?? false;
 
   // Viewing the inbox is the ack — but only for the messages visible here.
   createEffect(() => {
@@ -86,23 +107,48 @@ export default function WorkspaceMail() {
         <div class="mail-layout">
           <div class="mail-list">
             <div class="eyebrow">Mailboxes</div>
-            <For each={boxes()}>
-              {(box) => (
-                <a
-                  class="mail-box"
-                  classList={{ 'is-active': selected() === box.id }}
-                  onClick={() => void taskman.openBox(box.id)}
-                >
-                  <Show when={box.id === 'user'}>
-                    <User size={14} strokeWidth={1.5} />
-                  </Show>
-                  <span class="mail-box-name">{box.name}</span>
-                  <Show when={box.unread > 0}>
-                    <Badge tone="accent">{box.unread}</Badge>
-                  </Show>
-                </a>
-              )}
-            </For>
+            <MailboxRows
+              boxes={[
+                {
+                  id: 'user',
+                  name: 'You',
+                  unread: inboxUnread().length,
+                  archived: false,
+                  online: true,
+                },
+              ]}
+              selected={selected()}
+              onSelect={(id) => void taskman.openBox(id)}
+              user
+            />
+            <Show when={activeBoxes().length > 0}>
+              <div class="mail-list-section">
+                <Bot size={11} /> Agents
+              </div>
+              <MailboxRows
+                boxes={activeBoxes()}
+                selected={selected()}
+                onSelect={(id) => void taskman.openBox(id)}
+              />
+            </Show>
+            <Show when={sessionBoxes().length > 0}>
+              <div class="mail-list-section">Sessions</div>
+              <MailboxRows
+                boxes={sessionBoxes()}
+                selected={selected()}
+                onSelect={(id) => void taskman.openBox(id)}
+              />
+            </Show>
+            <Show when={archivedBoxes().length > 0}>
+              <div class="mail-list-section">
+                <Archive size={11} /> Archived
+              </div>
+              <MailboxRows
+                boxes={archivedBoxes()}
+                selected={selected()}
+                onSelect={(id) => void taskman.openBox(id)}
+              />
+            </Show>
           </div>
 
           <div class="mail-thread-wrap">
@@ -129,7 +175,7 @@ export default function WorkspaceMail() {
                   )}
                 </For>
               </div>
-              <Show when={selected() !== 'user'}>
+              <Show when={selected() !== 'user' && !selectedArchived()}>
                 <div class="mail-compose">
                   <input
                     class="finput mail-compose-input"
@@ -149,5 +195,43 @@ export default function WorkspaceMail() {
       </Show>
       <ToastHost toast={toast} />
     </div>
+  );
+}
+
+type MailBoxRow = {
+  id: string;
+  name: string;
+  unread: number;
+  archived: boolean;
+  online: boolean;
+};
+
+function MailboxRows(props: {
+  boxes: MailBoxRow[];
+  selected: string | null;
+  onSelect: (id: string) => void;
+  user?: boolean;
+}) {
+  return (
+    <For each={props.boxes}>
+      {(box) => (
+        <a
+          class="mail-box"
+          classList={{ 'is-active': props.selected === box.id, 'is-archived': box.archived }}
+          onClick={() => props.onSelect(box.id)}
+        >
+          <Show when={props.user}>
+            <User size={14} strokeWidth={1.5} />
+          </Show>
+          <span class="mail-box-name">{box.name}</span>
+          <Show when={!props.user && !box.archived}>
+            <span class="mail-box-presence" classList={{ 'is-online': box.online }} />
+          </Show>
+          <Show when={box.unread > 0}>
+            <Badge tone="accent">{box.unread}</Badge>
+          </Show>
+        </a>
+      )}
+    </For>
   );
 }

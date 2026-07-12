@@ -13,6 +13,13 @@ pub enum AgentStatus {
     Online,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailboxStatus {
+    Active,
+    Archived,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
     pub id: String,
@@ -20,6 +27,10 @@ pub struct Agent {
     /// Workspace agent-definition name for task-launched instances.
     #[serde(default)]
     pub definition: Option<String>,
+    /// Present for the stable mailbox owned by a workspace agent definition.
+    /// Ticket-specific and ad-hoc runtime agents leave this unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_status: Option<MailboxStatus>,
     /// The web workspace (== board id) this agent belongs to. `None` for
     /// manually registered CLI agents, which stay assignable on any board.
     #[serde(default)]
@@ -318,6 +329,7 @@ mod tests {
             id: "a-1".into(),
             name: "dev".into(),
             definition: None,
+            mailbox_status: None,
             workspace: Some("ws1".into()),
             status: AgentStatus::Online,
             harness: Some("claude".into()),

@@ -65,6 +65,7 @@ pub struct Activation {
     pub workspace: Option<String>,
     /// Present only for instances launched from a ticket assignment.
     pub task: Option<String>,
+    pub mail_worker: bool,
     pub nudge_interval: Duration,
     pub max_nudges: u32,
 }
@@ -79,6 +80,7 @@ pub fn activation(flag: Option<&str>, cfg: &TaskConfig) -> Option<Activation> {
     let task = std::env::var("ACIDDOG_TASK_TASK")
         .ok()
         .filter(|v| !v.is_empty());
+    let mail_worker = std::env::var("ACIDDOG_MAIL_WORKER").is_ok_and(|value| value == "1");
     let name = flag.map(str::to_owned).or_else(|| {
         if cfg.enabled {
             cfg.agent_name.clone()
@@ -94,6 +96,7 @@ pub fn activation(flag: Option<&str>, cfg: &TaskConfig) -> Option<Activation> {
         name,
         workspace,
         task,
+        mail_worker,
         nudge_interval: Duration::from_millis(cfg.nudge_interval_ms),
         max_nudges: cfg.max_nudges,
     })
@@ -439,6 +442,13 @@ struct Driver {
     nudge_count: u32,
     nudge_interval: Duration,
     max_nudges: u32,
+    mail_worker: bool,
+    in_flight_mail: Option<InFlightMail>,
+}
+
+struct InFlightMail {
+    id: String,
+    saw_working: bool,
 }
 
 impl Driver {
@@ -449,6 +459,8 @@ impl Driver {
             nudge_count: 0,
             nudge_interval: bridge.activation.nudge_interval,
             max_nudges: bridge.activation.max_nudges,
+            mail_worker: bridge.activation.mail_worker,
+            in_flight_mail: None,
         }
     }
 
@@ -457,6 +469,9 @@ impl Driver {
         if state != AgentState::Idle {
             // The agent went back to work — the nudge (or mail) landed.
             self.nudge_count = 0;
+            if let Some(mail) = &mut self.in_flight_mail {
+                mail.saw_working = true;
+            }
         }
     }
 
@@ -470,6 +485,21 @@ impl Driver {
         }
         if self.last_state_change.elapsed() < IDLE_SETTLE {
             return; // let the tick re-check once settled
+        }
+
+        // A message stays unread until the harness has accepted its prompt,
+        // worked, and returned idle. If the session dies before this point it
+        // is safely redelivered by the replacement instance.
+        if let Some(mail) = &self.in_flight_mail {
+            if !mail.saw_working {
+                return;
+            }
+            let id = mail.id.clone();
+            if let Err(e) = call_once(socket, "mail.ack", json!({"ids": [id]})).await {
+                tracing::warn!("mail.ack failed: {e:#}");
+                return;
+            }
+            self.in_flight_mail = None;
         }
 
         // 1. Unread mail is delivered first (and always resets the nudge cap).
@@ -486,18 +516,34 @@ impl Driver {
                 return;
             }
         };
-        if !messages.is_empty() {
+        if let Some(message) = messages.first() {
             if !self.gate_passed(MAIL_GATE) {
                 return;
             }
-            if self.inject(bridge, &format_mail_prompt(&messages)).await {
-                let ids: Vec<&str> = messages.iter().filter_map(|m| m["id"].as_str()).collect();
-                if let Err(e) = call_once(socket, "mail.ack", json!({"ids": ids})).await {
-                    tracing::warn!("mail.ack failed: {e:#}");
+            if self
+                .inject(bridge, &format_mail_prompt(std::slice::from_ref(message)))
+                .await
+            {
+                if let Some(id) = message["id"].as_str() {
+                    self.in_flight_mail = Some(InFlightMail {
+                        id: id.to_string(),
+                        // Submission itself begins the work cycle. Native
+                        // hooks normally report Working as well, but simple
+                        // harnesses may accept and finish between snapshots;
+                        // a later settled Idle observation is still a valid
+                        // completion boundary.
+                        saw_working: true,
+                    });
                 }
                 self.last_injection = Some(tokio::time::Instant::now());
                 self.nudge_count = 0;
             }
+            return;
+        }
+
+        if self.mail_worker {
+            tracing::info!(agent = %agent_id, "mailbox drained; stopping mail worker");
+            unsafe { libc::kill(bridge.meta.run_pid as libc::pid_t, libc::SIGTERM) };
             return;
         }
 

@@ -4,7 +4,7 @@
 //! stream (`/api/events` + `/api/ws`) and the VNC widget are forge-server's.
 //! Everything here requires a valid forge JWT (via [`AuthUser`]) except health.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,9 +42,19 @@ pub struct AppState {
     pub git_locks: crate::gitrepo::GitLocks,
     /// Whether the aciddog-task daemon connection is currently up.
     pub taskd_available: tokio::sync::watch::Receiver<bool>,
-    /// Definitions are reconciled periodically and after settings writes;
-    /// this gate prevents those paths from spawning the same pinned instance.
-    pub pinned_spawns: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    pub agent_supervisor: Arc<tokio::sync::Mutex<AgentSupervisorState>>,
+    pub agent_supervisor_notify: Arc<tokio::sync::Notify>,
+}
+
+#[derive(Default)]
+pub struct AgentSupervisorState {
+    mail_retries: HashMap<String, MailRetry>,
+}
+
+struct MailRetry {
+    last_unread: u64,
+    attempts: u32,
+    next_spawn: std::time::Instant,
 }
 
 impl FromRef<AppState> for Arc<Config> {
@@ -79,6 +89,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/workspace/agent_def/save", post(agent_def_save))
         .route("/api/workspace/agent_def/delete", post(agent_def_delete))
+        .route("/api/memory/vaults", get(memory_vaults))
+        .route("/api/memory/vault/create", post(memory_vault_create))
+        .route("/api/memory/vault/delete", post(memory_vault_delete))
         .route("/api/tab/create", post(tab_create))
         .route("/api/tab/close", post(tab_close))
         .route("/api/tab/rename", post(tab_rename))
@@ -343,11 +356,20 @@ pub(crate) struct RunnerSession {
     started_at: String,
     /// Workspace agent-definition tag from `run --agent-name`.
     #[serde(default)]
-    agent_name: Option<String>,
+    pub(crate) agent_name: Option<String>,
     #[serde(default)]
-    pinned: bool,
+    pub(crate) pinned: bool,
+    #[serde(default)]
+    mail_worker: bool,
     state: Option<String>,
     attachments: Option<u64>,
+}
+
+pub(crate) enum AgentSpawnPurpose<'a> {
+    Manual,
+    Ticket(&'a str),
+    Pinned,
+    MailWorker { agent_id: &'a str },
 }
 
 fn has_pinned_instance(sessions: &[RunnerSession], name: &str) -> bool {
@@ -428,6 +450,8 @@ struct AgentDefSaveReq {
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
+    vaults: Vec<crate::workspace_store::VaultGrant>,
+    #[serde(default)]
     pinned: bool,
     /// Present when renaming: the definition being replaced.
     #[serde(default)]
@@ -439,6 +463,40 @@ async fn agent_def_save(
     State(state): State<AppState>,
     Json(req): Json<AgentDefSaveReq>,
 ) -> Result<Json<Value>, ApiError> {
+    for grant in &req.vaults {
+        if !matches!(grant.access.as_str(), "read" | "write")
+            || !grant.vault.split_once('/').is_some_and(|(scope, name)| {
+                matches!(scope, "global" | "workspace") && crate::workspace_store::valid_slug(name)
+            })
+        {
+            return Err(ApiError::bad_request(
+                "vault grants require global/<name> or workspace/<name> and read|write access",
+            ));
+        }
+    }
+    if !req.vaults.is_empty() {
+        let vaults = crate::memory::list(&state.cfg)
+            .await
+            .map_err(|e| ApiError::internal(format!("validate memory grants: {e:#}")))?;
+        for grant in &req.vaults {
+            let exists = vaults.iter().any(|vault| {
+                let selector = format!(
+                    "{}/{}",
+                    vault["scope"].as_str().unwrap_or(""),
+                    vault["name"].as_str().unwrap_or("")
+                );
+                selector == grant.vault
+                    && (vault["scope"] == "global"
+                        || vault["workspace"].as_str() == Some(&req.workspace_id))
+            });
+            if !exists {
+                return Err(ApiError::bad_request(format!(
+                    "vault {} does not exist or is outside this workspace",
+                    grant.vault
+                )));
+            }
+        }
+    }
     if !crate::workspace_store::valid_slug(&req.name) {
         return Err(ApiError::bad_request(
             "agent name must be a kebab-case slug (lowercase letters, digits, hyphens)",
@@ -454,6 +512,10 @@ async fn agent_def_save(
         .sessions
         .workspace_root(&req.workspace_id)
         .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
+    let agent_name = req.name.clone();
+    let workspace_id = req.workspace_id.clone();
+    let previous_name = req.prev_name.clone();
+    let prev_for_write = previous_name.clone();
     let def = crate::workspace_store::AgentDef {
         name: req.name,
         harness: req.harness,
@@ -465,27 +527,159 @@ async fn agent_def_save(
             .prompt
             .map(|p| p.trim_end().to_string())
             .filter(|p| !p.is_empty()),
+        vaults: req.vaults,
         pinned: req.pinned,
     };
     let defs = tokio::task::spawn_blocking(move || {
-        crate::workspace_store::upsert_agent(&root, def, req.prev_name.as_deref())?;
+        crate::workspace_store::upsert_agent(&root, def, prev_for_write.as_deref())?;
         Ok::<_, anyhow::Error>(crate::workspace_store::read(&root)?.agents)
     })
     .await
     .map_err(|e| ApiError::internal(format!("save agent: {e}")))?
     .map_err(|e| ApiError::bad_request(format!("save agent: {e:#}")))?;
-    let reconcile_state = state.clone();
-    tokio::spawn(async move {
-        reconcile_pinned_agents(&reconcile_state).await;
-    });
+    let _ = crate::memory::revoke_agent(
+        &state.cfg,
+        &workspace_id,
+        previous_name.as_deref().unwrap_or(&agent_name),
+    )
+    .await;
+    state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
+}
+
+#[derive(Deserialize)]
+struct MemoryVaultQuery {
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+async fn memory_vaults(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(query): Query<MemoryVaultQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let values = crate::memory::list(&state.cfg)
+        .await
+        .map_err(|e| ApiError::internal(format!("memory vaults: {e:#}")))?;
+    let filtered = values
+        .into_iter()
+        .filter(|vault| {
+            vault["scope"] == "global"
+                || query
+                    .workspace_id
+                    .as_deref()
+                    .is_some_and(|id| vault["workspace"].as_str() == Some(id))
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({"vaults": filtered})))
+}
+
+#[derive(Deserialize)]
+struct MemoryVaultReq {
+    name: String,
+    scope: String,
+    #[serde(default)]
+    workspace_id: Option<String>,
+}
+
+async fn memory_vault_create(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<MemoryVaultReq>,
+) -> Result<Json<Value>, ApiError> {
+    if !crate::workspace_store::valid_slug(&req.name) {
+        return Err(ApiError::bad_request(
+            "vault name must be a kebab-case slug",
+        ));
+    }
+    let value = match req.scope.as_str() {
+        "global" => crate::memory::create_global(&state.cfg, &req.name).await,
+        "workspace" => {
+            let workspace = req
+                .workspace_id
+                .as_deref()
+                .ok_or_else(|| ApiError::bad_request("workspace_id is required"))?;
+            let root = state
+                .sessions
+                .workspace_root(workspace)
+                .ok_or_else(|| ApiError::not_found(format!("workspace {workspace}")))?;
+            let value =
+                crate::memory::create_workspace(&state.cfg, workspace, &root, &req.name).await;
+            if value.is_ok() {
+                crate::workspace_store::add_vault(&root, &req.name)
+                    .map_err(|e| ApiError::internal(format!("save workspace vault: {e:#}")))?;
+            }
+            value
+        }
+        _ => return Err(ApiError::bad_request("scope must be global or workspace")),
+    }
+    .map_err(|e| ApiError::internal(format!("create vault: {e:#}")))?;
+    Ok(Json(value))
+}
+
+async fn memory_vault_delete(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<MemoryVaultReq>,
+) -> Result<Json<Value>, ApiError> {
+    let value = match req.scope.as_str() {
+        "global" => {
+            let value = crate::memory::remove_global(&state.cfg, &req.name).await;
+            if value.is_ok() {
+                let selector = format!("global/{}", req.name);
+                for workspace in state.sessions.snapshot().workspaces {
+                    let _ = crate::workspace_store::remove_vault_grants(
+                        std::path::Path::new(&workspace.root),
+                        &selector,
+                    );
+                }
+            }
+            value
+        }
+        "workspace" => {
+            let workspace = req
+                .workspace_id
+                .as_deref()
+                .ok_or_else(|| ApiError::bad_request("workspace_id is required"))?;
+            let root = state
+                .sessions
+                .workspace_root(workspace)
+                .ok_or_else(|| ApiError::not_found(format!("workspace {workspace}")))?;
+            let value = crate::memory::remove_workspace(&state.cfg, workspace, &req.name).await;
+            if value.is_ok() {
+                crate::workspace_store::delete_vault(&root, &req.name)
+                    .map_err(|e| ApiError::internal(format!("save workspace vault: {e:#}")))?;
+            }
+            value
+        }
+        _ => return Err(ApiError::bad_request("scope must be global or workspace")),
+    }
+    .map_err(|e| ApiError::internal(format!("delete vault: {e:#}")))?;
+    state.agent_supervisor_notify.notify_one();
+    Ok(Json(value))
 }
 
 /// Maintain exactly one live instance for every pinned definition. This is
 /// deliberately level-triggered: startup, settings changes, crashes and
 /// explicit stops all converge on the same desired state without special
 /// exit-path bookkeeping.
-pub(crate) async fn reconcile_pinned_agents(state: &AppState) {
+pub(crate) async fn reconcile_agents(state: &AppState) {
+    let mut supervisor = state.agent_supervisor.lock().await;
+    for workspace in state.sessions.snapshot().workspaces {
+        let root = std::path::Path::new(&workspace.root);
+        if let Ok(stored) = crate::workspace_store::read(root) {
+            if let Err(error) =
+                crate::memory::reconcile_workspace(&state.cfg, &workspace.id, root, &stored.vaults)
+                    .await
+            {
+                tracing::warn!(workspace = %workspace.id, error = ?error, "reconcile memory vaults");
+            }
+        }
+    }
+    let unread = match crate::taskman::call(&state.cfg.taskd_sock, "mail.unread", json!({})).await {
+        Ok(value) => value["counts"].as_object().cloned().unwrap_or_default(),
+        Err(_) => return,
+    };
     for workspace in state.sessions.snapshot().workspaces {
         let defs = match agent_defs(state, &workspace.id) {
             Ok(defs) => defs,
@@ -494,13 +688,20 @@ pub(crate) async fn reconcile_pinned_agents(state: &AppState) {
                 continue;
             }
         };
-        let pinned = defs
-            .into_iter()
-            .filter(|def| def.pinned)
-            .collect::<Vec<_>>();
-        if pinned.is_empty() {
-            continue;
-        }
+        let names = defs.iter().map(|def| def.name.clone()).collect::<Vec<_>>();
+        let mailboxes = match crate::taskman::call(
+            &state.cfg.taskd_sock,
+            "agent.definitions.reconcile",
+            json!({"workspace": workspace.id, "definitions": names}),
+        )
+        .await
+        {
+            Ok(value) => value["agents"].as_array().cloned().unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(workspace = %workspace.id, error = ?error, "reconcile definition mailboxes");
+                continue;
+            }
+        };
         let live = match runner_sessions(state, &workspace.id).await {
             Ok(sessions) => sessions,
             Err(error) => {
@@ -508,24 +709,65 @@ pub(crate) async fn reconcile_pinned_agents(state: &AppState) {
                 continue;
             }
         };
-        for def in pinned {
-            if has_pinned_instance(&live, &def.name) {
-                continue;
-            }
-            let key = format!("{}:{}", workspace.id, def.name);
-            {
-                let mut spawning = state.pinned_spawns.lock().await;
-                if !spawning.insert(key.clone()) {
-                    continue;
+        for def in defs {
+            if def.pinned && !has_pinned_instance(&live, &def.name) {
+                match spawn_agent_definition(
+                    state,
+                    &workspace.id,
+                    &def,
+                    std::path::Path::new(&workspace.root),
+                    AgentSpawnPurpose::Pinned,
+                )
+                .await
+                {
+                    Ok(ready) => {
+                        tracing::info!(workspace = %workspace.id, agent = %def.name, pid = ready["pid"].as_u64(), "started pinned agent")
+                    }
+                    Err(error) => {
+                        tracing::warn!(workspace = %workspace.id, agent = %def.name, error = ?error, "start pinned agent")
+                    }
                 }
             }
-            // Another reconciliation may have completed while this one was
-            // waiting for the spawn gate; make the decision from fresh state.
-            if runner_sessions(state, &workspace.id)
-                .await
-                .is_ok_and(|sessions| has_pinned_instance(&sessions, &def.name))
+
+            let Some(mailbox) = mailboxes.iter().find(|agent| {
+                agent["name"].as_str() == Some(&def.name)
+                    && agent["mailbox_status"].as_str() == Some("active")
+            }) else {
+                continue;
+            };
+            let Some(agent_id) = mailbox["id"].as_str() else {
+                continue;
+            };
+            let count = unread.get(agent_id).and_then(Value::as_u64).unwrap_or(0);
+            let retry_key = format!("{}:{}", workspace.id, agent_id);
+            if count == 0 {
+                supervisor.mail_retries.remove(&retry_key);
+                continue;
+            }
+            // Pinned and ordinary definition-owned sessions already run the
+            // same idle mailbox driver; never race them with a worker.
+            if def.pinned
+                || live
+                    .iter()
+                    .any(|session| session.agent_name.as_deref() == Some(&def.name))
             {
-                state.pinned_spawns.lock().await.remove(&key);
+                continue;
+            }
+            let now = std::time::Instant::now();
+            let retry = supervisor
+                .mail_retries
+                .entry(retry_key)
+                .or_insert(MailRetry {
+                    last_unread: count,
+                    attempts: 0,
+                    next_spawn: now,
+                });
+            if count < retry.last_unread {
+                retry.attempts = 0;
+                retry.next_spawn = now;
+            }
+            retry.last_unread = count;
+            if now < retry.next_spawn {
                 continue;
             }
             let result = spawn_agent_definition(
@@ -533,27 +775,42 @@ pub(crate) async fn reconcile_pinned_agents(state: &AppState) {
                 &workspace.id,
                 &def,
                 std::path::Path::new(&workspace.root),
-                None,
-                true,
+                AgentSpawnPurpose::MailWorker { agent_id },
             )
             .await;
-            state.pinned_spawns.lock().await.remove(&key);
-            match result {
-                Ok(ready) => tracing::info!(
-                    workspace = %workspace.id,
-                    agent = %def.name,
-                    pid = ready["pid"].as_u64(),
-                    "started pinned agent"
-                ),
-                Err(error) => tracing::warn!(
-                    workspace = %workspace.id,
-                    agent = %def.name,
-                    error = ?error,
-                    "start pinned agent"
-                ),
+            retry.attempts = retry.attempts.saturating_add(1);
+            let seconds = (1u64 << retry.attempts.min(8)).min(300);
+            retry.next_spawn = now + std::time::Duration::from_secs(seconds);
+            if let Err(error) = result {
+                tracing::warn!(workspace = %workspace.id, agent = %def.name, error = ?error, retry_seconds = seconds, "start mail worker");
             }
         }
     }
+}
+
+pub(crate) async fn ensure_pinned_agent(
+    state: &AppState,
+    workspace: &str,
+    def: &crate::workspace_store::AgentDef,
+) -> Result<RunnerSession, ApiError> {
+    let _supervisor = state.agent_supervisor.lock().await;
+    if let Some(session) = runner_sessions(state, workspace)
+        .await?
+        .into_iter()
+        .find(|session| session.pinned && session.agent_name.as_deref() == Some(&def.name))
+    {
+        return Ok(session);
+    }
+    let root = state
+        .sessions
+        .workspace_root(workspace)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {workspace}")))?;
+    spawn_agent_definition(state, workspace, def, &root, AgentSpawnPurpose::Pinned).await?;
+    runner_sessions(state, workspace)
+        .await?
+        .into_iter()
+        .find(|session| session.pinned && session.agent_name.as_deref() == Some(&def.name))
+        .ok_or_else(|| ApiError::internal(format!("pinned agent '{}' did not start", def.name)))
 }
 
 #[derive(Deserialize)]
@@ -567,17 +824,22 @@ async fn agent_def_delete(
     State(state): State<AppState>,
     Json(req): Json<AgentDefDeleteReq>,
 ) -> Result<Json<Value>, ApiError> {
+    let agent_name = req.name.clone();
+    let delete_name = agent_name.clone();
+    let workspace_id = req.workspace_id.clone();
     let root = state
         .sessions
         .workspace_root(&req.workspace_id)
         .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
     let defs = tokio::task::spawn_blocking(move || {
-        crate::workspace_store::delete_agent(&root, &req.name)?;
+        crate::workspace_store::delete_agent(&root, &delete_name)?;
         Ok::<_, anyhow::Error>(crate::workspace_store::read(&root)?.agents)
     })
     .await
     .map_err(|e| ApiError::internal(format!("delete agent: {e}")))?
     .map_err(|e| ApiError::bad_request(format!("delete agent: {e:#}")))?;
+    let _ = crate::memory::revoke_agent(&state.cfg, &workspace_id, &agent_name).await;
+    state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
 }
 
@@ -624,7 +886,31 @@ async fn workspace_agent_spawn(
     )
     .await?;
 
-    let ready = spawn_agent_definition(&state, &req.workspace_id, &def, &cwd, None, false).await?;
+    // Definition-owned task/mail identities are single-consumer. Reuse a
+    // pinned, worker, or manually started instance rather than allowing two
+    // task bridges to drain the same mailbox concurrently.
+    let _supervisor = state.agent_supervisor.lock().await;
+    if let Some(existing) = runner_sessions(&state, &req.workspace_id)
+        .await?
+        .into_iter()
+        .find(|session| session.agent_name.as_deref() == Some(&def.name))
+    {
+        return Ok(Json(json!({
+            "pid": existing.pid,
+            "agent": def.name,
+            "cwd": existing.cwd,
+            "reused": true,
+        })));
+    }
+
+    let ready = spawn_agent_definition(
+        &state,
+        &req.workspace_id,
+        &def,
+        &cwd,
+        AgentSpawnPurpose::Manual,
+    )
+    .await?;
     Ok(Json(
         json!({"pid": ready["pid"], "agent": def.name, "cwd": cwd.display().to_string()}),
     ))
@@ -635,12 +921,15 @@ pub(crate) async fn spawn_agent_definition(
     workspace_id: &str,
     def: &crate::workspace_store::AgentDef,
     cwd: &std::path::Path,
-    ticket: Option<&str>,
-    pinned_instance: bool,
+    purpose: AgentSpawnPurpose<'_>,
 ) -> Result<Value, ApiError> {
     // Flags must precede the harness positional (trailing_var_arg).
     // --task-agent + the workspace env register the session with the task
     // daemon as (name, workspace), so it shows on the board and is assignable.
+    let ticket = match purpose {
+        AgentSpawnPurpose::Ticket(task) => Some(task),
+        _ => None,
+    };
     let registration_name = ticket.map_or_else(
         || def.name.clone(),
         |task| {
@@ -668,11 +957,25 @@ pub(crate) async fn spawn_agent_definition(
         )
         .current_dir(cwd)
         .stdin(std::process::Stdio::null());
+    let memory_token = crate::memory::issue(&state.cfg, workspace_id, def)
+        .await
+        .map_err(|e| ApiError::internal(format!("issue memory capability: {e:#}")))?;
+    if let Some(token) = memory_token {
+        cmd.env("ACIDDOG_MEMORY_TOKEN", token)
+            .env("ACIDDOG_MEMORY_SOCKET", &state.cfg.memory_sock);
+    }
     if let Some(task) = ticket {
         cmd.env("ACIDDOG_TASK_TASK", task);
     }
-    if pinned_instance {
-        cmd.env("ACIDDOG_PINNED_AGENT", "1");
+    match purpose {
+        AgentSpawnPurpose::Pinned => {
+            cmd.env("ACIDDOG_PINNED_AGENT", "1");
+        }
+        AgentSpawnPurpose::MailWorker { agent_id } => {
+            cmd.env("ACIDDOG_MAIL_WORKER", "1")
+                .env("ACIDDOG_TASK_AGENT", agent_id);
+        }
+        AgentSpawnPurpose::Manual | AgentSpawnPurpose::Ticket(_) => {}
     }
     // Harness CLIs install into ~/.local/bin (the persistent volume), but the
     // bridge's own PATH under supervisord is the minimal system one. Pane
@@ -687,9 +990,10 @@ pub(crate) async fn spawn_agent_definition(
     if let Some(model) = &def.model {
         cmd.args(["--model", model]);
     }
+    let base_prompt = memory_prompt(def.prompt.as_deref(), &def.vaults);
     let prompt = ticket
-        .map(|task| ticket_prompt(def.prompt.as_deref(), task))
-        .or_else(|| def.prompt.clone());
+        .map(|task| ticket_prompt(base_prompt.as_deref(), task))
+        .or(base_prompt);
     if let Some(prompt) = &prompt {
         cmd.args(["--prompt", prompt]);
     }
@@ -708,6 +1012,25 @@ pub(crate) async fn spawn_agent_definition(
     let ready: Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| ApiError::internal(format!("invalid detach output: {e}")))?;
     Ok(ready)
+}
+
+fn memory_prompt(
+    base: Option<&str>,
+    grants: &[crate::workspace_store::VaultGrant],
+) -> Option<String> {
+    if grants.is_empty() {
+        return base.map(str::to_owned);
+    }
+    let vaults = grants
+        .iter()
+        .map(|grant| format!("- {} ({})", grant.vault, grant.access))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let instruction = format!("Memory is available through the `aciddog-memory` CLI. Your accessible vaults are:\n{vaults}\nUse `aciddog-memory memory get <vault> <name>`, `aciddog-memory search <query>`, and `aciddog-memory traverse <vault> <name>`. Only these vaults are authorized; the daemon will reject all others.");
+    Some(match base.filter(|p| !p.trim().is_empty()) {
+        Some(base) => format!("{}\n\n{}", base.trim_end(), instruction),
+        None => instruction,
+    })
 }
 
 fn ticket_prompt(base: Option<&str>, task: &str) -> String {
@@ -1124,6 +1447,29 @@ mod tests {
     }
 
     #[test]
+    fn memory_prompt_lists_only_granted_vaults_and_cli() {
+        let prompt = memory_prompt(
+            Some("You are the backend specialist."),
+            &[
+                crate::workspace_store::VaultGrant {
+                    vault: "global/shared".into(),
+                    access: "read".into(),
+                },
+                crate::workspace_store::VaultGrant {
+                    vault: "workspace/project".into(),
+                    access: "write".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(prompt.starts_with("You are the backend specialist.\n\n"));
+        assert!(prompt.contains("global/shared (read)"));
+        assert!(prompt.contains("workspace/project (write)"));
+        assert!(prompt.contains("aciddog-memory search"));
+        assert!(prompt.contains("daemon will reject all others"));
+    }
+
+    #[test]
     fn only_supervised_instance_satisfies_a_pin() {
         let session = |name: &str, pinned| RunnerSession {
             pid: 1,
@@ -1132,6 +1478,7 @@ mod tests {
             started_at: "now".into(),
             agent_name: Some(name.into()),
             pinned,
+            mail_worker: false,
             state: None,
             attachments: None,
         };

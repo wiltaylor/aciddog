@@ -191,6 +191,9 @@ export default function WorkspaceAgents(props: {
         <Badge tone={badge().tone} dot>
           {badge().label}
         </Badge>
+        <Show when={agent.mail_worker}>
+          <Badge tone="info">mail worker</Badge>
+        </Show>
         <span class="agent-instance-id">
           <Show when={extra?.harness}>
             <strong>{agent.harness}</strong>

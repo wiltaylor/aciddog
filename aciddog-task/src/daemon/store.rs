@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::dirs::ensure_private_dir;
 use crate::model::{
     ACTOR_SYSTEM, ACTOR_USER, Agent, AgentStatus, Board, Column, ColumnStatus, DefaultColumn,
-    DefaultTag, Message, Tag, Task, WorklogEntry, default_column_seed, default_tag_seed, gen_id,
-    now_iso, validate_board_id, validate_name, validate_tag,
+    DefaultTag, MailboxStatus, Message, Tag, Task, WorklogEntry, default_column_seed,
+    default_tag_seed, gen_id, now_iso, validate_board_id, validate_name, validate_tag,
 };
 
 /// Bump when the persisted shape changes incompatibly. There is no migration:
@@ -528,6 +528,7 @@ impl Store {
                     id: gen_id("a"),
                     name: name.unwrap_or_default().to_string(),
                     definition: None,
+                    mailbox_status: None,
                     workspace,
                     status: AgentStatus::Online,
                     harness,
@@ -544,6 +545,98 @@ impl Store {
         };
         self.emit("agent.changed", json!({"agent": agent}));
         Ok(agent)
+    }
+
+    /// Make workspace agent definitions addressable even while no harness is
+    /// running. Removed/renamed definitions retain a read-only mailbox so
+    /// their conversation history remains available.
+    pub fn reconcile_definition_mailboxes(
+        &mut self,
+        workspace: &str,
+        definitions: &[String],
+    ) -> Result<Vec<Agent>> {
+        validate_board_id(workspace).map_err(invalid)?;
+        for name in definitions {
+            validate_name(name).map_err(invalid)?;
+        }
+        let now = now_iso();
+        let mut changed = Vec::new();
+        for agent in self.state.agents.iter_mut().filter(|agent| {
+            agent.workspace.as_deref() == Some(workspace) && agent.mailbox_status.is_some()
+        }) {
+            let next = if definitions.iter().any(|name| name == &agent.name) {
+                MailboxStatus::Active
+            } else {
+                MailboxStatus::Archived
+            };
+            if agent.mailbox_status != Some(next) {
+                agent.mailbox_status = Some(next);
+                agent.last_seen_at = now.clone();
+                changed.push(agent.clone());
+            }
+        }
+        for agent in changed {
+            self.emit("agent.changed", json!({"agent": agent}));
+        }
+        for name in definitions {
+            let existing = self
+                .state
+                .agents
+                .iter()
+                .position(|agent| {
+                    agent.workspace.as_deref() == Some(workspace)
+                        && agent.name == *name
+                        && agent.mailbox_status.is_some()
+                })
+                .or_else(|| {
+                    self.state.agents.iter().position(|agent| {
+                        agent.workspace.as_deref() == Some(workspace)
+                            && agent.name == *name
+                            && agent
+                                .definition
+                                .as_deref()
+                                .is_none_or(|definition| definition == name)
+                    })
+                });
+            if let Some(index) = existing {
+                let agent = &mut self.state.agents[index];
+                if agent.definition.as_deref() != Some(name)
+                    || agent.mailbox_status != Some(MailboxStatus::Active)
+                {
+                    agent.definition = Some(name.clone());
+                    agent.mailbox_status = Some(MailboxStatus::Active);
+                    let changed = agent.clone();
+                    self.emit("agent.changed", json!({"agent": changed}));
+                }
+                continue;
+            }
+            let agent = Agent {
+                id: gen_id("a"),
+                name: name.clone(),
+                definition: Some(name.clone()),
+                mailbox_status: Some(MailboxStatus::Active),
+                workspace: Some(workspace.to_string()),
+                status: AgentStatus::Offline,
+                harness: None,
+                cwd: None,
+                run_pid: None,
+                run_socket: None,
+                run_state: None,
+                registered_at: now.clone(),
+                last_seen_at: now.clone(),
+            };
+            self.state.agents.push(agent.clone());
+            self.emit("agent.changed", json!({"agent": agent}));
+        }
+        Ok(self
+            .state
+            .agents
+            .iter()
+            .filter(|agent| {
+                agent.workspace.as_deref() == Some(workspace) && agent.mailbox_status.is_some()
+            })
+            .cloned()
+            .collect())
     }
 
     /// Register a fresh task-owned agent and claim its ticket in the same
@@ -1278,6 +1371,12 @@ impl Store {
                 "unknown recipient '{to}' (use 'user' or an agent id)"
             )));
         }
+        if self
+            .agent(to)
+            .is_some_and(|agent| agent.mailbox_status == Some(MailboxStatus::Archived))
+        {
+            return Err(invalid("archived mailboxes cannot receive mail"));
+        }
         if body.trim().is_empty() {
             return Err(invalid("message body must not be empty"));
         }
@@ -1298,6 +1397,23 @@ impl Store {
         self.state.messages.push(msg.clone());
         self.emit("message.sent", json!({"message": msg}));
         Ok(msg)
+    }
+
+    pub fn assign_task_with_notice(
+        &mut self,
+        task_id: &str,
+        agent_id: &str,
+        notice: &str,
+    ) -> Result<(Task, Message)> {
+        let agent = self.resolve_agent(agent_id)?;
+        if agent.mailbox_status != Some(MailboxStatus::Active) {
+            return Err(invalid(
+                "pinned assignment requires an active definition mailbox",
+            ));
+        }
+        let task = self.assign_task(task_id, agent_id)?;
+        let message = self.send_mail(ACTOR_SYSTEM, agent_id, Some(task_id.to_string()), notice)?;
+        Ok((task, message))
     }
 
     /// Messages in a mailbox (i.e. addressed *to* this actor), oldest first.
@@ -1755,6 +1871,44 @@ mod tests {
         // Prune removes acked mail with an old cutoff of 0 days.
         let removed = s.prune_mail(0).unwrap();
         assert_eq!(removed, 1);
+    }
+
+    #[test]
+    fn definition_mailboxes_archive_and_assignment_notice_is_atomic() {
+        let (_tmp, mut s) = store_ws1();
+        let agents = s
+            .reconcile_definition_mailboxes("ws1", &["organizer".into(), "worker".into()])
+            .unwrap();
+        let organizer = agents.iter().find(|a| a.name == "organizer").unwrap();
+        assert_eq!(organizer.status, AgentStatus::Offline);
+        assert_eq!(organizer.mailbox_status, Some(MailboxStatus::Active));
+        let organizer_id = organizer.id.clone();
+        let task = s
+            .create_task("ws1", "plan work", String::new(), None, None)
+            .unwrap();
+        let (assigned, notice) = s
+            .assign_task_with_notice(&task.id, &organizer_id, "show the ticket")
+            .unwrap();
+        assert_eq!(assigned.assignee.as_deref(), Some(organizer_id.as_str()));
+        assert_eq!(notice.task.as_deref(), Some(task.id.as_str()));
+        assert_eq!(s.list_mail(&organizer_id, true).len(), 1);
+
+        let agents = s
+            .reconcile_definition_mailboxes("ws1", &["worker".into()])
+            .unwrap();
+        assert_eq!(
+            agents
+                .iter()
+                .find(|a| a.id == organizer_id)
+                .unwrap()
+                .mailbox_status,
+            Some(MailboxStatus::Archived)
+        );
+        assert!(matches!(
+            s.send_mail(ACTOR_USER, &organizer_id, None, "hello")
+                .unwrap_err(),
+            StoreError::Invalid(_)
+        ));
     }
 
     #[test]

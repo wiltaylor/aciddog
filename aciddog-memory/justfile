@@ -1,0 +1,17 @@
+set unstable
+
+root := justfile_directory()
+target := root / ".." / "target"
+
+check:
+	cargo fmt --check --manifest-path {{root}}/Cargo.toml
+	cargo clippy --manifest-path {{root}}/Cargo.toml --all-targets -- -D warnings
+	cargo test --manifest-path {{root}}/Cargo.toml
+
+test:
+	cargo test --manifest-path {{root}}/Cargo.toml
+
+install:
+	cargo build --release --manifest-path {{root}}/Cargo.toml
+	install -d ~/.local/bin
+	install -m 0755 {{target}}/release/aciddog-memory ~/.local/bin/aciddog-memory

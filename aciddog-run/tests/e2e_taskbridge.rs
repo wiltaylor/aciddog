@@ -136,6 +136,10 @@ struct TestSession {
 
 /// Start `aciddog-run --task-agent tester run fake` against the mock daemon.
 fn start_session(daemon: &MockDaemon) -> TestSession {
+    start_session_mode(daemon, false)
+}
+
+fn start_session_mode(daemon: &MockDaemon, mail_worker: bool) -> TestSession {
     let tmp = tempfile::tempdir().expect("tempdir");
     let base = tmp.path();
     for sub in ["rt", "cfg", "cache", "data", "state"] {
@@ -188,6 +192,9 @@ runner {{
     cmd.env("ACIDDOG_RUN_STATE_DIR", base.join("state"));
     cmd.env("ACIDDOG_TASK_SOCKET", &daemon.socket);
     cmd.env("ACIDDOG_TASK_WORKSPACE", "ws1");
+    if mail_worker {
+        cmd.env("ACIDDOG_MAIL_WORKER", "1");
+    }
     let child = pty.slave.spawn_command(cmd).expect("spawn aciddog-run");
     drop(pty.slave);
 
@@ -214,6 +221,26 @@ runner {{
         _reader_thread: reader_thread,
         _tmp: tmp,
         socket,
+    }
+}
+
+#[test]
+fn mail_worker_drains_then_exits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = MockDaemon::start(&tmp.path().join("taskd"));
+    daemon.mail.lock().unwrap().push(json!({
+        "id": "m-worker", "from": "user", "to": "a-test", "task": null,
+        "body": "organize this", "sent_at": "2026-01-01T00:00:00Z", "acked_at": null
+    }));
+    let mut session = start_session_mode(&daemon, true);
+    assert!(daemon.wait_for("mail.ack", Duration::from_secs(30)));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while session.child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "mail worker did not exit after draining"
+        );
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

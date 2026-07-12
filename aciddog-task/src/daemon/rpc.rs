@@ -186,6 +186,14 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             });
             Ok(json!({"agents": agents}))
         }
+        "agent.definitions.reconcile" => {
+            let workspace = p_str_req(&params, "workspace")?;
+            let definitions = p_str_vec(&params, "definitions")
+                .ok_or_else(|| RpcError::invalid_params("missing 'definitions'"))?;
+            let agents =
+                shared.mutate(|s| s.reconcile_definition_mailboxes(&workspace, &definitions))?;
+            Ok(json!({"agents": agents}))
+        }
         "agent.get" => {
             let key = p_str_req(&params, "id")?;
             let agent = shared.read(|s| s.resolve_agent(&key).cloned())?;
@@ -408,6 +416,14 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let agent = p_str_req(&params, "agent")?;
             let task = shared.mutate(|s| s.assign_task(&id, &agent))?;
             Ok(json!({"task": task}))
+        }
+        "task.assign_with_notice" => {
+            let id = p_str_req(&params, "id")?;
+            let agent = p_str_req(&params, "agent")?;
+            let notice = p_str_req(&params, "notice")?;
+            let (task, message) =
+                shared.mutate(|s| s.assign_task_with_notice(&id, &agent, &notice))?;
+            Ok(json!({"task": task, "message": message}))
         }
         "task.unassign" => {
             let id = p_str_req(&params, "id")?;

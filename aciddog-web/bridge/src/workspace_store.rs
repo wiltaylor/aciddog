@@ -26,9 +26,25 @@ pub struct AgentDef {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Vault capabilities injected into instances of this definition.
+    #[serde(default)]
+    pub vaults: Vec<VaultGrant>,
     /// Keep one workspace-scoped instance running continuously.
     #[serde(default)]
     pub pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VaultGrant {
+    /// `global/<name>` or `workspace/<name>`.
+    pub vault: String,
+    /// `read` or `write`.
+    pub access: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VaultDef {
+    pub name: String,
 }
 
 /// A git repository declared in `workspace.wcl`:
@@ -57,6 +73,7 @@ pub struct StoredWorkspace {
     pub name: String,
     pub root: PathBuf,
     pub agents: Vec<AgentDef>,
+    pub vaults: Vec<VaultDef>,
     pub repos: Vec<RepoDef>,
 }
 
@@ -123,6 +140,7 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
         name,
         root: root.to_path_buf(),
         agents: read_agents(&doc, &config),
+        vaults: read_vaults(&doc, &config),
         repos: read_repos(&doc, &config),
     })
 }
@@ -178,7 +196,7 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
             continue;
         }
         agents.push(AgentDef {
-            name,
+            name: name.clone(),
             harness,
             model: field("model").filter(|s| !s.is_empty()),
             // Heredoc values carry a trailing newline; normalize so
@@ -186,10 +204,41 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
             prompt: field("prompt")
                 .map(|p| p.trim_end_matches('\n').to_string())
                 .filter(|s| !s.is_empty()),
+            vaults: block.blocks().filter(|b| b.kind() == "vault").filter_map(|grant| {
+                let selector = grant.labels().ok()?.into_iter().next().as_ref().and_then(as_string)?;
+                let access = grant.field("access").and_then(|f| f.value().ok()).and_then(as_string)?;
+                if !valid_vault_selector(&selector) || !matches!(access.as_str(), "read" | "write") {
+                    tracing::warn!(path = %config.display(), agent = %name, vault = %selector, "skipping invalid vault grant");
+                    return None;
+                }
+                Some(VaultGrant { vault: selector, access })
+            }).collect(),
             pinned: bool_field("pinned").unwrap_or(false),
         });
     }
     agents
+}
+
+fn read_vaults(doc: &Document, config: &Path) -> Vec<VaultDef> {
+    let mut vaults = Vec::new();
+    for block in doc.blocks().filter(|b| b.kind() == "vault") {
+        let Some(name) = block
+            .labels()
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .as_ref()
+            .and_then(as_string)
+        else {
+            tracing::warn!(path = %config.display(), "skipping vault without a name");
+            continue;
+        };
+        if !valid_slug(&name) || vaults.iter().any(|v: &VaultDef| v.name == name) {
+            tracing::warn!(path = %config.display(), vault = %name, "skipping invalid or duplicate vault");
+            continue;
+        }
+        vaults.push(VaultDef { name });
+    }
+    vaults
 }
 
 /// Parse the top-level `repo "<name>" { … }` blocks. Same leniency contract
@@ -255,6 +304,7 @@ pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
         name: display.to_string(),
         root,
         agents: Vec::new(),
+        vaults: Vec::new(),
         repos: Vec::new(),
     };
     if let Err(e) = write(&ws) {
@@ -284,6 +334,9 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         content.push_str("}\n");
     }
+    for vault in &ws.vaults {
+        content.push_str(&format!("\nvault \"{}\" {{}}\n", vault.name));
+    }
     for agent in &ws.agents {
         content.push_str(&format!(
             "\nagent \"{}\" {{\n  harness = \"{}\"\n",
@@ -298,6 +351,13 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         if agent.pinned {
             content.push_str("  pinned = true\n");
         }
+        for grant in &agent.vaults {
+            content.push_str(&format!(
+                "  vault {} {{ access = {} }}\n",
+                quote(&grant.vault),
+                quote(&grant.access)
+            ));
+        }
         content.push_str("}\n");
     }
     let path = ws.root.join("workspace.wcl");
@@ -310,16 +370,59 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
 /// Rewrite only the identity, preserving the agent and repo definitions on
 /// disk (the in-memory `Workspace` doesn't carry the agents).
 pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
-    let (agents, repos) = read(root)
-        .map(|ws| (ws.agents, ws.repos))
+    let (agents, vaults, repos) = read(root)
+        .map(|ws| (ws.agents, ws.vaults, ws.repos))
         .unwrap_or_default();
     write(&StoredWorkspace {
         id: id.to_string(),
         name: name.to_string(),
         root: root.to_path_buf(),
         agents,
+        vaults,
         repos,
     })
+}
+
+pub fn add_vault(root: &Path, name: &str) -> Result<()> {
+    if !valid_slug(name) {
+        bail!("vault name must be a kebab-case slug");
+    }
+    let mut ws = read(root)?;
+    if ws.vaults.iter().any(|v| v.name == name) {
+        bail!("vault already exists");
+    }
+    ws.vaults.push(VaultDef {
+        name: name.to_string(),
+    });
+    write(&ws)
+}
+
+pub fn delete_vault(root: &Path, name: &str) -> Result<()> {
+    let mut ws = read(root)?;
+    let before = ws.vaults.len();
+    ws.vaults.retain(|v| v.name != name);
+    if before == ws.vaults.len() {
+        bail!("vault not found");
+    }
+    let selector = format!("workspace/{name}");
+    for agent in &mut ws.agents {
+        agent.vaults.retain(|g| g.vault != selector);
+    }
+    write(&ws)
+}
+
+pub fn remove_vault_grants(root: &Path, selector: &str) -> Result<()> {
+    let mut ws = read(root)?;
+    for agent in &mut ws.agents {
+        agent.vaults.retain(|grant| grant.vault != selector);
+    }
+    write(&ws)
+}
+
+fn valid_vault_selector(value: &str) -> bool {
+    value
+        .split_once('/')
+        .is_some_and(|(scope, name)| matches!(scope, "global" | "workspace") && valid_slug(name))
 }
 
 /// Insert or replace an agent definition. `prev_name` is the definition being
@@ -499,6 +602,10 @@ mod tests {
                 harness: "claude".into(),
                 model: Some("claude-sonnet-5".into()),
                 prompt: Some("You are testbot.\nReply \"briefly\" — with ${care}.".into()),
+                vaults: vec![VaultGrant {
+                    vault: "global/shared".into(),
+                    access: "read".into(),
+                }],
                 pinned: true,
             },
             AgentDef {
@@ -506,15 +613,20 @@ mod tests {
                 harness: "codex".into(),
                 model: None,
                 prompt: Some("one line with \\backslash".into()),
+                vaults: Vec::new(),
                 pinned: false,
             },
         ];
+        ws.vaults = vec![VaultDef {
+            name: "project-memory".into(),
+        }];
         write(&ws).unwrap();
         let source = std::fs::read_to_string(ws.root.join("workspace.wcl")).unwrap();
         assert!(source.contains("pinned = true"));
         assert_eq!(source.matches("pinned =").count(), 1);
         let loaded = read(&ws.root).unwrap();
         assert_eq!(loaded.agents, ws.agents);
+        assert_eq!(loaded.vaults, ws.vaults);
 
         // An indented multi-line prompt survives via the quoted fallback
         // (a heredoc would strip the common indent).
@@ -535,6 +647,7 @@ mod tests {
             harness: "claude".into(),
             model: None,
             prompt: None,
+            vaults: Vec::new(),
             pinned: false,
         };
         upsert_agent(&ws.root, def.clone(), None).unwrap();

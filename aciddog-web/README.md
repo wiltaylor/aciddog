@@ -130,6 +130,9 @@ independent.
     install missing ones, and update them.
   - **Repositories** — add (https URL or local path), refresh, and remove the
     git repos packages come from.
+  - **Global vaults** — create isolated graph-memory databases that can be
+    granted read-only or read-write to workspace agent definitions. Workspace
+    settings provide matching controls for workspace-only vaults.
 - **Cloudflare tunnel (public access):** by default the container opens a
   **temporary** [TryCloudflare](https://try.cloudflare.com/) quick tunnel — a
   new random `https://….trycloudflare.com` URL each start, no account needed.

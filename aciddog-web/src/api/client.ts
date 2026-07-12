@@ -8,6 +8,7 @@ import { createClient } from '@forge/client';
 
 import type {
   AgentDef,
+  MemoryVault,
   AvailablePackage,
   BridgeState,
   ChatLogManifest,
@@ -152,9 +153,36 @@ export const saveAgentDef = (workspaceId: string, def: AgentDef, prevName?: stri
     harness: def.harness,
     ...(def.model ? { model: def.model } : {}),
     ...(def.prompt ? { prompt: def.prompt } : {}),
+    vaults: def.vaults,
     pinned: def.pinned,
     ...(prevName ? { prev_name: prevName } : {}),
   }).then((r) => r.defs);
+
+export const memoryVaults = (workspaceId?: string) =>
+  apiGet<{ vaults: MemoryVault[] }>(
+    '/api/memory/vaults',
+    workspaceId ? { workspace_id: workspaceId } : {},
+  ).then((r) => r.vaults);
+export const createMemoryVault = (
+  name: string,
+  scope: 'global' | 'workspace',
+  workspaceId?: string,
+) =>
+  post<MemoryVault>('/api/memory/vault/create', {
+    name,
+    scope,
+    ...(workspaceId ? { workspace_id: workspaceId } : {}),
+  });
+export const deleteMemoryVault = (
+  name: string,
+  scope: 'global' | 'workspace',
+  workspaceId?: string,
+) =>
+  post<MemoryVault>('/api/memory/vault/delete', {
+    name,
+    scope,
+    ...(workspaceId ? { workspace_id: workspaceId } : {}),
+  });
 
 export const deleteAgentDef = (workspaceId: string, name: string) =>
   post<{ defs: AgentDef[] }>('/api/workspace/agent_def/delete', {

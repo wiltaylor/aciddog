@@ -23,6 +23,9 @@ pub struct SessionEntry {
     /// definition that happens to be pinned).
     #[serde(default)]
     pub pinned: bool,
+    /// Temporary definition-owned instance whose only job is draining mail.
+    #[serde(default)]
+    pub mail_worker: bool,
 }
 
 pub fn socket_path(dirs: &Dirs, pid: u32) -> PathBuf {

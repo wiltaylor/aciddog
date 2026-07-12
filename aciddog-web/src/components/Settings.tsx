@@ -1,5 +1,14 @@
 import { createSignal, onCleanup, Show } from 'solid-js';
-import { ArrowLeft, Blocks, GitBranch, KeyRound, Lock, SquareKanban, Wrench } from 'lucide-solid';
+import {
+  ArrowLeft,
+  Blocks,
+  Brain,
+  GitBranch,
+  KeyRound,
+  Lock,
+  SquareKanban,
+  Wrench,
+} from 'lucide-solid';
 
 import { Toast } from '@forge/ui';
 import type { createSessionStore } from '../state/session';
@@ -9,11 +18,12 @@ import PackagesPanel from './pkg/PackagesPanel';
 import SubscriptionsPanel from './subman/SubscriptionsPanel';
 import GitCredentialsPanel from './gitcred/GitCredentialsPanel';
 import TaskDefaultsPanel from './taskman/TaskDefaultsPanel';
+import MemoryVaultsPanel from './memory/MemoryVaultsPanel';
 
 type Session = ReturnType<typeof createSessionStore>;
 
 export type SettingsPage =
-  'packages' | 'harnesses' | 'repos' | 'subscriptions' | 'gitcreds' | 'taskdefaults';
+  'packages' | 'harnesses' | 'repos' | 'subscriptions' | 'gitcreds' | 'taskdefaults' | 'memory';
 
 // Full-screen Settings: left nav, content on the right. Backed by aciddog-pkg
 // and aciddog-subman through the bridge's /api/pkg/* and /api/subman/* routes.
@@ -81,6 +91,10 @@ export default function Settings(props: {
           >
             <SquareKanban size={14} strokeWidth={1.5} /> Task defaults
           </a>
+          <div class="eyebrow">Memory</div>
+          <a classList={{ 'is-active': page() === 'memory' }} onClick={() => setPage('memory')}>
+            <Brain size={14} strokeWidth={1.5} /> Global vaults
+          </a>
         </nav>
 
         <div class="settings-content">
@@ -101,6 +115,9 @@ export default function Settings(props: {
           </Show>
           <Show when={page() === 'taskdefaults'}>
             <TaskDefaultsPanel notify={notify} />
+          </Show>
+          <Show when={page() === 'memory'}>
+            <MemoryVaultsPanel notify={notify} />
           </Show>
         </div>
       </div>

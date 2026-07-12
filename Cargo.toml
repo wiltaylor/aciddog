@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["aciddog-run", "aciddog-pkg", "aciddog-subman", "aciddog-task", "aciddog-web/bridge"]
+members = ["aciddog-run", "aciddog-pkg", "aciddog-subman", "aciddog-task", "aciddog-memory", "aciddog-web/bridge"]
 
 [workspace.dependencies]
 # external crates, referenced by git (self-contained; lockfile pins the commit)
@@ -33,6 +33,11 @@ alacritty_terminal = "0.26.0"
 assert_cmd = "2"
 predicates = "3"
 tempfile = "3"
+rusqlite = { version = "0.37", features = ["bundled", "modern_sqlite"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+rand = "0.9"
+fastembed = { version = "5", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls"] }
+sqlite-vec = "=0.1.7"
 
 # bridge-only (centralised for consistency)
 axum = { version = "0.7", features = ["ws"] }

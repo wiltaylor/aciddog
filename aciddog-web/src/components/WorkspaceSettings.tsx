@@ -4,8 +4,11 @@ import { ArrowDown, ArrowUp, Bot, GitBranch, Pin, Plus, Trash2 } from 'lucide-so
 import { Badge, Button, Input } from '@forge/ui';
 import {
   deleteAgentDef,
+  createMemoryVault,
+  deleteMemoryVault,
   gitCreds,
   pkgHarnesses,
+  memoryVaults,
   repoAdd,
   repoRemove,
   saveAgentDef,
@@ -18,7 +21,14 @@ import {
   taskTagUpdate,
   workspaceAgents,
 } from '../api/client';
-import type { AgentDef, GitCredential, TaskColumnStatus, TaskTagColor } from '../api/types';
+import type {
+  AgentDef,
+  GitCredential,
+  MemoryVault,
+  TaskColumnStatus,
+  TaskTagColor,
+  VaultGrant,
+} from '../api/types';
 import { TASK_HARNESSES, TASK_TAG_COLORS } from '../api/types';
 import type { SessionStore } from '../state/session';
 import { taskman } from '../state/taskman';
@@ -57,6 +67,7 @@ export default function WorkspaceSettings(props: { session: SessionStore }) {
               repos={w().repos}
               notify={notify}
             />
+            <WorkspaceVaultsSection workspaceId={w().id} notify={notify} />
             <AgentDefsSection workspaceId={w().id} notify={notify} />
           </>
         )}
@@ -435,6 +446,82 @@ function ReposSection(props: {
   );
 }
 
+function WorkspaceVaultsSection(props: { workspaceId: string; notify: Notify }) {
+  const [vaults, setVaults] = createSignal<MemoryVault[]>([]);
+  const [name, setName] = createSignal('');
+  const [busy, setBusy] = createSignal(false);
+  const load = (workspaceId = props.workspaceId) =>
+    memoryVaults(workspaceId).then((items) =>
+      setVaults(items.filter((vault) => vault.scope === 'workspace')),
+    );
+  createEffect(() => {
+    const workspaceId = props.workspaceId;
+    void load(workspaceId).catch(() => setVaults([]));
+  });
+  const add = async () => {
+    if (!name().trim()) return;
+    setBusy(true);
+    try {
+      await createMemoryVault(name().trim(), 'workspace', props.workspaceId);
+      setName('');
+      await load();
+      props.notify('success', 'Workspace vault created');
+    } catch (e) {
+      props.notify('danger', e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = async (vault: MemoryVault) => {
+    if (!window.confirm(`Delete vault "${vault.name}" and all of its memories?`)) return;
+    try {
+      await deleteMemoryVault(vault.name, 'workspace', props.workspaceId);
+      await load();
+      props.notify('success', 'Workspace vault deleted');
+    } catch (e) {
+      props.notify('danger', e instanceof Error ? e.message : String(e));
+    }
+  };
+  return (
+    <div class="ws-settings-section">
+      <div class="ws-settings-section-head">
+        <h2>Memory vaults</h2>
+      </div>
+      <p class="ws-settings-hint">
+        Workspace-only graph databases. Grant access from an agent definition below.
+      </p>
+      <For each={vaults()}>
+        {(vault) => (
+          <div class="ws-settings-row">
+            <span class="ws-settings-repo-name">{vault.name}</span>
+            <Badge tone="neutral">workspace</Badge>
+            <Button size="sm" variant="ghost" onClick={() => void remove(vault)}>
+              <Trash2 size={13} />
+            </Button>
+          </div>
+        )}
+      </For>
+      <form
+        class="ws-add-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void add();
+        }}
+      >
+        <input
+          class="ws-add-input"
+          placeholder="project-knowledge"
+          value={name()}
+          onInput={(event) => setName(event.currentTarget.value)}
+        />
+        <Button size="sm" variant="secondary" type="submit" disabled={busy() || !name().trim()}>
+          <Plus size={13} /> New vault
+        </Button>
+      </form>
+    </div>
+  );
+}
+
 interface DefEditor {
   // Definition name being edited; null = creating a new one.
   prevName: string | null;
@@ -442,6 +529,7 @@ interface DefEditor {
   harness: string;
   model: string;
   prompt: string;
+  vaults: VaultGrant[];
   pinned: boolean;
 }
 
@@ -452,12 +540,16 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
   const [editor, setEditor] = createSignal<DefEditor | null>(null);
   const [saving, setSaving] = createSignal(false);
   const [harnessOptions, setHarnessOptions] = createSignal<string[]>(TASK_HARNESSES);
+  const [availableVaults, setAvailableVaults] = createSignal<MemoryVault[]>([]);
 
   createEffect(() => {
     setEditor(null);
     void workspaceAgents(props.workspaceId)
       .then((r) => setDefs(r.defs))
       .catch(() => {});
+    void memoryVaults(props.workspaceId)
+      .then(setAvailableVaults)
+      .catch(() => setAvailableVaults([]));
   });
   // Detected harnesses for the editor select; fall back to the static list.
   void pkgHarnesses()
@@ -476,6 +568,7 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
             harness: def.harness,
             model: def.model ?? '',
             prompt: def.prompt ?? '',
+            vaults: def.vaults ?? [],
             pinned: def.pinned,
           }
         : {
@@ -484,6 +577,7 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
             harness: harnessOptions()[0] ?? 'claude',
             model: '',
             prompt: '',
+            vaults: [],
             pinned: false,
           },
     );
@@ -500,6 +594,7 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
           harness: e.harness,
           model: e.model.trim() || null,
           prompt: e.prompt || null,
+          vaults: e.vaults,
           pinned: e.pinned,
         },
         e.prevName ?? undefined,
@@ -611,6 +706,58 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
                 onInput={(ev) => setEditor({ ...e(), prompt: ev.currentTarget.value })}
               />
             </label>
+            <fieldset class="agent-def-field">
+              <legend>Memory vault access</legend>
+              <For each={availableVaults()}>
+                {(vault) => {
+                  const selector = `${vault.scope}/${vault.name}`;
+                  const grant = () => e().vaults.find((item) => item.vault === selector);
+                  return (
+                    <div class="memory-grant-row">
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={!!grant()}
+                          onChange={(ev) =>
+                            setEditor({
+                              ...e(),
+                              vaults: ev.currentTarget.checked
+                                ? [...e().vaults, { vault: selector, access: 'read' }]
+                                : e().vaults.filter((item) => item.vault !== selector),
+                            })
+                          }
+                        />
+                        <span>{selector}</span>
+                      </label>
+                      <Show when={grant()}>
+                        {(current) => (
+                          <select
+                            class="agent-def-select"
+                            value={current().access}
+                            onInput={(ev) =>
+                              setEditor({
+                                ...e(),
+                                vaults: e().vaults.map((item) =>
+                                  item.vault === selector
+                                    ? {
+                                        ...item,
+                                        access: ev.currentTarget.value as 'read' | 'write',
+                                      }
+                                    : item,
+                                ),
+                              })
+                            }
+                          >
+                            <option value="read">Read only</option>
+                            <option value="write">Read and write</option>
+                          </select>
+                        )}
+                      </Show>
+                    </div>
+                  );
+                }}
+              </For>
+            </fieldset>
             <label class="pinned-agent-control">
               <input
                 type="checkbox"

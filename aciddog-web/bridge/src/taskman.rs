@@ -110,7 +110,12 @@ pub async fn call(sock: &Path, method: &str, params: Value) -> Result<Value, Tas
 /// daemon event on the bus as `task_changed {kind, seq}`. Connect/disconnect
 /// themselves publish `{kind: "daemon", available}` so open UIs flip their
 /// offline hint immediately.
-pub async fn subscriber(sock: PathBuf, bus: EventBus, available: watch::Sender<bool>) {
+pub async fn subscriber(
+    sock: PathBuf,
+    bus: EventBus,
+    available: watch::Sender<bool>,
+    agent_supervisor: std::sync::Arc<tokio::sync::Notify>,
+) {
     let mut delay = Duration::from_millis(100);
     loop {
         let stream = match UnixStream::connect(&sock).await {
@@ -129,10 +134,17 @@ pub async fn subscriber(sock: PathBuf, bus: EventBus, available: watch::Sender<b
         }
         tracing::info!(sock = %sock.display(), "connected to aciddog-task daemon");
         let _ = available.send(true);
+        agent_supervisor.notify_one();
         bus.publish("task_changed", json!({"kind": "daemon", "available": true}));
         let mut lines = BufReader::new(read_half).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(event) = notification_event(&line) {
+                if event["kind"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("message."))
+                {
+                    agent_supervisor.notify_one();
+                }
                 bus.publish("task_changed", event);
             }
         }
@@ -327,9 +339,9 @@ post_proxy!(agent_deregister_handler, "agent.deregister", &["id"]);
 post_proxy!(agent_remove_handler, "agent.remove", &["id"]);
 post_proxy!(mail_ack_handler, "mail.ack", &["ids"]);
 
-/// Web assignment launches a fresh instance of a workspace agent definition.
-/// The runner's task-owned registration claims the ticket before its harness
-/// starts, closing the spawn/assign race.
+/// Web assignment launches a fresh ticket instance for ordinary definitions;
+/// pinned definitions keep their stable instance and receive a durable system
+/// mailbox notice instead.
 pub async fn task_assign_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -362,6 +374,55 @@ pub async fn task_assign_handler(
         .into_iter()
         .find(|def| def.name == definition)
         .ok_or_else(|| ApiError::not_found(format!("agent definition {definition}")))?;
+    if def.pinned {
+        let names = crate::routes::agent_defs(&state, workspace)?
+            .into_iter()
+            .map(|definition| definition.name)
+            .collect::<Vec<_>>();
+        call(
+            &state.cfg.taskd_sock,
+            "agent.definitions.reconcile",
+            json!({"workspace": workspace, "definitions": names}),
+        )
+        .await?;
+        let pinned = crate::routes::ensure_pinned_agent(&state, workspace, &def)
+            .await
+            .map_err(|_| {
+                ApiError::internal(format!(
+                    "pinned agent '{definition}' is unavailable; ticket remains unassigned"
+                ))
+            })?;
+        let agents = call(
+            &state.cfg.taskd_sock,
+            "agent.list",
+            json!({"workspace": workspace}),
+        )
+        .await?;
+        let mailbox = agents["agents"]
+            .as_array()
+            .and_then(|agents| {
+                agents.iter().find(|agent| {
+                    agent["name"].as_str() == Some(definition)
+                        && agent["mailbox_status"].as_str() == Some("active")
+                        && agent["run_pid"].as_u64() == Some(u64::from(pinned.pid))
+                })
+            })
+            .and_then(|agent| agent["id"].as_str())
+            .ok_or_else(|| ApiError::internal("pinned agent mailbox is not registered"))?;
+        let notice = pinned_ticket_notice(id);
+        call(
+            &state.cfg.taskd_sock,
+            "task.assign_with_notice",
+            json!({"id": id, "agent": mailbox, "notice": notice}),
+        )
+        .await?;
+        return proxy(
+            &state,
+            "task.get",
+            json!({"id": id, "with_children": false}),
+        )
+        .await;
+    }
     let root = state
         .sessions
         .workspace_root(workspace)
@@ -370,13 +431,26 @@ pub async fn task_assign_handler(
         .map_err(|e| ApiError::internal(format!("canonicalize workspace root: {e}")))?;
     let cwd =
         crate::gitrepo::resolve_ticket_dir(&state, &root, task["repository"].as_str(), id).await?;
-    crate::routes::spawn_agent_definition(&state, workspace, &def, &cwd, Some(id), false).await?;
+    crate::routes::spawn_agent_definition(
+        &state,
+        workspace,
+        &def,
+        &cwd,
+        crate::routes::AgentSpawnPurpose::Ticket(id),
+    )
+    .await?;
     proxy(
         &state,
         "task.get",
         json!({"id": id, "with_children": false}),
     )
     .await
+}
+
+fn pinned_ticket_notice(id: &str) -> String {
+    format!(
+        "You have been assigned ticket {id}. Run `aciddog-task task show {id}` now to read the full ticket. Work only on this ticket, record useful progress with `aciddog-task task log {id} \"<summary>\"`, and when complete run `aciddog-task task done {id}`. If handing it off, unassign or reassign the ticket."
+    )
 }
 
 /// Workspace-scoped creations: the HTTP body says `workspace`, the daemon
@@ -488,6 +562,14 @@ mod tests {
     }
 
     #[test]
+    fn pinned_notice_explains_ticket_cli_contract() {
+        let notice = pinned_ticket_notice("t-123");
+        assert!(notice.contains("aciddog-task task show t-123"));
+        assert!(notice.contains("aciddog-task task log t-123"));
+        assert!(notice.contains("aciddog-task task done t-123"));
+    }
+
+    #[test]
     fn pick_whitelists_fields() {
         let body = json!({"title": "x", "evil": true, "column": "c-1"});
         let picked = pick(&body, &["title", "column"]);
@@ -574,7 +656,12 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let (tx, mut available) = watch::channel(false);
-        tokio::spawn(subscriber(sock, bus, tx));
+        tokio::spawn(subscriber(
+            sock,
+            bus,
+            tx,
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+        ));
 
         // Connected → available flips true and the daemon event arrives.
         tokio::time::timeout(Duration::from_secs(5), available.wait_for(|v| *v))
