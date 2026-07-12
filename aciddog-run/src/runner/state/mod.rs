@@ -376,4 +376,45 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(state_rx.borrow().state, AgentState::Working);
     }
+
+    #[tokio::test]
+    async fn quiescent_idle_prompt_recovers_a_lost_stop_hook() {
+        let emu = Arc::new(Mutex::new(Emulator::new(24, 80, 0)));
+        let (state_tx, state_rx) = watch::channel(StateSnapshot::initial());
+        let (events_tx, _keep) = broadcast::channel(16);
+        let (signals_tx, signals_rx) = mpsc::channel(16);
+        let (activity_tx, activity_rx) = watch::channel(std::time::Instant::now());
+        let mut rules = heuristics::fallback(None);
+        rules.debounce_ms = 50;
+        rules.idle_after_ms = 1000;
+        tokio::spawn(engine_loop(
+            EngineParams {
+                rules,
+                trust_blocked_from_hooks: true,
+            },
+            Arc::clone(&emu),
+            signals_rx,
+            activity_rx,
+            state_tx,
+            events_tx,
+        ));
+
+        signals_tx
+            .send(StateSignal::Proposal {
+                source: "hook:claude:UserPromptSubmit".into(),
+                proposed: AgentState::Working,
+                class: SignalClass::Authoritative,
+                detail: None,
+            })
+            .await
+            .unwrap();
+        emu.lock()
+            .unwrap()
+            .feed(b"\x1b[2J\x1b[20;1H > \r\n bypass permissions on");
+        activity_tx.send(std::time::Instant::now()).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(state_rx.borrow().state, AgentState::Idle);
+        assert_eq!(state_rx.borrow().source, "heuristic:quiescence");
+    }
 }

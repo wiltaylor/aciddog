@@ -163,7 +163,9 @@ fn rules() -> Rules {
         busy: ["esc to interrupt", "ctrl\\+c to stop"],
         idle: ["^\\s*>\\s*$", "\\? for shortcuts", "bypass permissions"],
         scan_rows: 0,
-        idle_after_ms: 0,
+        // Claude can omit Stop for the initial positional prompt. Recover
+        // quickly once output is quiet and the interactive prompt is visible.
+        idle_after_ms: 2000,
         debounce_ms: 0,
     }
 }
