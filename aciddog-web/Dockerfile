@@ -34,7 +34,10 @@ RUN pnpm build               # -> dist/ (embedded into the bridge below)
 # workspace root + members and build scoped to the bridge (`-p aciddog-bridge`).
 # The release build embeds the SPA (rust-embed reads ../dist) — one binary
 # serves the UI, the API, the event socket, terminals, VNC and /preview.
-FROM rust:1-bookworm AS bridge
+# FastEmbed's prebuilt ONNX Runtime uses glibc's C23 strto* symbols. Trixie's
+# glibc provides them; Bookworm's does not, causing aciddog-memory to fail at
+# the final link step. The Fedora runtime is newer still and remains compatible.
+FROM rust:1-trixie AS bridge
 COPY --from=forge . /work/forge
 WORKDIR /work/aciddog
 COPY Cargo.toml Cargo.lock ./
