@@ -388,6 +388,19 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
+        // The 60s idle ping confirms idleness; it must not flip a headless
+        // session to blocked (that would gate mailbox delivery forever).
+        match adapter
+            .map_hook_event(
+                "Notification",
+                &json!({"message": "Claude is waiting for your input"}),
+            )
+            .unwrap()
+        {
+            StateSignal::Proposal { proposed, .. } => assert_eq!(proposed, AgentState::Idle),
+            other => panic!("unexpected {other:?}"),
+        }
+
         assert!(
             adapter
                 .map_hook_event("SomethingElse", &json!({}))
@@ -416,6 +429,34 @@ mod tests {
             Some(AgentState::Idle)
         );
         assert_eq!(set.classify(&rows(&["just some log output"])), None);
+    }
+
+    #[test]
+    fn claude_assistant_prose_does_not_read_as_blocked() {
+        let set = embedded("claude").ruleset(None);
+        // A headless 24-row session: the response tail sits right above the
+        // input box inside the scan window. Dialog-question prose in the
+        // reply must not beat the idle footer, or the quiescence recovery
+        // never flips the session idle and queued mail is never delivered.
+        assert_eq!(
+            set.classify(&rows(&[
+                "⏺ I'm ready to help you test things. What would you like to try?",
+                "─────────────",
+                "❯",
+                "─────────────",
+                "  ⏵⏵ bypass permissions on (shift+tab to cycle)",
+            ])),
+            Some(AgentState::Idle)
+        );
+    }
+
+    #[test]
+    fn claude_dialog_with_moved_selector_still_blocked() {
+        let set = embedded("claude").ruleset(None);
+        assert_eq!(
+            set.classify(&rows(&["Do you want to proceed?", "  1. Yes", "❯ 2. No"])),
+            Some(AgentState::Blocked)
+        );
     }
 
     #[test]

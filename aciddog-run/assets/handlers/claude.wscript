@@ -127,10 +127,21 @@ fn map_hook_event(event: string, payload: Value) -> Option[Signal] {
     match event {
         "Stop" => Some(Signal::Propose(State::Idle)),
         "UserPromptSubmit" => Some(Signal::Propose(State::Working)),
-        // Fires for permission requests and waiting-for-input.
-        "Notification" => Some(Signal::ProposeDetail(State::Blocked, Value::Map(#{
-            "message": Value::String(payload_str(payload, "message")),
-        }))),
+        // Fires for permission requests and waiting-for-input. The
+        // waiting-for-input ping arrives 60s into an idle prompt — it
+        // confirms idleness (headless sessions must stay idle to receive
+        // mailbox injections); everything else is a dialog needing the user.
+        "Notification" => {
+            let message = payload_str(payload, "message");
+            let state = if message.contains("waiting for your input") {
+                State::Idle
+            } else {
+                State::Blocked
+            };
+            Some(Signal::ProposeDetail(state, Value::Map(#{
+                "message": Value::String(message),
+            })))
+        }
         "PreToolUse" => {
             let tool = payload_str(payload, "tool_name")
             if tool == "Task" {
@@ -152,11 +163,13 @@ fn map_hook_event(event: string, payload: Value) -> Option[Signal] {
 
 fn rules() -> Rules {
     Rules {
+        // Structural rows only. Dialog-question prose ("Do you want",
+        // "Would you like", "Allow …?") also appears in the assistant's own
+        // replies, which on a small headless screen sit inside the scan
+        // window and wedge the quiescence idle recovery. Every real dialog
+        // carries a ❯ N. selector row, so detection is preserved.
         blocked: [
-            "Do you want",
-            "Would you like",
-            "❯\\s+1\\.",
-            "Allow .*\\?",
+            "❯\\s+\\d+\\.",
             "\\(esc to close\\)",
             "Waiting for your input",
         ],
