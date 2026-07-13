@@ -22,6 +22,9 @@ services:
       # random secret each start, so logins don't survive a container restart.
       # Set a long random string to keep sessions across restarts.
       # FORGE_JWT_SECRET: ""
+      # Skip auth entirely (no login screen). The entrypoint refuses this
+      # unless TUNNEL_MODE is off — never expose an unauthenticated UI.
+      AUTH_DISABLE: "1"
       # VNC desktop widget: the bridge decodes RFB and connects only to the
       # per-workspace Xvnc servers on localhost.
       FORGE_VNC_ENABLE: "1"

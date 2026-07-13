@@ -11,11 +11,26 @@ if [ -z "$(ls -A /home/overseer 2>/dev/null)" ]; then
     echo "entrypoint: seeded /home/overseer from /etc/skel"
 fi
 
-# Auth must never be accidentally open in the container (a TryCloudflare tunnel
-# publishes :8080): forge-server treats a missing FORGE_JWT_SECRET as
+# Auth must never be *accidentally* open in the container (a TryCloudflare
+# tunnel publishes :8080): forge-server treats a missing FORGE_JWT_SECRET as
 # auth-disabled, so mint an ephemeral one when unset. Logins then don't survive
 # a container restart — set FORGE_JWT_SECRET in compose to keep sessions.
-if [ -z "${FORGE_JWT_SECRET:-}" ]; then
+# AUTH_DISABLE=1 opts into open mode explicitly (local use: skips the login
+# screen), but only with the tunnel off — never publish an open UI.
+auth_disable=0
+case "$(printf '%s' "${AUTH_DISABLE:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|true|yes|on) auth_disable=1 ;;
+esac
+if [ "$auth_disable" = 1 ]; then
+    # Mirror cloudflared-tunnel.sh: TUNNEL_MODE unset defaults to temp.
+    tunnel_mode="$(printf '%s' "${TUNNEL_MODE:-temp}" | tr '[:upper:]' '[:lower:]')"
+    if [ "$tunnel_mode" != "off" ]; then
+        echo "entrypoint: refusing AUTH_DISABLE=1 with TUNNEL_MODE=$tunnel_mode — the tunnel would publish an unauthenticated UI. Set TUNNEL_MODE=off or drop AUTH_DISABLE." >&2
+        exit 1
+    fi
+    unset FORGE_JWT_SECRET
+    echo "entrypoint: AUTH_DISABLE=1 — auth is disabled, every route is open (localhost only)"
+elif [ -z "${FORGE_JWT_SECRET:-}" ]; then
     FORGE_JWT_SECRET="$(head -c 32 /dev/urandom | base64)"
     export FORGE_JWT_SECRET
     echo "entrypoint: FORGE_JWT_SECRET not set — using an ephemeral secret (logins reset on restart)"
