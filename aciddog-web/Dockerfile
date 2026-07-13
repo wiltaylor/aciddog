@@ -139,7 +139,10 @@ COPY --from=bridge /work/aciddog/target/release/aciddog-memory /usr/local/bin/
 
 # Make `webui open` the default browser: anything that shells out to xdg-open /
 # $BROWSER / www-browser to open a URL lands in a web tab. /usr/local/bin is
-# ahead of /usr/bin, so these shims shadow any real xdg-open.
+# ahead of /usr/bin, so these shims shadow any real xdg-open. Claude OAuth
+# authorize URLs are special-cased in webui: rewritten to the paste-code flow
+# and reported as a failed launch (exit 1, propagated by exec) so Claude falls
+# back to code entry — its localhost callback can't reach the container.
 RUN for n in xdg-open www-browser x-www-browser sensible-browser; do \
       printf '#!/bin/sh\nexec webui open "$@"\n' > "/usr/local/bin/$n"; \
       chmod +x "/usr/local/bin/$n"; \

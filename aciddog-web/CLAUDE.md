@@ -277,6 +277,10 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   in App.tsx) — the preview proxy breaks OAuth/frame-hostile sites;
   `webui display` ensures the workspace desktop and prints `:N`.
   `webui` is also the default browser (`xdg-open` shim + `$BROWSER`).
+  Claude OAuth authorize URLs with a localhost `redirect_uri` are rewritten
+  to the paste-code callback and `webui open` exits 1 (`rewrite_claude_oauth`
+  in webui.rs) — the "failed" launch pushes Claude Code into its manual
+  paste-code login flow, which reuses the same PKCE state as the opened tab.
   **Image paste:** the UI's global paste handler `POST`s the image to
   `/api/agent/image` targeting the active terminal pane.
 
