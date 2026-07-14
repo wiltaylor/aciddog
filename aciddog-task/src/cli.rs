@@ -105,9 +105,9 @@ pub enum AgentCmd {
 pub enum DefaultsCmd {
     /// Show the default columns for new boards
     Show,
-    /// Replace the default columns: NAME=todo|in_progress|done …
+    /// Replace the default columns (in order; the last is the done column)
     Set {
-        /// Columns in order, e.g. "Backlog=todo" "Doing=in_progress" "Done=done"
+        /// Column names in order, e.g. "Backlog" "Doing" "Done"
         columns: Vec<String>,
     },
     /// Replace the default tags: NAME=COLOR …
@@ -125,16 +125,20 @@ pub enum ColumnCmd {
         #[arg(long)]
         board: Option<String>,
     },
-    /// Add a column to a board
+    /// Add a column to a board (the rightmost column is the done column)
     Add {
         /// Column name
         name: String,
         /// Place after this column (id or name); default: end of board
         #[arg(long)]
         after: Option<String>,
-        /// Workflow status this column maps to
-        #[arg(long, default_value = "todo")]
-        status: String,
+        /// What this stage means (shown to agents working the board)
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Allowed destination column (id or name); may be repeated.
+        /// Default: the adjacent columns
+        #[arg(long = "transition")]
+        transitions: Vec<String>,
         /// Board (workspace) id; default: $ACIDDOG_TASK_WORKSPACE
         #[arg(long)]
         board: Option<String>,
@@ -241,8 +245,32 @@ pub enum TaskCmd {
     },
     /// Unassign a task
     Unassign { id: String },
-    /// Move a task to its board's first done column (complete it)
+    /// Complete a task: move it to the board's rightmost column (must be an
+    /// allowed transition from the current column)
     Done { id: String },
+    /// Mark a task blocked on human attention
+    Block {
+        id: String,
+        /// Why the task needs a human
+        #[arg(long)]
+        reason: String,
+    },
+    /// Clear a task's blocked state (refused while questions await answers)
+    Unblock { id: String },
+    /// Ask the human a question on a task (blocks it until answered)
+    Ask {
+        id: String,
+        /// The question text
+        prompt: String,
+        /// Question kind: freetext | single | multi | bool
+        #[arg(long, default_value = "freetext")]
+        kind: String,
+        /// A choice for single/multi questions; repeat per choice
+        #[arg(long = "option")]
+        options: Vec<String>,
+    },
+    /// Show a task's questions and their answers
+    Questions { id: String },
     /// Move a task (and its subtasks) to another workspace's board
     Reassign {
         id: String,

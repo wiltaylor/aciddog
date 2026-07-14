@@ -1,17 +1,33 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createTaskmanStore, taskAgentBadge } from './taskman';
+import { allowedTransitions, createTaskmanStore, doneColumnId, taskAgentBadge } from './taskman';
 import type { TaskAgent, TaskColumn } from '../api/types';
 
-const col = (id: string, status: TaskColumn['status'] = 'todo'): TaskColumn => ({
+const col = (id: string, order = 0, transitions: string[] | null = null): TaskColumn => ({
   id,
   board: 'w-1',
   name: id,
-  order: 0,
-  status,
+  order,
+  description: '',
+  transitions,
 });
 
-const columns = [col('c-a'), col('c-b', 'in_progress'), col('c-done', 'done')];
+const columns = [col('c-a', 0), col('c-b', 1), col('c-done', 2)];
+
+describe('column helpers', () => {
+  it('doneColumnId is the highest-order column', () => {
+    expect(doneColumnId(columns)).toBe('c-done');
+    expect(doneColumnId([])).toBeNull();
+  });
+
+  it('allowedTransitions defaults to adjacency and honors explicit lists', () => {
+    expect(allowedTransitions(columns, 'c-a').map((c) => c.id)).toEqual(['c-b']);
+    expect(allowedTransitions(columns, 'c-b').map((c) => c.id)).toEqual(['c-a', 'c-done']);
+    const custom = [col('c-a', 0, ['c-done']), col('c-b', 1), col('c-done', 2)];
+    expect(allowedTransitions(custom, 'c-a').map((c) => c.id)).toEqual(['c-done']);
+    expect(allowedTransitions(columns, 'c-nope')).toEqual([]);
+  });
+});
 
 describe('taskAgentBadge', () => {
   const agent = (over: Partial<TaskAgent>): TaskAgent => ({

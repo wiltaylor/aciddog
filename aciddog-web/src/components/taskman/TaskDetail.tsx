@@ -1,5 +1,13 @@
 import { createEffect, createMemo, createSignal, For, Show } from 'solid-js';
-import { CornerDownRight, ExternalLink, GitBranch, Trash2, X } from 'lucide-solid';
+import {
+  CornerDownRight,
+  ExternalLink,
+  GitBranch,
+  MessageCircleQuestion,
+  OctagonPause,
+  Trash2,
+  X,
+} from 'lucide-solid';
 
 import { Badge, Button, Input } from '@forge/ui';
 import {
@@ -9,14 +17,21 @@ import {
   taskMove,
   taskReassign,
   taskUnassign,
+  taskUnblock,
   taskUpdate,
   taskWorklog,
   workspaceAgents,
 } from '../../api/client';
 import type { AgentDef } from '../../api/types';
-import { taskman } from '../../state/taskman';
+import {
+  allowedTransitions,
+  doneColumnId,
+  taskman,
+  unansweredQuestions,
+} from '../../state/taskman';
 import type { SessionStore } from '../../state/session';
 import type { Notify } from './notify';
+import QuestionsModal from './QuestionsModal';
 import TagChip from './TagChip';
 
 // Right-side drawer over the board: description, subtasks, worklog, assignee,
@@ -44,6 +59,7 @@ export default function TaskDetail(props: {
   const [repository, setRepository] = createSignal('');
   const [tags, setTags] = createSignal<string[]>([]);
   const [metadataDirty, setMetadataDirty] = createSignal(false);
+  const [showQuestions, setShowQuestions] = createSignal(false);
 
   // Reset the edit buffers whenever another task is opened.
   createEffect(() => {
@@ -69,12 +85,15 @@ export default function TaskDetail(props: {
   const close = () => void taskman.openTask(null);
 
   const column = createMemo(() => state.columns.find((c) => c.id === task()?.column));
-  // Movement is free: every other column on this board.
-  const otherColumns = createMemo(() => {
+  const doneId = createMemo(() => doneColumnId(state.columns));
+  // Moves follow the column's transition rules (adjacent by default).
+  const moveTargets = createMemo(() => {
     const t = task();
     if (!t) return [];
-    return state.columns.filter((c) => c.id !== t.column);
+    return allowedTransitions(state.columns, t.column);
   });
+  const openQuestions = createMemo(() => (task() ? unansweredQuestions(task()!) : []));
+  const answeredQuestions = createMemo(() => (task()?.questions ?? []).filter((q) => q.answer));
 
   const assignee = createMemo(() => state.agents.find((a) => a.id === task()?.assignee));
   const assignableAgents = createMemo(() => agentDefs());
@@ -82,6 +101,8 @@ export default function TaskDetail(props: {
   const otherWorkspaces = createMemo(() =>
     props.session.state.workspaces.filter((w) => w.id !== state.workspace),
   );
+  // Sibling boards of this workspace the task isn't already on.
+  const otherBoards = createMemo(() => state.boards.filter((b) => b.id !== task()?.board));
   const repos = createMemo(
     () => props.session.state.workspaces.find((w) => w.id === state.workspace)?.repos ?? [],
   );
@@ -130,7 +151,7 @@ export default function TaskDetail(props: {
     const title = subTitle().trim();
     if (!t || !title || !state.workspace) return;
     await run(
-      () => taskCreate({ workspace: state.workspace!, title, parent: t.id }),
+      () => taskCreate({ workspace: state.workspace!, board: t.board, title, parent: t.id }),
       'Subtask added',
     );
     setSubTitle('');
@@ -158,12 +179,20 @@ export default function TaskDetail(props: {
     }
   };
 
-  const reassign = async (workspaceId: string) => {
+  // Move to another board of this workspace, or to another workspace's
+  // default board. Values are prefixed: `board:<id>` / `ws:<id>`.
+  const reassign = async (target: string) => {
     const t = task();
-    if (!t || !workspaceId) return;
-    const name =
-      props.session.state.workspaces.find((w) => w.id === workspaceId)?.name ?? workspaceId;
-    if (await run(() => taskReassign(t.id, workspaceId), `Moved to ${name}`)) close();
+    if (!t || !target) return;
+    if (target.startsWith('board:')) {
+      const id = target.slice('board:'.length);
+      const name = state.boards.find((b) => b.id === id)?.name ?? id;
+      if (await run(() => taskReassign(t.id, { board: id }), `Moved to ${name}`)) close();
+      return;
+    }
+    const ws = target.slice('ws:'.length);
+    const name = props.session.state.workspaces.find((w) => w.id === ws)?.name ?? ws;
+    if (await run(() => taskReassign(t.id, { workspace: ws }), `Moved to ${name}`)) close();
   };
 
   const remove = async () => {
@@ -193,10 +222,13 @@ export default function TaskDetail(props: {
         </div>
         <div class="task-detail-meta">
           <span class="col-mono">{task()!.id}</span>
-          <Badge tone={column()?.status === 'done' ? 'success' : 'info'}>
+          <Badge tone={column()?.id === doneId() ? 'success' : 'info'}>
             {column()?.name ?? '?'}
           </Badge>
-          <Show when={otherColumns().length > 0}>
+          <Show when={task()!.queued_at}>
+            <Badge tone="neutral">queued</Badge>
+          </Show>
+          <Show when={moveTargets().length > 0}>
             <select
               class="task-select"
               value=""
@@ -206,10 +238,60 @@ export default function TaskDetail(props: {
               }}
             >
               <option value="">Move to…</option>
-              <For each={otherColumns()}>{(c) => <option value={c.id}>{c.name}</option>}</For>
+              <For each={moveTargets()}>
+                {(c) => (
+                  <option value={c.id}>
+                    {c.name}
+                    {c.description ? ` — ${c.description}` : ''}
+                  </option>
+                )}
+              </For>
             </select>
           </Show>
         </div>
+
+        <Show when={task()!.blocked || (task()!.questions ?? []).length > 0}>
+          <div class="task-detail-section task-blocked-section">
+            <div class="eyebrow">{task()!.blocked ? 'Blocked' : 'Questions'}</div>
+            <Show when={task()!.blocked}>
+              <div class="task-blocked-info">
+                <Badge tone="warning">
+                  <OctagonPause size={11} /> blocked
+                </Badge>
+                <span class="task-blocked-reason">{task()!.blocked!.reason}</span>
+                <span class="col-mono task-blocked-by">
+                  by {actorName(task()!.blocked!.by)} at {task()!.blocked!.at}
+                </span>
+              </div>
+            </Show>
+            <div class="task-assign-row">
+              <Show when={openQuestions().length > 0}>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={MessageCircleQuestion}
+                  onClick={() => setShowQuestions(true)}
+                >
+                  Answer questions ({openQuestions().length})
+                </Button>
+              </Show>
+              <Show when={openQuestions().length === 0 && answeredQuestions().length > 0}>
+                <Button variant="ghost" size="sm" onClick={() => setShowQuestions(true)}>
+                  Review answers ({answeredQuestions().length})
+                </Button>
+              </Show>
+              <Show when={task()!.blocked && openQuestions().length === 0}>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void run(() => taskUnblock(task()!.id), 'Task unblocked')}
+                >
+                  Unblock
+                </Button>
+              </Show>
+            </div>
+          </div>
+        </Show>
 
         <div class="task-detail-section">
           <div class="eyebrow">Assignee</div>
@@ -317,13 +399,7 @@ export default function TaskDetail(props: {
               <div class="task-subtask" onClick={() => void taskman.openTask(sub.id)}>
                 <CornerDownRight size={12} strokeWidth={1.5} />
                 <span class="task-subtask-title">{sub.title}</span>
-                <Badge
-                  tone={
-                    state.columns.find((c) => c.id === sub.column)?.status === 'done'
-                      ? 'success'
-                      : 'neutral'
-                  }
-                >
+                <Badge tone={sub.column === doneId() ? 'success' : 'neutral'}>
                   {state.columns.find((c) => c.id === sub.column)?.name ?? sub.column}
                 </Badge>
               </div>
@@ -377,24 +453,45 @@ export default function TaskDetail(props: {
         </div>
 
         <div class="task-detail-foot">
-          <Show when={otherWorkspaces().length > 0}>
+          <Show when={otherBoards().length > 0 || otherWorkspaces().length > 0}>
             <select
               class="task-select"
               value=""
-              title="Move this task (and its subtasks) to another workspace's board"
+              title="Move this task (and its subtasks) to another board — it lands in the target's first column, unassigned"
               onInput={(e) => {
-                const ws = e.currentTarget.value;
-                if (ws) void reassign(ws);
+                const target = e.currentTarget.value;
+                if (target) void reassign(target);
               }}
             >
-              <option value="">Move to workspace…</option>
-              <For each={otherWorkspaces()}>{(w) => <option value={w.id}>{w.name}</option>}</For>
+              <option value="">Move to board…</option>
+              <Show when={otherBoards().length > 0}>
+                <optgroup label="This workspace">
+                  <For each={otherBoards()}>
+                    {(b) => <option value={`board:${b.id}`}>{b.name}</option>}
+                  </For>
+                </optgroup>
+              </Show>
+              <Show when={otherWorkspaces().length > 0}>
+                <optgroup label="Workspaces">
+                  <For each={otherWorkspaces()}>
+                    {(w) => <option value={`ws:${w.id}`}>{w.name}</option>}
+                  </For>
+                </optgroup>
+              </Show>
             </select>
           </Show>
           <Button variant="danger" size="sm" icon={Trash2} onClick={() => void remove()}>
             Delete task
           </Button>
         </div>
+
+        <Show when={showQuestions()}>
+          <QuestionsModal
+            task={task()!}
+            notify={props.notify}
+            onClose={() => setShowQuestions(false)}
+          />
+        </Show>
       </Show>
     </div>
   );

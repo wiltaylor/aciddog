@@ -34,6 +34,7 @@ export default function TaskForm(props: {
     const created = await taskman.mutate(() =>
       taskCreate({
         workspace: state.workspace!,
+        ...(state.board ? { board: state.board } : {}),
         title: t,
         description: desc(),
         ...(column() ? { column: column() } : {}),

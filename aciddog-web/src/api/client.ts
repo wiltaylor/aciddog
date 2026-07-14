@@ -34,8 +34,8 @@ import type {
   SubmanUsageReport,
   TaskAgent,
   TaskBoard,
+  TaskBoardMeta,
   TaskColumn,
-  TaskColumnStatus,
   TaskDefaultColumn,
   TaskDefaultTag,
   TaskItem,
@@ -531,8 +531,26 @@ export const taskdUnavailable = (err: unknown): boolean =>
 
 export const taskInfo = () => apiGet<{ available: boolean }>('/api/task/info', {});
 
-// A workspace's board snapshot (auto-created from the defaults on first view).
-export const taskBoard = (workspace: string) => apiGet<TaskBoard>('/api/task/board', { workspace });
+// A board snapshot. Without `board`, the workspace's default board
+// (auto-created from the defaults on first view); with it, that exact board.
+export const taskBoard = (workspace: string, board?: string) =>
+  apiGet<TaskBoard>('/api/task/board', board ? { workspace, board } : { workspace });
+
+// A workspace's boards (default board first; materialized on first list).
+export const taskBoards = (workspace: string) =>
+  apiGet<{ boards: TaskBoardMeta[] }>('/api/task/boards', { workspace }).then(
+    (r) => r.boards ?? [],
+  );
+
+export const taskBoardCreate = (workspace: string, name: string) =>
+  post<{ board: TaskBoardMeta }>('/api/task/board/create', { workspace, name });
+
+export const taskBoardRename = (id: string, name: string) =>
+  post<{ board: TaskBoardMeta }>('/api/task/board/rename', { id, name });
+
+// Deletes the board with all its columns and tasks.
+export const taskBoardDelete = (board: string) =>
+  post<{ deleted: string }>('/api/task/board/delete', { board });
 
 export const taskGet = (id: string) =>
   apiGet<{ task: TaskItem; children: TaskItem[] }>('/api/task/task', { id });
@@ -560,6 +578,8 @@ export const taskMailbox = (box: string) =>
   apiGet<{ messages: TaskMessage[] }>('/api/task/mailbox', { box }).then((r) => r.messages ?? []);
 
 export const taskCreate = (args: {
+  // Target board id; `workspace` alone targets its default board.
+  board?: string;
   workspace: string;
   title: string;
   description?: string;
@@ -585,13 +605,25 @@ export const taskAssign = (id: string, agent: string) =>
 
 export const taskUnassign = (id: string) => post<{ task: TaskItem }>('/api/task/unassign', { id });
 
-// Move a task (and its subtasks) to another workspace's board — it lands in
-// the target's first column, unassigned.
-export const taskReassign = (id: string, workspace: string) =>
-  post<{ task: TaskItem }>('/api/task/reassign', { id, workspace });
+// Move a task (and its subtasks) to another board — it lands in the target's
+// first column, unassigned. Target: a board id, or a workspace id for that
+// workspace's default board.
+export const taskReassign = (id: string, target: { board?: string; workspace?: string }) =>
+  post<{ task: TaskItem }>('/api/task/reassign', { id, ...target });
 
 export const taskWorklog = (id: string, text: string) =>
   post<{ task: TaskItem }>('/api/task/worklog', { id, text });
+
+// Clear a reason-only block. Refused (409) while unanswered questions remain
+// — answering them is the unblock.
+export const taskUnblock = (id: string) => post<{ task: TaskItem }>('/api/task/unblock', { id });
+
+// Submit answers to a card's questions (any unanswered subset). Answering the
+// last open question unblocks the card and notifies the assigned agent.
+export const taskAnswerQuestions = (
+  id: string,
+  answers: Array<{ question: string; selected?: string[]; text?: string; follow_up?: string }>,
+) => post<{ task: TaskItem }>('/api/task/questions/answer', { id, answers });
 
 export const chatLogs = (workspaceId: string) =>
   apiGet<{ logs: ChatLogManifest[] }>('/api/chatlogs', { workspace_id: workspaceId }).then(
@@ -617,26 +649,35 @@ export const chatLogAsset = (workspaceId: string, id: string, name: string) =>
   });
 
 export const taskColumnCreate = (
-  workspace: string,
+  board: string,
   name: string,
-  opts?: { after?: string; status?: TaskColumnStatus },
-) => post<{ column: TaskColumn }>('/api/task/column/create', { workspace, name, ...opts });
+  opts?: { after?: string; description?: string; agent?: string; max_tasks?: number },
+) => post<{ column: TaskColumn }>('/api/task/column/create', { board, name, ...opts });
 
+// `transitions: null` / `agent: null` / `max_tasks: null` clear; absent
+// fields are left alone.
 export const taskColumnUpdate = (
   id: string,
-  fields: { name?: string; status?: TaskColumnStatus; order?: number },
+  fields: {
+    name?: string;
+    description?: string;
+    transitions?: string[] | null;
+    order?: number;
+    agent?: string | null;
+    max_tasks?: number | null;
+  },
 ) => post<{ column: TaskColumn }>('/api/task/column/update', { id, ...fields });
 
 export const taskColumnDelete = (id: string) =>
   post<{ column: TaskColumn }>('/api/task/column/delete', { id });
 
-export const taskTagCreate = (workspace: string, name: string, color: TaskTagColor) =>
-  post<{ tag: TaskTag }>('/api/task/tag/create', { workspace, name, color });
+export const taskTagCreate = (board: string, name: string, color: TaskTagColor) =>
+  post<{ tag: TaskTag }>('/api/task/tag/create', { board, name, color });
 export const taskTagUpdate = (id: string, fields: { name?: string; color?: TaskTagColor }) =>
   post<{ tag: TaskTag }>('/api/task/tag/update', { id, ...fields });
 export const taskTagDelete = (id: string) => post<{ tag: TaskTag }>('/api/task/tag/delete', { id });
-export const taskTagsAddDefaults = (workspace: string) =>
-  post<{ tags: TaskTag[] }>('/api/task/tag/add_defaults', { workspace });
+export const taskTagsAddDefaults = (board: string) =>
+  post<{ tags: TaskTag[] }>('/api/task/tag/add_defaults', { board });
 
 export const taskMailSend = (to: string, body: string, task?: string) =>
   post<{ message: TaskMessage }>('/api/task/mailbox/send', { to, body, task });

@@ -87,8 +87,12 @@ fn rewrite_claude_oauth(raw: &str) -> Option<String> {
     let host = url.host_str()?.to_ascii_lowercase();
     let claude_host = matches!(
         host.as_str(),
-        "claude.ai" | "www.claude.ai" | "claude.com" | "www.claude.com"
-            | "console.anthropic.com" | "platform.claude.com"
+        "claude.ai"
+            | "www.claude.ai"
+            | "claude.com"
+            | "www.claude.com"
+            | "console.anthropic.com"
+            | "platform.claude.com"
     );
     if !claude_host || !url.path().contains("/oauth/authorize") {
         return None;
@@ -116,7 +120,14 @@ fn rewrite_claude_oauth(raw: &str) -> Option<String> {
         let mut qp = out.query_pairs_mut();
         qp.clear();
         for (k, v) in &pairs {
-            qp.append_pair(k, if k == "redirect_uri" { CODE_CALLBACK } else { v });
+            qp.append_pair(
+                k,
+                if k == "redirect_uri" {
+                    CODE_CALLBACK
+                } else {
+                    v
+                },
+            );
         }
     }
     Some(out.to_string())
@@ -160,6 +171,25 @@ fn send(msg: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Minimal JSON string encoding (avoids pulling serde into the CLI).
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::rewrite_claude_oauth;
@@ -171,7 +201,10 @@ mod tests {
 
     #[test]
     fn rewrites_localhost_redirect_to_the_code_callback() {
-        assert_eq!(rewrite_claude_oauth(BROWSER_FLOW).as_deref(), Some(MANUAL_FLOW));
+        assert_eq!(
+            rewrite_claude_oauth(BROWSER_FLOW).as_deref(),
+            Some(MANUAL_FLOW)
+        );
     }
 
     #[test]
@@ -199,26 +232,8 @@ mod tests {
     fn loopback_ip_redirects_also_match() {
         let u = "https://console.anthropic.com/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcallback&state=s";
         let out = rewrite_claude_oauth(u).unwrap();
-        assert!(out.contains("redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"));
+        assert!(out
+            .contains("redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"));
         assert!(out.ends_with("&state=s"));
     }
-}
-
-/// Minimal JSON string encoding (avoids pulling serde into the CLI).
-fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }

@@ -200,11 +200,18 @@ fn run_defaults(cmd: DefaultsCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
         DefaultsCmd::Show => {
             let result = client.call("defaults.get", json!({}))?;
             done(json_out, &result, || {
-                for c in result["columns"].as_array().cloned().unwrap_or_default() {
+                let cols = result["columns"].as_array().cloned().unwrap_or_default();
+                for (i, c) in cols.iter().enumerate() {
+                    let desc = c["description"].as_str().unwrap_or("");
                     println!(
-                        "{} [{}]",
+                        "{}{}{}",
                         c["name"].as_str().unwrap_or("?"),
-                        c["status"].as_str().unwrap_or("?")
+                        if i + 1 == cols.len() { " [done]" } else { "" },
+                        if desc.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" — {desc}")
+                        },
                     );
                 }
                 for tag in result["tags"].as_array().cloned().unwrap_or_default() {
@@ -217,15 +224,17 @@ fn run_defaults(cmd: DefaultsCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
             });
         }
         DefaultsCmd::Set { columns } => {
+            // Optional NAME=DESCRIPTION form; a bare NAME keeps an empty
+            // description. The last column is the done column.
             let parsed: Vec<Value> = columns
                 .iter()
-                .map(|spec| {
-                    let (name, status) = spec.split_once('=').ok_or_else(|| {
-                        anyhow::anyhow!("expected NAME=todo|in_progress|done, got '{spec}'")
-                    })?;
-                    Ok(json!({"name": name, "status": status}))
+                .map(|spec| match spec.split_once('=') {
+                    Some((name, description)) => {
+                        json!({"name": name, "description": description})
+                    }
+                    None => json!({"name": spec}),
                 })
-                .collect::<Result<_>>()?;
+                .collect();
             let result = client.call("defaults.set", json!({"columns": parsed}))?;
             done(json_out, &result, || println!("defaults updated"));
         }
@@ -275,13 +284,16 @@ fn run_column(cmd: ColumnCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
             let board = board_identity(board)?;
             let result = client.call("column.list", json!({"board": board}))?;
             done(json_out, &result, || {
-                println!("{:<16} {:<20} STATUS", "ID", "NAME");
-                for c in result["columns"].as_array().cloned().unwrap_or_default() {
+                println!("{:<16} {:<20} {:<16} DESCRIPTION", "ID", "NAME", "AGENT");
+                let cols = result["columns"].as_array().cloned().unwrap_or_default();
+                for (i, c) in cols.iter().enumerate() {
                     println!(
-                        "{:<16} {:<20} {}",
+                        "{:<16} {:<20} {:<16} {}{}",
                         c["id"].as_str().unwrap_or("?"),
                         c["name"].as_str().unwrap_or("?"),
-                        c["status"].as_str().unwrap_or("?"),
+                        c["agent"].as_str().unwrap_or("-"),
+                        c["description"].as_str().unwrap_or(""),
+                        if i + 1 == cols.len() { " [done]" } else { "" },
                     );
                 }
             });
@@ -289,14 +301,25 @@ fn run_column(cmd: ColumnCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
         ColumnCmd::Add {
             name,
             after,
-            status,
+            description,
+            transitions,
             board,
         } => {
             let board = board_identity(board)?;
-            let result = client.call(
-                "column.create",
-                json!({"board": board, "name": name, "after": after, "status": status}),
-            )?;
+            let transitions = transitions
+                .iter()
+                .map(|key| resolve_column_id(&mut client, &board, key))
+                .collect::<Result<Vec<_>>>()?;
+            let mut params = json!({
+                "board": board,
+                "name": name,
+                "after": after,
+                "description": description,
+            });
+            if !transitions.is_empty() {
+                params["transitions"] = json!(transitions);
+            }
+            let result = client.call("column.create", params)?;
             done(json_out, &result, || {
                 println!(
                     "created column {} ({})",
@@ -367,6 +390,32 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                 print_json(&result);
             } else {
                 render_task(&result);
+                // Where the card can go from here, with the stage context an
+                // agent needs to choose well.
+                if let (Some(board), Some(column)) = (
+                    result["task"]["board"].as_str(),
+                    result["task"]["column"].as_str(),
+                ) && let Ok(cols) = client.call("column.list", json!({"board": board}))
+                {
+                    let cols = cols["columns"].as_array().cloned().unwrap_or_default();
+                    let dests = allowed_destinations(&cols, column);
+                    if !dests.is_empty() {
+                        println!("\ncan move to:");
+                        for d in dests {
+                            let desc = d["description"].as_str().unwrap_or("");
+                            println!(
+                                "  {} ({}){}",
+                                d["name"].as_str().unwrap_or("?"),
+                                d["id"].as_str().unwrap_or("?"),
+                                if desc.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" — {desc}")
+                                },
+                            );
+                        }
+                    }
+                }
             }
         }
         TaskCmd::List {
@@ -466,20 +515,113 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
             done(json_out, &result, || println!("unassigned {id}"));
         }
         TaskCmd::Done { id } => {
-            // Find the task's board, then its first done column, and move.
-            let task = client.call("task.get", json!({"id": id, "with_children": false}))?;
-            let board = task["task"]["board"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("task has no board"))?
-                .to_owned();
-            let cols = client.call("column.list", json!({"board": board}))?;
-            let done_col = cols["columns"]
-                .as_array()
-                .and_then(|a| a.iter().find(|c| c["status"].as_str() == Some("done")))
-                .and_then(|c| c["id"].as_str().map(str::to_owned))
-                .ok_or_else(|| anyhow::anyhow!("board '{board}' has no done column"))?;
-            let result = client.call("task.move", json!({"id": id, "to": done_col}))?;
+            let result = client.call("task.done", json!({"id": id}))?;
             done(json_out, &result, || println!("completed {id}"));
+        }
+        TaskCmd::Block { id, reason } => {
+            let result = client.call(
+                "task.block",
+                json!({"id": id, "reason": reason, "author": identity()}),
+            )?;
+            done(json_out, &result, || {
+                println!("blocked {id}: {reason}");
+            });
+        }
+        TaskCmd::Unblock { id } => {
+            let result = client.call("task.unblock", json!({"id": id, "author": identity()}))?;
+            done(json_out, &result, || println!("unblocked {id}"));
+        }
+        TaskCmd::Ask {
+            id,
+            prompt,
+            kind,
+            options,
+        } => {
+            let kind = match kind.as_str() {
+                "freetext" | "text" => "freetext",
+                "single" | "single_select" => "single_select",
+                "multi" | "multi_select" => "multi_select",
+                "bool" | "boolean" | "yesno" => "boolean",
+                other => anyhow::bail!(
+                    "invalid question kind '{other}' (freetext | single | multi | bool)"
+                ),
+            };
+            let result = client.call(
+                "task.question.add",
+                json!({
+                    "id": id,
+                    "prompt": prompt,
+                    "kind": kind,
+                    "options": options,
+                    "author": identity(),
+                }),
+            )?;
+            done(json_out, &result, || {
+                let n = result["task"]["questions"]
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                println!(
+                    "asked question on {id} ({n} total); the card is blocked until the user answers"
+                );
+            });
+        }
+        TaskCmd::Questions { id } => {
+            let result = client.call("task.get", json!({"id": id, "with_children": false}))?;
+            done(json_out, &result, || {
+                let questions = result["task"]["questions"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if questions.is_empty() {
+                    println!("no questions on {id}");
+                    return;
+                }
+                for q in questions {
+                    println!(
+                        "[{}] ({}) {}",
+                        q["id"].as_str().unwrap_or("?"),
+                        q["kind"].as_str().unwrap_or("?"),
+                        q["prompt"].as_str().unwrap_or("?"),
+                    );
+                    if let Some(options) = q["options"].as_array().filter(|o| !o.is_empty()) {
+                        println!(
+                            "  options: {}",
+                            options
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" | ")
+                        );
+                    }
+                    match q["answer"].as_object() {
+                        Some(a) => {
+                            let selected: Vec<&str> = a
+                                .get("selected")
+                                .and_then(Value::as_array)
+                                .map(|s| s.iter().filter_map(Value::as_str).collect())
+                                .unwrap_or_default();
+                            if !selected.is_empty() {
+                                println!("  answer: {}", selected.join(", "));
+                            }
+                            if let Some(text) = a.get("text").and_then(Value::as_str) {
+                                println!(
+                                    "  {}: {text}",
+                                    if selected.is_empty() {
+                                        "answer"
+                                    } else {
+                                        "note"
+                                    }
+                                );
+                            }
+                        }
+                        None => println!("  answer: (pending)"),
+                    }
+                    if let Some(f) = q["follow_up"].as_str() {
+                        println!("  follow-up from the user: {f}");
+                    }
+                }
+            });
         }
         TaskCmd::Reassign { id, board } => {
             let result = client.call(
@@ -591,12 +733,47 @@ fn run_mail(cmd: MailCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
     Ok(())
 }
 
+/// Columns a card in `column_id` may move to: the column's explicit
+/// `transitions` list when set, otherwise its order-adjacent neighbors.
+/// Mirrors the daemon's rule (`Store::allowed_transitions`).
+fn allowed_destinations(columns: &[Value], column_id: &str) -> Vec<Value> {
+    let Some(col) = columns.iter().find(|c| c["id"].as_str() == Some(column_id)) else {
+        return Vec::new();
+    };
+    if let Some(ids) = col["transitions"].as_array() {
+        return ids
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|id| {
+                columns
+                    .iter()
+                    .find(|c| c["id"].as_str() == Some(id))
+                    .cloned()
+            })
+            .collect();
+    }
+    let Some(pos) = columns
+        .iter()
+        .position(|c| c["id"].as_str() == Some(column_id))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if pos > 0 {
+        out.push(columns[pos - 1].clone());
+    }
+    if pos + 1 < columns.len() {
+        out.push(columns[pos + 1].clone());
+    }
+    out
+}
+
 // ----- board rendering ----------------------------------------------------------
 
 fn render_board(board: &Value) {
     let columns = board["columns"].as_array().cloned().unwrap_or_default();
     let tasks = board["tasks"].as_array().cloned().unwrap_or_default();
-    for col in &columns {
+    for (i, col) in columns.iter().enumerate() {
         let col_id = col["id"].as_str().unwrap_or("");
         let in_col: Vec<&Value> = tasks
             .iter()
@@ -606,24 +783,32 @@ fn render_board(board: &Value) {
             "── {} ({}) {}",
             col["name"].as_str().unwrap_or("?"),
             in_col.len(),
-            if col["status"].as_str() == Some("done") {
-                "[done]"
-            } else {
-                ""
-            }
+            if i + 1 == columns.len() { "[done]" } else { "" }
         );
         for t in in_col {
             let assignee = t["assignee"]
                 .as_str()
                 .map(|a| format!(" @{a}"))
                 .unwrap_or_default();
+            let blocked = if t["blocked"].is_object() {
+                " [blocked]"
+            } else {
+                ""
+            };
+            let queued = if t["queued_at"].is_string() {
+                " [queued]"
+            } else {
+                ""
+            };
             let sub = t["parent"].as_str().map(|_| "  ↳ ").unwrap_or("  ");
             println!(
-                "{}{} {}{}",
+                "{}{} {}{}{}{}",
                 sub,
                 t["id"].as_str().unwrap_or("?"),
                 t["title"].as_str().unwrap_or("?"),
-                assignee
+                assignee,
+                blocked,
+                queued,
             );
         }
     }
@@ -656,6 +841,27 @@ fn render_task(result: &Value) {
     }
     if let Some(parent) = t["parent"].as_str() {
         println!("parent: {parent}");
+    }
+    if let Some(b) = t["blocked"].as_object() {
+        println!(
+            "blocked: {} (by {} at {})",
+            b.get("reason").and_then(Value::as_str).unwrap_or("?"),
+            b.get("by").and_then(Value::as_str).unwrap_or("?"),
+            b.get("at").and_then(Value::as_str).unwrap_or("?"),
+        );
+    }
+    if let Some(at) = t["queued_at"].as_str() {
+        println!("queued: waiting for a free slot in this column (since {at})");
+    }
+    let unanswered = t["questions"]
+        .as_array()
+        .map(|qs| qs.iter().filter(|q| q["answer"].is_null()).count())
+        .unwrap_or(0);
+    if unanswered > 0 {
+        println!(
+            "questions: {unanswered} unanswered — `aciddog-task task questions {}`",
+            t["id"].as_str().unwrap_or("?")
+        );
     }
     let desc = t["description"].as_str().unwrap_or("");
     if !desc.is_empty() {

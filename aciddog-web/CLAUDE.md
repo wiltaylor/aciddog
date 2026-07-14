@@ -238,15 +238,38 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   (`src/components/subman/UsagePill.tsx`, fed by the shared
   `src/state/subman.ts` store — one fetch, 5-minute client-side interval).
 - **Per-workspace task boards** (`src/components/taskman/`): each workspace
-  gets a kanban **Board** and a **Mail** sub-page (sidebar subnav; no
+  gets kanban **Boards** and a **Mail** sub-page (sidebar subnav; no
   top-level Tasks entry), backed by the **aciddog-task daemon** (sibling
-  crate, board id == workspace id) through `bridge/src/taskman.rs` →
-  `/api/task/*` (`?workspace=` on board/column/create calls; the bridge maps
-  the field to the daemon's `board` param). Columns are per-board with a
-  `status` mapping (`todo|in_progress|done` — a done column completes the
-  task); movement is free (no transition rules). `POST /api/task/reassign`
-  moves a task (+subtasks) to another workspace's first column, unassigned.
-  Workspace close cascades `board.delete`; boards are lazily created from the
+  crate) through `bridge/src/taskman.rs` → `/api/task/*` (`?workspace=` on
+  board/column/create calls; an explicit `board` id wins, else the bridge
+  maps workspace → the daemon's `board` param). **Multi-board:** a workspace
+  has one *default* board (id == workspace id, lazily created, named "Main")
+  plus extra boards (`b-…` ids; `/api/task/boards` + `board/create|rename|
+  delete`; created/renamed/deleted in workspace settings → Boards). Extra
+  boards appear as `.subnav-child` items under the Board subnav entry;
+  `taskman.setBoard` switches the store's active board. Columns are per-board;
+  **the column a card sits in IS its status** and the *rightmost* column
+  (highest `order`) is the done column — no status enum. Each column carries a
+  `description` (rendered into agent prompts) and optional `transitions`
+  (allowed destination column ids; null = the adjacent columns) enforced by
+  the daemon for every move — the UI greys illegal drop targets during drag
+  (`allowedTransitions`/`doneColumnId` helpers in `state/taskman.ts`). A card
+  entering a column **takes on its agent binding** (`Column.agent`: the daemon
+  clears the assignee on entry and stamps `column_agent` on `task.moved`/
+  `task.created`/`task.dequeued` events; the bridge's dispatch worker
+  launches+assigns — `assign_definition` in taskman.rs, channel wired in
+  main.rs; unbound column = card becomes unassigned). The **WIP limit**
+  (`Column.max_tasks`) queues overflow entries instead of rejecting:
+  `Task.queued_at` set, no dispatch, dequeued FIFO when a slot frees. Tasks
+  also carry `blocked` (+reason) and `questions` (agent-asked, answered in
+  `QuestionsModal.tsx` via `POST /api/task/questions/answer`; asking
+  auto-blocks, answering the last question unblocks + system-mails the
+  assigned agent; `POST /api/task/unblock` clears reason-only blocks).
+  `POST /api/task/reassign`
+  moves a task (+subtasks) to another board's first column, unassigned —
+  target `board` id or `workspace` (its default board); agents are
+  workspace-scoped, so any sibling board shares them. Workspace close
+  cascades `workspace.delete` (all boards); boards are lazily created from the
   **default columns** (`/api/task/defaults`, edited in Settings → Tasks →
   `TaskDefaultsPanel`). Workspace agents spawned headless register with the
   daemon as (name, workspace) via `--task-agent` + `ACIDDOG_TASK_WORKSPACE`

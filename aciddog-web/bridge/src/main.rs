@@ -103,13 +103,18 @@ async fn main() -> Result<()> {
 
     // Task manager: follow the aciddog-task daemon and re-publish its change
     // events on the bus (`task_changed`); availability feeds /api/task/info.
+    // Column-agent auto-assignments detected in the event stream travel over
+    // `dispatch` to a worker spawned below (it needs the full AppState).
     let (taskd_tx, taskd_available) = tokio::sync::watch::channel(false);
     let agent_supervisor_notify = Arc::new(tokio::sync::Notify::new());
+    let (dispatch_tx, mut dispatch_rx) =
+        tokio::sync::mpsc::unbounded_channel::<taskman::DispatchRequest>();
     tokio::spawn(taskman::subscriber(
         cfg.taskd_sock.clone(),
         bus.clone(),
         taskd_tx,
         agent_supervisor_notify.clone(),
+        dispatch_tx,
     ));
 
     let state = AppState {
@@ -123,6 +128,17 @@ async fn main() -> Result<()> {
         agent_supervisor: Arc::new(tokio::sync::Mutex::new(Default::default())),
         agent_supervisor_notify,
     };
+
+    // Column-agent auto-dispatch: an unassigned ticket entering a column with
+    // an agent binding gets that definition launched onto it.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            while let Some((task, definition)) = dispatch_rx.recv().await {
+                taskman::auto_dispatch(&state, &task, &definition).await;
+            }
+        });
+    }
 
     // Pinned definitions are desired state, not one-shot launches. Reconcile
     // immediately after loading workspaces and periodically thereafter so a

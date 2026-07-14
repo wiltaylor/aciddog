@@ -1,10 +1,21 @@
 import { createSignal, For, Show } from 'solid-js';
-import { CornerDownRight, GitBranch, Plus } from 'lucide-solid';
+import {
+  CornerDownRight,
+  GitBranch,
+  MessageCircleQuestion,
+  OctagonPause,
+  Plus,
+} from 'lucide-solid';
 
 import { Badge, Button } from '@forge/ui';
 import { taskMove } from '../../api/client';
 import type { TaskItem } from '../../api/types';
-import { taskman } from '../../state/taskman';
+import {
+  allowedTransitions,
+  doneColumnId,
+  taskman,
+  unansweredQuestions,
+} from '../../state/taskman';
 import type { SessionStore } from '../../state/session';
 import {
   dropColumnId,
@@ -20,8 +31,10 @@ import TaskForm from './TaskForm';
 import TagChip from './TagChip';
 
 // The kanban board: one scrollable row of columns, cards draggable between
-// them. Movement is free — any other column is a legal drop; the column's
-// status carries the workflow meaning. No optimistic move: POST
+// them. The column a card sits in IS its status — the rightmost column is
+// the done column. Moves are constrained to the source column's allowed
+// transitions (adjacent by default); illegal drop targets grey out during a
+// drag and the daemon enforces the same rule. No optimistic move: POST
 // /api/task/move and let the task_changed refetch reconcile. Column editing
 // lives in the workspace settings page.
 export default function KanbanBoard(props: {
@@ -44,6 +57,9 @@ export default function KanbanBoard(props: {
 
   // --- drag ------------------------------------------------------------------
 
+  const legalDrops = (fromColumnId: string) =>
+    allowedTransitions(state.columns, fromColumnId).map((c) => c.id);
+
   const onCardPointerDown = (task: TaskItem) => (e: PointerEvent) => {
     if (e.button !== 0) return;
     const el = e.currentTarget as HTMLElement;
@@ -61,7 +77,7 @@ export default function KanbanBoard(props: {
       setTaskDragPos({ x: ev.clientX, y: ev.clientY });
       const hit = document.elementFromPoint(ev.clientX, ev.clientY)?.closest('[data-column-id]');
       const colId = hit?.getAttribute('data-column-id') ?? null;
-      setDropColumnId(colId && colId !== task.column ? colId : null);
+      setDropColumnId(colId && legalDrops(task.column).includes(colId) ? colId : null);
     };
     const onUp = () => {
       el.removeEventListener('pointermove', onMove);
@@ -78,14 +94,24 @@ export default function KanbanBoard(props: {
     el.addEventListener('pointerup', onUp, { once: true });
   };
 
-  const columnTasks = (colId: string) => state.tasks.filter((t) => t.column === colId);
-  const doneIds = () => state.columns.filter((c) => c.status === 'done').map((c) => c.id);
+  // Queued cards sink below active ones within a column.
+  const columnTasks = (colId: string) => {
+    const inCol = state.tasks.filter((t) => t.column === colId);
+    return [...inCol.filter((t) => !t.queued_at), ...inCol.filter((t) => t.queued_at)];
+  };
+  const activeCount = (colId: string) =>
+    state.tasks.filter((t) => t.column === colId && !t.queued_at).length;
+  const queuedCount = (colId: string) =>
+    state.tasks.filter((t) => t.column === colId && t.queued_at).length;
+  const doneId = () => doneColumnId(state.columns);
+  const boardName = () =>
+    state.boards.find((b) => b.id === taskman.activeBoardId())?.name ?? 'Board';
 
   return (
     <div class="kanban-wrap">
       <div class="page-head">
         <div>
-          <h1>Board</h1>
+          <h1>{boardName()}</h1>
         </div>
         <div class="page-actions">
           <Button variant="primary" size="sm" icon={Plus} onClick={() => setShowTaskForm(true)}>
@@ -100,14 +126,35 @@ export default function KanbanBoard(props: {
             <div
               class="kanban-col"
               data-column-id={col.id}
-              classList={{ 'is-drop-target': dropColumnId() === col.id }}
+              classList={{
+                'is-drop-target': dropColumnId() === col.id,
+                'is-drop-illegal':
+                  taskDrag() != null &&
+                  col.id !== taskDrag()!.fromColumnId &&
+                  !legalDrops(taskDrag()!.fromColumnId).includes(col.id),
+              }}
+              title={col.description || undefined}
             >
               <div class="kanban-col-head">
                 <span class="kanban-col-name">{col.name}</span>
-                <Show when={col.status === 'done'}>
+                <Show when={col.id === doneId()}>
                   <Badge tone="success">done</Badge>
                 </Show>
-                <span class="kanban-col-count col-mono">{columnTasks(col.id).length}</span>
+                <Show when={col.agent}>
+                  <span class="kanban-col-agent" title="Tasks entering here take on this agent">
+                    @{col.agent}
+                  </span>
+                </Show>
+                <span
+                  class="kanban-col-count col-mono"
+                  classList={{
+                    'is-full': col.max_tasks != null && activeCount(col.id) >= col.max_tasks,
+                  }}
+                >
+                  {activeCount(col.id)}
+                  {col.max_tasks != null ? `/${col.max_tasks}` : ''}
+                  {queuedCount(col.id) > 0 ? ` +${queuedCount(col.id)} queued` : ''}
+                </span>
               </div>
               <div class="kanban-col-body">
                 <For each={columnTasks(col.id)}>
@@ -121,7 +168,7 @@ export default function KanbanBoard(props: {
                       }
                       assignee={agentName(task.assignee)}
                       subtasks={state.tasks.filter((t) => t.parent === task.id)}
-                      doneIds={doneIds()}
+                      doneId={doneId()}
                       tags={state.tags.filter((tag) => task.tags?.includes(tag.id))}
                       onPointerDown={onCardPointerDown(task)}
                     />
@@ -165,15 +212,19 @@ function TaskCard(props: {
   parentTitle: string | null;
   assignee: string | null;
   subtasks: TaskItem[];
-  doneIds: string[];
+  doneId: string | null;
   tags: import('../../api/types').TaskTag[];
   onPointerDown: (e: PointerEvent) => void;
 }) {
-  const doneCount = () => props.subtasks.filter((t) => props.doneIds.includes(t.column)).length;
+  const doneCount = () => props.subtasks.filter((t) => t.column === props.doneId).length;
+  const openQuestions = () => unansweredQuestions(props.task).length;
   return (
     <div
       class="task-card"
-      classList={{ 'is-dragging': taskDrag()?.taskId === props.task.id }}
+      classList={{
+        'is-dragging': taskDrag()?.taskId === props.task.id,
+        'is-queued': !!props.task.queued_at,
+      }}
       onPointerDown={(e) => props.onPointerDown(e)}
     >
       <Show when={props.parentTitle}>
@@ -182,6 +233,24 @@ function TaskCard(props: {
         </div>
       </Show>
       <div class="task-card-title">{props.task.title}</div>
+      <Show when={props.task.blocked || props.task.queued_at || openQuestions() > 0}>
+        <div class="task-card-labels">
+          <Show when={props.task.blocked}>
+            <Badge tone="warning">
+              <OctagonPause size={11} /> blocked
+            </Badge>
+          </Show>
+          <Show when={openQuestions() > 0}>
+            <span class="task-card-questions" title="Questions awaiting your answer">
+              <MessageCircleQuestion size={11} />
+              {openQuestions()}
+            </span>
+          </Show>
+          <Show when={props.task.queued_at}>
+            <Badge tone="neutral">queued</Badge>
+          </Show>
+        </div>
+      </Show>
       <Show when={props.task.repository || props.tags.length > 0}>
         <div class="task-card-labels">
           <Show when={props.task.repository}>

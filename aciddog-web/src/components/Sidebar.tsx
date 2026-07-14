@@ -173,6 +173,26 @@ export default function Sidebar(props: {
                   <SquareKanban size={13} strokeWidth={1.5} />
                   <span>Board</span>
                 </button>
+                {/* One sub-item per board once the workspace has extra flows. */}
+                <Show when={taskman.state.boards.length > 1}>
+                  <For each={taskman.state.boards}>
+                    {(b) => (
+                      <button
+                        class="subnav-child"
+                        classList={{
+                          'is-active':
+                            props.activeView === 'board' && taskman.activeBoardId() === b.id,
+                        }}
+                        onClick={() => {
+                          taskman.setBoard(b.id);
+                          goView('board');
+                        }}
+                      >
+                        <span>{b.name}</span>
+                      </button>
+                    )}
+                  </For>
+                </Show>
                 <button
                   classList={{ 'is-active': props.activeView === 'mail' }}
                   onClick={() => goView('mail')}

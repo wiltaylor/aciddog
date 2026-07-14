@@ -8,16 +8,9 @@ import {
   taskDefaultsSet,
   taskdUnavailable,
 } from '../../api/client';
-import type {
-  TaskColumnStatus,
-  TaskDefaultColumn,
-  TaskDefaultTag,
-  TaskTagColor,
-} from '../../api/types';
+import type { TaskDefaultColumn, TaskDefaultTag, TaskTagColor } from '../../api/types';
 import { TASK_TAG_COLORS } from '../../api/types';
 import type { Notify } from './notify';
-
-const COLUMN_STATUSES: TaskColumnStatus[] = ['todo', 'in_progress', 'done'];
 
 // Settings → Tasks → Default columns: the column blueprint copied into every
 // newly created workspace board. Edited locally, saved as a whole list.
@@ -64,7 +57,7 @@ export default function TaskDefaultsPanel(props: { notify: Notify }) {
     setDirty(true);
   };
   const addRow = () => {
-    setColumns((cols) => [...cols, { name: '', status: 'todo' }]);
+    setColumns((cols) => [...cols, { name: '', description: '' }]);
     setDirty(true);
   };
 
@@ -103,7 +96,8 @@ export default function TaskDefaultsPanel(props: { notify: Notify }) {
     <Card title="Task defaults" padded>
       <p class="ws-settings-hint">
         Applied to newly created workspaces. Existing boards keep their columns — edit those in each
-        workspace's settings.
+        workspace's settings. The rightmost (last) column is the done column; descriptions tell
+        agents what each stage means.
       </p>
       <Show
         when={!offline()}
@@ -128,15 +122,12 @@ export default function TaskDefaultsPanel(props: { notify: Notify }) {
                     value={col.name}
                     onInput={(e) => edit(i(), { name: e.currentTarget.value })}
                   />
-                  <select
-                    class="ws-add-input"
-                    value={col.status}
-                    onInput={(e) =>
-                      edit(i(), { status: e.currentTarget.value as TaskColumnStatus })
-                    }
-                  >
-                    <For each={COLUMN_STATUSES}>{(s) => <option value={s}>{s}</option>}</For>
-                  </select>
+                  <input
+                    class="ws-add-input column-row-desc"
+                    placeholder="Describe this stage so agents know when cards belong here"
+                    value={col.description ?? ''}
+                    onInput={(e) => edit(i(), { description: e.currentTarget.value })}
+                  />
                   <button
                     class="column-row-btn"
                     title="Move up"

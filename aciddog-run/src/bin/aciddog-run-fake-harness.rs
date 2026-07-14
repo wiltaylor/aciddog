@@ -64,7 +64,8 @@ fn run_command(cmd: &str) {
         }
         "exit" => std::process::exit(rest.parse().unwrap_or(0)),
         "" => {}
-        other => display(&format!("fake-harness: unknown command {other}")),
+        // Echo the whole line so tests can assert on injected prompt content.
+        _ => display(&format!("fake-harness: unknown command {cmd}")),
     }
 }
 

@@ -167,6 +167,19 @@ pub fn router(state: AppState) -> Router {
         // Task manager (proxies the aciddog-task daemon's unix socket).
         .route("/api/task/info", get(taskman::info_handler))
         .route("/api/task/board", get(taskman::board_handler))
+        .route("/api/task/boards", get(taskman::boards_handler))
+        .route(
+            "/api/task/board/create",
+            post(taskman::board_create_handler),
+        )
+        .route(
+            "/api/task/board/rename",
+            post(taskman::board_rename_handler),
+        )
+        .route(
+            "/api/task/board/delete",
+            post(taskman::board_delete_handler),
+        )
         .route("/api/task/task", get(taskman::task_get_handler))
         .route("/api/task/agents", get(taskman::agents_handler))
         .route(
@@ -182,6 +195,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/task/assign", post(taskman::task_assign_handler))
         .route("/api/task/unassign", post(taskman::task_unassign_handler))
         .route("/api/task/reassign", post(taskman::task_reassign_handler))
+        .route("/api/task/unblock", post(taskman::task_unblock_handler))
+        .route(
+            "/api/task/questions/answer",
+            post(taskman::task_answer_handler),
+        )
         .route("/api/task/worklog", post(taskman::worklog_handler))
         .route(
             "/api/task/column/create",
@@ -325,14 +343,14 @@ async fn workspace_close(
         ));
     }
     state.sessions.close_workspace(&req.workspace_id)?;
-    // Cascade: the workspace's task board (columns + tasks) goes with it.
-    // Best-effort — the daemon may be down or never have seen this board.
+    // Cascade: all the workspace's task boards (columns + tasks) go with it.
+    // Best-effort — the daemon may be down or never have seen this workspace.
     // Legacy in-memory workspaces closed internally (sessions/mod.rs
     // last-tab close) bypass this handler by design.
     let _ = crate::taskman::call(
         &state.cfg.taskd_sock,
-        "board.delete",
-        serde_json::json!({"board": req.workspace_id}),
+        "workspace.delete",
+        serde_json::json!({"workspace": req.workspace_id}),
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
@@ -1035,7 +1053,7 @@ fn memory_prompt(
 
 fn ticket_prompt(base: Option<&str>, task: &str) -> String {
     let instruction = format!(
-        "You are assigned ticket {task}. Run `aciddog-task task show {task}` now to read the full ticket. Work only on this ticket, record useful progress with `aciddog-task task log {task} \"<summary>\"`, and when complete run `aciddog-task task done {task}`. If handing it off, unassign or reassign the ticket."
+        "You are assigned ticket {task}. Run `aciddog-task task show {task}` now to read the full ticket (it lists the columns the card can move to and what each stage means). Work only on this ticket and record useful progress with `aciddog-task task log {task} \"<summary>\"`. When your stage is complete, hand the card on with `aciddog-task task move {task} <column-id>` (the board's rightmost column completes it). If you are stuck and need a human, run `aciddog-task task block {task} --reason \"<why>\"` or ask questions with `aciddog-task task ask {task} \"<question>\"` — asking blocks the card until the user answers."
     );
     match base.filter(|p| !p.trim().is_empty()) {
         Some(base) => format!("{}\n\n{}", base.trim_end(), instruction),
@@ -1443,7 +1461,9 @@ mod tests {
         let prompt = ticket_prompt(Some("You are the backend specialist.\n"), "t-abc123");
         assert!(prompt.starts_with("You are the backend specialist.\n\n"));
         assert!(prompt.contains("aciddog-task task show t-abc123"));
-        assert!(prompt.contains("aciddog-task task done t-abc123"));
+        assert!(prompt.contains("aciddog-task task move t-abc123"));
+        assert!(prompt.contains("aciddog-task task block t-abc123"));
+        assert!(prompt.contains("aciddog-task task ask t-abc123"));
     }
 
     #[test]

@@ -31,8 +31,9 @@ pub struct Agent {
     /// Ticket-specific and ad-hoc runtime agents leave this unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mailbox_status: Option<MailboxStatus>,
-    /// The web workspace (== board id) this agent belongs to. `None` for
-    /// manually registered CLI agents, which stay assignable on any board.
+    /// The web workspace this agent belongs to (shared by all of that
+    /// workspace's boards). `None` for manually registered CLI agents,
+    /// which stay assignable on any board.
     #[serde(default)]
     pub workspace: Option<String>,
     pub status: AgentStatus,
@@ -53,51 +54,67 @@ pub struct Agent {
     pub last_seen_at: String,
 }
 
-/// One kanban board per web workspace; the id IS the workspace id.
+/// A kanban board belonging to a web workspace. A workspace can have many
+/// boards (one flow each). The workspace's *default* board keeps
+/// `id == workspace` (the pre-multi-board layout, and what CLI callers get
+/// when they address a board by workspace id); extra boards get `b-…` ids.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Board {
     pub id: String,
+    /// The web workspace this board belongs to.
+    #[serde(default)]
+    pub workspace: String,
+    #[serde(default)]
+    pub name: String,
     pub created_at: String,
 }
 
-/// The core workflow status a column maps to. Custom column names stay purely
-/// cosmetic for agent automation: entering a `done` column completes the task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ColumnStatus {
-    Todo,
-    InProgress,
-    Done,
-}
+/// The name a workspace's lazily-created default board gets.
+pub const DEFAULT_BOARD_NAME: &str = "Main";
 
-impl ColumnStatus {
-    pub fn parse(s: &str) -> Result<Self, String> {
-        match s {
-            "todo" => Ok(ColumnStatus::Todo),
-            "in_progress" => Ok(ColumnStatus::InProgress),
-            "done" => Ok(ColumnStatus::Done),
-            other => Err(format!(
-                "invalid status '{other}' (todo | in_progress | done)"
-            )),
-        }
+pub fn validate_board_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.len() > 64 {
+        return Err("board name must be 1-64 chars".into());
     }
+    Ok(())
 }
 
+/// The column a card sits in IS its status. The rightmost column (highest
+/// `order`) on a board is implicitly the *done* column: entering it completes
+/// the task.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Column {
     pub id: String,
-    /// The board (workspace) this column belongs to.
+    /// The board this column belongs to.
     pub board: String,
     pub name: String,
     pub order: u32,
-    pub status: ColumnStatus,
+    /// What this stage means. Rendered into agent prompts so an agent knows
+    /// when a card belongs here and where to hand it next.
+    #[serde(default)]
+    pub description: String,
+    /// Column ids a card may move to from here. `None` = the order-adjacent
+    /// columns; `Some([])` = a dead end.
+    #[serde(default)]
+    pub transitions: Option<Vec<String>>,
+    /// Workspace agent-definition name a task takes on when it enters this
+    /// column (an unbound column unassigns the card). Bound to this column
+    /// id, so same-named columns on other boards keep their own agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Optional WIP limit: a task entering the column (move, create,
+    /// reassign) beyond this count waits in a queued state until a slot
+    /// frees up. Tasks already present are never evicted by a lowered limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tasks: Option<u32>,
 }
 
 /// A column blueprint applied to newly created boards.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DefaultColumn {
     pub name: String,
-    pub status: ColumnStatus,
+    #[serde(default)]
+    pub description: String,
 }
 
 /// A colored label available to tasks on one workspace board.
@@ -132,10 +149,76 @@ pub enum WorklogAttachment {
     ChatLog { id: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionKind {
+    Freetext,
+    SingleSelect,
+    MultiSelect,
+    Boolean,
+}
+
+impl QuestionKind {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "freetext" => Ok(QuestionKind::Freetext),
+            "single_select" => Ok(QuestionKind::SingleSelect),
+            "multi_select" => Ok(QuestionKind::MultiSelect),
+            "boolean" => Ok(QuestionKind::Boolean),
+            other => Err(format!(
+                "invalid question kind '{other}' (freetext | single_select | multi_select | boolean)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    /// Chosen options: exactly one for single_select, one or more for
+    /// multi_select, `["yes"]`/`["no"]` for boolean, empty for freetext.
+    #[serde(default)]
+    pub selected: Vec<String>,
+    /// Free-text answer; optional for every kind, the answer itself for
+    /// freetext questions.
+    #[serde(default)]
+    pub text: Option<String>,
+    pub answered_at: String,
+    pub author: String,
+}
+
+/// A structured question an agent puts on its card for the human. Unanswered
+/// questions keep the card blocked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskQuestion {
+    pub id: String,
+    pub prompt: String,
+    pub kind: QuestionKind,
+    /// Choices for the select kinds (empty otherwise).
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub answer: Option<QuestionAnswer>,
+    /// Optional follow-up question the user sends back with their answer.
+    #[serde(default)]
+    pub follow_up: Option<String>,
+    pub asked_at: String,
+    /// The agent id that asked.
+    pub author: String,
+}
+
+/// Why a card is paused awaiting human attention.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Blocked {
+    pub reason: String,
+    /// `"user"`, `"system"`, or an agent id.
+    pub by: String,
+    pub at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
-    /// The board (workspace) this task lives on.
+    /// The board this task lives on.
     pub board: String,
     /// Subtask nesting by parent pointer (same board only).
     #[serde(default)]
@@ -156,6 +239,16 @@ pub struct Task {
     pub tags: Vec<String>,
     #[serde(default)]
     pub worklog: Vec<WorklogEntry>,
+    /// Set while the card awaits human attention (manual remediation or
+    /// unanswered questions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<Blocked>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<TaskQuestion>,
+    /// Set while the card waits for a WIP slot in its column; dequeued FIFO
+    /// by this timestamp (ties by id). `None` = active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -181,7 +274,7 @@ pub fn now_iso() -> String {
 }
 
 /// `<prefix>-<12 hex chars>` from /dev/urandom: `t-` task, `a-` agent,
-/// `c-` column, `m-` message.
+/// `b-` board, `c-` column, `m-` message.
 pub fn gen_id(prefix: &str) -> String {
     use std::io::Read;
     let mut buf = [0u8; 6];
@@ -235,18 +328,25 @@ pub fn validate_board_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Default-columns blueprint seeded into fresh daemon state.
+/// Default-columns blueprint seeded into fresh daemon state. The rightmost
+/// entry is the board's done column.
 pub fn default_column_seed() -> Vec<DefaultColumn> {
-    let col = |name: &str, status: ColumnStatus| DefaultColumn {
+    let col = |name: &str, description: &str| DefaultColumn {
         name: name.into(),
-        status,
+        description: description.into(),
     };
     vec![
-        col("Backlog", ColumnStatus::Todo),
-        col("Ready", ColumnStatus::Todo),
-        col("In Progress", ColumnStatus::InProgress),
-        col("Review", ColumnStatus::InProgress),
-        col("Done", ColumnStatus::Done),
+        col(
+            "Backlog",
+            "Unrefined ideas and requests not yet ready to work.",
+        ),
+        col("Ready", "Refined and ready to be picked up."),
+        col("In Progress", "Actively being worked on."),
+        col("Review", "Work finished, awaiting review."),
+        col(
+            "Done",
+            "Completed work — entering this column completes the card.",
+        ),
     ]
 }
 
@@ -315,12 +415,9 @@ mod tests {
         let seed = default_column_seed();
         assert_eq!(seed.len(), 5);
         assert_eq!(seed[0].name, "Backlog");
-        assert_eq!(
-            seed.iter()
-                .filter(|c| c.status == ColumnStatus::Done)
-                .count(),
-            1
-        );
+        // The rightmost column is the done column by position.
+        assert_eq!(seed.last().unwrap().name, "Done");
+        assert!(seed.iter().all(|c| !c.description.is_empty()));
     }
 
     #[test]
@@ -350,13 +447,40 @@ mod tests {
             board: "ws1".into(),
             name: "In Progress".into(),
             order: 2,
-            status: ColumnStatus::InProgress,
+            description: "Actively being worked on.".into(),
+            transitions: Some(vec!["c-2".into()]),
+            agent: None,
+            max_tasks: None,
         };
         let v = serde_json::to_value(&col).unwrap();
         assert_eq!(v["board"], "ws1");
-        assert_eq!(v["status"], "in_progress");
+        assert_eq!(v["description"], "Actively being worked on.");
+        assert_eq!(v["transitions"][0], "c-2");
 
-        assert_eq!(ColumnStatus::parse("done"), Ok(ColumnStatus::Done));
-        assert!(ColumnStatus::parse("terminal").is_err());
+        let q = TaskQuestion {
+            id: "q-1".into(),
+            prompt: "Which db?".into(),
+            kind: QuestionKind::SingleSelect,
+            options: vec!["sqlite".into(), "postgres".into()],
+            answer: Some(QuestionAnswer {
+                selected: vec!["sqlite".into()],
+                text: None,
+                answered_at: now_iso(),
+                author: ACTOR_USER.into(),
+            }),
+            follow_up: None,
+            asked_at: now_iso(),
+            author: "a-1".into(),
+        };
+        let v = serde_json::to_value(&q).unwrap();
+        assert_eq!(v["kind"], "single_select");
+        assert_eq!(v["answer"]["selected"][0], "sqlite");
+
+        assert_eq!(QuestionKind::parse("boolean"), Ok(QuestionKind::Boolean));
+        assert_eq!(
+            QuestionKind::parse("multi_select"),
+            Ok(QuestionKind::MultiSelect)
+        );
+        assert!(QuestionKind::parse("status").is_err());
     }
 }

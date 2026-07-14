@@ -269,7 +269,16 @@ export interface SubmanUsageReport {
 
 // --- aciddog-task (per-workspace boards) --------------------------------------
 // Shapes mirror aciddog-task's daemon model (aciddog-task/src/model.rs),
-// proxied by the bridge's /api/task/* routes. Board id == workspace id.
+// proxied by the bridge's /api/task/* routes. A workspace has one *default*
+// board (board id == workspace id) plus any number of extra boards (b-… ids),
+// each with its own columns/flow.
+
+export interface TaskBoardMeta {
+  id: string;
+  workspace: string;
+  name: string;
+  created_at: string;
+}
 
 export type TaskAgentStatus = 'online' | 'offline';
 
@@ -291,22 +300,30 @@ export interface TaskAgent {
   last_seen_at: string;
 }
 
-// The core workflow status a column maps to — custom column names stay
-// cosmetic for agent automation; entering a done column completes the task.
-export type TaskColumnStatus = 'todo' | 'in_progress' | 'done';
-
+// The column a card sits in IS its status; the board's rightmost column
+// (highest order) is the done column — entering it completes the task.
 export interface TaskColumn {
   id: string;
   board: string;
   name: string;
   order: number;
-  status: TaskColumnStatus;
+  // What this stage means; rendered into agent prompts.
+  description: string;
+  // Allowed destination column ids; null/absent = the adjacent columns.
+  transitions?: string[] | null;
+  // Agent-definition name a task takes on when it enters this column — an
+  // unbound column unassigns the card (board-scoped; same-named columns
+  // elsewhere keep their own).
+  agent?: string | null;
+  // Optional WIP limit: a card entering a full column waits queued
+  // (queued_at set) until a slot frees, then dequeues FIFO.
+  max_tasks?: number | null;
 }
 
 // A column blueprint applied to newly created workspace boards.
 export interface TaskDefaultColumn {
   name: string;
-  status: TaskColumnStatus;
+  description?: string;
 }
 
 export type TaskTagColor =
@@ -371,6 +388,40 @@ export interface ChatLogRecord {
   [key: string]: unknown;
 }
 
+export type TaskQuestionKind = 'freetext' | 'single_select' | 'multi_select' | 'boolean';
+
+export interface TaskQuestionAnswer {
+  // Chosen options: one for single_select, one+ for multi_select,
+  // ['yes']|['no'] for boolean, empty for freetext.
+  selected: string[];
+  // Optional note for every kind; the answer itself for freetext.
+  text?: string | null;
+  answered_at: string;
+  author: string;
+}
+
+// A question an agent put on its card for the human; unanswered questions
+// keep the card blocked.
+export interface TaskQuestion {
+  id: string;
+  prompt: string;
+  kind: TaskQuestionKind;
+  options: string[];
+  answer?: TaskQuestionAnswer | null;
+  // Optional follow-up the user sent back with their answer.
+  follow_up?: string | null;
+  asked_at: string;
+  // The agent id that asked.
+  author: string;
+}
+
+export interface TaskBlocked {
+  reason: string;
+  // 'user', 'system', or an agent id.
+  by: string;
+  at: string;
+}
+
 export interface TaskItem {
   id: string;
   board: string;
@@ -382,14 +433,19 @@ export interface TaskItem {
   repository?: string | null;
   tags: string[];
   worklog: TaskWorklogEntry[];
+  // Set while the card awaits human attention.
+  blocked?: TaskBlocked | null;
+  questions?: TaskQuestion[];
+  // Set while the card waits for a WIP slot in its column (FIFO dequeue).
+  queued_at?: string | null;
   created_at: string;
   updated_at: string;
 }
 
-// One consistent snapshot of a workspace's board. Agents are the workspace's
-// own plus unscoped ones.
+// One consistent snapshot of a board. Agents are the workspace's own plus
+// unscoped ones.
 export interface TaskBoard {
-  board: { id: string };
+  board: TaskBoardMeta;
   columns: TaskColumn[];
   tags: TaskTag[];
   tasks: TaskItem[];

@@ -117,7 +117,10 @@ fn board_crud_and_mail() {
     let cols = board["columns"].as_array().unwrap();
     assert_eq!(cols.len(), 5);
     assert_eq!(cols[0]["name"], "Backlog");
-    assert_eq!(cols[4]["status"], "done");
+    assert_eq!(
+        cols[4]["name"], "Done",
+        "rightmost column is the done column"
+    );
     assert_eq!(cols[4]["board"], "ws1");
 
     // Agent registration (workspace-scoped) + task CRUD.
@@ -133,10 +136,12 @@ fn board_crud_and_mail() {
     assert_eq!(task["column"], cols[0]["id"]);
     assert_eq!(task["board"], "ws1");
 
-    // Movement is free: straight to Done (by column *name*), and back.
-    let moved = d.rpc("task.move", json!({"id": task_id, "to": "Done"}));
-    assert_eq!(moved["task"]["column"], cols[4]["id"]);
-    d.rpc("task.move", json!({"id": task_id, "to": "Ready"}));
+    // Movement follows transitions: Backlog can't jump to Done, but its
+    // neighbor Ready (by column *name*) is fine.
+    let resp = d.rpc_raw("task.move", json!({"id": task_id, "to": "Done"}));
+    assert_eq!(resp["error"]["code"], -32009, "{resp}");
+    let moved = d.rpc("task.move", json!({"id": task_id, "to": "Ready"}));
+    assert_eq!(moved["task"]["column"], cols[1]["id"]);
 
     // Assign / worklog / subtask.
     d.rpc("task.assign", json!({"id": task_id, "agent": "dev"}));
@@ -263,8 +268,8 @@ fn defaults_roundtrip_and_seed_new_boards() {
     d.rpc(
         "defaults.set",
         json!({"columns": [
-            {"name": "Now", "status": "in_progress"},
-            {"name": "Done", "status": "done"},
+            {"name": "Now", "description": "Being worked"},
+            {"name": "Done"},
         ]}),
     );
     // Existing boards keep their columns; new boards get the new defaults.
@@ -272,14 +277,14 @@ fn defaults_roundtrip_and_seed_new_boards() {
     let cols = b["columns"].as_array().unwrap();
     assert_eq!(cols.len(), 2);
     assert_eq!(cols[0]["name"], "Now");
-    assert_eq!(cols[0]["status"], "in_progress");
+    assert_eq!(cols[0]["description"], "Being worked");
 
     // Validation errors surface as -32602.
     let resp = d.rpc_raw("defaults.set", json!({"columns": []}));
     assert_eq!(resp["error"]["code"], -32602, "{resp}");
     let resp = d.rpc_raw(
         "defaults.set",
-        json!({"columns": [{"name": "X", "status": "terminal"}]}),
+        json!({"columns": [{"name": "X"}, {"name": "x"}]}),
     );
     assert_eq!(resp["error"]["code"], -32602, "{resp}");
 }
@@ -453,7 +458,51 @@ fn cli_end_to_end() {
         .success()
         .stdout(predicates::str::contains("ping"));
 
-    // task done finds the board's done column — movement is free.
+    // Blocking and questions: asking blocks the card; task show points at
+    // the pending questions.
+    d.cli()
+        .env("ACIDDOG_TASK_AGENT", agent_id)
+        .args([
+            "task",
+            "ask",
+            &task_id,
+            "Which db?",
+            "--kind",
+            "single",
+            "--option",
+            "sqlite",
+            "--option",
+            "postgres",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("blocked until the user answers"));
+    let got = d.rpc("task.get", json!({"id": task_id}));
+    assert!(got["task"]["blocked"].is_object(), "{got}");
+    d.cli()
+        .args(["task", "questions", &task_id])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Which db?"))
+        .stdout(predicates::str::contains("(pending)"));
+    // Manual unblock is refused while a question awaits its answer.
+    d.cli()
+        .args(["task", "unblock", &task_id])
+        .assert()
+        .failure();
+    let q_id = got["task"]["questions"][0]["id"].as_str().unwrap();
+    d.rpc(
+        "task.question.answer",
+        json!({"id": task_id, "answers": [{"question": q_id, "selected": ["sqlite"]}]}),
+    );
+    let got = d.rpc("task.get", json!({"id": task_id}));
+    assert!(got["task"]["blocked"].is_null(), "{got}");
+
+    // task done completes via the daemon — but only along the transitions,
+    // so walk the card from Backlog to Review first.
+    for col in ["Ready", "In Progress", "Review"] {
+        d.rpc("task.move", json!({"id": task_id, "to": col}));
+    }
     d.cli()
         .args(["task", "done", &task_id])
         .assert()
@@ -474,7 +523,7 @@ fn cli_end_to_end() {
         .args(["defaults", "show"])
         .assert()
         .success()
-        .stdout(predicates::str::contains("Backlog [todo]"));
+        .stdout(predicates::str::contains("Done [done]"));
 }
 
 #[test]

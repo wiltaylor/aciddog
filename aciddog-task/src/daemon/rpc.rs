@@ -1,9 +1,9 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::store::StoreError;
+use super::store::{AnswerInput, StoreError};
 use super::{Shared, monitor};
-use crate::model::{ACTOR_SYSTEM, ACTOR_USER, ColumnStatus, DefaultColumn, DefaultTag, now_iso};
+use crate::model::{ACTOR_SYSTEM, ACTOR_USER, DefaultColumn, DefaultTag, QuestionKind, now_iso};
 
 #[derive(Debug, Deserialize)]
 pub struct Request {
@@ -91,12 +91,24 @@ fn p_nullable_str(params: &Value, key: &str) -> Option<Option<String>> {
     params.get(key).map(|v| v.as_str().map(str::to_owned))
 }
 
-fn p_status(params: &Value, key: &str) -> Result<Option<ColumnStatus>, RpcError> {
-    match p_str(params, key) {
-        Some(s) => ColumnStatus::parse(&s)
-            .map(Some)
-            .map_err(RpcError::invalid_params),
+/// A set/clear list param: absent → `None`, `null` → `Some(None)` (clear),
+/// array of strings → `Some(Some(vec))`.
+fn p_nullable_str_vec(params: &Value, key: &str) -> Result<Option<Option<Vec<String>>>, RpcError> {
+    match params.get(key) {
         None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| RpcError::invalid_params(format!("'{key}' must be strings")))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(|v| Some(Some(v))),
+        Some(_) => Err(RpcError::invalid_params(format!(
+            "'{key}' must be an array of strings or null"
+        ))),
     }
 }
 
@@ -203,15 +215,45 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
         // ----- boards --------------------------------------------------------
         "board.get" => {
             let board = p_str_req(&params, "board")?;
-            // Lazily create the board on first view; a no-op mutate when it
-            // already exists (commit only saves when events are pending).
-            shared.mutate(|s| s.ensure_board(&board))?;
-            Ok(shared.read(|s| s.board(&board)))
+            // Lazily create a workspace's default board on first view (a
+            // no-op mutate when it already exists — commit only saves when
+            // events are pending). `create:false` looks up strictly, which
+            // callers addressing an extra (`b-…`) board should use.
+            if p_bool(&params, "create").unwrap_or(true) {
+                shared.mutate(|s| s.ensure_board(&board))?;
+            }
+            Ok(shared.read(|s| s.board(&board))?)
+        }
+        "board.list" => {
+            let workspace = p_str(&params, "workspace");
+            // Listing a workspace's boards materializes its default board, so
+            // the list is never empty (same laziness as board.get).
+            if let Some(w) = &workspace {
+                shared.mutate(|s| s.ensure_board(w))?;
+            }
+            Ok(json!({"boards": shared.read(|s| s.boards(workspace.as_deref()))}))
+        }
+        "board.create" => {
+            let workspace = p_str_req(&params, "workspace")?;
+            let name = p_str_req(&params, "name")?;
+            let board = shared.mutate(|s| s.create_board(&workspace, &name))?;
+            Ok(json!({"board": board}))
+        }
+        "board.update" => {
+            let id = p_str_req(&params, "id")?;
+            let name = p_str_req(&params, "name")?;
+            let board = shared.mutate(|s| s.rename_board(&id, &name))?;
+            Ok(json!({"board": board}))
         }
         "board.delete" => {
             let board = p_str_req(&params, "board")?;
             shared.mutate(|s| s.delete_board(&board))?;
             Ok(json!({"deleted": board}))
+        }
+        "workspace.delete" => {
+            let workspace = p_str_req(&params, "workspace")?;
+            let deleted = shared.mutate(|s| s.delete_workspace_boards(&workspace))?;
+            Ok(json!({"deleted": deleted}))
         }
 
         // ----- defaults ------------------------------------------------------
@@ -226,7 +268,7 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
                 .ok_or_else(|| RpcError::invalid_params("missing 'columns'"))?;
             let columns: Vec<DefaultColumn> = serde_json::from_value(raw).map_err(|e| {
                 RpcError::invalid_params(format!(
-                    "invalid 'columns' (want [{{name, status}}]): {e}"
+                    "invalid 'columns' (want [{{name, description?}}]): {e}"
                 ))
             })?;
             shared.mutate(|s| s.set_default_columns(columns))?;
@@ -261,17 +303,44 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let board = p_str_req(&params, "board")?;
             let name = p_str_req(&params, "name")?;
             let after = p_str(&params, "after");
-            let status = p_status(&params, "status")?.unwrap_or(ColumnStatus::Todo);
-            let col =
-                shared.mutate(|s| s.create_column(&board, &name, after.as_deref(), status))?;
+            let description = p_str(&params, "description").unwrap_or_default();
+            let transitions = p_nullable_str_vec(&params, "transitions")?.flatten();
+            let agent = p_str(&params, "agent");
+            let max_tasks = p_u64(&params, "max_tasks").map(|m| m as u32);
+            let col = shared.mutate(|s| {
+                s.create_column(
+                    &board,
+                    &name,
+                    after.as_deref(),
+                    description.clone(),
+                    transitions.clone(),
+                    agent.clone(),
+                    max_tasks,
+                )
+            })?;
             Ok(json!({"column": col}))
         }
         "column.update" => {
             let id = p_str_req(&params, "id")?;
-            let status = p_status(&params, "status")?;
             let order = p_u64(&params, "order").map(|o| o as u32);
-            let col =
-                shared.mutate(|s| s.update_column(&id, p_str(&params, "name"), status, order))?;
+            // `transitions: null` / `agent: null` / `max_tasks: null` clear;
+            // absent leaves alone.
+            let transitions = p_nullable_str_vec(&params, "transitions")?;
+            let agent = p_nullable_str(&params, "agent");
+            let max_tasks = params
+                .get("max_tasks")
+                .map(|v| v.as_u64().map(|m| m as u32));
+            let col = shared.mutate(|s| {
+                s.update_column(
+                    &id,
+                    p_str(&params, "name"),
+                    p_str(&params, "description"),
+                    transitions.clone(),
+                    order,
+                    agent.clone(),
+                    max_tasks,
+                )
+            })?;
             Ok(json!({"column": col}))
         }
         "column.delete" => {
@@ -341,7 +410,11 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
                     .task(&id)
                     .ok_or_else(|| RpcError::from(StoreError::NotFound(format!("no task '{id}'"))))?
                     .clone();
-                let mut out = json!({"task": task});
+                // The board's workspace, so callers don't have to know the
+                // board→workspace mapping (board id != workspace id for
+                // extra boards).
+                let workspace = s.board_workspace(&task.board);
+                let mut out = json!({"task": task, "workspace": workspace});
                 if with_children {
                     let children: Vec<_> = s
                         .tasks()
@@ -409,6 +482,50 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let id = p_str_req(&params, "id")?;
             let to = p_str_req(&params, "to")?;
             let task = shared.mutate(|s| s.move_task(&id, &to))?;
+            Ok(json!({"task": task}))
+        }
+        "task.done" => {
+            let id = p_str_req(&params, "id")?;
+            let task = shared.mutate(|s| s.complete_task(&id))?;
+            Ok(json!({"task": task}))
+        }
+        "task.block" => {
+            let id = p_str_req(&params, "id")?;
+            let reason = p_str_req(&params, "reason")?;
+            let author = p_str(&params, "author").unwrap_or_else(|| ACTOR_USER.into());
+            let task = shared.mutate(|s| s.block_task(&id, &reason, &author))?;
+            Ok(json!({"task": task}))
+        }
+        "task.unblock" => {
+            let id = p_str_req(&params, "id")?;
+            let author = p_str(&params, "author").unwrap_or_else(|| ACTOR_USER.into());
+            let task = shared.mutate(|s| s.unblock_task(&id, &author))?;
+            Ok(json!({"task": task}))
+        }
+        "task.question.add" => {
+            let id = p_str_req(&params, "id")?;
+            let prompt = p_str_req(&params, "prompt")?;
+            let kind = QuestionKind::parse(&p_str(&params, "kind").unwrap_or("freetext".into()))
+                .map_err(RpcError::invalid_params)?;
+            let options = p_str_vec(&params, "options").unwrap_or_default();
+            let author = p_str(&params, "author").unwrap_or_else(|| ACTOR_USER.into());
+            let task =
+                shared.mutate(|s| s.add_question(&id, &author, &prompt, kind, options.clone()))?;
+            Ok(json!({"task": task}))
+        }
+        "task.question.answer" => {
+            let id = p_str_req(&params, "id")?;
+            let raw = params
+                .get("answers")
+                .cloned()
+                .ok_or_else(|| RpcError::invalid_params("missing 'answers'"))?;
+            let answers: Vec<AnswerInput> = serde_json::from_value(raw).map_err(|e| {
+                RpcError::invalid_params(format!(
+                    "invalid 'answers' (want [{{question, selected?, text?, follow_up?}}]): {e}"
+                ))
+            })?;
+            let author = p_str(&params, "author").unwrap_or_else(|| ACTOR_USER.into());
+            let task = shared.mutate(|s| s.answer_questions(&id, answers.clone(), &author))?;
             Ok(json!({"task": task}))
         }
         "task.assign" => {

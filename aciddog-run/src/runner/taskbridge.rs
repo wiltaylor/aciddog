@@ -551,10 +551,12 @@ impl Driver {
         let Ok(tasks) = call_once(socket, "task.list", json!({"assignee": agent_id})).await else {
             return;
         };
-        // Find the first assigned task whose column isn't done. Columns are
-        // board-scoped, so resolve them per task board (an agent's tasks are
-        // effectively on one board — this is one extra RPC per nudge).
-        let mut open: Option<(Value, String)> = None;
+        // Classify each assigned task against its board's columns (the
+        // rightmost column is the done column). Columns are board-scoped, so
+        // resolve them per task board (an agent's tasks are effectively on
+        // one board — this is one extra RPC per nudge).
+        let mut open: Option<(Value, Vec<Value>)> = None;
+        let mut waiting = false;
         for task in tasks["tasks"].as_array().cloned().unwrap_or_default() {
             let Some(board) = task["board"].as_str() else {
                 continue;
@@ -563,18 +565,23 @@ impl Driver {
             else {
                 return;
             };
-            let column = columns["columns"]
-                .as_array()
-                .and_then(|cols| cols.iter().find(|c| c["id"] == task["column"]).cloned());
-            let Some(column) = column else { continue };
-            if column["status"].as_str() == Some("done") {
-                continue;
+            let columns = columns["columns"].as_array().cloned().unwrap_or_default();
+            match classify_task(&task, &columns) {
+                TaskState::Open => {
+                    open = Some((task, columns));
+                    break;
+                }
+                TaskState::Waiting => waiting = true,
+                TaskState::Done => {}
             }
-            let name = column["name"].as_str().unwrap_or("?").to_string();
-            open = Some((task, name));
-            break;
         }
-        let Some((task, column_name)) = open else {
+        let Some((task, columns)) = open else {
+            // A blocked or queued card can't be nudged, but it still belongs
+            // to this instance: stay alive so the wake-up mail (answered
+            // questions, freed WIP slot) has a live session to land in.
+            if waiting {
+                return;
+            }
             if let Some(task_id) = &bridge.activation.task
                 && call_once(
                     socket,
@@ -594,10 +601,7 @@ impl Driver {
         {
             return;
         }
-        if self
-            .inject(bridge, &nudge_prompt(&task, &column_name))
-            .await
-        {
+        if self.inject(bridge, &nudge_prompt(&task, &columns)).await {
             self.last_injection = Some(tokio::time::Instant::now());
             self.nudge_count += 1;
         }
@@ -656,14 +660,101 @@ fn format_mail_prompt(messages: &[Value]) -> String {
     out
 }
 
-fn nudge_prompt(task: &Value, column_name: &str) -> String {
+#[derive(Debug, PartialEq)]
+enum TaskState {
+    /// Workable: nudge the agent about it.
+    Open,
+    /// Blocked on a human or queued for a WIP slot: leave the agent alone,
+    /// but keep the session alive for the wake-up mail.
+    Waiting,
+    /// In the board's done (rightmost) column.
+    Done,
+}
+
+fn classify_task(task: &Value, columns: &[Value]) -> TaskState {
+    let done_id = columns.last().and_then(|c| c["id"].as_str());
+    if done_id.is_some() && task["column"].as_str() == done_id {
+        return TaskState::Done;
+    }
+    if task["blocked"].is_object() || task["queued_at"].is_string() {
+        return TaskState::Waiting;
+    }
+    TaskState::Open
+}
+
+/// Columns a card may move to from `column_id`: the explicit `transitions`
+/// list when set, else the order-adjacent neighbors. Mirrors the daemon rule.
+fn allowed_destinations<'a>(columns: &'a [Value], column_id: &str) -> Vec<&'a Value> {
+    let Some(pos) = columns
+        .iter()
+        .position(|c| c["id"].as_str() == Some(column_id))
+    else {
+        return Vec::new();
+    };
+    if let Some(ids) = columns[pos]["transitions"].as_array() {
+        return ids
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|id| columns.iter().find(|c| c["id"].as_str() == Some(id)))
+            .collect();
+    }
+    let mut out = Vec::new();
+    if pos > 0 {
+        out.push(&columns[pos - 1]);
+    }
+    if pos + 1 < columns.len() {
+        out.push(&columns[pos + 1]);
+    }
+    out
+}
+
+fn nudge_prompt(task: &Value, columns: &[Value]) -> String {
     let id = task["id"].as_str().unwrap_or("?");
-    format!(
-        "Task check-in: you are assigned task {id} \"{}\" (column: {column_name}). \
-         If it is complete, record a summary with `aciddog-task task log {id} \"<summary>\"` \
-         and run `aciddog-task task done {id}`. Otherwise continue working on it now.",
+    let col_id = task["column"].as_str().unwrap_or("");
+    let current = columns.iter().find(|c| c["id"].as_str() == Some(col_id));
+    let col_name = current
+        .and_then(|c| c["name"].as_str())
+        .unwrap_or("?")
+        .to_string();
+    let col_desc = current
+        .and_then(|c| c["description"].as_str())
+        .filter(|d| !d.is_empty())
+        .map(|d| format!(" — {d}"))
+        .unwrap_or_default();
+    let mut out = format!(
+        "Task check-in: you are assigned task {id} \"{}\" (column: {col_name}{col_desc}).\n",
         task["title"].as_str().unwrap_or("?"),
-    )
+    );
+    let dests = allowed_destinations(columns, col_id);
+    if !dests.is_empty() {
+        out.push_str(
+            "When your stage of the work is complete, record a summary with \
+             `aciddog-task task log <id> \"<summary>\"` and hand the card to the column that \
+             fits with `aciddog-task task move <id> <column-id>`. From here it can move to:\n",
+        );
+        for d in &dests {
+            let desc = d["description"].as_str().unwrap_or("");
+            out.push_str(&format!(
+                "- {} ({}){}\n",
+                d["name"].as_str().unwrap_or("?"),
+                d["id"].as_str().unwrap_or("?"),
+                if desc.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {desc}")
+                },
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "If you are stuck and need a human, run \
+         `aciddog-task task block {id} --reason \"<why>\"`, or ask structured questions with \
+         `aciddog-task task ask {id} \"<question>\" [--kind single|multi|bool] \
+         [--option \"<choice>\"]...` — asking blocks the card until the user answers, and the \
+         answers arrive in your mailbox.\n",
+    ));
+    out.push_str(&format!("Continue working on task {id} now."));
+    out
 }
 
 #[cfg(test)]
@@ -741,9 +832,57 @@ mod tests {
         assert!(p.contains("aciddog-task mail send"));
 
         let task = serde_json::json!({"id": "t-1", "title": "fix it", "column": "c-x"});
-        let n = nudge_prompt(&task, "In Progress");
+        let columns = vec![
+            serde_json::json!({"id": "c-w", "name": "Ready", "description": "Ready to work"}),
+            serde_json::json!({"id": "c-x", "name": "In Progress", "description": "Being worked"}),
+            serde_json::json!({"id": "c-y", "name": "Done", "description": "Finished"}),
+        ];
+        let n = nudge_prompt(&task, &columns);
         assert!(n.contains("t-1"));
-        assert!(n.contains("aciddog-task task done t-1"));
         assert!(n.contains("In Progress"));
+        // Allowed destinations ride along with their descriptions…
+        assert!(n.contains("aciddog-task task move"));
+        assert!(n.contains("Done (c-y) — Finished"));
+        assert!(n.contains("Ready (c-w) — Ready to work"));
+        // …and so do the human-input escape hatches.
+        assert!(n.contains("aciddog-task task block t-1"));
+        assert!(n.contains("aciddog-task task ask t-1"));
+    }
+
+    #[test]
+    fn classify_and_destinations_follow_the_board() {
+        let columns = vec![
+            serde_json::json!({"id": "c-a", "name": "Backlog"}),
+            serde_json::json!({"id": "c-b", "name": "Doing", "transitions": ["c-c"]}),
+            serde_json::json!({"id": "c-c", "name": "Done"}),
+        ];
+        // The rightmost column is done; blocked/queued cards wait.
+        let open = serde_json::json!({"id": "t-1", "column": "c-b"});
+        assert_eq!(classify_task(&open, &columns), TaskState::Open);
+        let done = serde_json::json!({"id": "t-2", "column": "c-c"});
+        assert_eq!(classify_task(&done, &columns), TaskState::Done);
+        let blocked = serde_json::json!({
+            "id": "t-3", "column": "c-b",
+            "blocked": {"reason": "need creds", "by": "a-1", "at": "t"}
+        });
+        assert_eq!(classify_task(&blocked, &columns), TaskState::Waiting);
+        let queued = serde_json::json!({"id": "t-4", "column": "c-b", "queued_at": "t"});
+        assert_eq!(classify_task(&queued, &columns), TaskState::Waiting);
+        // A done card that is somehow blocked still counts as done.
+        let done_blocked = serde_json::json!({
+            "id": "t-5", "column": "c-c", "blocked": {"reason": "x", "by": "u", "at": "t"}
+        });
+        assert_eq!(classify_task(&done_blocked, &columns), TaskState::Done);
+        // Destinations: adjacency by default, explicit list when set.
+        let from_backlog: Vec<&str> = allowed_destinations(&columns, "c-a")
+            .iter()
+            .filter_map(|c| c["id"].as_str())
+            .collect();
+        assert_eq!(from_backlog, vec!["c-b"]);
+        let from_doing: Vec<&str> = allowed_destinations(&columns, "c-b")
+            .iter()
+            .filter_map(|c| c["id"].as_str())
+            .collect();
+        assert_eq!(from_doing, vec!["c-c"], "explicit list overrides adjacency");
     }
 }

@@ -105,16 +105,23 @@ pub async fn call(sock: &Path, method: &str, params: Value) -> Result<Value, Tas
         .map_err(|_| TaskdError::Timeout)?
 }
 
+/// A column-agent auto-assignment extracted from a daemon event: an
+/// unassigned task entered a column bound to this agent definition.
+pub type DispatchRequest = (String, String); // (task id, definition name)
+
 /// Long-lived subscription: connect (forever, with capped backoff — the
 /// daemon may not be installed at all), subscribe, and re-publish every
-/// daemon event on the bus as `task_changed {kind, seq}`. Connect/disconnect
-/// themselves publish `{kind: "daemon", available}` so open UIs flip their
-/// offline hint immediately.
+/// daemon event on the bus as `task_changed {kind, seq, board?}`.
+/// Connect/disconnect themselves publish `{kind: "daemon", available}` so
+/// open UIs flip their offline hint immediately. Events carrying a column
+/// agent binding for an unassigned task are forwarded on `dispatch` — the
+/// worker holding `AppState` performs the launch+assign.
 pub async fn subscriber(
     sock: PathBuf,
     bus: EventBus,
     available: watch::Sender<bool>,
     agent_supervisor: std::sync::Arc<tokio::sync::Notify>,
+    dispatch: tokio::sync::mpsc::UnboundedSender<DispatchRequest>,
 ) {
     let mut delay = Duration::from_millis(100);
     loop {
@@ -145,6 +152,9 @@ pub async fn subscriber(
                 {
                     agent_supervisor.notify_one();
                 }
+                if let Some(req) = dispatch_request(&line) {
+                    let _ = dispatch.send(req);
+                }
                 bus.publish("task_changed", event);
             }
         }
@@ -158,18 +168,65 @@ pub async fn subscriber(
 }
 
 /// Map a daemon `event` notification line to the bus payload. The payload is
-/// intentionally shrunk to `{kind, seq}` — the UI refetches by kind, so
-/// there's no reason to fan whole objects out to every client.
+/// intentionally shrunk to `{kind, seq, board?}` — the UI refetches by kind
+/// (scoped to its active board), so there's no reason to fan whole objects
+/// out to every client.
 fn notification_event(line: &str) -> Option<Value> {
     let v: Value = serde_json::from_str(line).ok()?;
     if v.get("method").and_then(Value::as_str) != Some("event") {
         return None;
     }
     let kind = v.pointer("/params/kind").and_then(Value::as_str)?;
+    let payload = v.pointer("/params/payload");
+    let board = payload.and_then(|p| {
+        p.pointer("/task/board")
+            .and_then(Value::as_str)
+            .or_else(|| p.pointer("/column/board").and_then(Value::as_str))
+            .or_else(|| p.pointer("/tag/board").and_then(Value::as_str))
+            .or_else(|| p.pointer("/board/id").and_then(Value::as_str))
+            .or_else(|| p.get("board").and_then(Value::as_str))
+    });
     Some(json!({
         "kind": kind,
         "seq": v.pointer("/params/seq").and_then(Value::as_u64),
+        "board": board,
     }))
+}
+
+/// A task actively entering a column with an agent binding wants that agent
+/// launched onto it (the daemon clears the assignee on entry and stamps
+/// `column_agent` on task.moved / task.created / task.dequeued events —
+/// queued entries carry no binding until they dequeue into a free WIP slot).
+fn dispatch_request(line: &str) -> Option<DispatchRequest> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    let kind = v.pointer("/params/kind").and_then(Value::as_str)?;
+    if kind != "task.moved" && kind != "task.created" && kind != "task.dequeued" {
+        return None;
+    }
+    let payload = v.pointer("/params/payload")?;
+    let definition = payload.get("column_agent").and_then(Value::as_str)?;
+    if !payload.pointer("/task/assignee")?.is_null() {
+        return None;
+    }
+    let task_id = payload.pointer("/task/id").and_then(Value::as_str)?;
+    Some((task_id.to_string(), definition.to_string()))
+}
+
+/// Auto-dispatch worker body: launch+assign the column's agent onto the task.
+/// A task that got assigned in the meantime (or a stale definition name) is
+/// logged and skipped — column automation must never wedge the subscriber.
+pub async fn auto_dispatch(state: &AppState, task_id: &str, definition: &str) {
+    match assign_definition(state, task_id, definition).await {
+        Ok(()) => {
+            tracing::info!(task = task_id, definition, "column agent auto-assigned")
+        }
+        Err(e) => tracing::warn!(
+            task = task_id,
+            definition,
+            error = ?e,
+            "column agent auto-assignment skipped"
+        ),
+    }
 }
 
 /* ------------------------------- handlers ------------------------------- */
@@ -187,11 +244,15 @@ fn pick(body: &Value, fields: &[&str]) -> Value {
     Value::Object(out)
 }
 
-/// Like `pick`, plus the HTTP body's `workspace` travelling as the daemon's
-/// `board` param (the bridge API speaks "workspace" consistently).
+/// Like `pick`, plus the daemon's `board` param: an explicit `board` id in
+/// the HTTP body wins; otherwise `workspace` travels as the board, which
+/// addresses the workspace's default board (the bridge API spoke only
+/// "workspace" before multi-board).
 fn pick_with_board(body: &Value, fields: &[&str]) -> Value {
     let mut out = pick(body, fields);
-    if let Some(ws) = body.get("workspace") {
+    if let Some(b) = body.get("board").filter(|b| b.is_string()) {
+        out["board"] = b.clone();
+    } else if let Some(ws) = body.get("workspace") {
         out["board"] = ws.clone();
     }
     out
@@ -208,6 +269,9 @@ pub async fn info_handler(_auth: AuthUser, State(state): State<AppState>) -> Jso
 #[derive(Deserialize)]
 pub struct WorkspaceQuery {
     workspace: String,
+    /// Explicit board id; defaults to the workspace's default board.
+    #[serde(default)]
+    board: Option<String>,
 }
 
 pub async fn board_handler(
@@ -223,15 +287,35 @@ pub async fn board_handler(
         .find(|w| w.id == q.workspace)
         .map(|w| w.repos.iter().map(|r| r.name.clone()).collect())
         .unwrap_or_default();
+    // Only the workspace's default board is created lazily; an explicit
+    // board id must already exist (a stale id is a clean 400, not a phantom).
+    let (board, create) = match &q.board {
+        Some(b) => (b.clone(), false),
+        None => (q.workspace.clone(), true),
+    };
     let _ = call(
         &state.cfg.taskd_sock,
         "repository.reconcile",
         json!({
-            "board": q.workspace, "repositories": repos
+            "board": board, "repositories": repos
         }),
     )
     .await;
-    proxy(&state, "board.get", json!({"board": q.workspace})).await
+    proxy(
+        &state,
+        "board.get",
+        json!({"board": board, "create": create}),
+    )
+    .await
+}
+
+/// A workspace's boards (the default board materializes on first list).
+pub async fn boards_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    proxy(&state, "board.list", json!({"workspace": q.workspace})).await
 }
 
 /// All registered agents (each carrying its `workspace`) — the mail views
@@ -332,9 +416,22 @@ post_proxy!(tag_delete_handler, "tag.delete", &["id"]);
 post_proxy!(
     column_update_handler,
     "column.update",
-    &["id", "name", "status", "order"]
+    // `transitions: null` / `agent: null` / `max_tasks: null` travel through
+    // to clear the column's transition list / agent binding / WIP limit.
+    &[
+        "id",
+        "name",
+        "description",
+        "transitions",
+        "order",
+        "agent",
+        "max_tasks"
+    ]
 );
 post_proxy!(column_delete_handler, "column.delete", &["id"]);
+post_proxy!(board_create_handler, "board.create", &["workspace", "name"]);
+post_proxy!(board_rename_handler, "board.update", &["id", "name"]);
+post_proxy!(board_delete_handler, "board.delete", &["board"]);
 post_proxy!(agent_deregister_handler, "agent.deregister", &["id"]);
 post_proxy!(agent_remove_handler, "agent.remove", &["id"]);
 post_proxy!(mail_ack_handler, "mail.ack", &["ids"]);
@@ -355,6 +452,18 @@ pub async fn task_assign_handler(
         .get("agent")
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::bad_request("missing agent definition"))?;
+    assign_definition(&state, id, definition).await?;
+    proxy(
+        &state,
+        "task.get",
+        json!({"id": id, "with_children": false}),
+    )
+    .await
+}
+
+/// Launch a workspace agent definition onto an unassigned task. Shared by
+/// the web assign endpoint and the column-agent auto-dispatch worker.
+async fn assign_definition(state: &AppState, id: &str, definition: &str) -> Result<(), ApiError> {
     let current = call(
         &state.cfg.taskd_sock,
         "task.get",
@@ -367,15 +476,17 @@ pub async fn task_assign_handler(
             "task {id} is already assigned"
         )));
     }
-    let workspace = task["board"]
+    // The board's workspace (board id != workspace id for extra boards).
+    let workspace = current["workspace"]
         .as_str()
+        .or_else(|| task["board"].as_str())
         .ok_or_else(|| ApiError::internal("task response missing board"))?;
-    let def = crate::routes::agent_defs(&state, workspace)?
+    let def = crate::routes::agent_defs(state, workspace)?
         .into_iter()
         .find(|def| def.name == definition)
         .ok_or_else(|| ApiError::not_found(format!("agent definition {definition}")))?;
     if def.pinned {
-        let names = crate::routes::agent_defs(&state, workspace)?
+        let names = crate::routes::agent_defs(state, workspace)?
             .into_iter()
             .map(|definition| definition.name)
             .collect::<Vec<_>>();
@@ -385,7 +496,7 @@ pub async fn task_assign_handler(
             json!({"workspace": workspace, "definitions": names}),
         )
         .await?;
-        let pinned = crate::routes::ensure_pinned_agent(&state, workspace, &def)
+        let pinned = crate::routes::ensure_pinned_agent(state, workspace, &def)
             .await
             .map_err(|_| {
                 ApiError::internal(format!(
@@ -416,12 +527,7 @@ pub async fn task_assign_handler(
             json!({"id": id, "agent": mailbox, "notice": notice}),
         )
         .await?;
-        return proxy(
-            &state,
-            "task.get",
-            json!({"id": id, "with_children": false}),
-        )
-        .await;
+        return Ok(());
     }
     let root = state
         .sessions
@@ -430,26 +536,21 @@ pub async fn task_assign_handler(
     let root = std::fs::canonicalize(root)
         .map_err(|e| ApiError::internal(format!("canonicalize workspace root: {e}")))?;
     let cwd =
-        crate::gitrepo::resolve_ticket_dir(&state, &root, task["repository"].as_str(), id).await?;
+        crate::gitrepo::resolve_ticket_dir(state, &root, task["repository"].as_str(), id).await?;
     crate::routes::spawn_agent_definition(
-        &state,
+        state,
         workspace,
         &def,
         &cwd,
         crate::routes::AgentSpawnPurpose::Ticket(id),
     )
     .await?;
-    proxy(
-        &state,
-        "task.get",
-        json!({"id": id, "with_children": false}),
-    )
-    .await
+    Ok(())
 }
 
 fn pinned_ticket_notice(id: &str) -> String {
     format!(
-        "You have been assigned ticket {id}. Run `aciddog-task task show {id}` now to read the full ticket. Work only on this ticket, record useful progress with `aciddog-task task log {id} \"<summary>\"`, and when complete run `aciddog-task task done {id}`. If handing it off, unassign or reassign the ticket."
+        "You have been assigned ticket {id}. Run `aciddog-task task show {id}` now to read the full ticket (it lists the columns the card can move to and what each stage means). Work only on this ticket and record useful progress with `aciddog-task task log {id} \"<summary>\"`. When your stage is complete, hand the card on with `aciddog-task task move {id} <column-id>` (the board's rightmost column completes it). If you are stuck and need a human, run `aciddog-task task block {id} --reason \"<why>\"` or ask questions with `aciddog-task task ask {id} \"<question>\"` — asking blocks the card until the user answers."
     )
 }
 
@@ -500,11 +601,22 @@ pub async fn column_create_handler(
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let params = pick_with_board(&body, &["name", "after", "status"]);
+    let params = pick_with_board(
+        &body,
+        &[
+            "name",
+            "after",
+            "description",
+            "transitions",
+            "agent",
+            "max_tasks",
+        ],
+    );
     proxy(&state, "column.create", params).await
 }
 
-/// Move a task to another workspace's board. Always attributed to the human.
+/// Move a task to another board — `board` targets any board id, `workspace`
+/// targets that workspace's default board. Always attributed to the human.
 pub async fn task_reassign_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -513,6 +625,31 @@ pub async fn task_reassign_handler(
     let mut params = pick_with_board(&body, &["id"]);
     params["author"] = json!("user");
     proxy(&state, "task.reassign", params).await
+}
+
+/// Unblocking from the web is a human action. The daemon refuses while
+/// unanswered questions remain (answering them is the unblock).
+pub async fn task_unblock_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let mut params = pick(&body, &["id"]);
+    params["author"] = json!("user");
+    proxy(&state, "task.unblock", params).await
+}
+
+/// Submit the user's answers to a card's questions. Answering the last open
+/// question unblocks the card and the daemon mails the assigned agent the
+/// full Q&A.
+pub async fn task_answer_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let mut params = pick(&body, &["id", "answers"]);
+    params["author"] = json!("user");
+    proxy(&state, "task.question.answer", params).await
 }
 
 /// Worklog entries and messages written from the web are always authored by
@@ -552,13 +689,46 @@ mod tests {
     #[test]
     fn notification_event_maps_kinds() {
         let ev = notification_event(
-            r#"{"jsonrpc":"2.0","method":"event","params":{"seq":7,"kind":"task.moved","payload":{"task":{}}}}"#,
+            r#"{"jsonrpc":"2.0","method":"event","params":{"seq":7,"kind":"task.moved","payload":{"task":{"board":"b-1"}}}}"#,
         )
         .unwrap();
         assert_eq!(ev["kind"], "task.moved");
         assert_eq!(ev["seq"], 7);
+        assert_eq!(ev["board"], "b-1");
         assert!(notification_event(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#).is_none());
         assert!(notification_event("not json").is_none());
+    }
+
+    #[test]
+    fn dispatch_request_fires_only_for_unassigned_entry_into_bound_column() {
+        let line = |kind: &str, agent: &str, assignee: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"event","params":{{"seq":1,"kind":"{kind}","payload":{{"task":{{"id":"t-1","board":"b-1","assignee":{assignee}}},"column_agent":{agent},"workspace":"ws1"}}}}}}"#
+            )
+        };
+        assert_eq!(
+            dispatch_request(&line("task.moved", "\"worker\"", "null")),
+            Some(("t-1".into(), "worker".into()))
+        );
+        assert_eq!(
+            dispatch_request(&line("task.created", "\"worker\"", "null")),
+            Some(("t-1".into(), "worker".into()))
+        );
+        // A dequeued card entering a free WIP slot dispatches like a move.
+        assert_eq!(
+            dispatch_request(&line("task.dequeued", "\"worker\"", "null")),
+            Some(("t-1".into(), "worker".into()))
+        );
+        // No binding, already assigned, or an unrelated kind → no dispatch.
+        assert_eq!(dispatch_request(&line("task.moved", "null", "null")), None);
+        assert_eq!(
+            dispatch_request(&line("task.moved", "\"worker\"", "\"a-1\"")),
+            None
+        );
+        assert_eq!(
+            dispatch_request(&line("task.updated", "\"worker\"", "null")),
+            None
+        );
     }
 
     #[test]
@@ -566,7 +736,9 @@ mod tests {
         let notice = pinned_ticket_notice("t-123");
         assert!(notice.contains("aciddog-task task show t-123"));
         assert!(notice.contains("aciddog-task task log t-123"));
-        assert!(notice.contains("aciddog-task task done t-123"));
+        assert!(notice.contains("aciddog-task task move t-123"));
+        assert!(notice.contains("aciddog-task task block t-123"));
+        assert!(notice.contains("aciddog-task task ask t-123"));
     }
 
     #[test]
@@ -581,6 +753,12 @@ mod tests {
         let body = json!({"title": "x", "workspace": "ws1", "evil": true});
         let picked = pick_with_board(&body, &["title"]);
         assert_eq!(picked, json!({"title": "x", "board": "ws1"}));
+        // An explicit board id wins over the workspace fallback.
+        let body = json!({"title": "x", "workspace": "ws1", "board": "b-2"});
+        assert_eq!(
+            pick_with_board(&body, &["title"]),
+            json!({"title": "x", "board": "b-2"})
+        );
         // Absent workspace stays absent — the daemon reports the missing param.
         assert_eq!(pick_with_board(&json!({}), &["title"]), json!({}));
     }
@@ -656,11 +834,13 @@ mod tests {
         let bus = EventBus::new();
         let mut rx = bus.subscribe();
         let (tx, mut available) = watch::channel(false);
+        let (dispatch_tx, _dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(subscriber(
             sock,
             bus,
             tx,
             std::sync::Arc::new(tokio::sync::Notify::new()),
+            dispatch_tx,
         ));
 
         // Connected → available flips true and the daemon event arrives.

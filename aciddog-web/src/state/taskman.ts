@@ -11,6 +11,7 @@ import { createStore, reconcile } from 'solid-js/store';
 import {
   taskAgents,
   taskBoard,
+  taskBoards,
   taskGet,
   taskInfo,
   taskMailAck,
@@ -18,7 +19,43 @@ import {
   taskUnread,
   taskdUnavailable,
 } from '../api/client';
-import type { TaskAgent, TaskColumn, TaskItem, TaskMessage, TaskTag } from '../api/types';
+import type {
+  TaskAgent,
+  TaskBoardMeta,
+  TaskColumn,
+  TaskItem,
+  TaskMessage,
+  TaskTag,
+} from '../api/types';
+
+// The board's done column is its rightmost (highest order) — entering it
+// completes a card. Mirrors the daemon's `Store::done_column`.
+export const doneColumnId = (columns: TaskColumn[]): string | null =>
+  columns.reduce<TaskColumn | null>((max, c) => (!max || c.order > max.order ? c : max), null)
+    ?.id ?? null;
+
+// Columns a card may move to from `fromId`: the column's explicit
+// `transitions` list when set, else its order-adjacent neighbors. Mirrors
+// the daemon's `Store::allowed_transitions`.
+export const allowedTransitions = (columns: TaskColumn[], fromId: string): TaskColumn[] => {
+  const sorted = [...columns].sort((a, b) => a.order - b.order);
+  const pos = sorted.findIndex((c) => c.id === fromId);
+  if (pos < 0) return [];
+  const explicit = sorted[pos].transitions;
+  if (explicit != null) {
+    return explicit
+      .map((id) => sorted.find((c) => c.id === id))
+      .filter((c): c is TaskColumn => !!c);
+  }
+  const out: TaskColumn[] = [];
+  if (pos > 0) out.push(sorted[pos - 1]);
+  if (pos + 1 < sorted.length) out.push(sorted[pos + 1]);
+  return out;
+};
+
+// Unanswered questions on a card (the count shown on badges/chips).
+export const unansweredQuestions = (task: TaskItem) =>
+  (task.questions ?? []).filter((q) => !q.answer);
 
 export interface TaskmanState {
   // Daemon reachable (from /api/task/info + `daemon` events). While false the
@@ -26,9 +63,13 @@ export interface TaskmanState {
   available: boolean;
   loaded: boolean;
   error: string | null;
-  // The board being viewed == the active workspace id.
+  // The active workspace and which of its boards is being viewed. A null
+  // board means the workspace's default board (id == workspace id).
   workspace: string | null;
-  // Board-scoped data (this workspace's agents + unscoped ones).
+  board: string | null;
+  // The workspace's boards, default board first.
+  boards: TaskBoardMeta[];
+  // Board-scoped data (agents = this workspace's + unscoped ones).
   columns: TaskColumn[];
   tags: TaskTag[];
   tasks: TaskItem[];
@@ -76,6 +117,8 @@ export function createTaskmanStore() {
     loaded: false,
     error: null,
     workspace: null,
+    board: null,
+    boards: [],
     columns: [],
     tags: [],
     tasks: [],
@@ -115,10 +158,12 @@ export function createTaskmanStore() {
 
   async function loadBoard() {
     const ws = state.workspace;
+    const boardId = state.board;
     if (!ws) return;
-    const board = await guard(() => taskBoard(ws));
-    // The user may have switched workspaces while the fetch was in flight.
-    if (board && state.workspace === ws) {
+    const board = await guard(() => taskBoard(ws, boardId ?? undefined));
+    // The user may have switched workspaces/boards while the fetch was in
+    // flight.
+    if (board && state.workspace === ws && state.board === boardId) {
       setState({
         columns: board.columns ?? [],
         tags: board.tags ?? [],
@@ -126,6 +171,21 @@ export function createTaskmanStore() {
         agents: board.agents ?? [],
         loaded: true,
       });
+    }
+  }
+
+  async function loadBoards() {
+    const ws = state.workspace;
+    if (!ws) return;
+    const boards = await guard(() => taskBoards(ws));
+    if (boards && state.workspace === ws) {
+      setState('boards', boards);
+      // The viewed board may have been deleted under us → fall back to the
+      // default board (null pointer).
+      if (state.board && !boards.some((b) => b.id === state.board)) {
+        setState('board', null);
+        void loadBoard();
+      }
     }
   }
 
@@ -165,16 +225,19 @@ export function createTaskmanStore() {
   }
 
   async function loadAll() {
-    await Promise.all([loadBoard(), loadAgents(), loadUnread(), loadUserInbox()]);
+    await Promise.all([loadBoard(), loadBoards(), loadAgents(), loadUnread(), loadUserInbox()]);
     await Promise.all([loadThread(), loadDetail()]);
   }
 
-  // Point the store at a workspace's board. Called from App.tsx whenever the
-  // active workspace changes; resets board-scoped state and refetches.
+  // Point the store at a workspace. Called from App.tsx whenever the active
+  // workspace changes; resets board-scoped state (back to the workspace's
+  // default board) and refetches.
   function setWorkspace(id: string | null) {
     if (state.workspace === id) return;
     setState({
       workspace: id,
+      board: null,
+      boards: [],
       columns: [],
       tags: [],
       tasks: [],
@@ -185,7 +248,29 @@ export function createTaskmanStore() {
       selectedBox: null,
       thread: [],
     });
-    if (id && state.available) void loadBoard();
+    if (id && state.available) void Promise.all([loadBoard(), loadBoards()]);
+  }
+
+  // Switch to another board of the current workspace (null = default board).
+  function setBoard(id: string | null) {
+    const next = id === state.workspace ? null : id; // default board == workspace id
+    if (state.board === next) return;
+    setState({
+      board: next,
+      columns: [],
+      tags: [],
+      tasks: [],
+      loaded: false,
+      detailId: null,
+      detail: null,
+    });
+    if (state.workspace && state.available) void loadBoard();
+  }
+
+  // The id the active board actually has on the wire (the default board's id
+  // is the workspace id).
+  function activeBoardId(): string | null {
+    return state.board ?? state.workspace;
   }
 
   // Re-check daemon availability and reload when it's up. Called on first
@@ -227,6 +312,7 @@ export function createTaskmanStore() {
       const jobs: Promise<void>[] = [];
       if (wants('task.') || wants('column.') || wants('tag.') || wants('board.') || wants('agent.'))
         jobs.push(loadBoard());
+      if (wants('board.')) jobs.push(loadBoards());
       if (wants('agent.')) jobs.push(loadAgents());
       if (wants('message.')) jobs.push(loadUnread(), loadUserInbox(), loadThread());
       if (wants('task.')) jobs.push(loadDetail());
@@ -298,6 +384,8 @@ export function createTaskmanStore() {
     stop,
     loadAll,
     setWorkspace,
+    setBoard,
+    activeBoardId,
     notifyTaskChanged,
     openTask,
     openBox,
