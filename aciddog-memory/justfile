@@ -1,6 +1,10 @@
 set unstable
 
-root := justfile_directory()
+# source_directory(), not justfile_directory(): under `mod` loading from the
+# workspace root, justfile_directory() is the *root* justfile's directory, so
+# every --manifest-path pointed at the virtual workspace manifest and broke
+# `just aciddog-memory check`.
+root := source_directory()
 target := root / ".." / "target"
 
 check:
