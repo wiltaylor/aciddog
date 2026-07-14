@@ -22,6 +22,10 @@ pub struct LaunchCtx<'a> {
     /// Initial interactive prompt; empty = unset. Handlers map it to the
     /// harness's flag or trailing positional.
     pub prompt: &'a str,
+    /// Session is task-daemon driven (taskbridge activation resolved), so
+    /// interactive-only tools that wait on a terminal user should be
+    /// disabled — questions go through `aciddog-task task ask`.
+    pub task_session: bool,
 }
 
 #[derive(Debug)]

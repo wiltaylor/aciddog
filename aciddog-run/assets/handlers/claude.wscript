@@ -77,6 +77,17 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
         }
     }
 
+    // Task-driven sessions are headless: nobody answers the AskUserQuestion
+    // selector, and the blocked state it causes can never be nudged out of.
+    // Strip the tool so questions go through `aciddog-task task ask` (the
+    // ticket prompt/nudges document it). User args win.
+    if ctx.task_session {
+        if !has_flag(args, ["--disallowedTools"]) {
+            args.push("--disallowedTools")
+            args.push("AskUserQuestion")
+        }
+    }
+
     // If the user passed their own --settings, merge our hooks into it
     // rather than clobbering (claude takes the flag once).
     let merged = our_settings()

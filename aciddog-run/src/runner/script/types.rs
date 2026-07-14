@@ -22,6 +22,9 @@ pub struct Launch {
     pub model: String,
     /// Initial interactive prompt via `run --prompt`; "" = unset.
     pub prompt: String,
+    /// Task-daemon-driven session: handlers should disable tools that wait
+    /// on a terminal user (questions go through `aciddog-task task ask`).
+    pub task_session: bool,
 }
 
 impl From<&LaunchCtx<'_>> for Launch {
@@ -33,6 +36,7 @@ impl From<&LaunchCtx<'_>> for Launch {
             user_args: ctx.user_args.to_vec(),
             model: ctx.model.to_string(),
             prompt: ctx.prompt.to_string(),
+            task_session: ctx.task_session,
         }
     }
 }

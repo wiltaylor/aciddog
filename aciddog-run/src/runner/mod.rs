@@ -150,6 +150,10 @@ fn run_host(
     let socket_path = registry::socket_path(dirs, pid);
     let _ = std::fs::remove_file(&socket_path);
 
+    // Resolved early so launch handlers know this session is task-driven
+    // (they strip interactive-only tools like claude's AskUserQuestion).
+    let task_activation = taskbridge::activation(task_agent, &config.runner.task);
+
     // Per-harness handler script (launch injection, hook mapping, rules,
     // optional automation).
     let adapter: Arc<dyn state::adapter::HarnessAdapter> =
@@ -162,6 +166,7 @@ fn run_host(
         user_args: args,
         model,
         prompt,
+        task_session: task_activation.is_some(),
     };
     let plan = if hooks_wanted {
         adapter.prepare_launch(&launch_ctx)?
@@ -197,7 +202,6 @@ fn run_host(
         .unwrap_or_default();
     let pinned = std::env::var("ACIDDOG_PINNED_AGENT").is_ok_and(|value| value == "1");
     let mail_worker = std::env::var("ACIDDOG_MAIL_WORKER").is_ok_and(|value| value == "1");
-    let task_activation = taskbridge::activation(task_agent, &config.runner.task);
     let task_meta = taskbridge::SessionMeta {
         harness: harness.to_string(),
         cwd: session_cwd.clone(),

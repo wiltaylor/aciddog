@@ -124,6 +124,7 @@ mod tests {
             user_args: vec!["--model".into(), "x".into()],
             model: String::new(),
             prompt: String::new(),
+            task_session: false,
         };
         let plan: Result<types::Plan, String> =
             vm.call_unit(&unit, "prepare_launch", (launch,)).unwrap();

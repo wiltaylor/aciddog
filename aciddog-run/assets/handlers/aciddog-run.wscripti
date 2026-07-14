@@ -9,6 +9,7 @@ struct Launch {
     user_args: List[string],
     model: string,
     prompt: string,
+    task_session: bool,
 }
 
 struct EnvVar {

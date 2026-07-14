@@ -156,6 +156,7 @@ mod tests {
             user_args: args,
             model: "",
             prompt: "",
+            task_session: false,
         }
     }
 
@@ -178,6 +179,7 @@ mod tests {
             user_args: args,
             model,
             prompt,
+            task_session: false,
         };
         HarnessAdapter::prepare_launch(adapter, &ctx).unwrap()
     }
@@ -275,6 +277,39 @@ mod tests {
         assert!(plan.capabilities.hooks);
         assert!(plan.capabilities.waiting_subagents);
         assert!(plan.trust_blocked_from_hooks);
+    }
+
+    #[test]
+    fn claude_task_session_strips_ask_user_question() {
+        let tmp = tempfile::tempdir().unwrap();
+        let task_plan = |args: &[String]| {
+            let ctx = LaunchCtx {
+                task_session: true,
+                ..launch_ctx(tmp.path(), tmp.path(), args)
+            };
+            HarnessAdapter::prepare_launch(&embedded("claude"), &ctx).unwrap()
+        };
+
+        // Task sessions are headless: the tool is removed from the toolset.
+        let p = task_plan(&[]);
+        let i = p
+            .args
+            .iter()
+            .position(|a| a == "--disallowedTools")
+            .unwrap();
+        assert_eq!(p.args[i + 1], "AskUserQuestion");
+
+        // User-provided disallow list wins; ours is not appended twice.
+        let user = vec!["--disallowedTools".to_string(), "WebSearch".to_string()];
+        let p = task_plan(&user);
+        assert_eq!(
+            p.args.iter().filter(|a| *a == "--disallowedTools").count(),
+            1
+        );
+
+        // Interactive (non-task) sessions keep the tool.
+        let p = plan(&embedded("claude"), tmp.path(), tmp.path(), &[]);
+        assert!(!p.args.iter().any(|a| a == "--disallowedTools"));
     }
 
     #[test]
