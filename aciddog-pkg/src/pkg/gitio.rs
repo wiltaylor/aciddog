@@ -50,6 +50,16 @@ pub fn fetch(repo: &Path) -> Result<()> {
         &["fetch", "--quiet", "--tags", "--force", "origin"],
         Some(repo),
     )?;
+    // The cache clone's worktree is machine-owned and only ever READ
+    // (repo.wcl manifests; `git archive` exports are rev-based) — keep it at
+    // the remote head, or upstream manifest changes stay invisible forever
+    // (fetch alone never moves a checkout). Repos cloned while empty have no
+    // origin/HEAD symref yet; re-derive it first. Best-effort: an
+    // empty-still repo just stays empty.
+    let _ = git(&["remote", "set-head", "origin", "--auto"], Some(repo));
+    if let Ok(head) = rev_parse(repo, "origin/HEAD") {
+        let _ = git(&["reset", "--hard", "--quiet", &head], Some(repo));
+    }
     Ok(())
 }
 

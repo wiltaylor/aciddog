@@ -795,3 +795,42 @@ fn status_and_promote_round_trip() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn upstream_manifest_changes_are_visible_after_refresh() {
+    let w = World::new();
+    w.pkg().args(["repo", "add", &w.url()]).assert().success();
+
+    // Upstream publishes a new package (repo.wcl grows an entry) AFTER the
+    // cache clone exists — a plain fetch never updates the worktree the
+    // manifest is read from, so this is the staleness regression.
+    let new_pkg = w.fixture.join("packages/late-arrival");
+    std::fs::create_dir_all(new_pkg.join("skills/late")).unwrap();
+    std::fs::write(new_pkg.join("skills/late/SKILL.md"), "late\n").unwrap();
+    std::fs::write(
+        new_pkg.join("package.wcl"),
+        "package \"late-arrival\" {\n  version = \"0.1.0\"\n  description = \"late\"\n  skill \"late\" { path = \"./skills/late\" }\n}\n",
+    )
+    .unwrap();
+    let repo_wcl = w.fixture.join("repo.wcl");
+    let s = std::fs::read_to_string(&repo_wcl).unwrap().replace(
+        "package \"base-skills\"",
+        "package \"late-arrival\" { path = \"./packages/late-arrival\" }\n  package \"base-skills\"",
+    );
+    std::fs::write(&repo_wcl, s).unwrap();
+    git(&w.fixture, &["add", "."]);
+    git(&w.fixture, &["commit", "--quiet", "-m", "add late-arrival"]);
+    // Resolution prefers the newest semver tag; publish one that has it.
+    git(&w.fixture, &["tag", "v1.2.1"]);
+
+    w.pkg().args(["repo", "refresh"]).assert().success();
+    let out = w.pkg().args(["search", "late-arrival"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("testrepo/late-arrival"), "{stdout}");
+    // And it installs (resolves the new head).
+    w.pkg()
+        .args(["install", "late-arrival", "--harness", "claude"])
+        .assert()
+        .success();
+    assert!(w.home.join(".claude/skills/late/SKILL.md").exists());
+}
