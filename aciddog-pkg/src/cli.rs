@@ -13,8 +13,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
-    /// Emit machine-readable JSON (read commands only: harness list,
-    /// repo list, search, info, list, status, sub list)
+    /// Emit machine-readable JSON (harness list, repo list/inspect, search,
+    /// info, list, status, sub list, package publish)
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -322,6 +322,21 @@ pub enum PackageCmd {
     Lint {
         #[arg(default_value = ".")]
         path: PathBuf,
+    },
+    /// Publish a repo checkout's local edits: lint, version-bump + tag when
+    /// the repo uses semver tags, commit, push
+    Publish {
+        /// The repo checkout (must contain repo.wcl)
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Commit message (default: a generated summary)
+        #[arg(long, short = 'm', allow_hyphen_values = true)]
+        message: Option<String>,
+        #[arg(long, value_parser = ["patch", "minor", "major", "none"], default_value = "patch")]
+        bump: String,
+        /// Report what would be pushed without changing anything
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Scaffold an item into a package and register it in package.wcl.
     /// mcps/settings have no backing files — edit package.wcl directly.

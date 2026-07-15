@@ -172,6 +172,41 @@ pub fn commit(worktree: &Path, message: &str) -> Result<String> {
     rev_parse(worktree, "HEAD")
 }
 
+/// Changed paths (staged, unstaged and untracked) relative to the repo
+/// root. `-z` output: NUL-separated, unquoted; rename entries carry the new
+/// path first and the old path as a following NUL field. Uses an untrimmed
+/// read: porcelain status columns may BE spaces (" M path") and `git()`'s
+/// trim would eat the first entry's status field.
+pub fn status_porcelain(repo: &Path) -> Result<Vec<String>> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.args(["status", "--porcelain", "-z"]);
+    let out = cmd
+        .output()
+        .context("failed to run git (is it installed?)")?;
+    if !out.status.success() {
+        bail!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut out = Vec::new();
+    let mut fields = raw.split('\0').filter(|s| !s.is_empty());
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let (status, path) = entry.split_at(3);
+        out.push(path.to_string());
+        if status.starts_with('R') || status.starts_with('C') {
+            fields.next(); // the rename/copy source path — not a change site
+        }
+    }
+    Ok(out)
+}
+
 pub fn tag_exists(repo: &Path, name: &str) -> Result<bool> {
     let (ok, _) = git_status(
         &[

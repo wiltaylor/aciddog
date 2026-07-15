@@ -403,7 +403,8 @@ pub fn list(ctx: &Ctx, available: bool, json: bool) -> Result<()> {
                     .map(|d| d.targets.keys().cloned().collect())
                     .unwrap_or_default();
                 serde_json::json!({
-                    "name": p.name, "version": p.version, "rev": p.rev, "deployed": deployed,
+                    "name": p.name, "repo": p.repo, "version": p.version,
+                    "rev": p.rev, "deployed": deployed,
                 })
             })
             .collect();

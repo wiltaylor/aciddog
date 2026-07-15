@@ -457,6 +457,8 @@ fn sub_scope_lifecycle() {
     assert!(stdout.contains("\"account\": \"work\""), "{stdout}");
     assert!(stdout.contains("\"scope\": \"sub\""), "{stdout}");
     assert!(stdout.contains("rust-dev"), "{stdout}");
+    // Rows carry their source repo (drives publish fan-out targeting).
+    assert!(stdout.contains("\"repo\": \"testrepo\""), "{stdout}");
 
     // sub list enumerates the pair.
     let out = w.pkg().args(["sub", "list", "--json"]).output().unwrap();
@@ -971,4 +973,145 @@ fn repo_inspect_and_authoring_scaffolds() {
         .unwrap();
     assert_eq!(fresh["skills"][0]["name"], "greeter");
     assert_eq!(fresh["hooks"][0]["event"], "post_tool");
+}
+
+#[test]
+fn publish_round_trip_from_a_checkout() {
+    let w = World::new();
+    let base = w.home.parent().unwrap();
+
+    // Bare origin + a working clone (the "draft" checkout).
+    let origin = base.join("pub-origin.git");
+    git(
+        &w.fixture,
+        &["clone", "--quiet", "--bare", ".", origin.to_str().unwrap()],
+    );
+    let draft = base.join("draft");
+    git(
+        origin.parent().unwrap(),
+        &[
+            "clone",
+            "--quiet",
+            origin.to_str().unwrap(),
+            draft.to_str().unwrap(),
+        ],
+    );
+
+    // Clean checkout refuses.
+    w.pkg()
+        .args(["package", "publish", "--dir", draft.to_str().unwrap()])
+        .assert()
+        .failure();
+
+    // Author a change + a brand-new package via the authoring commands.
+    std::fs::write(
+        draft.join("packages/base-skills/skills/basics/SKILL.md"),
+        "---\nname: basics\ndescription: better\n---\nBetter basics.\n",
+    )
+    .unwrap();
+    w.pkg()
+        .args([
+            "repo",
+            "add-package",
+            "brand-new",
+            "--dir",
+            draft.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    // Tagged repo: --bump none is refused (push would be invisible).
+    let out = w
+        .pkg()
+        .args([
+            "package",
+            "publish",
+            "--dir",
+            draft.to_str().unwrap(),
+            "--bump",
+            "none",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invisible"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Dry run mutates nothing.
+    w.pkg()
+        .args([
+            "package",
+            "publish",
+            "--dir",
+            draft.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .assert()
+        .success();
+    let tags = Command::new("git")
+        .arg("-C")
+        .arg(&origin)
+        .args(["tag", "--list"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&tags.stdout).contains("v1.2.1"));
+
+    // Publish for real: bumps touched packages, tags v1.2.1, pushes.
+    let out = w
+        .pkg()
+        .args([
+            "package",
+            "publish",
+            "--dir",
+            draft.to_str().unwrap(),
+            "-m",
+            "authored",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["tag"], "v1.2.1", "{v}");
+    let names: Vec<&str> = v["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"base-skills"), "{names:?}");
+    assert!(names.contains(&"brand-new"), "{names:?}");
+    // rust-dev was untouched: no bump for it.
+    assert!(!names.contains(&"rust-dev"), "{names:?}");
+    assert_eq!(v["repo_manifest_changed"], true); // repo.wcl gained brand-new
+
+    // Origin has the tag, the edit, and the bumped manifests.
+    let show = |path: &str| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&origin)
+            .args(["show", &format!("v1.2.1:{path}")])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    assert!(show("packages/base-skills/skills/basics/SKILL.md").contains("Better basics"));
+    assert!(show("packages/base-skills/package.wcl").contains("\"1.0.1\""));
+    assert!(show("packages/brand-new/package.wcl").contains("\"0.1.1\""));
+    assert!(show("repo.wcl").contains("brand-new"));
+
+    // A fresh install of the new package from the pushed tag works.
+    w.pkg()
+        .args(["repo", "add", &format!("file://{}", origin.display())])
+        .assert()
+        .success();
+    let out = w.pkg().args(["search", "brand-new"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("brand-new"));
 }

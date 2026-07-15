@@ -37,7 +37,7 @@ impl Bump {
         }
     }
 
-    fn apply(&self, v: &semver::Version) -> semver::Version {
+    pub(crate) fn apply(&self, v: &semver::Version) -> semver::Version {
         match self {
             Bump::Patch => semver::Version::new(v.major, v.minor, v.patch + 1),
             Bump::Minor => semver::Version::new(v.major, v.minor + 1, 0),
@@ -327,7 +327,12 @@ fn resolve_pkg_rel(pkg_dir: &Path, rel: &str) -> Result<PathBuf> {
 /// Replace the first `version = "<old>"` in package.wcl with the new value.
 /// Line-based on purpose: the file is hand-authored and must keep its
 /// comments and formatting.
-fn bump_manifest_version(manifest_path: &Path, old: &str, new: &semver::Version) -> Result<()> {
+/// Also used by authoring::package_publish for its per-package bumps.
+pub(crate) fn bump_manifest_version(
+    manifest_path: &Path,
+    old: &str,
+    new: &semver::Version,
+) -> Result<()> {
     let content = std::fs::read_to_string(manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
     let mut replaced = false;

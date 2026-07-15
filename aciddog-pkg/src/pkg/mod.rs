@@ -191,10 +191,28 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
             ops::doctor(&ctx, matrix)
         }
         Command::Package(pkg) => {
-            no_json(json)?;
+            // publish reports a machine-readable result; the rest are
+            // text-only mutations.
+            if !matches!(pkg, PackageCmd::Publish { .. }) {
+                no_json(json)?;
+            }
             match pkg {
                 PackageCmd::New { name } => ops::package_new(&name),
                 PackageCmd::Lint { path } => ops::package_lint(&path),
+                PackageCmd::Publish {
+                    dir,
+                    message,
+                    bump,
+                    dry_run,
+                } => authoring::package_publish(
+                    &dir,
+                    &authoring::PublishOpts {
+                        message,
+                        bump: promote::Bump::parse(&bump).expect("clap value_parser"),
+                        dry_run,
+                        json,
+                    },
+                ),
                 PackageCmd::Add {
                     kind,
                     name,

@@ -334,6 +334,171 @@ pub fn package_add_item(pkg_dir: &Path, kind: &str, name: &str, event: &str) -> 
     Ok(())
 }
 
+// ---- publish ------------------------------------------------------------------
+
+pub struct PublishOpts {
+    pub message: Option<String>,
+    pub bump: super::promote::Bump,
+    pub dry_run: bool,
+    pub json: bool,
+}
+
+/// Publish a repo checkout's local edits: lint the touched packages, bump
+/// versions + tag when the repo uses semver tags (resolution pins the newest
+/// tag — an untagged push would be invisible), commit everything, push.
+///
+/// This is the checkout-native counterpart of `promote` (which works from
+/// deploy state); only the version-edit and gitio helpers are shared.
+pub fn package_publish(dir: &Path, opts: &PublishOpts) -> Result<()> {
+    use super::promote::Bump;
+
+    let manifest = load::load_repo_manifest(dir)
+        .with_context(|| format!("{} does not contain a valid repo.wcl", dir.display()))?;
+    let changed = super::gitio::status_porcelain(dir)?;
+    if changed.is_empty() {
+        bail!("nothing to publish — the checkout is clean");
+    }
+
+    // Map changed paths onto declared packages; anything else is repo-level.
+    let norm = |p: &str| -> String { p.trim_start_matches("./").trim_end_matches('/').to_string() };
+    let mut touched: Vec<&RepoPackageDecl> = Vec::new();
+    let mut repo_level = false;
+    for path in &changed {
+        let hit = manifest.packages.iter().find(|decl| {
+            let prefix = norm(&decl.path);
+            path == &prefix || path.starts_with(&format!("{prefix}/"))
+        });
+        match hit {
+            Some(decl) => {
+                if !touched.iter().any(|d| d.name == decl.name) {
+                    touched.push(decl);
+                }
+            }
+            None => repo_level = true,
+        }
+    }
+
+    // Lint every touched package before anything mutates.
+    let mut manifests: Vec<(String /*name*/, std::path::PathBuf, PackageManifest)> = Vec::new();
+    for decl in &touched {
+        let pkg_dir = dir.join(norm(&decl.path));
+        let m = load::load_package(&pkg_dir)
+            .with_context(|| format!("package '{}' does not lint — fix it first", decl.name))?;
+        manifests.push((decl.name.clone(), pkg_dir, m));
+    }
+
+    // Tag policy: a tagged repo needs a new tag or the push is invisible.
+    let newest = super::gitio::newest_semver_tag(dir)?;
+    let tag_name: Option<String> = match &newest {
+        Some(t) => {
+            if opts.bump == Bump::None {
+                bail!(
+                    "this repo resolves packages from its newest semver tag ({t}); \
+                     an untagged push would be invisible — pick --bump patch/minor/major"
+                );
+            }
+            let base = semver::Version::parse(t.trim_start_matches('v'))
+                .with_context(|| format!("newest tag '{t}' is not semver"))?;
+            let next = opts.bump.apply(&base);
+            let tag = if t.starts_with('v') {
+                format!("v{next}")
+            } else {
+                next.to_string()
+            };
+            if super::gitio::tag_exists(dir, &tag)? {
+                bail!("tag {tag} already exists — pick a different --bump");
+            }
+            Some(tag)
+        }
+        None => None,
+    };
+
+    // Planned per-package version bumps (applied only on a real run).
+    let mut bumps: Vec<(String, String, String)> = Vec::new(); // name, old, new
+    if opts.bump != Bump::None {
+        for (name, _, m) in &manifests {
+            let old = semver::Version::parse(&m.version)
+                .with_context(|| format!("package '{name}' has a non-semver version"))?;
+            bumps.push((
+                name.clone(),
+                m.version.clone(),
+                opts.bump.apply(&old).to_string(),
+            ));
+        }
+    }
+
+    if opts.dry_run {
+        println!("would publish from {}:", manifest.name);
+        for path in &changed {
+            println!("  changed {path}");
+        }
+        for (name, old, new) in &bumps {
+            println!("  bump {name} {old} -> {new}");
+        }
+        if let Some(tag) = &tag_name {
+            println!("  tag {tag}");
+        }
+        return Ok(());
+    }
+
+    for ((_, pkg_dir, m), (_, old, new)) in manifests.iter().zip(&bumps) {
+        super::promote::bump_manifest_version(
+            &pkg_dir.join("package.wcl"),
+            old,
+            &semver::Version::parse(new).expect("computed above"),
+        )?;
+        load::load_package(pkg_dir)
+            .with_context(|| format!("version bump broke '{}' (unexpected)", m.name))?;
+    }
+
+    let branch = super::gitio::default_branch(dir)?;
+    super::gitio::add_all(dir, ".")?;
+    if !super::gitio::has_staged_changes(dir)? {
+        bail!("nothing to publish — changes are byte-identical to upstream");
+    }
+    let message = opts.message.clone().unwrap_or_else(|| {
+        let names: Vec<&str> = touched.iter().map(|d| d.name.as_str()).collect();
+        if names.is_empty() {
+            format!("publish {} updates", manifest.name)
+        } else {
+            format!("publish {}", names.join(", "))
+        }
+    });
+    let sha = super::gitio::commit(dir, &message)?;
+    let mut refspecs = vec![format!("{sha}:refs/heads/{branch}")];
+    if let Some(tag) = &tag_name {
+        super::gitio::tag(dir, tag, &sha)?;
+        refspecs.push(format!("refs/tags/{tag}"));
+    }
+    let refs: Vec<&str> = refspecs.iter().map(String::as_str).collect();
+    super::gitio::push(dir, &refs)?;
+
+    if opts.json {
+        let out = serde_json::json!({
+            "repo": manifest.name,
+            "branch": branch,
+            "sha": sha,
+            "tag": tag_name,
+            "packages": bumps.iter().map(|(name, old, new)| serde_json::json!({
+                "name": name, "old_version": old, "version": new,
+            })).collect::<Vec<_>>(),
+            "repo_manifest_changed": repo_level,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!(
+            "published {} ({}) to origin/{branch}{}",
+            manifest.name,
+            &sha[..12],
+            tag_name
+                .as_deref()
+                .map(|t| format!(", tag {t}"))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
