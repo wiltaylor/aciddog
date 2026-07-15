@@ -54,9 +54,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aciddog-merge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "toml_edit",
+]
+
+[[package]]
 name = "aciddog-pkg"
 version = "0.1.0"
 dependencies = [
+ "aciddog-merge",
  "anyhow",
  "assert_cmd",
  "chrono",

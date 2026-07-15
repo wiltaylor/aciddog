@@ -10,11 +10,11 @@
 //! for claude's hooks.<Event> arrays where clobbering user hooks would be
 //! hostile.
 
-pub mod json;
-pub mod toml;
-pub mod yaml;
+mod json;
+mod toml;
+mod yaml;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -87,6 +87,23 @@ pub fn remove_settings(
         Fmt::Yaml => yaml::remove(current, written, force)?,
     };
     Ok(Some(out))
+}
+
+/// Parse a settings file's content into a JSON value, per format. Used by
+/// callers that treat one file as a fragment to merge into another (e.g.
+/// subman composing a per-subscription overlay over the global settings).
+pub fn parse_to_value(fmt: Fmt, content: &str) -> Result<Value> {
+    match fmt {
+        Fmt::Json if content.trim().is_empty() => Ok(Value::Object(Default::default())),
+        Fmt::Json => serde_json::from_str(content).context("content is not valid JSON"),
+        Fmt::Toml => toml::parse_to_json(content),
+        Fmt::Yaml if content.trim().is_empty() => Ok(Value::Object(Default::default())),
+        Fmt::Yaml => {
+            let y: serde_yaml_ng::Value =
+                serde_yaml_ng::from_str(content).context("content is not valid YAML")?;
+            serde_json::to_value(y).context("YAML did not convert to JSON")
+        }
+    }
 }
 
 /// Decompose a fragment into leaf paths. Arrays and scalars are leaves;
@@ -296,6 +313,21 @@ mod tests {
     }
 
     #[test]
+    fn marked_array_force_from_empty_previous_replaces_by_marker() {
+        // Materialize-time composition path: previous=[] and force=true must
+        // still replace same-marker entries instead of duplicating them.
+        let fragment = json!({
+            "hooks": {"Stop": [
+                {"_aicore": "pkg/fmt-on-stop", "hooks": [{"command": "cargo fmt"}]}
+            ]}
+        });
+        let out = merge_settings(Fmt::Json, None, &fragment, &[], true).unwrap();
+        let out2 = merge_settings(Fmt::Json, Some(&out.content), &fragment, &[], true).unwrap();
+        let v: Value = serde_json::from_str(&out2.content).unwrap();
+        assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn toml_merge_preserves_comments() {
         let current = "# my precious comment\nmodel = \"gpt-5\"\n\n[projects.\"/home/x\"]\ntrust_level = \"trusted\" # inline note\n";
         let fragment = json!({"sandbox_mode": "workspace-write", "tui": {"theme": "dark"}});
@@ -360,5 +392,20 @@ mod tests {
         let out = merge_settings(Fmt::Json, None, &json!({"a": 1}), &[], false).unwrap();
         let v: Value = serde_json::from_str(&out.content).unwrap();
         assert_eq!(v, json!({"a": 1}));
+    }
+
+    #[test]
+    fn parse_to_value_round_trips_each_format() {
+        let v = parse_to_value(Fmt::Json, r#"{"a": {"b": 1}}"#).unwrap();
+        assert_eq!(v["a"]["b"], 1);
+        assert_eq!(parse_to_value(Fmt::Json, "  ").unwrap(), json!({}));
+
+        let v = parse_to_value(Fmt::Toml, "x = 1\n[tui]\ntheme = \"dark\"\n").unwrap();
+        assert_eq!(v["x"], 1);
+        assert_eq!(v["tui"]["theme"], "dark");
+
+        let v = parse_to_value(Fmt::Yaml, "a:\n  b: 1\n").unwrap();
+        assert_eq!(v["a"]["b"], 1);
+        assert_eq!(parse_to_value(Fmt::Yaml, "").unwrap(), json!({}));
     }
 }

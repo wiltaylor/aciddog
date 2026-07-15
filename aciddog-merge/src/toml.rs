@@ -72,6 +72,12 @@ pub fn remove(current: &str, written: &[Written], force: bool) -> Result<MergeOu
     })
 }
 
+/// Parse a whole TOML document into a JSON value (for fragment-style reads).
+pub(crate) fn parse_to_json(content: &str) -> Result<Value> {
+    let doc: DocumentMut = content.parse().context("content is not valid TOML")?;
+    item_to_json(doc.as_item()).context("TOML did not convert to JSON")
+}
+
 fn pointer_segments(pointer: &str) -> Vec<String> {
     pointer
         .split('/')
@@ -98,7 +104,18 @@ fn item_to_json(item: &Item) -> Option<Value> {
             }
             Some(Value::Object(map))
         }
-        _ => None,
+        Item::ArrayOfTables(tables) => {
+            let mut arr = Vec::new();
+            for t in tables.iter() {
+                let mut map = serde_json::Map::new();
+                for (k, v) in t.iter() {
+                    map.insert(k.to_string(), item_to_json(v)?);
+                }
+                arr.push(Value::Object(map));
+            }
+            Some(Value::Array(arr))
+        }
+        Item::None => None,
     }
 }
 
