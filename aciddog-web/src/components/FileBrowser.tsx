@@ -2,6 +2,7 @@ import { createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid
 import { ChevronRight, Folder, File as FileIcon, PanelLeft } from 'lucide-solid';
 import { EditorView, basicSetup } from 'codemirror';
 import { keymap } from '@codemirror/view';
+import { indentWithTab } from '@codemirror/commands';
 import { Compartment, EditorState } from '@codemirror/state';
 import { LanguageDescription } from '@codemirror/language';
 import { languages } from '@codemirror/language-data';
@@ -314,6 +315,9 @@ export function CodeEdit(props: {
         }),
         // preventDefault stops the browser's own Save dialog; onSave reads
         // the parent's draft signal so it never closes over stale text.
+        // indentWithTab: CodeMirror leaves Tab unbound by default (focus
+        // accessibility) — in an editor pane Tab must indent (Esc then Tab
+        // still moves focus).
         keymap.of([
           {
             key: 'Mod-s',
@@ -323,6 +327,7 @@ export function CodeEdit(props: {
               return true;
             },
           },
+          indentWithTab,
         ]),
       ],
     });

@@ -59,7 +59,9 @@ export default function Settings(props: {
         <h1>Settings</h1>
       </div>
 
-      <div class="settings-layout">
+      {/* The Packages page hosts the authoring tree+editor: give it the full
+          viewport width instead of the readable-column cap. */}
+      <div class="settings-layout" classList={{ 'is-wide': page() === 'packages' }}>
         <nav class="settings-nav">
           <div class="eyebrow">Packages</div>
           <a classList={{ 'is-active': page() === 'packages' }} onClick={() => setPage('packages')}>
