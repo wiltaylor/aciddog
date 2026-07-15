@@ -42,6 +42,7 @@ COPY --from=forge . /work/forge
 WORKDIR /work/aciddog
 COPY Cargo.toml Cargo.lock ./
 COPY aciddog-run/ ./aciddog-run/
+COPY aciddog-merge/ ./aciddog-merge/
 COPY aciddog-pkg/ ./aciddog-pkg/
 COPY aciddog-subman/ ./aciddog-subman/
 COPY aciddog-task/ ./aciddog-task/
