@@ -26,9 +26,18 @@ pub struct AgentDef {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// aciddog-subman account instances run under (provider implied by the
+    /// harness); None = the globally active account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<String>,
     /// Vault capabilities injected into instances of this definition.
     #[serde(default)]
     pub vaults: Vec<VaultGrant>,
+    /// Harness tool ids disabled for instances of this definition (ids from
+    /// `aciddog-pkg harness tools`; unknown ids are kept — dropping them
+    /// would silently widen permissions).
+    #[serde(default)]
+    pub disabled_tools: Vec<String>,
     /// Keep one workspace-scoped instance running continuously.
     #[serde(default)]
     pub pinned: bool,
@@ -204,6 +213,7 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
             prompt: field("prompt")
                 .map(|p| p.trim_end_matches('\n').to_string())
                 .filter(|s| !s.is_empty()),
+            subscription: field("subscription").filter(|s| !s.is_empty()),
             vaults: block.blocks().filter(|b| b.kind() == "vault").filter_map(|grant| {
                 let selector = grant.labels().ok()?.into_iter().next().as_ref().and_then(as_string)?;
                 let access = grant.field("access").and_then(|f| f.value().ok()).and_then(as_string)?;
@@ -213,6 +223,23 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
                 }
                 Some(VaultGrant { vault: selector, access })
             }).collect(),
+            disabled_tools: {
+                let mut tools: Vec<String> = block
+                    .field("disabled_tools")
+                    .and_then(|f| f.value().ok())
+                    .map(|value| match value {
+                        Value::List(items) => items
+                            .iter()
+                            .filter_map(as_string)
+                            .filter(|s| !s.is_empty())
+                            .collect(),
+                        _ => Vec::new(),
+                    })
+                    .unwrap_or_default();
+                let mut seen = std::collections::HashSet::new();
+                tools.retain(|t| seen.insert(t.clone()));
+                tools
+            },
             pinned: bool_field("pinned").unwrap_or(false),
         });
     }
@@ -345,8 +372,22 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         if let Some(model) = &agent.model {
             content.push_str(&format!("  model = {}\n", quote(model)));
         }
+        if let Some(subscription) = &agent.subscription {
+            content.push_str(&format!("  subscription = {}\n", quote(subscription)));
+        }
         if let Some(prompt) = &agent.prompt {
             content.push_str(&format!("  prompt = {}\n", prompt_literal(prompt)));
+        }
+        if !agent.disabled_tools.is_empty() {
+            content.push_str(&format!(
+                "  disabled_tools = [{}]\n",
+                agent
+                    .disabled_tools
+                    .iter()
+                    .map(|t| quote(t))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if agent.pinned {
             content.push_str("  pinned = true\n");
@@ -602,10 +643,12 @@ mod tests {
                 harness: "claude".into(),
                 model: Some("claude-sonnet-5".into()),
                 prompt: Some("You are testbot.\nReply \"briefly\" — with ${care}.".into()),
+                subscription: Some("work-account".into()),
                 vaults: vec![VaultGrant {
                     vault: "global/shared".into(),
                     access: "read".into(),
                 }],
+                disabled_tools: vec!["WebSearch".into(), "Bash".into()],
                 pinned: true,
             },
             AgentDef {
@@ -613,7 +656,9 @@ mod tests {
                 harness: "codex".into(),
                 model: None,
                 prompt: Some("one line with \\backslash".into()),
+                subscription: None,
                 vaults: Vec::new(),
+                disabled_tools: Vec::new(),
                 pinned: false,
             },
         ];
@@ -647,7 +692,9 @@ mod tests {
             harness: "claude".into(),
             model: None,
             prompt: None,
+            subscription: None,
             vaults: Vec::new(),
+            disabled_tools: Vec::new(),
             pinned: false,
         };
         upsert_agent(&ws.root, def.clone(), None).unwrap();

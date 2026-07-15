@@ -49,6 +49,7 @@ export default function TabStrip(props: { session: SessionStore }) {
               binary: null,
               system_managed: false,
               version: null,
+              tools: [],
             })),
           ),
         )

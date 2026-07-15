@@ -1,15 +1,21 @@
 import { createEffect, createMemo, createSignal, For, onMount, Show } from 'solid-js';
-import { Download, Plus, RefreshCw, Trash2 } from 'lucide-solid';
+import { Download, Plus, RefreshCw, ScanSearch, Trash2, X } from 'lucide-solid';
 
 import { Badge, Button, Card, Input } from '@forge/ui';
 import {
   submanAccounts,
+  submanDiscoverModels,
   submanImport,
   submanLoginKey,
   submanRemove,
+  submanSetModels,
   submanSwitch,
 } from '../../api/client';
-import { SUBMAN_PROVIDERS, SUBMAN_LOGIN_PROVIDERS } from '../../api/types';
+import {
+  SUBMAN_PROVIDERS,
+  SUBMAN_LOGIN_PROVIDERS,
+  SUBMAN_DISCOVER_PROVIDERS,
+} from '../../api/types';
 import type { SubmanAccount, SubmanProvider, SubmanUsageReport } from '../../api/types';
 import { loadUsage, usageLoading, usageReports } from '../../state/subman';
 import type { createSessionStore } from '../../state/session';
@@ -181,6 +187,7 @@ export default function SubscriptionsPanel(props: {
                     <tr>
                       <th>Account</th>
                       <th>Plan</th>
+                      <th>Models</th>
                       <th>Usage</th>
                       <th />
                     </tr>
@@ -203,6 +210,43 @@ export default function SubscriptionsPanel(props: {
                             </Show>
                           </td>
                           <td>{a.plan ?? '—'}</td>
+                          <td>
+                            <ModelsEditor
+                              busy={busy() !== null}
+                              models={a.models ?? []}
+                              onChange={(models) =>
+                                void run(
+                                  `models-${provider}-${a.name}`,
+                                  () => submanSetModels(provider, a.name, models),
+                                  `Updated ${provider}/${a.name} models`,
+                                )
+                              }
+                            />
+                            <Show when={SUBMAN_DISCOVER_PROVIDERS.includes(provider)}>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={ScanSearch}
+                                disabled={busy() !== null || (provider === 'copilot' && !a.active)}
+                                title={
+                                  provider === 'copilot' && !a.active
+                                    ? 'Copilot discovery reads the live login — make the account active first'
+                                    : 'Scrape the model list from the harness (spawns a headless session; can take a couple of minutes)'
+                                }
+                                onClick={() =>
+                                  void run(
+                                    `discover-${provider}-${a.name}`,
+                                    () => submanDiscoverModels(provider, a.name),
+                                    `Discovered ${provider}/${a.name} models`,
+                                  )
+                                }
+                              >
+                                {busy() === `discover-${provider}-${a.name}`
+                                  ? 'Discovering…'
+                                  : 'Discover'}
+                              </Button>
+                            </Show>
+                          </td>
                           <td class="sub-usage-cell">
                             <UsageBars report={usageFor(provider, a.name)} active={a.active} />
                           </td>
@@ -299,6 +343,66 @@ function UsageBars(props: { report?: SubmanUsageReport; active: boolean }) {
         )}
       </Show>
     </Show>
+  );
+}
+
+// Chip editor for the account's model list. Removing the last chip resets
+// the account to the provider's default models (server-side --clear).
+function ModelsEditor(props: {
+  busy: boolean;
+  models: string[];
+  onChange: (models: string[]) => void;
+}) {
+  const [draft, setDraft] = createSignal('');
+  const draftOk = () => {
+    const m = draft().trim();
+    return m.length > 0 && m.length <= 128 && !m.startsWith('-') && !/[\s\p{Cc}]/u.test(m);
+  };
+  const add = () => {
+    if (!draftOk()) return;
+    const m = draft().trim();
+    if (!props.models.includes(m)) props.onChange([...props.models, m]);
+    setDraft('');
+  };
+  return (
+    <div class="sub-models">
+      <div class="sub-models-chips">
+        <For each={props.models}>
+          {(m) => (
+            <span class="sub-model-chip col-mono">
+              {m}
+              <button
+                type="button"
+                class="sub-model-remove"
+                title={`Remove ${m}`}
+                disabled={props.busy}
+                onClick={() => props.onChange(props.models.filter((x) => x !== m))}
+              >
+                <X size={10} />
+              </button>
+            </span>
+          )}
+        </For>
+      </div>
+      <form
+        class="sub-models-add"
+        onSubmit={(ev) => {
+          ev.preventDefault();
+          add();
+        }}
+      >
+        <input
+          class="finput sub-models-input"
+          placeholder="add model…"
+          value={draft()}
+          disabled={props.busy}
+          onInput={(ev) => setDraft(ev.currentTarget.value)}
+        />
+        <Button size="sm" variant="ghost" type="submit" disabled={props.busy || !draftOk()}>
+          <Plus size={12} />
+        </Button>
+      </form>
+    </div>
   );
 }
 

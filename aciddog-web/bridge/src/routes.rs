@@ -164,6 +164,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/subman/import", post(subman::import_handler))
         .route("/api/subman/remove", post(subman::remove_handler))
         .route("/api/subman/login_key", post(subman::login_key_handler))
+        .route("/api/subman/models", post(subman::models_handler))
+        .route(
+            "/api/subman/discover_models",
+            post(subman::discover_models_handler),
+        )
         // Task manager (proxies the aciddog-task daemon's unix socket).
         .route("/api/task/info", get(taskman::info_handler))
         .route("/api/task/board", get(taskman::board_handler))
@@ -468,7 +473,11 @@ struct AgentDefSaveReq {
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
+    subscription: Option<String>,
+    #[serde(default)]
     vaults: Vec<crate::workspace_store::VaultGrant>,
+    #[serde(default)]
+    disabled_tools: Vec<String>,
     #[serde(default)]
     pinned: bool,
     /// Present when renaming: the definition being replaced.
@@ -526,6 +535,59 @@ async fn agent_def_save(
             crate::sessions::HARNESSES.join(", ")
         )));
     }
+    let mut disabled_tools: Vec<String> = req
+        .disabled_tools
+        .iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    disabled_tools.retain(|t| seen.insert(t.clone()));
+    if !disabled_tools.is_empty() {
+        // Validate against the catalog when available; a missing aciddog-pkg
+        // must not block saves (unknown ids are harmless downstream).
+        match crate::pkg::harness_tools(&state.cfg).await {
+            Ok(catalog) => {
+                let known = catalog.get(&req.harness).cloned().unwrap_or_default();
+                if let Some(bad) = disabled_tools.iter().find(|t| !known.contains(t)) {
+                    return Err(ApiError::bad_request(format!(
+                        "unknown tool '{bad}' for harness {} (known: {})",
+                        req.harness,
+                        known.join(", ")
+                    )));
+                }
+            }
+            Err(e) => tracing::warn!("tool catalog unavailable, skipping validation: {e:?}"),
+        }
+    }
+    let subscription = req
+        .subscription
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(sub) = &subscription {
+        let Some(provider) = crate::subman::provider_for_harness(&req.harness) else {
+            return Err(ApiError::bad_request(format!(
+                "harness '{}' does not use subscriptions",
+                req.harness
+            )));
+        };
+        crate::pkg::validate_name(sub)?;
+        match crate::subman::account_exists(&state, provider, sub).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ApiError::bad_request(format!(
+                    "no {provider} account named '{sub}' (see Settings → Accounts)"
+                )));
+            }
+            Err(e) => {
+                return Err(ApiError::bad_request(format!(
+                    "cannot verify subscription '{sub}': {e:?}"
+                )));
+            }
+        }
+    }
     let root = state
         .sessions
         .workspace_root(&req.workspace_id)
@@ -545,7 +607,9 @@ async fn agent_def_save(
             .prompt
             .map(|p| p.trim_end().to_string())
             .filter(|p| !p.is_empty()),
+        subscription,
         vaults: req.vaults,
+        disabled_tools,
         pinned: req.pinned,
     };
     let defs = tokio::task::spawn_blocking(move || {
@@ -1007,6 +1071,12 @@ pub(crate) async fn spawn_agent_definition(
     }
     if let Some(model) = &def.model {
         cmd.args(["--model", model]);
+    }
+    if let Some(subscription) = &def.subscription {
+        cmd.args(["--subscription", subscription]);
+    }
+    for tool in &def.disabled_tools {
+        cmd.args(["--disable-tool", tool]);
     }
     let base_prompt = memory_prompt(def.prompt.as_deref(), &def.vaults);
     let prompt = ticket

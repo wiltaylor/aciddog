@@ -67,7 +67,11 @@ export interface AgentDef {
   harness: string;
   model?: string | null;
   prompt?: string | null;
+  // subman account instances run under; null = the globally active one.
+  subscription?: string | null;
   vaults: VaultGrant[];
+  // Harness tool ids disabled for instances (from the harness's catalog).
+  disabled_tools?: string[];
   pinned: boolean;
 }
 
@@ -195,6 +199,14 @@ export interface HarnessStatus {
   binary: string | null;
   system_managed: boolean;
   version: string | null;
+  // Static toggleable-tool catalog for this harness.
+  tools: HarnessTool[];
+}
+
+export interface HarnessTool {
+  id: string;
+  label: string;
+  description: string;
 }
 
 export interface PkgRepo {
@@ -241,12 +253,27 @@ export const SUBMAN_PROVIDERS: SubmanProvider[] = ['claude', 'copilot', 'openai'
 // Providers whose login is an interactive terminal flow (zai takes an API key).
 export const SUBMAN_LOGIN_PROVIDERS: SubmanProvider[] = ['claude', 'copilot', 'openai'];
 
+// Providers whose harness has a /model picker to scrape (mirrors the
+// bridge's DISCOVER_PROVIDERS). Copilot has no per-session credential
+// isolation, so its discovery only works on the active account.
+export const SUBMAN_DISCOVER_PROVIDERS: SubmanProvider[] = ['claude', 'openai', 'copilot'];
+
+// The subman provider whose accounts a harness runs under (mirrors the
+// bridge's provider_for_harness). Absent = no subscription concept.
+export const PROVIDER_FOR_HARNESS: Record<string, SubmanProvider> = {
+  claude: 'claude',
+  codex: 'openai',
+  copilot: 'copilot',
+};
+
 export interface SubmanAccount {
   provider: SubmanProvider;
   name: string;
   active: boolean;
   label: string | null;
   plan: string | null;
+  // Models this subscription carries (editable; feeds agent-def dropdowns).
+  models: string[];
   created_at: string;
   last_used_at: string;
 }

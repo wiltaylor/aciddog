@@ -153,7 +153,9 @@ export const saveAgentDef = (workspaceId: string, def: AgentDef, prevName?: stri
     harness: def.harness,
     ...(def.model ? { model: def.model } : {}),
     ...(def.prompt ? { prompt: def.prompt } : {}),
+    ...(def.subscription ? { subscription: def.subscription } : {}),
     vaults: def.vaults,
+    disabled_tools: def.disabled_tools ?? [],
     pinned: def.pinned,
     ...(prevName ? { prev_name: prevName } : {}),
   }).then((r) => r.defs);
@@ -517,6 +519,18 @@ export const submanImport = (provider: string, name: string) =>
 
 export const submanRemove = (provider: string, name: string) =>
   post<{ output: string }>('/api/subman/remove', { provider, name });
+
+// Replace an account's model list (empty array = reset to provider defaults).
+export const submanSetModels = (provider: string, name: string, models: string[]) =>
+  post<{ output: string }>('/api/subman/models', { provider, name, models });
+
+// Scrape the account's models from its harness's /model picker (spawns a
+// headless session server-side; can take a couple of minutes).
+export const submanDiscoverModels = (provider: string, name: string) =>
+  post<{ provider: string; name: string; models: string[] }>('/api/subman/discover_models', {
+    provider,
+    name,
+  });
 
 export const submanLoginKey = (name: string, apiKey: string) =>
   post<{ output: string }>('/api/subman/login_key', { name, api_key: apiKey });

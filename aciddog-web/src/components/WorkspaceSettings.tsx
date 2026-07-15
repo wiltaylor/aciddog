@@ -21,6 +21,7 @@ import {
   repoAdd,
   repoRemove,
   saveAgentDef,
+  submanAccounts,
   taskBoard,
   taskBoardCreate,
   taskBoardDelete,
@@ -37,12 +38,14 @@ import {
 import type {
   AgentDef,
   GitCredential,
+  HarnessTool,
   MemoryVault,
+  SubmanAccount,
   TaskColumn,
   TaskTagColor,
   VaultGrant,
 } from '../api/types';
-import { TASK_HARNESSES, TASK_TAG_COLORS } from '../api/types';
+import { PROVIDER_FOR_HARNESS, TASK_HARNESSES, TASK_TAG_COLORS } from '../api/types';
 import type { SessionStore } from '../state/session';
 import { taskman } from '../state/taskman';
 import { OfflineHint, ToastHost, createToast, type Notify } from './taskman/notify';
@@ -784,7 +787,10 @@ interface DefEditor {
   harness: string;
   model: string;
   prompt: string;
+  // subman account name; '' = the globally active account.
+  subscription: string;
   vaults: VaultGrant[];
+  disabledTools: string[];
   pinned: boolean;
 }
 
@@ -796,6 +802,10 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
   const [saving, setSaving] = createSignal(false);
   const [harnessOptions, setHarnessOptions] = createSignal<string[]>(TASK_HARNESSES);
   const [availableVaults, setAvailableVaults] = createSignal<MemoryVault[]>([]);
+  // harness name → toggleable-tool catalog, from /api/pkg/harnesses.
+  const [harnessTools, setHarnessTools] = createSignal<Record<string, HarnessTool[]>>({});
+  // Subscription accounts for the picker; [] when subman is unavailable.
+  const [accounts, setAccounts] = createSignal<SubmanAccount[]>([]);
 
   createEffect(() => {
     setEditor(null);
@@ -811,8 +821,22 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
     .then((hs) => {
       const detected = hs.filter((h) => h.detected).map((h) => h.harness);
       if (detected.length) setHarnessOptions(detected);
+      setHarnessTools(Object.fromEntries(hs.map((h) => [h.harness, h.tools ?? []])));
     })
     .catch(() => {});
+  void submanAccounts()
+    .then(setAccounts)
+    .catch(() => setAccounts([]));
+
+  // Accounts usable by a harness (its provider's), and the selected one.
+  const accountsFor = (harness: string) => {
+    const provider = PROVIDER_FOR_HARNESS[harness];
+    return provider ? accounts().filter((a) => a.provider === provider) : [];
+  };
+  const selectedAccount = (e: DefEditor) =>
+    accountsFor(e.harness).find((a) => a.name === e.subscription);
+  const accountMissing = (def: AgentDef) =>
+    !!def.subscription && !accountsFor(def.harness).some((a) => a.name === def.subscription);
 
   const openEditor = (def?: AgentDef) =>
     setEditor(
@@ -823,7 +847,9 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
             harness: def.harness,
             model: def.model ?? '',
             prompt: def.prompt ?? '',
+            subscription: def.subscription ?? '',
             vaults: def.vaults ?? [],
+            disabledTools: def.disabled_tools ?? [],
             pinned: def.pinned,
           }
         : {
@@ -832,7 +858,9 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
             harness: harnessOptions()[0] ?? 'claude',
             model: '',
             prompt: '',
+            subscription: '',
             vaults: [],
+            disabledTools: [],
             pinned: false,
           },
     );
@@ -849,7 +877,9 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
           harness: e.harness,
           model: e.model.trim() || null,
           prompt: e.prompt || null,
+          subscription: e.subscription || null,
           vaults: e.vaults,
+          disabled_tools: e.disabledTools,
           pinned: e.pinned,
         },
         e.prevName ?? undefined,
@@ -899,6 +929,15 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
             <Show when={def.model}>
               <code>{def.model}</code>
             </Show>
+            <Show when={def.subscription}>
+              <Badge tone={accountMissing(def) ? 'danger' : 'info'}>
+                {def.subscription}
+                {accountMissing(def) ? ' (missing)' : ''}
+              </Badge>
+            </Show>
+            <Show when={def.disabled_tools?.length}>
+              <Badge tone="warning">{def.disabled_tools!.length} tools off</Badge>
+            </Show>
             <span class="ws-settings-def-actions">
               <Button size="sm" variant="ghost" onClick={() => openEditor(def)}>
                 Edit
@@ -935,20 +974,80 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
                   class="agent-def-select"
                   value={e().harness}
                   disabled={saving()}
-                  onInput={(ev) => setEditor({ ...e(), harness: ev.currentTarget.value })}
+                  onInput={(ev) => {
+                    const harness = ev.currentTarget.value;
+                    const valid = new Set((harnessTools()[harness] ?? []).map((t) => t.id));
+                    setEditor({
+                      ...e(),
+                      harness,
+                      // Tool ids and accounts are harness-specific; drop
+                      // ones the new harness doesn't know (mirrors server
+                      // validation).
+                      disabledTools: e().disabledTools.filter((t) => valid.has(t)),
+                      subscription: accountsFor(harness).some((a) => a.name === e().subscription)
+                        ? e().subscription
+                        : '',
+                    });
+                  }}
                 >
                   <For each={harnessOptions()}>{(h) => <option value={h}>{h}</option>}</For>
                 </select>
               </label>
-              <Input
-                label="Model"
-                placeholder="optional, e.g. claude-sonnet-5"
-                value={e().model}
-                disabled={saving()}
-                onInput={(ev: InputEvent & { currentTarget: HTMLInputElement }) =>
-                  setEditor({ ...e(), model: ev.currentTarget.value })
+              <Show when={PROVIDER_FOR_HARNESS[e().harness]}>
+                <label class="agent-def-field">
+                  <span>Subscription</span>
+                  <select
+                    class="agent-def-select"
+                    value={e().subscription}
+                    disabled={saving()}
+                    onInput={(ev) => setEditor({ ...e(), subscription: ev.currentTarget.value })}
+                  >
+                    <option value="">(active account)</option>
+                    <For each={accountsFor(e().harness)}>
+                      {(a) => <option value={a.name}>{a.name}</option>}
+                    </For>
+                    {/* A referenced account that no longer exists stays
+                        selectable so the def can be inspected and fixed. */}
+                    <Show when={e().subscription && !selectedAccount(e())}>
+                      <option value={e().subscription}>{e().subscription} (missing)</option>
+                    </Show>
+                  </select>
+                </label>
+              </Show>
+              <Show
+                when={selectedAccount(e())}
+                fallback={
+                  <Input
+                    label="Model"
+                    placeholder="optional, e.g. claude-sonnet-5"
+                    value={e().model}
+                    disabled={saving()}
+                    onInput={(ev: InputEvent & { currentTarget: HTMLInputElement }) =>
+                      setEditor({ ...e(), model: ev.currentTarget.value })
+                    }
+                  />
                 }
-              />
+              >
+                {(account) => (
+                  <label class="agent-def-field">
+                    <span>Model</span>
+                    <select
+                      class="agent-def-select"
+                      value={e().model}
+                      disabled={saving()}
+                      onInput={(ev) => setEditor({ ...e(), model: ev.currentTarget.value })}
+                    >
+                      <option value="">(harness default)</option>
+                      <For each={account().models}>{(m) => <option value={m}>{m}</option>}</For>
+                      {/* Keep a saved model visible even if it left the
+                          subscription's list — never silently drop it. */}
+                      <Show when={e().model && !account().models.includes(e().model)}>
+                        <option value={e().model}>{e().model} (not on subscription)</option>
+                      </Show>
+                    </select>
+                  </label>
+                )}
+              </Show>
             </div>
             <label class="agent-def-field">
               <span>Initial prompt</span>
@@ -1012,6 +1111,68 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
                   );
                 }}
               </For>
+            </fieldset>
+            <fieldset class="agent-def-field">
+              <legend>Tools</legend>
+              <Show
+                when={(harnessTools()[e().harness] ?? []).length}
+                fallback={
+                  <p class="ws-settings-hint">
+                    {Object.keys(harnessTools()).length
+                      ? 'This harness does not support disabling tools.'
+                      : 'Tool catalog unavailable.'}
+                  </p>
+                }
+              >
+                <For each={harnessTools()[e().harness] ?? []}>
+                  {(tool) => (
+                    <div class="memory-grant-row">
+                      <label title={tool.description}>
+                        <input
+                          type="checkbox"
+                          checked={!e().disabledTools.includes(tool.id)}
+                          disabled={saving()}
+                          onChange={(ev) =>
+                            setEditor({
+                              ...e(),
+                              disabledTools: ev.currentTarget.checked
+                                ? e().disabledTools.filter((t) => t !== tool.id)
+                                : [...e().disabledTools, tool.id],
+                            })
+                          }
+                        />
+                        <span>{tool.label}</span>
+                      </label>
+                    </div>
+                  )}
+                </For>
+                {/* Saved ids the catalog no longer knows stay visible so
+                    they can be re-enabled rather than silently dropped. */}
+                <For
+                  each={e().disabledTools.filter(
+                    (t) => !(harnessTools()[e().harness] ?? []).some((tool) => tool.id === t),
+                  )}
+                >
+                  {(tool) => (
+                    <div class="memory-grant-row">
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={false}
+                          disabled={saving()}
+                          onChange={() =>
+                            setEditor({
+                              ...e(),
+                              disabledTools: e().disabledTools.filter((t) => t !== tool),
+                            })
+                          }
+                        />
+                        <span>{tool} (unknown)</span>
+                      </label>
+                    </div>
+                  )}
+                </For>
+              </Show>
             </fieldset>
             <label class="pinned-agent-control">
               <input

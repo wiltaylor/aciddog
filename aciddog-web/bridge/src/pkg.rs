@@ -308,6 +308,39 @@ fn slow(cfg: &crate::config::Config) -> Duration {
     Duration::from_secs(cfg.pkg_timeout_secs)
 }
 
+/// The static per-harness tool catalog (`aciddog-pkg harness tools --json`),
+/// keyed by harness name → tool ids. Cached for the bridge's lifetime — the
+/// catalog is a const table in the aciddog-pkg binary. Errors are the
+/// caller's to degrade on (agent-def saves skip validation rather than
+/// block).
+pub(crate) async fn harness_tools(
+    cfg: &crate::config::Config,
+) -> Result<&'static std::collections::HashMap<String, Vec<String>>, PkgError> {
+    static CACHE: tokio::sync::OnceCell<std::collections::HashMap<String, Vec<String>>> =
+        tokio::sync::OnceCell::const_new();
+    CACHE
+        .get_or_try_init(|| async {
+            let out = run_pkg(cfg, &["harness", "tools", "--json"], None, FAST_TIMEOUT).await?;
+            let v = json_result(out)?;
+            let mut map = std::collections::HashMap::new();
+            if let Some(obj) = v["tools"].as_object() {
+                for (harness, tools) in obj {
+                    let ids = tools
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|t| t["id"].as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    map.insert(harness.clone(), ids);
+                }
+            }
+            Ok(map)
+        })
+        .await
+}
+
 /* ------------------------------- handlers -------------------------------- */
 
 /// GET /api/pkg/harnesses — also feeds the agent-launch dropdown.

@@ -34,8 +34,46 @@ pub const PROVIDERS: &[&str] = &["claude", "copilot", "openai", "zai"];
 const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const USAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const MUTATE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Model discovery spawns a headless harness session and drives its /model
+/// picker — a couple of minutes at worst.
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Providers whose harness has a /model picker to scrape (zai has no
+/// harness). Mirrors `aciddog-subman models --discover` support.
+pub const DISCOVER_PROVIDERS: &[&str] = &["claude", "openai", "copilot"];
 
 pub type SubmanLock = Arc<tokio::sync::Mutex<()>>;
+
+/// The subman provider whose accounts a harness runs under. None = the
+/// harness has no subscription concept (opencode/pi/omp).
+pub fn provider_for_harness(harness: &str) -> Option<&'static str> {
+    match harness {
+        "claude" => Some("claude"),
+        "codex" => Some("openai"),
+        "copilot" => Some("copilot"),
+        _ => None,
+    }
+}
+
+/// Does a subman account exist? Degrades to an error the caller can turn
+/// into a save-time 400 (subman missing, CLI failure).
+pub async fn account_exists(
+    state: &AppState,
+    provider: &str,
+    name: &str,
+) -> Result<bool, PkgError> {
+    let out = run_subman(
+        &state.cfg,
+        &["list", provider, "--json"],
+        None,
+        LIST_TIMEOUT,
+    )
+    .await?;
+    let v = pkg::json_result(out)?;
+    Ok(v["accounts"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|r| r["name"].as_str() == Some(name))))
+}
 
 fn validate_provider(s: &str) -> Result<&str, PkgError> {
     if PROVIDERS.contains(&s) {
@@ -72,6 +110,9 @@ async fn run_subman(
     cmd.args(args)
         .current_dir(&home)
         .env("PATH", path)
+        // Model discovery shells back out to aciddog-run; point it at the
+        // same binary agent panes use (may be off-PATH in the container).
+        .env("ACIDDOG_SUBMAN_RUN_BIN", &cfg.aciddog_run_bin)
         .stdin(if stdin_data.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -192,6 +233,78 @@ async fn account_mutation(
 }
 
 #[derive(Deserialize)]
+pub struct ModelsBody {
+    provider: String,
+    name: String,
+    models: Vec<String>,
+}
+
+/// POST /api/subman/models — replace an account's model list (empty array
+/// resets to the provider defaults).
+pub async fn models_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<ModelsBody>,
+) -> Result<Json<Value>, ApiError> {
+    validate_provider(&body.provider)?;
+    pkg::validate_name(&body.name)?;
+    if body.models.len() > 32 {
+        return Err(PkgError::InvalidInput("too many models (max 32)".into()).into());
+    }
+    let models: Vec<&str> = body.models.iter().map(|m| m.as_str().trim()).collect();
+    for m in &models {
+        let ok = !m.is_empty()
+            && m.len() <= 128
+            && !m.starts_with('-')
+            && !m.chars().any(|c| c.is_control() || c.is_whitespace());
+        if !ok {
+            return Err(PkgError::InvalidInput(format!("invalid model '{m}'")).into());
+        }
+    }
+    let mut args = vec!["models", &body.provider, &body.name];
+    if models.is_empty() {
+        args.push("--clear");
+    } else {
+        for m in &models {
+            args.push("--set");
+            args.push(m);
+        }
+    }
+    let _lock = state.subman_lock.lock().await;
+    let out = run_subman(&state.cfg, &args, None, MUTATE_TIMEOUT).await?;
+    Ok(Json(json!({ "output": pkg::text_result(out)? })))
+}
+
+/// POST /api/subman/discover_models — replace an account's model list with
+/// the ones scraped from its harness's /model picker. Holds `subman_lock`
+/// for the whole run: UI-triggered subman mutations queue behind a rare
+/// ~3-minute action, which beats interleaving them with a live discovery.
+pub async fn discover_models_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<AccountBody>,
+) -> Result<Json<Value>, ApiError> {
+    validate_provider(&body.provider)?;
+    if !DISCOVER_PROVIDERS.contains(&body.provider.as_str()) {
+        return Err(PkgError::InvalidInput(format!(
+            "model discovery is not supported for '{}'",
+            body.provider
+        ))
+        .into());
+    }
+    pkg::validate_name(&body.name)?;
+    let _lock = state.subman_lock.lock().await;
+    let out = run_subman(
+        &state.cfg,
+        &["models", &body.provider, &body.name, "--discover", "--json"],
+        None,
+        DISCOVER_TIMEOUT,
+    )
+    .await?;
+    Ok(Json(pkg::json_result(out)?))
+}
+
+#[derive(Deserialize)]
 pub struct LoginKeyBody {
     name: String,
     api_key: String,
@@ -232,5 +345,13 @@ mod tests {
         assert!(validate_provider("codex").is_err()); // harness, not provider
         assert!(validate_provider("-rf").is_err());
         assert!(validate_provider("").is_err());
+    }
+
+    #[test]
+    fn discover_providers_are_a_subset_without_zai() {
+        for p in DISCOVER_PROVIDERS {
+            assert!(PROVIDERS.contains(p), "{p} not a provider");
+        }
+        assert!(!DISCOVER_PROVIDERS.contains(&"zai"));
     }
 }
