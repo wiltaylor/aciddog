@@ -45,7 +45,11 @@ pub fn ensure_excluded(project_root: &Path, dests: &[PathBuf]) -> Result<usize> 
         .unwrap_or_else(|_| PathBuf::from(&toplevel));
     let common = {
         let c = PathBuf::from(common);
-        if c.is_absolute() { c } else { project_root.join(c) }
+        if c.is_absolute() {
+            c
+        } else {
+            project_root.join(c)
+        }
     };
 
     let mut patterns: BTreeSet<String> = BTreeSet::new();

@@ -85,11 +85,8 @@ fn sync_groups(root: &Path, decls: &[PackageDecl]) -> Vec<SyncGroup> {
         groups.push(make_group(repo_dir.clone(), repo.to_string(), &repo_decls));
         // Every existing worktree converges to the worktree-enabled subset —
         // an empty subset still removes previously deployed packages.
-        let wt_decls: Vec<&PackageDecl> = repo_decls
-            .iter()
-            .filter(|d| d.worktrees)
-            .copied()
-            .collect();
+        let wt_decls: Vec<&PackageDecl> =
+            repo_decls.iter().filter(|d| d.worktrees).copied().collect();
         if let Ok(entries) = std::fs::read_dir(repo_dir.join(".tree")) {
             for e in entries.flatten() {
                 let path = e.path();
@@ -221,7 +218,13 @@ pub fn spawn_worktree_sync(state: &AppState, root: &Path, repo: &str, worktree: 
         if wt_decls.is_empty() {
             return;
         }
-        let label = format!("{repo}/{}", worktree.file_name().and_then(|n| n.to_str()).unwrap_or("worktree"));
+        let label = format!(
+            "{repo}/{}",
+            worktree
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("worktree")
+        );
         let group = make_group(worktree, label, &wt_decls);
         if let Err(e) = run_groups(&state, &[group]).await {
             tracing::warn!(repo = %repo, "worktree package sync: {}", error_text(&e));

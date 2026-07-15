@@ -90,10 +90,9 @@ pub fn default_branch(repo: &Path) -> Result<String> {
     if let Ok(sym) = git(
         &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
         Some(repo),
-    ) {
-        if let Some(branch) = sym.strip_prefix("origin/") {
-            return Ok(branch.to_string());
-        }
+    ) && let Some(branch) = sym.strip_prefix("origin/")
+    {
+        return Ok(branch.to_string());
     }
     for candidate in ["main", "master", "trunk"] {
         if rev_parse(repo, &format!("origin/{candidate}")).is_ok() {
@@ -126,12 +125,7 @@ pub fn worktree_add(repo: &Path, dst: &Path, rev: &str) -> Result<()> {
 /// Best-effort worktree cleanup — used from drop guards.
 pub fn worktree_remove(repo: &Path, dst: &Path) {
     let _ = git(
-        &[
-            "worktree",
-            "remove",
-            "--force",
-            &dst.display().to_string(),
-        ],
+        &["worktree", "remove", "--force", &dst.display().to_string()],
         Some(repo),
     );
 }
@@ -155,8 +149,8 @@ pub fn commit(worktree: &Path, message: &str) -> Result<String> {
         .map(|v| !v.is_empty())
         .unwrap_or(false);
     let name = std::env::var("ACIDDOG_PKG_GIT_NAME").unwrap_or_else(|_| "aciddog-pkg".into());
-    let email = std::env::var("ACIDDOG_PKG_GIT_EMAIL")
-        .unwrap_or_else(|_| "aciddog-pkg@localhost".into());
+    let email =
+        std::env::var("ACIDDOG_PKG_GIT_EMAIL").unwrap_or_else(|_| "aciddog-pkg@localhost".into());
     let name_cfg = format!("user.name={name}");
     let email_cfg = format!("user.email={email}");
     let mut args: Vec<&str> = Vec::new();
@@ -170,7 +164,12 @@ pub fn commit(worktree: &Path, message: &str) -> Result<String> {
 
 pub fn tag_exists(repo: &Path, name: &str) -> Result<bool> {
     let (ok, _) = git_status(
-        &["rev-parse", "--verify", "--quiet", &format!("refs/tags/{name}")],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/tags/{name}"),
+        ],
         Some(repo),
     )?;
     Ok(ok)

@@ -359,7 +359,14 @@ fn sub_scope_lifecycle() {
 
     // Pairing rules: sub needs --account and exactly one sub-capable harness.
     w.pkg()
-        .args(["install", "rust-dev", "--scope", "sub", "--harness", "claude"])
+        .args([
+            "install",
+            "rust-dev",
+            "--scope",
+            "sub",
+            "--harness",
+            "claude",
+        ])
         .assert()
         .failure();
     w.pkg()
@@ -369,7 +376,14 @@ fn sub_scope_lifecycle() {
     let out = w
         .pkg()
         .args([
-            "install", "rust-dev", "--scope", "sub", "--harness", "copilot", "--account", "work",
+            "install",
+            "rust-dev",
+            "--scope",
+            "sub",
+            "--harness",
+            "copilot",
+            "--account",
+            "work",
         ])
         .output()
         .unwrap();
@@ -388,14 +402,25 @@ fn sub_scope_lifecycle() {
     // Install into the claude/work overlay.
     w.pkg()
         .args([
-            "install", "rust-dev", "--scope", "sub", "--harness", "claude", "--account", "work",
+            "install",
+            "rust-dev",
+            "--scope",
+            "sub",
+            "--harness",
+            "claude",
+            "--account",
+            "work",
         ])
         .assert()
         .success();
 
     // Artifacts land in the overlay's fake home, not the real one.
     let overlay = base.join("xdg/data/subs/claude/work");
-    assert!(overlay.join(".claude/skills/cargo-expert/SKILL.md").exists());
+    assert!(
+        overlay
+            .join(".claude/skills/cargo-expert/SKILL.md")
+            .exists()
+    );
     assert!(overlay.join(".claude/agents/code-reviewer.md").exists());
     // Dependency followed into the same overlay.
     assert!(overlay.join(".claude/skills/basics/SKILL.md").exists());
@@ -417,7 +442,14 @@ fn sub_scope_lifecycle() {
     let out = w
         .pkg()
         .args([
-            "list", "--scope", "sub", "--harness", "claude", "--account", "work", "--json",
+            "list",
+            "--scope",
+            "sub",
+            "--harness",
+            "claude",
+            "--account",
+            "work",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -492,10 +524,7 @@ fn sync_converges_to_declared_set() {
     assert!(w.home.join(".claude/skills/basics/SKILL.md").exists());
 
     // Empty set with --empty-ok removes everything.
-    w.pkg()
-        .args(["sync", "--empty-ok"])
-        .assert()
-        .success();
+    w.pkg().args(["sync", "--empty-ok"]).assert().success();
     assert!(!w.home.join(".claude/skills/basics").exists());
     let base = w.home.parent().unwrap();
     let lock = std::fs::read_to_string(base.join("xdg/config/user.lock.wcl")).unwrap_or_default();
@@ -515,13 +544,21 @@ fn project_deploy_into_git_checkout_is_excluded() {
 
     w.pkg()
         .args([
-            "install", "base-skills", "--scope", "project", "--harness", "claude",
+            "install",
+            "base-skills",
+            "--scope",
+            "project",
+            "--harness",
+            "claude",
         ])
         .assert()
         .success();
 
     let exclude = std::fs::read_to_string(w.cwd.join(".git/info/exclude")).unwrap();
-    assert!(exclude.contains("# aciddog-pkg deployed packages"), "{exclude}");
+    assert!(
+        exclude.contains("# aciddog-pkg deployed packages"),
+        "{exclude}"
+    );
     assert!(exclude.contains("/.claude/"), "{exclude}");
     assert!(exclude.contains("/.aciddog-pkg/"), "{exclude}");
 
@@ -540,7 +577,14 @@ fn project_deploy_into_git_checkout_is_excluded() {
 
     // Idempotent: redeploy adds no duplicate lines.
     w.pkg()
-        .args(["deploy", "base-skills", "--scope", "project", "--harness", "claude"])
+        .args([
+            "deploy",
+            "base-skills",
+            "--scope",
+            "project",
+            "--harness",
+            "claude",
+        ])
         .assert()
         .success();
     let exclude2 = std::fs::read_to_string(w.cwd.join(".git/info/exclude")).unwrap();
@@ -553,15 +597,20 @@ fn project_deploy_into_git_checkout_is_excluded() {
     let mut cmd = w.pkg();
     cmd.current_dir(&other);
     cmd.args([
-        "install", "base-skills", "--scope", "project", "--harness", "claude",
+        "install",
+        "base-skills",
+        "--scope",
+        "project",
+        "--harness",
+        "claude",
         "--no-git-exclude",
     ])
     .assert()
     .success();
-    assert_eq!(
-        std::fs::read_to_string(other.join(".git/info/exclude")).unwrap_or_default()
-            .contains("aciddog-pkg"),
-        false
+    assert!(
+        !std::fs::read_to_string(other.join(".git/info/exclude"))
+            .unwrap_or_default()
+            .contains("aciddog-pkg")
     );
 }
 
@@ -574,20 +623,19 @@ fn status_and_promote_round_trip() {
     let origin = base.join("origin.git");
     git(
         &w.fixture,
-        &[
-            "clone",
-            "--quiet",
-            "--bare",
-            ".",
-            origin.to_str().unwrap(),
-        ],
+        &["clone", "--quiet", "--bare", ".", origin.to_str().unwrap()],
     );
     let url = format!("file://{}", origin.display());
     w.pkg().args(["repo", "add", &url]).assert().success();
 
     w.pkg()
         .args([
-            "install", "rust-dev", "--scope", "project", "--harness", "claude",
+            "install",
+            "rust-dev",
+            "--scope",
+            "project",
+            "--harness",
+            "claude",
         ])
         .assert()
         .success();
@@ -635,7 +683,10 @@ fn status_and_promote_round_trip() {
         "{changes:?}"
     );
     assert_eq!(by_kind("added")["src"], "skills/cargo-expert/notes.md");
-    assert_eq!(by_kind("deleted")["src"], "skills/cargo-expert/reference.md");
+    assert_eq!(
+        by_kind("deleted")["src"],
+        "skills/cargo-expert/reference.md"
+    );
 
     // Dry run pushes nothing.
     w.pkg()
@@ -654,7 +705,12 @@ fn status_and_promote_round_trip() {
     let out = w
         .pkg()
         .args([
-            "promote", "rust-dev", "--scope", "project", "-m", "tweak from workspace",
+            "promote",
+            "rust-dev",
+            "--scope",
+            "project",
+            "-m",
+            "tweak from workspace",
         ])
         .output()
         .unwrap();
@@ -712,10 +768,15 @@ fn status_and_promote_round_trip() {
             side.to_str().unwrap(),
         ],
     );
-    std::fs::write(side.join("packages/rust-dev/skills/cargo-expert/SKILL.md"), "upstream v2\n")
-        .unwrap();
+    std::fs::write(
+        side.join("packages/rust-dev/skills/cargo-expert/SKILL.md"),
+        "upstream v2\n",
+    )
+    .unwrap();
     let wcl = side.join("packages/rust-dev/package.wcl");
-    let s = std::fs::read_to_string(&wcl).unwrap().replace("1.2.1", "1.3.0");
+    let s = std::fs::read_to_string(&wcl)
+        .unwrap()
+        .replace("1.2.1", "1.3.0");
     std::fs::write(&wcl, s).unwrap();
     git(&side, &["commit", "--quiet", "-am", "upstream change"]);
     git(&side, &["tag", "v1.3.0"]);

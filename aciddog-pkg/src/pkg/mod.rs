@@ -227,8 +227,8 @@ fn make_ctx<'a>(
     let [harness] = harnesses else {
         bail!("--scope sub requires exactly one --harness (claude or codex)");
     };
-    let id = HarnessId::parse(harness)
-        .ok_or_else(|| anyhow::anyhow!("unknown harness '{harness}'"))?;
+    let id =
+        HarnessId::parse(harness).ok_or_else(|| anyhow::anyhow!("unknown harness '{harness}'"))?;
     ops::Ctx::new_sub(dirs, id, account)
 }
 

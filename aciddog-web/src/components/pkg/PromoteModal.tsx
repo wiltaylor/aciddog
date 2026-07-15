@@ -53,12 +53,11 @@ export default function PromoteModal(props: {
     <div class="taskman-modal-backdrop" onClick={() => props.onClose()}>
       <div class="taskman-modal" onClick={(e) => e.stopPropagation()}>
         <h2>
-          Push {props.status.name} upstream{' '}
-          <Badge tone="neutral">v{props.status.version}</Badge>
+          Push {props.status.name} upstream <Badge tone="neutral">v{props.status.version}</Badge>
         </h2>
         <p class="sub">
-          Commits the workspace edits back to the package's source repo, bumps the version, tags
-          and pushes. The local install re-locks to the new revision.
+          Commits the workspace edits back to the package's source repo, bumps the version, tags and
+          pushes. The local install re-locks to the new revision.
         </p>
 
         <div class="pkg-promote-files">
@@ -66,9 +65,7 @@ export default function PromoteModal(props: {
             {(c) => (
               <div class="pkg-promote-file">
                 <Badge
-                  tone={
-                    c.kind === 'deleted' ? 'danger' : c.kind === 'added' ? 'info' : 'warning'
-                  }
+                  tone={c.kind === 'deleted' ? 'danger' : c.kind === 'added' ? 'info' : 'warning'}
                 >
                   {c.kind}
                 </Badge>
@@ -127,11 +124,7 @@ export default function PromoteModal(props: {
           <Button variant="ghost" onClick={() => props.onClose()}>
             Cancel
           </Button>
-          <Button
-            icon={GitBranch}
-            disabled={busy() || blocked()}
-            onClick={() => void submit()}
-          >
+          <Button icon={GitBranch} disabled={busy() || blocked()} onClick={() => void submit()}>
             {busy() ? 'Pushing…' : 'Push upstream'}
           </Button>
         </div>

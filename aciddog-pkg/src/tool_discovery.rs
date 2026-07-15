@@ -357,11 +357,12 @@ fn codex_reply_text(stdout: &str) -> String {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if v["type"] == "item.completed" && v["item"]["type"] == "agent_message" {
-            if let Some(text) = v["item"]["text"].as_str() {
-                out.push_str(text);
-                out.push('\n');
-            }
+        if v["type"] == "item.completed"
+            && v["item"]["type"] == "agent_message"
+            && let Some(text) = v["item"]["text"].as_str()
+        {
+            out.push_str(text);
+            out.push('\n');
         }
     }
     out

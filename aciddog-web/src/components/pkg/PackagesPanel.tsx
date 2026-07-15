@@ -174,11 +174,7 @@ export default function PackagesPanel(props: {
   function removePkg(p: InstalledPackage) {
     if (declarative() && declFor(p.name)) {
       const ws = workspace()!;
-      return run(
-        p.name,
-        () => wsPackageRemove(ws.id, p.name),
-        `Removed ${p.name} from ${ws.name}`,
-      );
+      return run(p.name, () => wsPackageRemove(ws.id, p.name), `Removed ${p.name} from ${ws.name}`);
     }
     return run(p.name, () => pkgRemove(p.name, target()), `Removed ${p.name}`);
   }

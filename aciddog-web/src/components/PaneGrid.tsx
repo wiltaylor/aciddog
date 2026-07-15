@@ -266,10 +266,7 @@ export default function PaneGrid(props: { session: SessionStore; tabId: string }
                           </span>
                         </Show>
                         <Show when={pane()!.agent_subscription}>
-                          <span
-                            class="pane-frame-agent-meta col-mono"
-                            title="subscription account"
-                          >
+                          <span class="pane-frame-agent-meta col-mono" title="subscription account">
                             {pane()!.agent_subscription}
                           </span>
                         </Show>

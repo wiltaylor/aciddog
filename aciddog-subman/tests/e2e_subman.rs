@@ -671,7 +671,7 @@ fn failed_discovery_leaves_models_untouched() {
 /// the whole `login` flow runs headless.
 fn stub_login_config(tmp: &TempDir) {
     let login = write_stub(
-        &tmp,
+        tmp,
         "claude-login-stub.sh",
         "#!/bin/sh\nmkdir -p \"$ACIDDOG_SUBMAN_HOME_OVERRIDE/.claude\"\necho FRESH-LOGIN > \"$ACIDDOG_SUBMAN_HOME_OVERRIDE/.claude/.credentials.json\"\n",
     );
@@ -882,12 +882,15 @@ fn materialize_unions_package_overlay() {
     let meta = std::fs::symlink_metadata(cfg.join("settings.json")).unwrap();
     assert!(!meta.file_type().is_symlink());
     let settings: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(cfg.join("settings.json")).unwrap())
-            .unwrap();
+        serde_json::from_str(&std::fs::read_to_string(cfg.join("settings.json")).unwrap()).unwrap();
     assert_eq!(settings["model"], "sonnet");
     let stops = settings["hooks"]["Stop"].as_array().unwrap();
     assert_eq!(stops.len(), 2, "{stops:?}");
-    assert!(stops.iter().any(|h| h["hooks"][0]["command"] == "user-hook"));
+    assert!(
+        stops
+            .iter()
+            .any(|h| h["hooks"][0]["command"] == "user-hook")
+    );
     assert!(stops.iter().any(|h| h["_aicore"] == "pkg/fmt"));
 
     // .claude.json: global copy + overlay MCP fragment, both servers present.
@@ -913,5 +916,7 @@ fn materialize_unions_package_overlay() {
         .args(["remove", "claude", "work"])
         .assert()
         .success()
-        .stderr(predicates::str::contains("aciddog-pkg sub purge claude work"));
+        .stderr(predicates::str::contains(
+            "aciddog-pkg sub purge claude work",
+        ));
 }

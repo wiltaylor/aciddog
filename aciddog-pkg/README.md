@@ -68,10 +68,47 @@ aciddog-pkg install rust-dev                 # resolves newest semver tag, locks
 aciddog-pkg install rust-dev --scope project # deploy into ./.claude, ./.mcp.json, …
 aciddog-pkg deploy --dry-run                 # show the plan
 aciddog-pkg update                           # fetch, re-resolve, redeploy, rewrite lock
+aciddog-pkg sync rust-dev base-skills        # converge the scope to exactly this set
+aciddog-pkg status                           # drift: locally edited deployed files
+aciddog-pkg promote rust-dev                 # push local edits back to the package repo
 aciddog-pkg profile apply rust               # a profile = a named set of packages
 aciddog-pkg doctor --matrix                  # harness × capability support table
 aciddog-pkg package new my-pkg && aciddog-pkg package lint my-pkg
 ```
+
+### Scopes
+
+- `--scope user` (default) — your home directory.
+- `--scope project` — the cwd (a workspace root, repo checkout or git
+  worktree). Inside a git work tree, deployed paths are added to the repo's
+  common-dir `info/exclude` so they stay out of `git status` (opt out with
+  `--no-git-exclude`; exclusion never affects tracked files).
+- `--scope sub --harness <claude|codex> --account <name>` — a
+  **per-subscription overlay**: deploys into
+  `~/.local/share/aciddog-pkg/subs/<harness>/<account>/`, a fake `$HOME`
+  that `aciddog-subman materialize` unions over the real config dir for that
+  account's isolated sessions (overlay files win; settings files are merged,
+  global first). Only the isolatable harnesses qualify. `aciddog-pkg sub
+  list` shows pairs; `sub purge <harness> <account>` deletes one.
+
+### Desired-state sync, drift and promotion
+
+- `sync [SPECS…]` makes a scope's installed+deployed set equal the specs:
+  installs missing, updates out-of-date revs, removes everything outside the
+  specs' dependency closure (an empty list needs `--empty-ok`). This is the
+  primitive behind aciddog-web's declarative workspace packages.
+- `status [--json]` compares deployed files against the recorded deploy
+  hashes and maps each drifted file back to its package-source path (by
+  re-running the pure planner — no state migration). Merged settings and
+  polyfill-generated files show as drift but are not promotable.
+- `promote <pkg> [--bump patch|minor|major|none] [-m msg] [--dry-run]`
+  copies the edits onto a detached worktree of the repo's cache clone, bumps
+  `package.wcl`, lints, commits, tags (matching the repo's tag style —
+  resolution prefers semver tags), pushes branch+tag, then re-locks at the
+  new revision and redeploys so status returns to clean. Refuses divergent
+  shared copies and tag/rev-pinned externals; a moved upstream requires
+  `update` first (or `--stale-ok`). Git auth is ambient
+  (`GIT_TERMINAL_PROMPT=0`); aciddog-web injects stored credentials via env.
 
 Deploy semantics worth knowing:
 

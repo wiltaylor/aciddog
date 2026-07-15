@@ -164,9 +164,7 @@ pub fn validate_account(account: &str) -> Result<()> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if !ok {
-        bail!(
-            "invalid account name '{account}' (alphanumeric start, then [A-Za-z0-9._-], max 64)"
-        );
+        bail!("invalid account name '{account}' (alphanumeric start, then [A-Za-z0-9._-], max 64)");
     }
     Ok(())
 }
@@ -835,8 +833,7 @@ pub fn sync(
     let state = DeployState::load(&ctx.state_path())?;
     let deployed_ok = |name: &str| {
         state.deployments.get(name).is_some_and(|d| {
-            !d.targets.is_empty()
-                && harnesses.iter().all(|h| d.targets.contains_key(h))
+            !d.targets.is_empty() && harnesses.iter().all(|h| d.targets.contains_key(h))
         })
     };
 
@@ -948,8 +945,8 @@ pub fn sub_list(dirs: &Dirs, json: bool) -> Result<()> {
 /// Delete a pair's overlay dir, lockfile and deploy state. No per-file
 /// undeploy is needed: every deployed artifact lives inside the overlay.
 pub fn sub_purge(dirs: &Dirs, harness: &str, account: &str) -> Result<()> {
-    let id = HarnessId::parse(harness)
-        .ok_or_else(|| anyhow::anyhow!("unknown harness '{harness}'"))?;
+    let id =
+        HarnessId::parse(harness).ok_or_else(|| anyhow::anyhow!("unknown harness '{harness}'"))?;
     validate_account(account)?;
     let mut removed = 0;
     for path in [

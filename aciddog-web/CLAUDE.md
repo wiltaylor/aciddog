@@ -193,12 +193,38 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   manager, backed by `aciddog-pkg` (`bridge/src/pkg.rs` → `/api/pkg/*`; read
   commands use the CLI's `--json` mode and pass output through, mutations
   return a sanitized text tail). Panels: Packages
-  (`src/components/pkg/PackagesPanel.tsx`, Global = `--scope user` vs
-  Workspace = `--scope project` with cwd = the workspace root), Harnesses
-  (install/update the agent CLIs), Repositories, and Subscriptions. Safety:
-  allowlisted harness names, kebab-case/spec regexes (no leading `-`),
-  https-only or fs_root-confined repo urls, one global `pkg_lock` mutex
-  serializing mutations, timeout `HERDR_WEB_PKG_TIMEOUT_SECS` (default 300s).
+  (`src/components/pkg/PackagesPanel.tsx`), Harnesses (install/update the
+  agent CLIs), Repositories, and Subscriptions. **Package targets** (settings
+  precedence Global < Subscription < Workspace):
+  - Global = `--scope user`;
+  - Subscription = `--scope sub --harness <claude|codex> --account <a>`
+    (`pkg::SUB_HARNESSES` — only the subman-isolatable harnesses; the pair's
+    overlay dir is a fake $HOME that `subman materialize` unions into that
+    account's sessions; `resolve_target` 400s unknown accounts via
+    `subman::account_exists`; `GET /api/pkg/subs` lists pairs);
+  - Workspace = `--scope project` with cwd = the deploy root (workspace
+    root, a repo checkout, or a worktree). **Workspace installs are
+    declarative**: `package "<name>" { repo? version? into? worktrees?
+    git_exclude? }` blocks in workspace.wcl (`workspace_store::PackageDecl`,
+    on the snapshot as `Workspace.packages`), converged by
+    `bridge/src/pkg_sync.rs` running `aciddog-pkg sync` per deploy root
+    (`into` targets a repo checkout; `worktrees = true` also covers each of
+    its worktrees, incl. fire-and-forget on worktree creation) — at boot
+    (detached reconcile; kill-switch `HERDR_WEB_PKG_AUTOSYNC=0`), inline on
+    `POST /api/workspace/package/add|remove`, and on
+    `POST /api/workspace/packages/sync`; outcomes ride on the snapshot's
+    `Workspace.pkg_sync`. Project-scope deploys inside a git checkout add
+    their paths to the repo's common-dir `info/exclude` (opt out per decl
+    with `git_exclude = false`).
+  **Drift + promote**: `GET /api/pkg/status` (read, per target) reports
+  locally modified/added/deleted deployed files with package-source
+  mappings; `POST /api/pkg/promote` pushes them back to the package's
+  source repo (commit + version bump + tag + push + re-lock; optional
+  gitcred `credential` injected env-only via `CredEnv::as_env_pairs`). UI:
+  "modified · N" badges + `pkg/PromoteModal.tsx`. Safety: allowlisted
+  harness names, kebab-case/spec regexes (no leading `-`), https-only or
+  fs_root-confined repo urls, one global `pkg_lock` mutex serializing
+  mutations, timeout `HERDR_WEB_PKG_TIMEOUT_SECS` (default 300s).
 - **Workspace git repos + worktrees**: repos persist as `repo "<name>" { url
   credential }` blocks in `workspace.wcl` (`workspace_store::RepoDef`, ride in
   the state snapshot on `Workspace.repos`) with the checkout at

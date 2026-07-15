@@ -219,10 +219,10 @@ pub fn promote(ctx: &Ctx, name: &str, opts: &PromoteOpts) -> Result<()> {
         (Some(t), _) if t.starts_with('v') => Some(format!("v{new_version}")),
         _ => Some(new_version.to_string()),
     };
-    if let Some(tag) = &tag_name {
-        if gitio::tag_exists(&cache, tag)? {
-            bail!("tag {tag} already exists upstream — pick a different --bump");
-        }
+    if let Some(tag) = &tag_name
+        && gitio::tag_exists(&cache, tag)?
+    {
+        bail!("tag {tag} already exists upstream — pick a different --bump");
     }
 
     // 8. Stage + report; dry-run stops before any commit.
@@ -289,7 +289,15 @@ pub fn promote(ctx: &Ctx, name: &str, opts: &PromoteOpts) -> Result<()> {
         },
     );
     resolve::write_lock(&ctx.lock_path(), &lock)?;
-    deploy_one(ctx, &manifest, &status.deployed, false, false, false, "direct")?;
+    deploy_one(
+        ctx,
+        &manifest,
+        &status.deployed,
+        false,
+        false,
+        false,
+        "direct",
+    )?;
     println!(
         "promoted {name} v{new_version} ({}) to origin/{branch}{} — local deploy is clean",
         &sha[..12],
@@ -319,11 +327,7 @@ fn resolve_pkg_rel(pkg_dir: &Path, rel: &str) -> Result<PathBuf> {
 /// Replace the first `version = "<old>"` in package.wcl with the new value.
 /// Line-based on purpose: the file is hand-authored and must keep its
 /// comments and formatting.
-fn bump_manifest_version(
-    manifest_path: &Path,
-    old: &str,
-    new: &semver::Version,
-) -> Result<()> {
+fn bump_manifest_version(manifest_path: &Path, old: &str, new: &semver::Version) -> Result<()> {
     let content = std::fs::read_to_string(manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
     let mut replaced = false;

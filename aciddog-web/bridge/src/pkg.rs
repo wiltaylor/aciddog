@@ -188,7 +188,10 @@ fn resolve_target_pure(
             "harness/account are only valid with subscription (sub) scope".into(),
         ));
     }
-    let root = workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let root = workspace_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     match scope {
         Scope::User => match root {
             None => Ok(ResolvedTarget {
@@ -266,10 +269,14 @@ async fn resolve_target(
 ) -> Result<ResolvedTarget, PkgError> {
     let target = resolve_target_pure(&state.cfg.fs_root, scope, workspace_root, harness, account)?;
     if scope == Scope::Sub {
-        let h = harness.as_deref().expect("validated by resolve_target_pure");
-        let a = account.as_deref().expect("validated by resolve_target_pure");
-        let provider = crate::subman::provider_for_harness(h)
-            .expect("sub harnesses always map to a provider");
+        let h = harness
+            .as_deref()
+            .expect("validated by resolve_target_pure");
+        let a = account
+            .as_deref()
+            .expect("validated by resolve_target_pure");
+        let provider =
+            crate::subman::provider_for_harness(h).expect("sub harnesses always map to a provider");
         if !crate::subman::account_exists(state, provider, a).await? {
             return Err(PkgError::InvalidInput(format!(
                 "no {provider} account named '{a}' — add one in Settings → Accounts"
@@ -1018,7 +1025,12 @@ pub async fn promote_handler(
             Some(m.to_string())
         }
     };
-    let extra_env = match body.credential.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let extra_env = match body
+        .credential
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(name) => {
             validate_name(name)?;
             crate::gitrepo::cred_env(&state.cfg, Some(name))
@@ -1159,20 +1171,16 @@ mod tests {
         };
 
         // user/project: the original scope↔root rules.
-        assert!(
-            resolve(Scope::User, &None, &none, &none)
-                .unwrap()
-                .cwd
-                .is_none()
-        );
+        assert!(resolve(Scope::User, &None, &none, &none)
+            .unwrap()
+            .cwd
+            .is_none());
         assert!(resolve(Scope::User, &Some("".into()), &none, &none).is_ok());
         assert!(resolve(Scope::User, &Some(ws.clone()), &none, &none).is_err());
-        assert!(
-            resolve(Scope::Project, &Some(ws.clone()), &none, &none)
-                .unwrap()
-                .cwd
-                .is_some()
-        );
+        assert!(resolve(Scope::Project, &Some(ws.clone()), &none, &none)
+            .unwrap()
+            .cwd
+            .is_some());
         assert!(resolve(Scope::Project, &None, &none, &none).is_err());
         assert!(resolve(Scope::Project, &Some("/etc".into()), &none, &none).is_err());
         std::fs::write(root.join("file"), "x").unwrap();
@@ -1181,15 +1189,13 @@ mod tests {
 
         // harness/account are sub-only fields.
         assert!(resolve(Scope::User, &None, &Some("claude".into()), &none).is_err());
-        assert!(
-            resolve(
-                Scope::Project,
-                &Some(ws.clone()),
-                &none,
-                &Some("work".into())
-            )
-            .is_err()
-        );
+        assert!(resolve(
+            Scope::Project,
+            &Some(ws.clone()),
+            &none,
+            &Some("work".into())
+        )
+        .is_err());
 
         // sub: harness must be sub-capable, account required + validated.
         let t = resolve(
@@ -1203,33 +1209,27 @@ mod tests {
         assert_eq!(t.args, vec!["--harness", "claude", "--account", "work"]);
         assert!(resolve(Scope::Sub, &None, &Some("claude".into()), &none).is_err());
         assert!(resolve(Scope::Sub, &None, &none, &Some("work".into())).is_err());
-        assert!(
-            resolve(
-                Scope::Sub,
-                &None,
-                &Some("copilot".into()),
-                &Some("work".into())
-            )
-            .is_err()
-        );
-        assert!(
-            resolve(
-                Scope::Sub,
-                &None,
-                &Some("claude".into()),
-                &Some("-x".into())
-            )
-            .is_err()
-        );
-        assert!(
-            resolve(
-                Scope::Sub,
-                &Some(ws),
-                &Some("claude".into()),
-                &Some("work".into())
-            )
-            .is_err()
-        );
+        assert!(resolve(
+            Scope::Sub,
+            &None,
+            &Some("copilot".into()),
+            &Some("work".into())
+        )
+        .is_err());
+        assert!(resolve(
+            Scope::Sub,
+            &None,
+            &Some("claude".into()),
+            &Some("-x".into())
+        )
+        .is_err());
+        assert!(resolve(
+            Scope::Sub,
+            &Some(ws),
+            &Some("claude".into()),
+            &Some("work".into())
+        )
+        .is_err());
 
         // The plural deploy restriction is rejected for sub scope.
         assert!(reject_harness_restriction_for_sub(Scope::Sub, &["claude".into()]).is_err());
