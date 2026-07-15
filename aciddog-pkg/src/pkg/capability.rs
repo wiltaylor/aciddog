@@ -48,6 +48,14 @@ impl HarnessId {
     }
 }
 
+/// Harnesses that can host per-subscription package overlays: exactly the
+/// ones aciddog-subman isolates via a config-dir env var (claude ->
+/// CLAUDE_CONFIG_DIR, codex -> CODEX_HOME). Mirrors subman's
+/// `provider::isolation()`; keep the two in sync.
+pub const fn sub_capable(h: HarnessId) -> bool {
+    matches!(h, HarnessId::Claude | HarnessId::Codex)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Capability {

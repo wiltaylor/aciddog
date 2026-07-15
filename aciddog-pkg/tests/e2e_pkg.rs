@@ -350,3 +350,96 @@ fn package_new_and_lint() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("ok: my-pkg 0.1.0"));
 }
+
+#[test]
+fn sub_scope_lifecycle() {
+    let w = World::new();
+    let base = w.home.parent().unwrap();
+    w.pkg().args(["repo", "add", &w.url()]).assert().success();
+
+    // Pairing rules: sub needs --account and exactly one sub-capable harness.
+    w.pkg()
+        .args(["install", "rust-dev", "--scope", "sub", "--harness", "claude"])
+        .assert()
+        .failure();
+    w.pkg()
+        .args(["install", "rust-dev", "--scope", "sub", "--account", "work"])
+        .assert()
+        .failure();
+    let out = w
+        .pkg()
+        .args([
+            "install", "rust-dev", "--scope", "sub", "--harness", "copilot", "--account", "work",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("cannot host per-subscription"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // --account outside sub scope is rejected.
+    w.pkg()
+        .args(["install", "rust-dev", "--account", "work"])
+        .assert()
+        .failure();
+
+    // Install into the claude/work overlay.
+    w.pkg()
+        .args([
+            "install", "rust-dev", "--scope", "sub", "--harness", "claude", "--account", "work",
+        ])
+        .assert()
+        .success();
+
+    // Artifacts land in the overlay's fake home, not the real one.
+    let overlay = base.join("xdg/data/subs/claude/work");
+    assert!(overlay.join(".claude/skills/cargo-expert/SKILL.md").exists());
+    assert!(overlay.join(".claude/agents/code-reviewer.md").exists());
+    // Dependency followed into the same overlay.
+    assert!(overlay.join(".claude/skills/basics/SKILL.md").exists());
+    // MCP fragment at the overlay's fake-home root.
+    let state_json = std::fs::read_to_string(overlay.join(".claude.json")).unwrap();
+    assert!(state_json.contains("rust-analyzer"), "{state_json}");
+    // "user"-scoped settings fragment applies to the overlay settings file.
+    let settings = std::fs::read_to_string(overlay.join(".claude/settings.json")).unwrap();
+    assert!(settings.contains("cargo build"), "{settings}");
+    assert!(!w.home.join(".claude/skills/cargo-expert").exists());
+
+    // Pair-scoped lockfile and deploy state exist.
+    let lockfile = base.join("xdg/config/subs/claude/work.lock.wcl");
+    let statefile = base.join("xdg/data/state/subs/claude/work.json");
+    assert!(lockfile.exists());
+    assert!(statefile.exists());
+
+    // list --json carries the pair identity.
+    let out = w
+        .pkg()
+        .args([
+            "list", "--scope", "sub", "--harness", "claude", "--account", "work", "--json",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"account\": \"work\""), "{stdout}");
+    assert!(stdout.contains("\"scope\": \"sub\""), "{stdout}");
+    assert!(stdout.contains("rust-dev"), "{stdout}");
+
+    // sub list enumerates the pair.
+    let out = w.pkg().args(["sub", "list", "--json"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("\"harness\": \"claude\"") && stdout.contains("\"account\": \"work\""),
+        "{stdout}"
+    );
+
+    // Purge removes overlay, lockfile and state.
+    w.pkg()
+        .args(["sub", "purge", "claude", "work"])
+        .assert()
+        .success();
+    assert!(!overlay.exists());
+    assert!(!lockfile.exists());
+    assert!(!statefile.exists());
+}

@@ -60,6 +60,33 @@ impl Dirs {
     pub fn user_deploy_state(&self) -> PathBuf {
         self.data.join("state").join("user.json")
     }
+
+    // Per-subscription (harness, account) targets. The overlay dir is a fake
+    // $HOME that subman's materialize unions over the real config dir; the
+    // layout contract is documented in pkg/ops.rs and subman's isolate.rs.
+
+    pub fn subs_dir(&self) -> PathBuf {
+        self.data.join("subs")
+    }
+
+    pub fn sub_overlay_dir(&self, harness: &str, account: &str) -> PathBuf {
+        self.subs_dir().join(harness).join(account)
+    }
+
+    pub fn sub_lockfile(&self, harness: &str, account: &str) -> PathBuf {
+        self.config
+            .join("subs")
+            .join(harness)
+            .join(format!("{account}.lock.wcl"))
+    }
+
+    pub fn sub_deploy_state(&self, harness: &str, account: &str) -> PathBuf {
+        self.data
+            .join("state")
+            .join("subs")
+            .join(harness)
+            .join(format!("{account}.json"))
+    }
 }
 
 fn env_path(var: &str) -> Option<PathBuf> {

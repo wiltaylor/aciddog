@@ -29,7 +29,9 @@ pub struct Targets<'a> {
 impl Targets<'_> {
     pub fn scoped(&self, user: impl AsRef<Path>, project: impl AsRef<Path>) -> PathBuf {
         match self.scope {
-            Scope::User => self.home.join(user.as_ref()),
+            // Sub scope: `home` is the pair's overlay dir (a fake $HOME), so
+            // adapters lay files out exactly as they would for user scope.
+            Scope::User | Scope::Sub => self.home.join(user.as_ref()),
             Scope::Project => self.project_root.join(project.as_ref()),
         }
     }

@@ -2,12 +2,16 @@ use std::path::PathBuf;
 
 use super::merge::Fmt;
 
-/// Where a deploy lands.
+/// Where a deploy lands. `Sub` targets a per-(harness, subscription-account)
+/// overlay dir that acts as a fake $HOME — adapters resolve paths exactly as
+/// for `User`; `aciddog-subman materialize` composes the overlay into the
+/// session config dir at spawn time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     User,
     Project,
+    Sub,
 }
 
 impl Scope {
@@ -15,6 +19,7 @@ impl Scope {
         match s {
             "user" => Some(Scope::User),
             "project" => Some(Scope::Project),
+            "sub" => Some(Scope::Sub),
             _ => None,
         }
     }

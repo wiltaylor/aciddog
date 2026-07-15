@@ -12,8 +12,9 @@ pub mod wclout;
 
 use anyhow::{Result, bail};
 
-use crate::cli::{Command, PackageCmd, ProfileCmd, RepoCmd};
+use crate::cli::{Command, PackageCmd, ProfileCmd, RepoCmd, SubCmd};
 use crate::dirs::Dirs;
+use capability::HarnessId;
 use deploy::actions::Scope;
 
 pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
@@ -35,48 +36,62 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
         },
         Command::Search { term } => ops::search(dirs, &term, json),
         Command::Info { package } => ops::info(dirs, &package, json),
-        Command::List { available, scope } => {
-            let ctx = ops::Ctx::new(dirs, scope_or(scope.as_deref(), Scope::User))?;
+        Command::List {
+            available,
+            scope,
+            harnesses,
+            account,
+        } => {
+            let scope = scope_or(scope.as_deref(), Scope::User);
+            let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?;
             ops::list(&ctx, available, json)
         }
         Command::Install {
             package,
             scope,
             harnesses,
+            account,
             no_deploy,
         } => {
             no_json(json)?;
-            let ctx = ops::Ctx::new(dirs, parse_scope(&scope))?;
+            let ctx = make_ctx(dirs, parse_scope(&scope), &harnesses, account.as_deref())?;
             ops::install(&ctx, &package, &harnesses, no_deploy, "direct")
         }
         Command::Remove {
             package,
             keep_files,
             scope,
+            harnesses,
+            account,
         } => {
             no_json(json)?;
-            let ctx = ops::Ctx::new(dirs, scope_or(scope.as_deref(), Scope::User))?;
+            let scope = scope_or(scope.as_deref(), Scope::User);
+            let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?;
             ops::remove(&ctx, &package, keep_files)
         }
         Command::Update {
             packages,
             dry_run,
             scope,
+            harnesses,
+            account,
         } => {
             no_json(json)?;
-            let ctx = ops::Ctx::new(dirs, scope_or(scope.as_deref(), detect_scope()))?;
+            let scope = scope_or(scope.as_deref(), detect_scope());
+            let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?;
             ops::update(&ctx, &packages, dry_run)
         }
         Command::Deploy {
             packages,
             harnesses,
             scope,
+            account,
             dry_run,
             strict,
             force,
         } => {
             no_json(json)?;
-            let ctx = ops::Ctx::new(dirs, parse_scope(&scope))?;
+            let ctx = make_ctx(dirs, parse_scope(&scope), &harnesses, account.as_deref())?;
             ops::deploy_cmd(&ctx, &packages, &harnesses, dry_run, strict, force)
         }
         Command::Undeploy {
@@ -84,11 +99,20 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
             harnesses,
             force,
             scope,
+            account,
         } => {
             no_json(json)?;
-            let ctx = ops::Ctx::new(dirs, scope_or(scope.as_deref(), detect_scope()))?;
+            let scope = scope_or(scope.as_deref(), detect_scope());
+            let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?;
             ops::undeploy_cmd(&ctx, &packages, &harnesses, force)
         }
+        Command::Sub(sub) => match sub {
+            SubCmd::List => ops::sub_list(dirs, json),
+            SubCmd::Purge { harness, account } => {
+                no_json(json)?;
+                ops::sub_purge(dirs, &harness, &account)
+            }
+        },
         Command::Profile(profile) => {
             no_json(json)?;
             match profile {
@@ -127,6 +151,32 @@ fn no_json(json: bool) -> Result<()> {
 
 fn parse_scope(s: &str) -> Scope {
     Scope::parse(s).unwrap_or(Scope::User)
+}
+
+/// Build the invocation Ctx, enforcing the sub-scope pairing rules: sub
+/// requires exactly one --harness plus --account; --account is invalid
+/// anywhere else.
+fn make_ctx<'a>(
+    dirs: &'a Dirs,
+    scope: Scope,
+    harnesses: &[String],
+    account: Option<&str>,
+) -> Result<ops::Ctx<'a>> {
+    if scope != Scope::Sub {
+        if account.is_some() {
+            bail!("--account is only valid with --scope sub");
+        }
+        return ops::Ctx::new(dirs, scope);
+    }
+    let Some(account) = account else {
+        bail!("--scope sub requires --account <name>");
+    };
+    let [harness] = harnesses else {
+        bail!("--scope sub requires exactly one --harness (claude or codex)");
+    };
+    let id = HarnessId::parse(harness)
+        .ok_or_else(|| anyhow::anyhow!("unknown harness '{harness}'"))?;
+    ops::Ctx::new_sub(dirs, id, account)
 }
 
 fn scope_or(flag: Option<&str>, fallback: Scope) -> Scope {

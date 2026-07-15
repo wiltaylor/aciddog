@@ -61,9 +61,11 @@ impl PkgHarness for ClaudePkg {
                     .join(format!("{}.md", c.name)),
             }],
             Component::Mcp(m) => {
-                // User scope: ~/.claude.json; project scope: .mcp.json.
+                // User scope: ~/.claude.json; project scope: .mcp.json. Sub
+                // scope mirrors the user layout at the overlay's fake-home
+                // root; materialize merges it into the session ~/.claude.json.
                 let file = match t.scope {
-                    Scope::User => t.home.join(".claude.json"),
+                    Scope::User | Scope::Sub => t.home.join(".claude.json"),
                     Scope::Project => t.project_root.join(".mcp.json"),
                 };
                 vec![Action::MergeSettings {

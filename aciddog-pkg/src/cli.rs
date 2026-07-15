@@ -14,7 +14,7 @@ pub struct Cli {
     pub config: Option<PathBuf>,
 
     /// Emit machine-readable JSON (read commands only: harness list,
-    /// repo list, search, info, list)
+    /// repo list, search, info, list, sub list)
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -39,18 +39,28 @@ pub enum Command {
     List {
         #[arg(long)]
         available: bool,
-        #[arg(long, value_parser = ["user", "project"])]
+        #[arg(long, value_parser = ["user", "project", "sub"])]
         scope: Option<String>,
+        /// With --scope sub: the pair's harness
+        #[arg(long = "harness")]
+        harnesses: Vec<String>,
+        /// With --scope sub: the pair's subscription account
+        #[arg(long)]
+        account: Option<String>,
     },
     /// Install a package (and deploy it unless --no-deploy)
     Install {
         /// Package name, optionally repo-qualified and versioned: [repo/]name[@tag]
         package: String,
-        #[arg(long, value_parser = ["user", "project"], default_value = "user")]
+        #[arg(long, value_parser = ["user", "project", "sub"], default_value = "user")]
         scope: String,
-        /// Restrict to specific harnesses
+        /// Restrict to specific harnesses (with --scope sub: exactly one,
+        /// the pair's harness)
         #[arg(long = "harness")]
         harnesses: Vec<String>,
+        /// With --scope sub: the pair's subscription account
+        #[arg(long)]
+        account: Option<String>,
         #[arg(long)]
         no_deploy: bool,
     },
@@ -60,8 +70,14 @@ pub enum Command {
         /// Leave deployed files in place
         #[arg(long)]
         keep_files: bool,
-        #[arg(long, value_parser = ["user", "project"])]
+        #[arg(long, value_parser = ["user", "project", "sub"])]
         scope: Option<String>,
+        /// With --scope sub: the pair's harness
+        #[arg(long = "harness")]
+        harnesses: Vec<String>,
+        /// With --scope sub: the pair's subscription account
+        #[arg(long)]
+        account: Option<String>,
     },
     /// Update installed packages to the newest matching versions
     Update {
@@ -69,16 +85,25 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
         /// Default: project when the cwd has .aciddog-pkg/, else user
-        #[arg(long, value_parser = ["user", "project"])]
+        #[arg(long, value_parser = ["user", "project", "sub"])]
         scope: Option<String>,
+        /// With --scope sub: the pair's harness
+        #[arg(long = "harness")]
+        harnesses: Vec<String>,
+        /// With --scope sub: the pair's subscription account
+        #[arg(long)]
+        account: Option<String>,
     },
     /// Deploy installed packages into harnesses
     Deploy {
         packages: Vec<String>,
         #[arg(long = "harness")]
         harnesses: Vec<String>,
-        #[arg(long, value_parser = ["user", "project"], default_value = "user")]
+        #[arg(long, value_parser = ["user", "project", "sub"], default_value = "user")]
         scope: String,
+        /// With --scope sub: the pair's subscription account
+        #[arg(long)]
+        account: Option<String>,
         #[arg(long)]
         dry_run: bool,
         /// Treat skipped (unsupported) components as errors
@@ -96,9 +121,15 @@ pub enum Command {
         #[arg(long)]
         force: bool,
         /// Default: project when the cwd has .aciddog-pkg/, else user
-        #[arg(long, value_parser = ["user", "project"])]
+        #[arg(long, value_parser = ["user", "project", "sub"])]
         scope: Option<String>,
+        /// With --scope sub: the pair's subscription account
+        #[arg(long)]
+        account: Option<String>,
     },
+    /// Per-subscription package targets (harness + account overlays)
+    #[command(subcommand)]
+    Sub(SubCmd),
     /// Manage profiles (named sets of packages)
     #[command(subcommand)]
     Profile(ProfileCmd),
@@ -148,6 +179,14 @@ pub enum HarnessCmd {
         /// detected harness)
         harness: Option<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SubCmd {
+    /// List (harness, account) pairs with per-subscription packages
+    List,
+    /// Delete a pair's overlay dir, lockfile and deploy state
+    Purge { harness: String, account: String },
 }
 
 #[derive(Subcommand, Debug)]

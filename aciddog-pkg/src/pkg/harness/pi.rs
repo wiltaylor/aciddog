@@ -11,7 +11,9 @@ pub struct PiPkg;
 /// pi's config root for a scope.
 fn pi_root(t: &Targets) -> PathBuf {
     match t.scope {
-        Scope::User => t.home.join(".pi/agent"),
+        // Sub is unreachable (pi is not sub_capable; the CLI rejects it)
+        // but kept total, mirroring user layout.
+        Scope::User | Scope::Sub => t.home.join(".pi/agent"),
         Scope::Project => t.project_root.join(".pi"),
     }
 }

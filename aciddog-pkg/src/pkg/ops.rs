@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use super::capability::{Capability, HarnessId, Support, support};
+use super::capability::{Capability, HarnessId, Support, sub_capable, support};
 use super::deploy::actions::{Action, Scope};
 use super::deploy::apply::{apply, undeploy as undeploy_state};
 use super::deploy::planner::{PlanRequest, plan};
@@ -16,27 +16,81 @@ use super::model::types::*;
 use super::{gitio, resolve, store, wclout};
 use crate::dirs::Dirs;
 
+/// A per-subscription deploy target: the pair *is* one harness plus one
+/// subman account name (the provider is implied by the harness).
+pub struct SubTarget {
+    pub harness: HarnessId,
+    pub account: String,
+}
+
 /// Scope-dependent paths for one invocation.
+///
+/// Sub-scope overlay layout contract (mirrored in aciddog-subman's
+/// isolate.rs — keep in sync): the overlay dir `data/subs/<harness>/<account>`
+/// is a fake $HOME. materialize unions `<overlay>/<config_rel>/**` (e.g.
+/// `.claude/`, `.codex/`) over the real config dir and, for claude, merges
+/// `<overlay>/.claude.json` into the session's state-file copy.
 pub struct Ctx<'a> {
     pub dirs: &'a Dirs,
     pub scope: Scope,
     pub project_root: PathBuf,
+    /// Some iff scope == Scope::Sub.
+    pub sub: Option<SubTarget>,
+    /// Cached overlay root for the sub target (acts as `home` in Targets).
+    overlay_root: Option<PathBuf>,
 }
 
 impl<'a> Ctx<'a> {
     pub fn new(dirs: &'a Dirs, scope: Scope) -> Result<Self> {
+        if scope == Scope::Sub {
+            bail!("sub scope requires a harness+account pair (use Ctx::new_sub)");
+        }
         let project_root = std::env::current_dir().context("cannot determine cwd")?;
         Ok(Ctx {
             dirs,
             scope,
             project_root,
+            sub: None,
+            overlay_root: None,
         })
+    }
+
+    pub fn new_sub(dirs: &'a Dirs, harness: HarnessId, account: &str) -> Result<Self> {
+        if !sub_capable(harness) {
+            bail!(
+                "harness '{}' cannot host per-subscription packages (no isolated \
+                 config dir); only claude and codex can",
+                harness.name()
+            );
+        }
+        validate_account(account)?;
+        let project_root = std::env::current_dir().context("cannot determine cwd")?;
+        let overlay_root = dirs.sub_overlay_dir(harness.name(), account);
+        Ok(Ctx {
+            dirs,
+            scope: Scope::Sub,
+            project_root,
+            sub: Some(SubTarget {
+                harness,
+                account: account.to_string(),
+            }),
+            overlay_root: Some(overlay_root),
+        })
+    }
+
+    fn sub_names(&self) -> (&str, &str) {
+        let sub = self.sub.as_ref().expect("sub scope without SubTarget");
+        (sub.harness.name(), sub.account.as_str())
     }
 
     fn lock_path(&self) -> PathBuf {
         match self.scope {
             Scope::User => resolve::lock_path(self.dirs, None),
             Scope::Project => resolve::lock_path(self.dirs, Some(&self.project_root)),
+            Scope::Sub => {
+                let (h, a) = self.sub_names();
+                self.dirs.sub_lockfile(h, a)
+            }
         }
     }
 
@@ -44,18 +98,35 @@ impl<'a> Ctx<'a> {
         match self.scope {
             Scope::User => self.dirs.user_deploy_state(),
             Scope::Project => self.project_root.join(".aciddog-pkg/state.json"),
+            Scope::Sub => {
+                let (h, a) = self.sub_names();
+                self.dirs.sub_deploy_state(h, a)
+            }
         }
     }
 
     fn targets(&self) -> Targets<'_> {
         Targets {
-            home: &self.dirs.home,
+            home: self.overlay_root.as_deref().unwrap_or(&self.dirs.home),
             scope: self.scope,
             project_root: &self.project_root,
         }
     }
 
     fn harness_ids(&self, requested: &[String]) -> Result<Vec<HarnessId>> {
+        if let Some(sub) = &self.sub {
+            // The pair *is* the harness; detection of the real home is
+            // irrelevant to an overlay. An explicit --harness must match.
+            for h in requested {
+                if HarnessId::parse(h) != Some(sub.harness) {
+                    bail!(
+                        "sub scope targets only '{}' (got --harness {h})",
+                        sub.harness.name()
+                    );
+                }
+            }
+            return Ok(vec![sub.harness]);
+        }
         if requested.is_empty() {
             let detected = detect_all(&self.dirs.home);
             if detected.is_empty() {
@@ -68,6 +139,26 @@ impl<'a> Ctx<'a> {
             .map(|h| HarnessId::parse(h).ok_or_else(|| anyhow::anyhow!("unknown harness '{h}'")))
             .collect()
     }
+}
+
+/// Account names become path segments under the overlay/lock/state trees, so
+/// the grammar structurally rules out traversal and option injection: no
+/// separators, no leading '-' or '.'.
+pub fn validate_account(account: &str) -> Result<()> {
+    let ok = account.len() <= 64
+        && account
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && account
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !ok {
+        bail!(
+            "invalid account name '{account}' (alphanumeric start, then [A-Za-z0-9._-], max 64)"
+        );
+    }
+    Ok(())
 }
 
 // ---- repos -----------------------------------------------------------------
@@ -291,10 +382,15 @@ pub fn list(ctx: &Ctx, available: bool, json: bool) -> Result<()> {
                 })
             })
             .collect();
-        return print_json(&serde_json::json!({
+        let mut out = serde_json::json!({
             "scope": format!("{:?}", ctx.scope).to_lowercase(),
             "packages": packages,
-        }));
+        });
+        if let Some(sub) = &ctx.sub {
+            out["harness"] = serde_json::json!(sub.harness.name());
+            out["account"] = serde_json::json!(sub.account);
+        }
+        return print_json(&out);
     }
     if lock.packages.is_empty() {
         println!("no packages installed at {:?} scope", ctx.scope);
@@ -586,6 +682,86 @@ pub fn undeploy_cmd(
     Ok(())
 }
 
+// ---- sub targets --------------------------------------------------------------
+
+/// List every (harness, account) pair that has an overlay, with its
+/// installed-package count from the pair's lockfile.
+pub fn sub_list(dirs: &Dirs, json: bool) -> Result<()> {
+    let mut pairs = Vec::new();
+    let subs = dirs.subs_dir();
+    if let Ok(harnesses) = std::fs::read_dir(&subs) {
+        for h in harnesses.flatten() {
+            let Some(harness) = h.file_name().to_str().map(String::from) else {
+                continue;
+            };
+            let Ok(accounts) = std::fs::read_dir(h.path()) else {
+                continue;
+            };
+            for a in accounts.flatten() {
+                if !a.path().is_dir() {
+                    continue;
+                }
+                let Some(account) = a.file_name().to_str().map(String::from) else {
+                    continue;
+                };
+                let lock = resolve::read_lock(&dirs.sub_lockfile(&harness, &account))?;
+                pairs.push(serde_json::json!({
+                    "harness": harness,
+                    "account": account,
+                    "packages": lock.packages.len(),
+                }));
+            }
+        }
+    }
+    if json {
+        return print_json(&serde_json::json!({ "pairs": pairs }));
+    }
+    if pairs.is_empty() {
+        println!("no per-subscription packages (aciddog-pkg install --scope sub ...)");
+        return Ok(());
+    }
+    for p in &pairs {
+        println!(
+            "{:<10} {:<24} {} package(s)",
+            p["harness"].as_str().unwrap(),
+            p["account"].as_str().unwrap(),
+            p["packages"]
+        );
+    }
+    Ok(())
+}
+
+/// Delete a pair's overlay dir, lockfile and deploy state. No per-file
+/// undeploy is needed: every deployed artifact lives inside the overlay.
+pub fn sub_purge(dirs: &Dirs, harness: &str, account: &str) -> Result<()> {
+    let id = HarnessId::parse(harness)
+        .ok_or_else(|| anyhow::anyhow!("unknown harness '{harness}'"))?;
+    validate_account(account)?;
+    let mut removed = 0;
+    for path in [
+        dirs.sub_overlay_dir(id.name(), account),
+        dirs.sub_deploy_state(id.name(), account),
+        dirs.sub_lockfile(id.name(), account),
+    ] {
+        if !path.exists() {
+            continue;
+        }
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+                .with_context(|| format!("removing {}", path.display()))?;
+        } else {
+            std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+        removed += 1;
+    }
+    if removed == 0 {
+        println!("nothing to purge for {harness}/{account}");
+    } else {
+        println!("purged {harness}/{account}");
+    }
+    Ok(())
+}
+
 // ---- update -----------------------------------------------------------------
 
 pub fn update(ctx: &Ctx, packages: &[String], dry_run: bool) -> Result<()> {
@@ -857,7 +1033,10 @@ pub fn profile_apply(
     let scope = match scope_flag.unwrap_or(&profile.scope) {
         "user" => Scope::User,
         "project" => Scope::Project,
-        other => bail!("profile {name}: unknown scope '{other}'"),
+        other => bail!(
+            "profile {name}: unknown scope '{other}' (profiles support user/project; \
+             sub scope is not supported for profiles)"
+        ),
     };
     let ctx = Ctx::new(dirs, scope)?;
     let via = format!("profile:{name}");

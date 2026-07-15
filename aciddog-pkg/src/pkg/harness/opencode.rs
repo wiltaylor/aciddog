@@ -18,7 +18,9 @@ impl PkgHarness for OpencodePkg {
 
     fn settings_file(&self, t: &Targets) -> (std::path::PathBuf, Fmt) {
         let file = match t.scope {
-            Scope::User => t.home.join(".config/opencode/opencode.json"),
+            // Sub is unreachable (opencode is not sub_capable; the CLI
+            // rejects it) but kept total, mirroring user layout.
+            Scope::User | Scope::Sub => t.home.join(".config/opencode/opencode.json"),
             Scope::Project => t.project_root.join("opencode.json"),
         };
         (file, Fmt::Json)

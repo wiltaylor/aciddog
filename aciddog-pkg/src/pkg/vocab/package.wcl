@@ -96,7 +96,8 @@ type AiCoreHookDecl {
 @block("settings")
 type AiCoreSettingsDecl {
   @inline(0) harness: utf8
-  // "user", "project" or "any" (deploys at whichever scope is active).
+  // "user", "project", "sub" or "any" (deploys at whichever scope is
+  // active; "user" also applies to subscription overlays).
   @default("any") scope: utf8
   @child("values") values: AiCoreSettingsValues
 }

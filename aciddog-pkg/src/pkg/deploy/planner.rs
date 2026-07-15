@@ -116,8 +116,11 @@ pub fn plan(req: &PlanRequest) -> Result<Plan> {
         }
         let scope_ok = match decl.scope.as_str() {
             "any" => true,
-            "user" => req.scope == Scope::User,
+            // A "user"-scoped settings block also applies to a subscription
+            // overlay — the overlay plays the user-config role at spawn time.
+            "user" => matches!(req.scope, Scope::User | Scope::Sub),
             "project" => req.scope == Scope::Project,
+            "sub" => req.scope == Scope::Sub,
             other => bail!("settings {}: unknown scope '{other}'", decl.harness),
         };
         if !scope_ok {
