@@ -682,6 +682,129 @@ pub fn undeploy_cmd(
     Ok(())
 }
 
+// ---- sync ---------------------------------------------------------------------
+
+/// Make the scope's installed+deployed set exactly match `specs`
+/// (idempotent desired-state apply — the primitive behind declarative
+/// workspace packages). Locked packages outside the specs' dependency
+/// closure are removed; missing or out-of-date specs are installed.
+pub fn sync(
+    ctx: &Ctx,
+    specs: &[String],
+    harnesses: &[String],
+    dry_run: bool,
+    empty_ok: bool,
+) -> Result<()> {
+    if specs.is_empty() && !empty_ok {
+        bail!(
+            "sync with no packages removes everything at this scope — pass --empty-ok to confirm"
+        );
+    }
+    let repos = resolve::load_known_repos(ctx.dirs, true)?;
+
+    // Resolve every spec up front: validates names and pins target revs.
+    struct Desired {
+        spec: String,
+        resolved: resolve::Resolved,
+    }
+    let mut desired: Vec<Desired> = Vec::new();
+    for spec in specs {
+        let (name, want) = match spec.split_once('@') {
+            Some((n, w)) => (n, Some(w)),
+            None => (spec.as_str(), None),
+        };
+        let resolved = resolve::resolve(ctx.dirs, &repos, name, want)?;
+        if desired.iter().any(|d| d.resolved.name == resolved.name) {
+            continue;
+        }
+        desired.push(Desired {
+            spec: spec.clone(),
+            resolved,
+        });
+    }
+
+    // Keep the dependency closure: a locked package that a desired one
+    // depends on (transitively) must survive the removal pass.
+    let mut keep: std::collections::BTreeSet<String> =
+        desired.iter().map(|d| d.resolved.name.clone()).collect();
+    let mut queue: Vec<PackageManifest> = desired
+        .iter()
+        .map(|d| d.resolved.manifest.clone())
+        .collect();
+    while let Some(m) = queue.pop() {
+        for dep in &m.depends {
+            if keep.insert(dep.pkg.clone()) {
+                let r = resolve::resolve(ctx.dirs, &repos, &dep.pkg, None)?;
+                queue.push(r.manifest);
+            }
+        }
+    }
+
+    let lock = resolve::read_lock(&ctx.lock_path())?;
+    let state = DeployState::load(&ctx.state_path())?;
+    let deployed_ok = |name: &str| {
+        state.deployments.get(name).is_some_and(|d| {
+            !d.targets.is_empty()
+                && harnesses.iter().all(|h| d.targets.contains_key(h))
+        })
+    };
+
+    let removed: Vec<String> = lock
+        .packages
+        .iter()
+        .filter(|p| !keep.contains(&p.name))
+        .map(|p| p.name.clone())
+        .collect();
+    let mut unchanged = Vec::new();
+    let mut apply = Vec::new(); // (spec, is_update)
+    for d in &desired {
+        match lock.packages.iter().find(|p| p.name == d.resolved.name) {
+            Some(entry) if entry.rev == d.resolved.rev && deployed_ok(&entry.name) => {
+                unchanged.push(d.resolved.name.clone());
+            }
+            Some(_) => apply.push((d, true)),
+            None => apply.push((d, false)),
+        }
+    }
+
+    if dry_run {
+        for name in &removed {
+            println!("would remove {name}");
+        }
+        for (d, is_update) in &apply {
+            println!(
+                "would {} {} ({})",
+                if *is_update { "update" } else { "install" },
+                d.resolved.name,
+                d.resolved.manifest.version
+            );
+        }
+        for name in &unchanged {
+            println!("unchanged {name}");
+        }
+        return Ok(());
+    }
+
+    for name in &removed {
+        remove(ctx, name, false)?;
+    }
+    let (mut added_n, mut updated_n) = (0, 0);
+    for (d, is_update) in &apply {
+        install(ctx, &d.spec, harnesses, false, "sync")?;
+        if *is_update {
+            updated_n += 1;
+        } else {
+            added_n += 1;
+        }
+    }
+    println!(
+        "sync: {added_n} added, {updated_n} updated, {} removed, {} unchanged",
+        removed.len(),
+        unchanged.len()
+    );
+    Ok(())
+}
+
 // ---- sub targets --------------------------------------------------------------
 
 /// List every (harness, account) pair that has an overlay, with its

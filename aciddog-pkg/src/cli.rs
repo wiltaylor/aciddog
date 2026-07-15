@@ -127,6 +127,25 @@ pub enum Command {
         #[arg(long)]
         account: Option<String>,
     },
+    /// Make the scope's installed+deployed packages exactly match SPECS
+    /// (installs missing, updates out-of-date, removes extras)
+    Sync {
+        /// Desired packages: [repo/]name[@tag]
+        specs: Vec<String>,
+        /// Default: project when the cwd has .aciddog-pkg/, else user
+        #[arg(long, value_parser = ["user", "project", "sub"])]
+        scope: Option<String>,
+        #[arg(long = "harness")]
+        harnesses: Vec<String>,
+        /// With --scope sub: the pair's subscription account
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        /// Allow an empty SPECS list (removes every package at the scope)
+        #[arg(long)]
+        empty_ok: bool,
+    },
     /// Per-subscription package targets (harness + account overlays)
     #[command(subcommand)]
     Sub(SubCmd),

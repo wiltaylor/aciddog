@@ -443,3 +443,61 @@ fn sub_scope_lifecycle() {
     assert!(!lockfile.exists());
     assert!(!statefile.exists());
 }
+
+#[test]
+fn sync_converges_to_declared_set() {
+    let w = World::new();
+    w.pkg().args(["repo", "add", &w.url()]).assert().success();
+
+    // Empty spec list without --empty-ok is refused.
+    w.pkg().args(["sync"]).assert().failure();
+
+    // Converge to {rust-dev}: installs it plus its base-skills dependency.
+    w.pkg()
+        .args(["sync", "rust-dev", "--harness", "claude"])
+        .assert()
+        .success();
+    assert!(w.home.join(".claude/skills/cargo-expert/SKILL.md").exists());
+    assert!(w.home.join(".claude/skills/basics/SKILL.md").exists());
+
+    // Re-sync is a no-op: dependency closure keeps base-skills locked.
+    let out = w
+        .pkg()
+        .args(["sync", "rust-dev", "--harness", "claude"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("0 added, 0 updated, 0 removed, 1 unchanged"),
+        "{stdout}"
+    );
+
+    // Dry-run reports without touching anything.
+    let out = w
+        .pkg()
+        .args(["sync", "base-skills", "--harness", "claude", "--dry-run"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("would remove rust-dev"), "{stdout}");
+    assert!(w.home.join(".claude/skills/cargo-expert/SKILL.md").exists());
+
+    // Converge to {base-skills}: rust-dev is removed, basics survives.
+    w.pkg()
+        .args(["sync", "base-skills", "--harness", "claude"])
+        .assert()
+        .success();
+    assert!(!w.home.join(".claude/skills/cargo-expert").exists());
+    assert!(w.home.join(".claude/skills/basics/SKILL.md").exists());
+
+    // Empty set with --empty-ok removes everything.
+    w.pkg()
+        .args(["sync", "--empty-ok"])
+        .assert()
+        .success();
+    assert!(!w.home.join(".claude/skills/basics").exists());
+    let base = w.home.parent().unwrap();
+    let lock = std::fs::read_to_string(base.join("xdg/config/user.lock.wcl")).unwrap_or_default();
+    assert!(!lock.contains("package \""), "{lock}");
+}

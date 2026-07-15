@@ -106,6 +106,19 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
             let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?;
             ops::undeploy_cmd(&ctx, &packages, &harnesses, force)
         }
+        Command::Sync {
+            specs,
+            scope,
+            harnesses,
+            account,
+            dry_run,
+            empty_ok,
+        } => {
+            no_json(json)?;
+            let scope = scope_or(scope.as_deref(), detect_scope());
+            let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?;
+            ops::sync(&ctx, &specs, &harnesses, dry_run, empty_ok)
+        }
         Command::Sub(sub) => match sub {
             SubCmd::List => ops::sub_list(dirs, json),
             SubCmd::Purge { harness, account } => {
