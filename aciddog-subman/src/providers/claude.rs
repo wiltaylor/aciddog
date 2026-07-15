@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::usage::{ProviderUsage, UsageWindow};
 
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 /// The endpoint rate-limits aggressively unless the UA looks like Claude
 /// Code itself.
 const USER_AGENT: &str = "claude-code/2.1.206";
@@ -36,6 +37,46 @@ pub fn read_identity(home: &Path) -> Option<Value> {
         }
     }
     (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// Build the account's display identity from the OAuth profile endpoint —
+/// the token itself is the source of truth. (The live state file is only
+/// rewritten by an actual `claude` login, so after a credential `switch` it
+/// still describes the previously logged-in account.) `root` mirrors the
+/// home layout: the account's `files/` snapshot dir.
+pub fn fetch_identity(root: &Path) -> Result<Value> {
+    let creds = read_creds(root)?;
+    let token = creds["claudeAiOauth"]["accessToken"]
+        .as_str()
+        .context("no accessToken in .claude/.credentials.json")?;
+    let url = super::usage_url(PROFILE_URL, "ACIDDOG_SUBMAN_CLAUDE_PROFILE_URL", None);
+    let ua = std::env::var("ACIDDOG_SUBMAN_CLAUDE_UA").unwrap_or_else(|_| USER_AGENT.to_string());
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()?;
+    let v = super::get_json(
+        client
+            .get(url)
+            .bearer_auth(token)
+            .header("anthropic-beta", "oauth-2025-04-20")
+            .header("User-Agent", ua),
+    )?;
+    let account = &v["account"];
+    let org = &v["organization"];
+    if !account["email"].is_string() {
+        anyhow::bail!("profile response carried no account email");
+    }
+    // The `.claude.json` oauthAccount shape claude's /status reads.
+    Ok(serde_json::json!({
+        "oauthAccount": {
+            "accountUuid": account["uuid"],
+            "emailAddress": account["email"],
+            "organizationUuid": org["uuid"],
+            "organizationName": org["name"],
+            "organizationType": org["organization_type"],
+            "organizationRateLimitTier": org["rate_limit_tier"],
+        }
+    }))
 }
 
 pub fn describe(home: &Path) -> (Option<String>, Option<String>) {

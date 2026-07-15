@@ -192,6 +192,7 @@ fn login_command(
             .with_context(|| format!("failed to clear {}", files.display()))?;
     }
     swap::sync_back(dirs, id, name)?;
+    swap::snapshot_live_identity(dirs, id, name)?;
     let (label, plan) = crate::providers::describe(id, &dirs.home);
     let now = store::now_iso();
     store::save_meta(

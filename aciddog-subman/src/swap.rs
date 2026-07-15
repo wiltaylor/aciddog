@@ -40,6 +40,25 @@ pub fn resolve(root: &Path, spec: &CredPath) -> Vec<String> {
     }
 }
 
+/// Snapshot claude's display identity (`.claude.json` oauthAccount/userID —
+/// what /status shows) into the account dir. ONLY valid at import/login,
+/// where the live login is KNOWN to be this account: claude never rewrites
+/// the state file on startup, so after a mere credential `switch` it still
+/// describes whoever last ran `claude /login`. Everywhere else, missing
+/// identities are healed from the OAuth profile endpoint (see
+/// isolate::materialize).
+pub fn snapshot_live_identity(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
+    if id == ProviderId::Claude
+        && let Some(identity) = crate::providers::claude::read_identity(&dirs.home)
+    {
+        store::write_private(
+            &dirs.account_dir(id.name(), name).join("identity.json"),
+            serde_json::to_string_pretty(&identity)?.as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
 /// Do the live required credential files for this provider exist — with
 /// actual credentials in them? File presence alone can lie: copilot's
 /// config.json exists (token-less) from the CLI's first launch on, and only
@@ -70,20 +89,7 @@ fn has_credential_content(root: &Path, id: ProviderId, spec: &CredPath) -> bool 
 /// Copy the live credential files into an account's snapshot. Stale glob
 /// matches in the snapshot are dropped so it always mirrors live exactly;
 /// a live `File` entry that is missing keeps its previous snapshot (warn).
-/// Callers guarantee the live login IS this account (import/login/
-/// switch-away), so the display identity is snapshotted alongside.
 pub fn sync_back(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
-    // Claude keeps what /status shows (oauthAccount/userID) in its state
-    // file, which subman never swaps — snapshot it so `materialize` can
-    // patch isolated sessions to display the account they run as.
-    if id == ProviderId::Claude
-        && let Some(identity) = crate::providers::claude::read_identity(&dirs.home)
-    {
-        store::write_private(
-            &dirs.account_dir(id.name(), name).join("identity.json"),
-            serde_json::to_string_pretty(&identity)?.as_bytes(),
-        )?;
-    }
     let files = store::files_dir(dirs, id, name);
     for spec in cred_paths(id) {
         let live = resolve(&dirs.home, spec);
@@ -257,6 +263,7 @@ pub fn import(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
         );
     }
     sync_back(dirs, id, name)?;
+    snapshot_live_identity(dirs, id, name)?;
     let (label, plan) = crate::providers::describe(id, &dirs.home);
     let now = store::now_iso();
     store::save_meta(
@@ -558,6 +565,85 @@ mod tests {
                 .unwrap();
         assert_eq!(state["oauthAccount"]["emailAddress"], "a@example.com");
         assert_eq!(state["userID"], "user-a");
+    }
+
+    /// After a mere `switch`, the live state file still describes whoever
+    /// last ran `claude /login` — capturing it for the switched account
+    /// would poison its identity. Only import/login may snapshot it.
+    #[test]
+    fn switch_does_not_capture_identity() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let d = dirs(&tmp);
+        write_live_claude(&d, "TOKEN-A");
+        std::fs::write(
+            d.home.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"a@example.com"}}"#,
+        )
+        .unwrap();
+        import(&d, ProviderId::Claude, "a").unwrap();
+        make_account(&d, "b", "TOKEN-B");
+
+        // a → b → a: both sync_backs run while .claude.json is still A's.
+        switch(&d, ProviderId::Claude, "b", false).unwrap();
+        switch(&d, ProviderId::Claude, "a", false).unwrap();
+        assert!(
+            !d.data.join("store/claude/b/identity.json").exists(),
+            "switch must not snapshot the stale live identity"
+        );
+    }
+
+    /// Accounts without an identity snapshot get one from the OAuth profile
+    /// endpoint at materialize time — the token says who it is.
+    #[test]
+    fn materialize_heals_identity_from_the_profile_endpoint() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"account":{"uuid":"acc-b","email":"b@example.com"},"organization":{"uuid":"org-b","name":"B Org","organization_type":"claude_max","rate_limit_tier":"tier"}}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        // Env var is read only after the account's creds parse, so parallel
+        // tests (junk creds) never race this.
+        unsafe {
+            std::env::set_var(
+                "ACIDDOG_SUBMAN_CLAUDE_PROFILE_URL",
+                format!("http://{addr}"),
+            )
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let d = dirs(&tmp);
+        std::fs::create_dir_all(&d.home).unwrap();
+        std::fs::write(
+            d.home.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"active@example.com"}}"#,
+        )
+        .unwrap();
+        make_account(&d, "b", r#"{"claudeAiOauth":{"accessToken":"sk-test-b"}}"#);
+
+        let session = tmp.path().join("session");
+        crate::isolate::materialize(&d, ProviderId::Claude, "b", &session, false).unwrap();
+        unsafe { std::env::remove_var("ACIDDOG_SUBMAN_CLAUDE_PROFILE_URL") };
+
+        let identity: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(d.data.join("store/claude/b/identity.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(identity["oauthAccount"]["emailAddress"], "b@example.com");
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(session.join(".claude/.claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(state["oauthAccount"]["emailAddress"], "b@example.com");
+        assert_eq!(state["oauthAccount"]["organizationName"], "B Org");
     }
 
     #[test]

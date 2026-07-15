@@ -109,6 +109,7 @@ pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bo
         if let Some(source) = source {
             let target = session_cfg.join(CLAUDE_STATE_FILE);
             store::copy_file_private(&source, &target)?;
+            heal_claude_identity(dirs, name);
             patch_claude_identity(dirs, name, &target)?;
         }
     }
@@ -134,9 +135,37 @@ pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bo
     Ok(())
 }
 
+/// Accounts without an identity snapshot (imported before it existed, or
+/// with a login predating this subman): build one from the OAuth profile
+/// endpoint — the account's own token says who it is. Best-effort: offline
+/// just means the session keeps the copied (active-login) identity until a
+/// later spawn heals it.
+fn heal_claude_identity(dirs: &Dirs, name: &str) {
+    let identity_path = dirs.account_dir("claude", name).join("identity.json");
+    if identity_path.is_file() {
+        return;
+    }
+    let files = store::files_dir(dirs, ProviderId::Claude, name);
+    match crate::providers::claude::fetch_identity(&files) {
+        Ok(identity) => {
+            if let Err(e) = store::write_private(
+                &identity_path,
+                serde_json::to_string_pretty(&identity)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            ) {
+                eprintln!("aciddog-subman: warning: failed to store claude identity: {e:#}");
+            }
+        }
+        Err(e) => eprintln!(
+            "aciddog-subman: warning: could not fetch the claude account identity for '{name}' (session will display the active login): {e:#}"
+        ),
+    }
+}
+
 /// Overwrite the session state file's identity keys with the account's
-/// snapshot (written by `swap::sync_back` at import/login/switch time).
-/// Accounts predating the identity snapshot keep the copied identity.
+/// snapshot (written at import/login, or healed from the profile endpoint).
+/// Still missing (offline) = the copied identity stays.
 fn patch_claude_identity(dirs: &Dirs, name: &str, state_path: &Path) -> Result<()> {
     let identity_path = dirs.account_dir("claude", name).join("identity.json");
     let Ok(identity) = std::fs::read(&identity_path) else {
