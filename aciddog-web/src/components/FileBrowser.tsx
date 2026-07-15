@@ -1,6 +1,7 @@
 import { createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { ChevronRight, Folder, File as FileIcon, PanelLeft } from 'lucide-solid';
 import { EditorView, basicSetup } from 'codemirror';
+import { keymap } from '@codemirror/view';
 import { Compartment, EditorState } from '@codemirror/state';
 import { LanguageDescription } from '@codemirror/language';
 import { languages } from '@codemirror/language-data';
@@ -258,15 +259,10 @@ export function CodeView(props: { content: string; filename: string }) {
   });
 
   // Load + apply the language for the current filename (lazy, code-split).
-  // Try filename matching first, then a curated extension→language fallback so
-  // many more file types highlight.
   createEffect(() => {
     const name = props.filename;
     if (!view) return;
-    const fallback = fallbackLanguageName(name);
-    const desc =
-      LanguageDescription.matchFilename(languages, name) ??
-      (fallback ? LanguageDescription.matchLanguageName(languages, fallback) : null);
+    const desc = matchLanguage(name);
     if (desc) {
       void desc.load().then((support) => {
         view?.dispatch({ effects: lang.reconfigure(support) });
@@ -275,6 +271,69 @@ export function CodeView(props: { content: string; filename: string }) {
       view.dispatch({ effects: lang.reconfigure([]) });
     }
   });
+
+  return <div class="code-view" ref={host} />;
+}
+
+/// Filename → lazily-loadable language, filename matching first then the
+/// curated extension fallback (shared by CodeView and CodeEdit).
+function matchLanguage(name: string): LanguageDescription | null {
+  const fallback = fallbackLanguageName(name);
+  return (
+    LanguageDescription.matchFilename(languages, name) ??
+    (fallback ? LanguageDescription.matchLanguageName(languages, fallback) : null)
+  );
+}
+
+/// Editable CodeMirror. `content` is the INITIAL document only — mount this
+/// inside `<Show when={file} keyed>` so each file gets a fresh editor; never
+/// add a content-swap effect (it would clobber in-flight edits) and never
+/// feed `onChange` output back into `content`.
+export function CodeEdit(props: {
+  content: string;
+  filename: string;
+  onChange: (text: string) => void;
+  onSave: () => void;
+}) {
+  let host: HTMLDivElement | undefined;
+  let view: EditorView | undefined;
+  const lang = new Compartment();
+
+  onMount(() => {
+    if (!host) return;
+    view = new EditorView({
+      parent: host,
+      doc: props.content,
+      extensions: [
+        basicSetup,
+        ...forgeTheme,
+        EditorView.lineWrapping,
+        lang.of([]),
+        EditorView.updateListener.of((u) => {
+          if (u.docChanged) props.onChange(u.state.doc.toString());
+        }),
+        // preventDefault stops the browser's own Save dialog; onSave reads
+        // the parent's draft signal so it never closes over stale text.
+        keymap.of([
+          {
+            key: 'Mod-s',
+            preventDefault: true,
+            run: () => {
+              props.onSave();
+              return true;
+            },
+          },
+        ]),
+      ],
+    });
+    const desc = matchLanguage(props.filename);
+    if (desc) {
+      void desc.load().then((support) => {
+        view?.dispatch({ effects: lang.reconfigure(support) });
+      });
+    }
+  });
+  onCleanup(() => view?.destroy());
 
   return <div class="code-view" ref={host} />;
 }

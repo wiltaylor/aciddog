@@ -1,11 +1,9 @@
 import { createEffect, createSignal, For, Show } from 'solid-js';
-import { Download, GitBranch, Info, RefreshCw, Search, Trash2, Upload, X } from 'lucide-solid';
+import { GitBranch, RefreshCw, Trash2, Upload, X } from 'lucide-solid';
 
 import { Badge, Button, Card } from '@forge/ui';
 import {
-  pkgAvailable,
   pkgDeploy,
-  pkgInfo,
   pkgInstall,
   pkgInstalled,
   pkgRemove,
@@ -22,13 +20,13 @@ import {
   PKG_SUB_PROVIDER,
   type AvailablePackage,
   type InstalledPackage,
-  type PackageInfo,
   type PkgStatusEntry,
   type PkgTarget,
   type SubmanAccount,
   type Workspace,
 } from '../../api/types';
 import type { SessionStore } from '../../state/session';
+import PackageAuthoring from './PackageAuthoring';
 import PromoteModal from './PromoteModal';
 
 // Settings → Packages → Packages: install/deploy aciddog packages at Global
@@ -184,33 +182,6 @@ export default function PackagesPanel(props: {
     declarative()
       ? (workspace()?.packages ?? []).filter((d) => !installed().some((p) => p.name === d.name))
       : [];
-
-  // --- browse / search ------------------------------------------------------
-  const [term, setTerm] = createSignal('');
-  const [results, setResults] = createSignal<AvailablePackage[] | null>(null);
-  const [searching, setSearching] = createSignal(false);
-  const [detail, setDetail] = createSignal<PackageInfo | null>(null);
-
-  async function browse() {
-    setSearching(true);
-    setDetail(null);
-    try {
-      setResults(await pkgAvailable(term().trim() || undefined));
-    } catch (e) {
-      setResults([]);
-      props.notify('danger', e instanceof Error ? e.message : String(e));
-    } finally {
-      setSearching(false);
-    }
-  }
-
-  async function showInfo(spec: string) {
-    try {
-      setDetail(await pkgInfo(spec));
-    } catch (e) {
-      props.notify('danger', e instanceof Error ? e.message : String(e));
-    }
-  }
 
   const scopeLabel = () => {
     switch (scope()) {
@@ -522,88 +493,15 @@ export default function PackagesPanel(props: {
         </Show>
       </Card>
 
-      <Card title="Browse packages">
-        <form
-          class="plug-browse-bar"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void browse();
-          }}
-        >
-          <input
-            class="plug-search"
-            placeholder="Search packages (empty = everything)"
-            value={term()}
-            onInput={(e) => setTerm(e.currentTarget.value)}
-          />
-          <Button size="sm" icon={Search} type="submit" disabled={searching()}>
-            {searching() ? 'Searching…' : 'Search'}
-          </Button>
-        </form>
-
-        <Show when={results()}>
-          <Show
-            when={(results() ?? []).length > 0}
-            fallback={<p class="sub plug-busy">No packages found.</p>}
-          >
-            <For each={results() ?? []}>
-              {(p) => (
-                <div class="plug-row">
-                  <span class="plug-name">
-                    {p.repo}/{p.name}
-                  </span>
-                  <Show when={p.external}>
-                    <Badge tone="info">external</Badge>
-                  </Show>
-                  <span class="plug-actions">
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      icon={Info}
-                      onClick={() => void showInfo(`${p.repo}/${p.name}`)}
-                    >
-                      Info
-                    </Button>
-                    <Button
-                      size="sm"
-                      icon={Download}
-                      disabled={busy() !== null || !targetReady()}
-                      onClick={() => void installPkg(p)}
-                    >
-                      {busy() === p.name
-                        ? 'Installing…'
-                        : declarative()
-                          ? 'Declare + install'
-                          : 'Install'}
-                    </Button>
-                  </span>
-                </div>
-              )}
-            </For>
-          </Show>
-        </Show>
-
-        <Show when={detail()} keyed>
-          {(d) => (
-            <div class="plug-raw" style={{ 'margin-top': '10px' }}>
-              <strong>
-                {d.name} {d.version}
-              </strong>{' '}
-              — {d.description}
-              {'\n'}repo: {d.repo} rev: {d.rev.slice(0, 12)}
-              <Show when={d.skills.length}>{`\nskills: ${d.skills.join(', ')}`}</Show>
-              <Show when={d.agents.length}>{`\nagents: ${d.agents.join(', ')}`}</Show>
-              <Show when={d.commands.length}>{`\ncommands: ${d.commands.join(', ')}`}</Show>
-              <Show when={d.mcps.length}>{`\nmcp: ${d.mcps.join(', ')}`}</Show>
-              <Show when={d.hooks.length}>{`\nhooks: ${d.hooks.join(', ')}`}</Show>
-              <Show when={d.settings.length}>{`\nsettings: ${d.settings.join(', ')}`}</Show>
-              <Show when={d.depends.length}>
-                {`\ndepends: ${d.depends.map((x) => x.pkg).join(', ')}`}
-              </Show>
-            </div>
-          )}
-        </Show>
-      </Card>
+      <PackageAuthoring
+        installed={installed}
+        busy={busy}
+        targetReady={targetReady}
+        declarative={declarative}
+        onInstall={(p) => void installPkg(p)}
+        onPushed={() => void loadInstalled()}
+        notify={props.notify}
+      />
 
       <Show when={promoting()} keyed>
         {(s) => (

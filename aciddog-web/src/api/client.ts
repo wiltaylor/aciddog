@@ -25,6 +25,11 @@ import type {
   PackageInfo,
   Pane,
   PaneKind,
+  PkgDraftItemKind,
+  PkgDraftPushResult,
+  PkgDraftRepo,
+  PkgDraftStatus,
+  PkgDraftTree,
   PkgRepo,
   PkgScope,
   PkgStatusEntry,
@@ -539,6 +544,59 @@ export const pkgPromote = (
     ...(opts?.bump ? { bump: opts.bump } : {}),
     ...(opts?.message ? { message: opts.message } : {}),
     ...(opts?.credential ? { credential: opts.credential } : {}),
+  });
+
+// --- Package authoring drafts (/api/pkg/draft/*) ---------------------------
+// Draft file paths are RELATIVE to the draft checkout (the bridge confines
+// them there; fsRead/fsWrite must not be used — fs_root may exclude drafts).
+
+export const pkgDraftRepos = () =>
+  apiGet<{ repos: PkgDraftRepo[] }>('/api/pkg/draft/repos', {}).then((r) => r.repos ?? []);
+
+export const pkgDraftEnsure = (repo: string) =>
+  post<{ status: PkgDraftStatus }>('/api/pkg/draft/ensure', { repo }).then((r) => r.status);
+
+export const pkgDraftReset = (repo: string) =>
+  post<{ status: PkgDraftStatus }>('/api/pkg/draft/reset', { repo }).then((r) => r.status);
+
+export const pkgDraftTree = (repo: string) => apiGet<PkgDraftTree>('/api/pkg/draft/tree', { repo });
+
+export const pkgDraftFileRead = (repo: string, path: string) =>
+  apiGet<FsRead>('/api/pkg/draft/file', { repo, path });
+
+export const pkgDraftFileWrite = (repo: string, path: string, content: string) =>
+  post<{ path: string; lint?: { ok: boolean; error?: string } | null }>('/api/pkg/draft/file', {
+    repo,
+    path,
+    content,
+  });
+
+export const pkgDraftDelete = (repo: string, path: string) =>
+  post<{ deleted: boolean }>('/api/pkg/draft/delete', { repo, path });
+
+export const pkgDraftPackageNew = (repo: string, name: string) =>
+  post<{ output: string }>('/api/pkg/draft/package/new', { repo, name });
+
+export const pkgDraftItemAdd = (
+  repo: string,
+  pkg: string,
+  kind: PkgDraftItemKind,
+  name: string,
+  event?: string,
+) =>
+  post<{ output: string }>('/api/pkg/draft/item/add', {
+    repo,
+    package: pkg,
+    kind,
+    name,
+    ...(event ? { event } : {}),
+  });
+
+export const pkgDraftPush = (repo: string, message: string, bump?: string) =>
+  post<PkgDraftPushResult>('/api/pkg/draft/push', {
+    repo,
+    message,
+    ...(bump ? { bump } : {}),
   });
 
 // --- Declarative workspace packages (package blocks in workspace.wcl) ------

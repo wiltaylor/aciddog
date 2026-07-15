@@ -569,6 +569,90 @@ export interface PkgSubPair {
   packages: number;
 }
 
+// --- package authoring drafts (/api/pkg/draft/*) ----------------------------
+// One bridge-managed writable checkout per configured package repo.
+
+export interface PkgDraftStatus {
+  cloned: boolean;
+  dirty: boolean;
+  ahead: number;
+  behind: number;
+  branch?: string | null;
+  url_mismatch: boolean;
+  path: string;
+}
+
+export interface PkgDraftRepo {
+  name: string;
+  url: string;
+  credential?: string | null;
+  draft: PkgDraftStatus;
+}
+
+export type PkgDraftItemKind = 'skill' | 'agent' | 'command' | 'hook';
+export const PKG_DRAFT_ITEM_KINDS: PkgDraftItemKind[] = ['skill', 'agent', 'command', 'hook'];
+export const PKG_HOOK_EVENTS = [
+  'stop',
+  'user_prompt',
+  'pre_tool',
+  'post_tool',
+  'session_start',
+  'notification',
+] as const;
+
+// One declared item; fields vary by kind (skills carry `file`, hooks carry
+// `event`/`command`, mcps/settings have no backing file at all).
+export interface PkgDraftItem {
+  name?: string;
+  path?: string | null;
+  file?: string | null;
+  description?: string | null;
+  event?: string | null;
+  command?: string | null;
+  transport?: string | null;
+  harness?: string | null;
+  scope?: string | null;
+}
+
+export interface PkgDraftPackage {
+  name: string;
+  // Repo-root-relative package dir (as declared, e.g. "./packages/x").
+  path: string;
+  // Set when the package doesn't lint — shown, still selectable for fixing.
+  error?: string | null;
+  version?: string | null;
+  description?: string | null;
+  skills: PkgDraftItem[];
+  agents: PkgDraftItem[];
+  commands: PkgDraftItem[];
+  mcps: PkgDraftItem[];
+  hooks: PkgDraftItem[];
+  settings: PkgDraftItem[];
+  depends: { pkg: string; version?: string | null }[];
+}
+
+export interface PkgDraftTree {
+  name: string;
+  description?: string | null;
+  packages: PkgDraftPackage[];
+  externals: { name: string; git: string }[];
+  // Absolute draft checkout dir (display only; file IO uses relative paths).
+  root: string;
+  status: PkgDraftStatus;
+}
+
+export interface PkgDraftPushResult {
+  published: {
+    repo: string;
+    branch?: string | null;
+    sha?: string | null;
+    tag?: string | null;
+    packages: { name: string; old_version: string; version: string }[];
+    note?: string | null;
+  };
+  updates: { target: string; status: 'ok' | 'error'; detail: string }[];
+}
+
 // --- package drift status (GET /api/pkg/status) ----------------------------
 
 export type PkgChangeKind = 'modified' | 'added' | 'deleted';
