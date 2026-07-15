@@ -1,5 +1,5 @@
 import { createSignal, For, onMount, Show } from 'solid-js';
-import { Download, RefreshCw } from 'lucide-solid';
+import { Download, RefreshCw, ScanSearch } from 'lucide-solid';
 
 import { Badge, Button, Card } from '@forge/ui';
 import { pkgHarnesses, pkgHarnessInstall, pkgHarnessUpdate } from '../../api/client';
@@ -14,10 +14,10 @@ export default function HarnessesPanel(props: {
   const [loading, setLoading] = createSignal(true);
   const [busy, setBusy] = createSignal<string | null>(null);
 
-  async function load() {
+  async function load(refresh = false) {
     setLoading(true);
     try {
-      setRows(await pkgHarnesses());
+      setRows(await pkgHarnesses(refresh));
     } catch (e) {
       props.notify('danger', e instanceof Error ? e.message : String(e));
     } finally {
@@ -50,15 +50,27 @@ export default function HarnessesPanel(props: {
         title="Installed harnesses"
         padded={false}
         action={
-          <Button
-            variant="ghost"
-            size="sm"
-            icon={RefreshCw}
-            disabled={busy() !== null || loading()}
-            onClick={() => void run('update-all', () => pkgHarnessUpdate(), 'Harnesses updated')}
-          >
-            Update all
-          </Button>
+          <span class="plug-actions">
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={ScanSearch}
+              disabled={busy() !== null || loading()}
+              title="Re-probe the installed CLIs (the list is cached; use after installing a harness from a terminal)"
+              onClick={() => void load(true)}
+            >
+              {loading() ? 'Probing…' : 'Refresh'}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={RefreshCw}
+              disabled={busy() !== null || loading()}
+              onClick={() => void run('update-all', () => pkgHarnessUpdate(), 'Harnesses updated')}
+            >
+              Update all
+            </Button>
+          </span>
         }
       >
         <Show when={!loading()} fallback={<p class="sub plug-busy">Probing harnesses…</p>}>

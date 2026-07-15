@@ -352,13 +352,40 @@ pub(crate) fn invalidate_harness_tools() {
     *TOOLS_CACHE.write().unwrap() = None;
 }
 
+/// `harness list --json`, cached: the CLI probes every harness binary with
+/// `--version` (node startups — seconds), far too slow for every Settings
+/// mount. Busted by install/update/discovery and the UI's refresh button
+/// (`?refresh=true`), which also covers harnesses installed outside the
+/// bridge (a terminal npm install).
+static HARNESSES_CACHE: std::sync::RwLock<Option<std::sync::Arc<Value>>> =
+    std::sync::RwLock::new(None);
+
+pub(crate) fn invalidate_harness_list() {
+    *HARNESSES_CACHE.write().unwrap() = None;
+}
+
 /* ------------------------------- handlers -------------------------------- */
 
-/// GET /api/pkg/harnesses — also feeds the agent-launch dropdown.
+#[derive(Deserialize)]
+pub struct HarnessesQ {
+    /// Bypass the cache and re-probe the binaries.
+    #[serde(default)]
+    refresh: bool,
+}
+
+/// GET /api/pkg/harnesses[?refresh=true] — also feeds the agent-launch
+/// dropdown. Served from the cache unless refreshed/invalidated (probing
+/// the binaries takes seconds).
 pub async fn harnesses_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
+    Query(q): Query<HarnessesQ>,
 ) -> Result<Json<Value>, ApiError> {
+    if !q.refresh {
+        if let Some(v) = HARNESSES_CACHE.read().unwrap().clone() {
+            return Ok(Json((*v).clone()));
+        }
+    }
     let out = run_pkg(
         &state.cfg,
         &["harness", "list", "--json"],
@@ -366,7 +393,9 @@ pub async fn harnesses_handler(
         FAST_TIMEOUT,
     )
     .await?;
-    Ok(Json(json_result(out)?))
+    let v = json_result(out)?;
+    *HARNESSES_CACHE.write().unwrap() = Some(std::sync::Arc::new(v.clone()));
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -390,6 +419,7 @@ pub async fn harness_install_handler(
     .await?;
     let output = text_result(out)?;
     invalidate_harness_tools(); // install auto-discovers tools
+    invalidate_harness_list();
     Ok(Json(json!({ "output": output })))
 }
 
@@ -415,6 +445,7 @@ pub async fn discover_tools_handler(
     .await?;
     let v = json_result(out)?;
     invalidate_harness_tools();
+    invalidate_harness_list(); // tools_discovered_at rides on the list rows
     Ok(Json(v))
 }
 
@@ -438,6 +469,7 @@ pub async fn harness_update_handler(
     let out = run_pkg(&state.cfg, &args, None, slow(&state.cfg)).await?;
     let output = text_result(out)?;
     invalidate_harness_tools(); // update auto-discovers tools
+    invalidate_harness_list();
     Ok(Json(json!({ "output": output })))
 }
 

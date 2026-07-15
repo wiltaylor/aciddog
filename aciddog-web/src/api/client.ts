@@ -415,8 +415,13 @@ const targetParams = (t: PkgTarget): Record<string, string> => ({
   ...(t.workspace_root ? { workspace_root: t.workspace_root } : {}),
 });
 
-export const pkgHarnesses = () =>
-  apiGet<{ harnesses: HarnessStatus[] }>('/api/pkg/harnesses', {}).then((r) => r.harnesses ?? []);
+// Bridge-cached (probing the CLIs takes seconds); refresh forces a re-probe,
+// e.g. after installing a harness from a terminal.
+export const pkgHarnesses = (refresh = false) =>
+  apiGet<{ harnesses: HarnessStatus[] }>(
+    '/api/pkg/harnesses',
+    refresh ? { refresh: 'true' } : {},
+  ).then((r) => r.harnesses ?? []);
 
 export const pkgHarnessInstall = (harness: string) =>
   post<{ output: string }>('/api/pkg/harness/install', { harness });

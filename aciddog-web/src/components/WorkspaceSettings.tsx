@@ -860,6 +860,11 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
   };
   const selectedAccount = (e: DefEditor) =>
     accountsFor(e.harness).find((a) => a.name === e.subscription);
+  // The account whose model list feeds the Model dropdown: the selected
+  // subscription, else the provider's active account (what a spawn without
+  // --subscription runs on). No account at all = free-text fallback.
+  const modelAccount = (e: DefEditor) =>
+    selectedAccount(e) ?? accountsFor(e.harness).find((a) => a.active);
   const accountMissing = (def: AgentDef) =>
     !!def.subscription && !accountsFor(def.harness).some((a) => a.name === def.subscription);
 
@@ -1040,7 +1045,7 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
                 </label>
               </Show>
               <Show
-                when={selectedAccount(e())}
+                when={modelAccount(e())}
                 fallback={
                   <Input
                     label="Model"
@@ -1065,9 +1070,9 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
                       <option value="">(harness default)</option>
                       <For each={account().models}>{(m) => <option value={m}>{m}</option>}</For>
                       {/* Keep a saved model visible even if it left the
-                          subscription's list — never silently drop it. */}
+                          account's list — never silently drop it. */}
                       <Show when={e().model && !account().models.includes(e().model)}>
-                        <option value={e().model}>{e().model} (not on subscription)</option>
+                        <option value={e().model}>{e().model} (not in the account's list)</option>
                       </Show>
                     </select>
                   </label>
