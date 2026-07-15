@@ -18,6 +18,7 @@ pub fn login(
     id: ProviderId,
     name: Option<String>,
     api_key: Option<String>,
+    no_discover: bool,
 ) -> Result<()> {
     let name = name.unwrap_or_else(|| "default".to_string());
     store::validate_name(&name)?;
@@ -42,9 +43,43 @@ pub fn login(
                     args.iter().map(|s| s.to_string()).collect(),
                 ),
             };
-            login_command(dirs, id, &name, &bin, &args, note)
+            login_command(dirs, id, &name, &bin, &args, note)?;
+            // Best-effort model discovery on the fresh login. Runs after
+            // login_command so its store lock has been released —
+            // run_discovery must stay lock-free (the headless session
+            // shells `subman materialize/collect`, which take the flock).
+            // Never fails the login.
+            if !no_discover {
+                eprintln!(
+                    "aciddog-subman: discovering models… (spawns a headless {id} session; takes up to a minute)"
+                );
+                match crate::ops::run_discovery(dirs, id, &name) {
+                    Ok(models) => {
+                        crate::ops::apply_discovered(dirs, id, &name, models.clone())?;
+                        println!("{} {} models: {}", id, name, models.join(", "));
+                    }
+                    Err(e) => eprintln!(
+                        "aciddog-subman: warning: model discovery failed: {e:#}\n  retry later with: aciddog-subman models {id} {name} --discover"
+                    ),
+                }
+            }
+            Ok(())
         }
     }
+}
+
+/// Re-login keeps an account's edited model list; new accounts start from
+/// the provider defaults.
+fn seeded_models(existing: Option<&store::Meta>, id: ProviderId) -> Vec<String> {
+    existing
+        .filter(|m| !m.models.is_empty())
+        .map(|m| m.models.clone())
+        .unwrap_or_else(|| {
+            crate::provider::default_models(id)
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        })
 }
 
 fn login_api_key(dirs: &Dirs, id: ProviderId, name: &str, api_key: Option<String>) -> Result<()> {
@@ -75,6 +110,7 @@ fn login_api_key(dirs: &Dirs, id: ProviderId, name: &str, api_key: Option<String
         &store::Meta {
             name: name.to_string(),
             provider: id.name().to_string(),
+            models: seeded_models(existing.as_ref(), id),
             created_at: existing
                 .map(|m| m.created_at)
                 .unwrap_or_else(|| now.clone()),
@@ -163,6 +199,7 @@ fn login_command(
         &store::Meta {
             name: name.to_string(),
             provider: id.name().to_string(),
+            models: seeded_models(existing.as_ref(), id),
             created_at: existing
                 .map(|m| m.created_at)
                 .unwrap_or_else(|| now.clone()),

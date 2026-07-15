@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod dirs;
+mod isolate;
 mod login;
 mod ops;
 mod provider;
@@ -36,9 +37,17 @@ fn run(cli: Cli) -> Result<i32> {
             provider,
             name,
             api_key,
+            no_discover,
         } => {
             no_json(cli.json)?;
-            login::login(&dirs, &config, parse_provider(&provider)?, name, api_key)?;
+            login::login(
+                &dirs,
+                &config,
+                parse_provider(&provider)?,
+                name,
+                api_key,
+                no_discover,
+            )?;
         }
         Command::Import { provider, name } => {
             no_json(cli.json)?;
@@ -66,6 +75,50 @@ fn run(cli: Cli) -> Result<i32> {
                 name,
                 cli.json,
             )?;
+        }
+        Command::Materialize {
+            provider,
+            name,
+            dir,
+        } => {
+            isolate::materialize(&dirs, parse_provider(&provider)?, &name, &dir, cli.json)?;
+        }
+        Command::Collect {
+            provider,
+            name,
+            dir,
+        } => {
+            no_json(cli.json)?;
+            isolate::collect(&dirs, parse_provider(&provider)?, &name, &dir)?;
+        }
+        Command::Models {
+            provider,
+            name,
+            add,
+            remove,
+            set,
+            clear,
+            discover,
+        } => {
+            if discover {
+                ops::discover_models(&dirs, parse_provider(&provider)?, &name, cli.json)?;
+            } else {
+                if !add.is_empty() || !remove.is_empty() || !set.is_empty() || clear {
+                    no_json(cli.json)?;
+                }
+                ops::models(
+                    &dirs,
+                    parse_provider(&provider)?,
+                    &name,
+                    &ops::ModelEdit {
+                        add,
+                        remove,
+                        set,
+                        clear,
+                    },
+                    cli.json,
+                )?;
+            }
         }
         Command::Remove { provider, name } => {
             no_json(cli.json)?;

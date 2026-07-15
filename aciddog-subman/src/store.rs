@@ -34,6 +34,11 @@ pub struct Meta {
     pub label: Option<String>,
     #[serde(default)]
     pub plan: Option<String>,
+    /// Models this subscription carries (agent-definition dropdowns feed
+    /// from it). Empty = fall back to the provider's defaults; pre-models
+    /// accounts migrate without a rewrite.
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
 /// Holds an exclusive flock on `<data>/.lock` for the guard's lifetime.
@@ -73,6 +78,37 @@ pub fn validate_name(name: &str) -> Result<()> {
         anyhow::bail!("invalid account name '{name}' (lowercase kebab-case, max 64 chars)");
     }
     Ok(())
+}
+
+/// Model ids reach harness `--model` flags; keep them flag-safe.
+pub fn validate_model(model: &str) -> Result<()> {
+    let ok = !model.is_empty()
+        && model.len() <= 128
+        && !model.starts_with('-')
+        && !model.chars().any(char::is_control)
+        && !model.chars().any(char::is_whitespace);
+    if !ok {
+        anyhow::bail!(
+            "invalid model '{model}' (non-empty, max 128 chars, no whitespace/control, no leading '-')"
+        );
+    }
+    Ok(())
+}
+
+/// The account's model list, falling back to the provider defaults when the
+/// stored list is empty.
+pub fn effective_models(meta: &Meta) -> Vec<String> {
+    if !meta.models.is_empty() {
+        return meta.models.clone();
+    }
+    ProviderId::parse(&meta.provider)
+        .map(|id| {
+            crate::provider::default_models(id)
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn load_state(dirs: &Dirs) -> Result<State> {
@@ -252,6 +288,7 @@ mod tests {
         let meta = Meta {
             name: "work".into(),
             provider: "claude".into(),
+            models: Vec::new(),
             created_at: now_iso(),
             last_used_at: now_iso(),
             label: Some("me@example.com".into()),

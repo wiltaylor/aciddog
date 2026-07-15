@@ -1,6 +1,6 @@
 //! The non-swap account commands: list, active, remove, rename.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::dirs::Dirs;
 use crate::provider::ProviderId;
@@ -21,6 +21,7 @@ pub fn list(dirs: &Dirs, provider: Option<ProviderId>, json: bool) -> Result<()>
                     "active": active,
                     "label": m.label,
                     "plan": m.plan,
+                    "models": store::effective_models(m),
                     "created_at": m.created_at,
                     "last_used_at": m.last_used_at,
                 })
@@ -52,6 +53,176 @@ pub fn list(dirs: &Dirs, provider: Option<ProviderId>, json: bool) -> Result<()>
             m.plan.as_deref().unwrap_or("-"),
             m.last_used_at,
         );
+    }
+    Ok(())
+}
+
+pub struct ModelEdit {
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+    pub set: Vec<String>,
+    pub clear: bool,
+}
+
+impl ModelEdit {
+    fn is_mutation(&self) -> bool {
+        self.clear || !self.add.is_empty() || !self.remove.is_empty() || !self.set.is_empty()
+    }
+}
+
+/// Show or edit an account's model list. Edits operate on the *effective*
+/// list (stored, or provider defaults when empty), so removing a default
+/// materializes defaults-minus-removed; `--clear` resets to defaults.
+pub fn models(
+    dirs: &Dirs,
+    provider: ProviderId,
+    name: &str,
+    edit: &ModelEdit,
+    json: bool,
+) -> Result<()> {
+    if !edit.is_mutation() {
+        let meta = store::load_meta(dirs, provider, name)?;
+        let models = store::effective_models(&meta);
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "provider": meta.provider, "name": meta.name, "models": models,
+                }))?
+            );
+        } else {
+            for m in models {
+                println!("{m}");
+            }
+        }
+        return Ok(());
+    }
+
+    for m in edit.add.iter().chain(&edit.remove).chain(&edit.set) {
+        store::validate_model(m)?;
+    }
+    let _lock = store::lock(dirs)?;
+    let mut meta = store::load_meta(dirs, provider, name)?;
+    let mut models = if edit.clear {
+        Vec::new()
+    } else if !edit.set.is_empty() {
+        edit.set.clone()
+    } else {
+        let mut current = store::effective_models(&meta);
+        current.retain(|m| !edit.remove.contains(m));
+        current.extend(edit.add.iter().cloned());
+        current
+    };
+    let mut seen = std::collections::HashSet::new();
+    models.retain(|m| seen.insert(m.clone()));
+    meta.models = models;
+    store::save_meta(dirs, &meta)?;
+    let effective = store::effective_models(&meta);
+    println!(
+        "{} {} models: {}",
+        provider,
+        name,
+        if effective.is_empty() {
+            "(none)".to_string()
+        } else {
+            effective.join(", ")
+        }
+    );
+    Ok(())
+}
+
+/// Scrape the models an account can run by driving its harness's /model
+/// picker through `aciddog-run discover models`. Entirely LOCK-FREE: the
+/// spawned session shells `subman materialize/collect`, which take the
+/// store flock — holding it here would deadlock. Callers write the result
+/// under the lock afterwards (`apply_discovered`).
+pub fn run_discovery(dirs: &Dirs, id: ProviderId, name: &str) -> Result<Vec<String>> {
+    store::validate_name(name)?;
+    let harness = id
+        .harness()
+        .ok_or_else(|| anyhow::anyhow!("{id} has no harness CLI to discover models from"))?;
+    store::load_meta(dirs, id, name)?;
+
+    let isolated = crate::provider::isolation(id).is_some();
+    if !isolated {
+        // No per-session isolation (copilot): the session runs on the live
+        // login, so it only reflects this account when it is the active one.
+        let state = store::load_state(dirs)?;
+        if store::active_name(&state, id) != Some(name) {
+            anyhow::bail!(
+                "{id} has no per-session credential isolation; discovery reads the live login. Make '{name}' active first: aciddog-subman switch {id} {name}"
+            );
+        }
+    }
+
+    let bin = std::env::var("ACIDDOG_SUBMAN_RUN_BIN").unwrap_or_else(|_| "aciddog-run".into());
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.args(["discover", "models", harness, "--json"]);
+    if isolated {
+        cmd.args(["--subscription", name]);
+    }
+    let out = cmd
+        .stdin(std::process::Stdio::null())
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to start '{bin}' (is aciddog-run installed? set ACIDDOG_SUBMAN_RUN_BIN)"
+            )
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        anyhow::bail!(
+            "aciddog-run discovery failed: {}",
+            stderr.trim().lines().last().unwrap_or("(no output)")
+        );
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("invalid discovery JSON from aciddog-run")?;
+    let mut models = Vec::new();
+    for m in value["models"]
+        .as_array()
+        .context("discovery JSON missing models")?
+    {
+        let m = m.as_str().unwrap_or_default().to_string();
+        store::validate_model(&m)?;
+        if !models.contains(&m) {
+            models.push(m);
+        }
+    }
+    if models.is_empty() {
+        anyhow::bail!("discovery returned no models");
+    }
+    Ok(models)
+}
+
+/// Replace an account's stored model list with a discovered one (takes the
+/// lock — run AFTER the lock-free `run_discovery`).
+pub fn apply_discovered(
+    dirs: &Dirs,
+    id: ProviderId,
+    name: &str,
+    models: Vec<String>,
+) -> Result<()> {
+    let _lock = store::lock(dirs)?;
+    let mut meta = store::load_meta(dirs, id, name)?;
+    meta.models = models;
+    store::save_meta(dirs, &meta)
+}
+
+/// `models <provider> <name> --discover`: run discovery, replace the stored
+/// list, print it (same shape as the read path).
+pub fn discover_models(dirs: &Dirs, id: ProviderId, name: &str, json: bool) -> Result<()> {
+    let models = run_discovery(dirs, id, name)?;
+    apply_discovered(dirs, id, name, models.clone())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "provider": id.name(), "name": name, "models": models,
+            }))?
+        );
+    } else {
+        println!("{} {} models: {}", id, name, models.join(", "));
     }
     Ok(())
 }

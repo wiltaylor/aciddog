@@ -56,6 +56,44 @@ impl fmt::Display for ProviderId {
     }
 }
 
+/// Where a harness's whole config dir can be relocated per process, for
+/// per-session credential isolation (`materialize`/`collect`).
+pub struct IsolationSpec {
+    /// The config dir, relative to $HOME (also the snapshot layout prefix).
+    pub config_rel: &'static str,
+    /// The env var the harness reads to relocate that dir.
+    pub env_var: &'static str,
+}
+
+/// Copilot has no config-dir env of its own (only XDG_CONFIG_HOME, which
+/// would leak into every subprocess) and prefers the OS keyring — it keeps
+/// the global switch-at-spawn path. Zai has no harness at all.
+pub fn isolation(id: ProviderId) -> Option<IsolationSpec> {
+    match id {
+        ProviderId::Claude => Some(IsolationSpec {
+            config_rel: ".claude",
+            env_var: "CLAUDE_CONFIG_DIR",
+        }),
+        ProviderId::Openai => Some(IsolationSpec {
+            config_rel: ".codex",
+            env_var: "CODEX_HOME",
+        }),
+        ProviderId::Copilot | ProviderId::Zai => None,
+    }
+}
+
+/// Seed model list per provider — user-editable suggestions, not a contract
+/// (accounts store their own list; this is the empty-list fallback and the
+/// value new accounts start with). Current as of July 2026.
+pub fn default_models(id: ProviderId) -> &'static [&'static str] {
+    match id {
+        ProviderId::Claude => &["fable", "opus", "sonnet", "haiku"],
+        ProviderId::Openai => &["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"],
+        ProviderId::Copilot => &["claude-sonnet-4.5", "gpt-5.1", "gemini-2.5-pro"],
+        ProviderId::Zai => &["glm-5.2", "glm-4.6"],
+    }
+}
+
 pub fn parse_provider(s: &str) -> anyhow::Result<ProviderId> {
     ProviderId::parse(s)
         .ok_or_else(|| anyhow::anyhow!("unknown provider '{s}' (claude | copilot | openai | zai)"))
@@ -133,10 +171,15 @@ pub fn login_flow(id: ProviderId) -> LoginFlow {
             args: &[],
             note: "complete the login flow inside claude, then exit (Ctrl+C twice or /exit)",
         },
+        // Device-auth, not the default localhost-callback flow: subman
+        // logins usually run in the aciddog-web container, where the
+        // browser can't reach the CLI's 127.0.0.1 callback server (same
+        // failure claude had before its paste-code rewrite). The device
+        // flow prints a URL + code and works anywhere.
         ProviderId::Openai => LoginFlow::Command {
             bin: "codex",
-            args: &["login"],
-            note: "complete the login flow in your browser",
+            args: &["login", "--device-auth"],
+            note: "open the printed URL on any device and enter the code",
         },
         ProviderId::Copilot => LoginFlow::Command {
             bin: "copilot",

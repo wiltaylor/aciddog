@@ -270,3 +270,478 @@ fn invalid_names_and_providers_rejected() {
         .failure()
         .stderr(predicates::str::contains("invalid account name"));
 }
+
+#[test]
+fn models_seed_edit_and_json_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    write_live_claude(&tmp, "ACCOUNT-A");
+    cmd(&tmp)
+        .args(["import", "claude", "work"])
+        .assert()
+        .success();
+
+    // Import seeds the provider defaults; list --json carries them.
+    let v = json_stdout(cmd(&tmp).args(["list", "--json"]).assert().success());
+    let models = v["accounts"][0]["models"].as_array().unwrap();
+    assert!(models.iter().any(|m| m == "opus"), "{models:?}");
+
+    // Show (json) matches list.
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["models", "claude", "work", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["provider"], "claude");
+    assert!(
+        v["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "sonnet")
+    );
+
+    // Add + remove operate on the effective list.
+    cmd(&tmp)
+        .args([
+            "models", "claude", "work", "--add", "opus-4.8", "--remove", "haiku",
+        ])
+        .assert()
+        .success();
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["models", "claude", "work", "--json"])
+            .assert()
+            .success(),
+    );
+    let models: Vec<&str> = v["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.as_str())
+        .collect();
+    assert!(models.contains(&"opus-4.8"));
+    assert!(!models.contains(&"haiku"));
+
+    // Set replaces; clear resets to defaults.
+    cmd(&tmp)
+        .args(["models", "claude", "work", "--set", "only-this"])
+        .assert()
+        .success();
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["models", "claude", "work", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["models"], serde_json::json!(["only-this"]));
+    cmd(&tmp)
+        .args(["models", "claude", "work", "--clear"])
+        .assert()
+        .success();
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["models", "claude", "work", "--json"])
+            .assert()
+            .success(),
+    );
+    assert!(v["models"].as_array().unwrap().iter().any(|m| m == "haiku"));
+
+    // Mutations reject --json; bad model ids rejected.
+    cmd(&tmp)
+        .args(["models", "claude", "work", "--add", "x", "--json"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("--json is not supported"));
+    cmd(&tmp)
+        .args(["models", "claude", "work", "--add", "bad model"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("invalid model"));
+}
+
+#[test]
+fn materialize_and_collect_isolate_credentials() {
+    let tmp = TempDir::new().unwrap();
+    // Live login with settings alongside the credentials.
+    write_live_claude(&tmp, "ACCOUNT-A");
+    let settings = tmp.path().join("home/.claude/settings.json");
+    std::fs::write(&settings, "{\"user\":\"cfg\"}").unwrap();
+    let state_file = tmp.path().join("home/.claude.json");
+    std::fs::write(&state_file, "{\"trusted\":true}").unwrap();
+    cmd(&tmp)
+        .args(["import", "claude", "work"])
+        .assert()
+        .success();
+
+    // Materialize into a session dir.
+    let session = tmp.path().join("session1");
+    let v = json_stdout(
+        cmd(&tmp)
+            .args([
+                "materialize",
+                "claude",
+                "work",
+                "--dir",
+                session.to_str().unwrap(),
+                "--json",
+            ])
+            .assert()
+            .success(),
+    );
+    let cfg_dir = session.join(".claude");
+    assert_eq!(
+        v["env"]["CLAUDE_CONFIG_DIR"],
+        serde_json::json!(cfg_dir.display().to_string())
+    );
+
+    // Credentials are a real 0600 copy; settings are a symlink into the
+    // real config dir; the .claude.json state is a private copy.
+    let cred = cfg_dir.join(".credentials.json");
+    assert_eq!(std::fs::read_to_string(&cred).unwrap(), "ACCOUNT-A");
+    assert!(
+        !std::fs::symlink_metadata(&cred)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::metadata(&cred).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let linked = cfg_dir.join("settings.json");
+    assert!(
+        std::fs::symlink_metadata(&linked)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&linked).unwrap(),
+        "{\"user\":\"cfg\"}"
+    );
+    let state_copy = cfg_dir.join(".claude.json");
+    assert!(
+        !std::fs::symlink_metadata(&state_copy)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&state_copy).unwrap(),
+        "{\"trusted\":true}"
+    );
+
+    // A second materialize into the same dir refuses (non-empty).
+    cmd(&tmp)
+        .args([
+            "materialize",
+            "claude",
+            "work",
+            "--dir",
+            session.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("not empty"));
+
+    // Harness refreshes the token inside the session; collect updates the
+    // snapshot AND the live home copy (work is the active account).
+    std::fs::write(&cred, "ACCOUNT-A-REFRESHED").unwrap();
+    cmd(&tmp)
+        .args([
+            "collect",
+            "claude",
+            "work",
+            "--dir",
+            session.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let snapshot = tmp
+        .path()
+        .join("data/store/claude/work/files/.claude/.credentials.json");
+    assert_eq!(
+        std::fs::read_to_string(&snapshot).unwrap(),
+        "ACCOUNT-A-REFRESHED"
+    );
+    assert_eq!(
+        std::fs::read_to_string(live_claude(&tmp)).unwrap(),
+        "ACCOUNT-A-REFRESHED"
+    );
+
+    // A non-active account's collect touches only the snapshot.
+    write_live_claude(&tmp, "OTHER-LIVE");
+    cmd(&tmp)
+        .args(["import", "claude", "other"])
+        .assert()
+        .success(); // other is now active
+    let session2 = tmp.path().join("session2");
+    cmd(&tmp)
+        .args([
+            "materialize",
+            "claude",
+            "work",
+            "--dir",
+            session2.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    std::fs::write(session2.join(".claude/.credentials.json"), "WORK-NEWER").unwrap();
+    cmd(&tmp)
+        .args([
+            "collect",
+            "claude",
+            "work",
+            "--dir",
+            session2.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), "WORK-NEWER");
+    assert_eq!(
+        std::fs::read_to_string(live_claude(&tmp)).unwrap(),
+        "OTHER-LIVE"
+    );
+
+    // Copilot has no isolation path.
+    cmd(&tmp)
+        .args(["materialize", "copilot", "x", "--dir", "/tmp/nope"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("not supported"));
+}
+
+/// Write an executable stub script into the temp tree.
+fn write_stub(tmp: &TempDir, name: &str, body: &str) -> std::path::PathBuf {
+    let p = tmp.path().join(name);
+    std::fs::write(&p, body).unwrap();
+    let mut perm = std::fs::metadata(&p).unwrap().permissions();
+    perm.set_mode(0o755);
+    std::fs::set_permissions(&p, perm).unwrap();
+    p
+}
+
+/// A stub aciddog-run that records its argv and prints a discovery result.
+fn discovery_stub(tmp: &TempDir, harness: &str, models: &str) -> std::path::PathBuf {
+    let calls = tmp.path().join("run-calls.log");
+    write_stub(
+        tmp,
+        "aciddog-run-stub.sh",
+        &format!(
+            "#!/bin/sh\necho \"$@\" >> {}\nprintf '{{\"harness\":\"{harness}\",\"models\":{models}}}'\n",
+            calls.display()
+        ),
+    )
+}
+
+fn run_calls(tmp: &TempDir) -> String {
+    std::fs::read_to_string(tmp.path().join("run-calls.log")).unwrap_or_default()
+}
+
+/// `models --discover` replaces the stored list with the scraped one
+/// (deduped), passes `--subscription` for isolation-capable providers, and
+/// prints the read-path JSON shape.
+#[test]
+fn discover_replaces_models_via_stubbed_run() {
+    let tmp = TempDir::new().unwrap();
+    write_live_claude(&tmp, "ACCOUNT-A");
+    cmd(&tmp)
+        .args(["import", "claude", "work"])
+        .assert()
+        .success();
+    let stub = discovery_stub(&tmp, "claude", r#"["fable","opus","fable"]"#);
+
+    let v = json_stdout(
+        cmd(&tmp)
+            .env("ACIDDOG_SUBMAN_RUN_BIN", &stub)
+            .args(["models", "claude", "work", "--discover", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["provider"], "claude");
+    assert_eq!(v["name"], "work");
+    assert_eq!(v["models"], serde_json::json!(["fable", "opus"]));
+
+    // Isolation-capable provider: the throwaway session is pinned to the
+    // account, not the live login.
+    let calls = run_calls(&tmp);
+    assert!(
+        calls.contains("discover models claude --json --subscription work"),
+        "unexpected stub argv: {calls}"
+    );
+
+    // The replacement is persisted.
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["models", "claude", "work", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["models"], serde_json::json!(["fable", "opus"]));
+}
+
+/// Copilot has no per-session isolation: discovery reads the live login, so
+/// it is refused for inactive accounts and never passes `--subscription`.
+#[test]
+fn copilot_discover_requires_the_active_account() {
+    let tmp = TempDir::new().unwrap();
+    let tokens = tmp.path().join("home/.copilot/abc123.tokens.json");
+    std::fs::create_dir_all(tokens.parent().unwrap()).unwrap();
+    std::fs::write(&tokens, "COPILOT-TOKENS").unwrap();
+    cmd(&tmp)
+        .args(["import", "copilot", "one"])
+        .assert()
+        .success();
+    cmd(&tmp)
+        .args(["import", "copilot", "two"])
+        .assert()
+        .success();
+    cmd(&tmp)
+        .args(["switch", "copilot", "one"])
+        .assert()
+        .success();
+    let stub = discovery_stub(&tmp, "copilot", r#"["gpt-5.4","claude-haiku-4.5"]"#);
+
+    // Inactive account: refused with a switch hint, stub never invoked.
+    cmd(&tmp)
+        .env("ACIDDOG_SUBMAN_RUN_BIN", &stub)
+        .args(["models", "copilot", "two", "--discover"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("switch copilot two"));
+    assert_eq!(run_calls(&tmp), "");
+
+    // Active account: runs on the live login, no --subscription.
+    cmd(&tmp)
+        .env("ACIDDOG_SUBMAN_RUN_BIN", &stub)
+        .args(["models", "copilot", "one", "--discover"])
+        .assert()
+        .success();
+    let calls = run_calls(&tmp);
+    assert!(
+        calls.contains("discover models copilot --json"),
+        "unexpected stub argv: {calls}"
+    );
+    assert!(
+        !calls.contains("--subscription"),
+        "copilot must not get --subscription: {calls}"
+    );
+}
+
+/// A failing discovery leaves the stored models untouched.
+#[test]
+fn failed_discovery_leaves_models_untouched() {
+    let tmp = TempDir::new().unwrap();
+    write_live_claude(&tmp, "ACCOUNT-A");
+    cmd(&tmp)
+        .args(["import", "claude", "work"])
+        .assert()
+        .success();
+    let stub = write_stub(
+        &tmp,
+        "aciddog-run-stub.sh",
+        "#!/bin/sh\necho 'discovery exploded' >&2\nexit 1\n",
+    );
+
+    cmd(&tmp)
+        .env("ACIDDOG_SUBMAN_RUN_BIN", &stub)
+        .args(["models", "claude", "work", "--discover"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("discovery exploded"));
+
+    // Still the provider default seeds.
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["models", "claude", "work", "--json"])
+            .assert()
+            .success(),
+    );
+    assert!(v["models"].as_array().unwrap().iter().any(|m| m == "haiku"));
+}
+
+/// Point the claude login at a stub that fabricates fresh credentials, so
+/// the whole `login` flow runs headless.
+fn stub_login_config(tmp: &TempDir) {
+    let login = write_stub(
+        &tmp,
+        "claude-login-stub.sh",
+        "#!/bin/sh\nmkdir -p \"$ACIDDOG_SUBMAN_HOME_OVERRIDE/.claude\"\necho FRESH-LOGIN > \"$ACIDDOG_SUBMAN_HOME_OVERRIDE/.claude/.credentials.json\"\n",
+    );
+    let config_dir = tmp.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.wcl"),
+        format!(
+            "provider \"claude\" {{\n  login_cmd = \"{}\"\n}}\n",
+            login.display()
+        ),
+    )
+    .unwrap();
+}
+
+/// `login` auto-discovers models on success; `--no-discover` skips it; a
+/// failing discovery only warns.
+#[test]
+fn login_auto_discovers_models() {
+    let tmp = TempDir::new().unwrap();
+    stub_login_config(&tmp);
+    let stub = discovery_stub(&tmp, "claude", r#"["fable","opus"]"#);
+
+    cmd(&tmp)
+        .env("ACIDDOG_SUBMAN_RUN_BIN", &stub)
+        .args(["login", "claude", "--name", "fresh"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("fresh models: fable, opus"));
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["models", "claude", "fresh", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["models"], serde_json::json!(["fable", "opus"]));
+}
+
+#[test]
+fn login_no_discover_keeps_the_seeds() {
+    let tmp = TempDir::new().unwrap();
+    stub_login_config(&tmp);
+    let stub = discovery_stub(&tmp, "claude", r#"["fable","opus"]"#);
+
+    cmd(&tmp)
+        .env("ACIDDOG_SUBMAN_RUN_BIN", &stub)
+        .args(["login", "claude", "--name", "fresh", "--no-discover"])
+        .assert()
+        .success();
+    assert_eq!(run_calls(&tmp), "", "discovery stub must not run");
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["models", "claude", "fresh", "--json"])
+            .assert()
+            .success(),
+    );
+    assert!(v["models"].as_array().unwrap().iter().any(|m| m == "haiku"));
+}
+
+#[test]
+fn login_survives_a_failed_discovery() {
+    let tmp = TempDir::new().unwrap();
+    stub_login_config(&tmp);
+    let stub = write_stub(
+        &tmp,
+        "aciddog-run-stub.sh",
+        "#!/bin/sh\necho 'no session for you' >&2\nexit 1\n",
+    );
+
+    cmd(&tmp)
+        .env("ACIDDOG_SUBMAN_RUN_BIN", &stub)
+        .args(["login", "claude", "--name", "fresh"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("model discovery failed"));
+    // Logged in fine, seeds intact.
+    let v = json_stdout(cmd(&tmp).args(["active", "--json"]).assert().success());
+    assert_eq!(v["active"]["claude"], "fresh");
+}

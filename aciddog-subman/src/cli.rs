@@ -34,6 +34,9 @@ pub enum Command {
         /// API key for keyless providers (zai); "-" reads it from stdin
         #[arg(long)]
         api_key: Option<String>,
+        /// Skip the automatic post-login model discovery
+        #[arg(long)]
+        no_discover: bool,
     },
     /// Adopt the current live harness login as a named account
     Import { provider: String, name: String },
@@ -55,6 +58,46 @@ pub enum Command {
         /// A specific account instead of the active one (requires a provider)
         #[arg(long)]
         name: Option<String>,
+    },
+    /// Materialize an account's credentials into a session-private config
+    /// dir for per-session isolation (claude/openai only); prints the env
+    /// var pointing the harness at it
+    Materialize {
+        provider: String,
+        name: String,
+        /// The session dir to create (must not already contain files)
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Copy refreshed credentials back from a session dir into the store
+    /// (and the live home copy when the account is the active one)
+    Collect {
+        provider: String,
+        name: String,
+        /// The session dir a previous `materialize` created
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Show or edit an account's model list (no flags = show; --json ok)
+    Models {
+        provider: String,
+        name: String,
+        /// Add a model to the list (repeatable)
+        #[arg(long)]
+        add: Vec<String>,
+        /// Remove a model from the list (repeatable)
+        #[arg(long)]
+        remove: Vec<String>,
+        /// Replace the whole list (repeatable)
+        #[arg(long, conflicts_with_all = ["add", "remove", "clear"])]
+        set: Vec<String>,
+        /// Reset to the provider's default models
+        #[arg(long, conflicts_with_all = ["add", "remove"])]
+        clear: bool,
+        /// Replace the list with models scraped from the harness's /model
+        /// picker (spawns a headless session via aciddog-run)
+        #[arg(long, conflicts_with_all = ["add", "remove", "set", "clear"])]
+        discover: bool,
     },
     /// Delete an account's stored snapshot
     Remove { provider: String, name: String },

@@ -1,0 +1,175 @@
+//! Per-session credential isolation. `materialize` builds a session-private
+//! config dir for an account — a symlink farm over the real config dir
+//! (settings, plugins, sessions, …) plus real 0600 copies of the account's
+//! credential files — and prints the env var that points the harness at it.
+//! `collect` copies refreshed credentials back into the snapshot on session
+//! exit (and into the live home copy when the account is the globally
+//! active one, so a later `switch` sync-back can't clobber newer tokens).
+//!
+//! The global active pointer is untouched: any number of sessions can run
+//! any mix of accounts concurrently. Same-account sessions each get their
+//! own dir; collects serialize on the store flock, last write wins.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+
+use crate::dirs::{Dirs, ensure_private_dir};
+use crate::provider::{ProviderId, cred_paths, isolation};
+use crate::store;
+use crate::swap;
+
+/// Claude keeps its top-level state (onboarding, trust, project index) in
+/// `.claude.json` under the config dir — a symlink would leak writes back
+/// into the real config, so it gets a private copy instead.
+const CLAUDE_STATE_FILE: &str = ".claude.json";
+
+pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bool) -> Result<()> {
+    store::validate_name(name)?;
+    let Some(spec) = isolation(id) else {
+        bail!(
+            "per-session isolation is not supported for {id}{}",
+            if id == ProviderId::Copilot {
+                " (no config-dir env var; use the global 'switch' instead)"
+            } else {
+                ""
+            }
+        );
+    };
+    let _lock = store::lock(dirs)?;
+    if !store::account_exists(dirs, id, name) {
+        bail!("no account '{name}' for provider {id} (see 'aciddog-subman list {id}')");
+    }
+
+    ensure_private_dir(dir)?;
+    if std::fs::read_dir(dir)?.next().is_some() {
+        bail!("session dir {} is not empty", dir.display());
+    }
+
+    // The credential rel-paths this provider owns — excluded from the farm.
+    let cred_rels: Vec<String> = cred_paths(id)
+        .iter()
+        .flat_map(|s| {
+            let mut rels = swap::resolve(&dirs.home, s);
+            rels.extend(swap::resolve(&store::files_dir(dirs, id, name), s));
+            rels
+        })
+        .collect();
+
+    // Symlink farm over the real config dir, so the session behaves like the
+    // user's normal setup (settings, plugins, skills, sessions history).
+    let real_cfg = dirs.home.join(spec.config_rel);
+    let session_cfg = dir.join(spec.config_rel);
+    ensure_private_dir(&session_cfg)?;
+    if let Ok(entries) = std::fs::read_dir(&real_cfg) {
+        for item in entries.flatten() {
+            let Some(entry_name) = item.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let rel = format!("{}/{}", spec.config_rel, entry_name);
+            if cred_rels.contains(&rel)
+                || entry_name.ends_with(".subman-stash")
+                || entry_name.ends_with(".subman-tmp")
+                || (id == ProviderId::Claude && entry_name == CLAUDE_STATE_FILE)
+            {
+                continue;
+            }
+            std::os::unix::fs::symlink(item.path(), session_cfg.join(&entry_name))
+                .with_context(|| format!("failed to link {rel}"))?;
+        }
+    }
+
+    // The account's credentials — real private copies, never links.
+    let files = store::files_dir(dirs, id, name);
+    for cred in cred_paths(id) {
+        let stored = swap::resolve(&files, cred);
+        if stored.is_empty() && cred.required() {
+            bail!(
+                "account '{name}' has no stored {id} credentials; re-login with \
+                 'aciddog-subman login {id} --name {name}'"
+            );
+        }
+        for rel in stored {
+            store::copy_file_private(&files.join(&rel), &dir.join(&rel))?;
+        }
+    }
+
+    // Claude state: prefer an existing config-dir copy, else the legacy
+    // home-root file. Missing is fine (fresh install).
+    if id == ProviderId::Claude {
+        let source = [
+            real_cfg.join(CLAUDE_STATE_FILE),
+            dirs.home.join(CLAUDE_STATE_FILE),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        if let Some(source) = source {
+            store::copy_file_private(&source, &session_cfg.join(CLAUDE_STATE_FILE))?;
+        }
+    }
+
+    let mut meta = store::load_meta(dirs, id, name)?;
+    meta.last_used_at = store::now_iso();
+    store::save_meta(dirs, &meta)?;
+
+    let env_value = session_cfg.display().to_string();
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "dir": dir.display().to_string(),
+                "env": { spec.env_var: env_value },
+                "provider": id.name(),
+                "name": name,
+            }))?
+        );
+    } else {
+        println!("{}={env_value}", spec.env_var);
+    }
+    Ok(())
+}
+
+pub fn collect(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path) -> Result<()> {
+    store::validate_name(name)?;
+    if isolation(id).is_none() {
+        bail!("per-session isolation is not supported for {id}");
+    }
+    let _lock = store::lock(dirs)?;
+    // Account deleted while the session ran: nothing to collect into.
+    let mut meta = store::load_meta(dirs, id, name)?;
+
+    let files = store::files_dir(dirs, id, name);
+    let state = store::load_state(dirs)?;
+    let is_active = store::active_name(&state, id) == Some(name);
+    for cred in cred_paths(id) {
+        let session = swap::resolve(dir, cred);
+        if session.is_empty() {
+            eprintln!(
+                "aciddog-subman: warning: no {id} credentials in {}; keeping the stored snapshot",
+                dir.display()
+            );
+            continue;
+        }
+        for rel in session {
+            let src = dir.join(&rel);
+            // The farm links non-credential files back into the real config;
+            // a credential that is somehow a symlink must not be followed.
+            if std::fs::symlink_metadata(&src)?.file_type().is_symlink() {
+                eprintln!(
+                    "aciddog-subman: warning: {} is a symlink; skipping",
+                    src.display()
+                );
+                continue;
+            }
+            store::copy_file_private(&src, &files.join(&rel))?;
+            if is_active {
+                store::copy_file_private(&src, &dirs.home.join(&rel))?;
+            }
+        }
+    }
+
+    meta.last_used_at = store::now_iso();
+    store::save_meta(dirs, &meta)?;
+    println!("collected {id}/{name} credentials from {}", dir.display());
+    Ok(())
+}

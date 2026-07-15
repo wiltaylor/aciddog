@@ -233,6 +233,10 @@ pub fn import(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
         &store::Meta {
             name: name.to_string(),
             provider: id.name().to_string(),
+            models: crate::provider::default_models(id)
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             created_at: now.clone(),
             last_used_at: now,
             label,
@@ -341,6 +345,7 @@ mod tests {
             &store::Meta {
                 name: name.into(),
                 provider: "claude".into(),
+                models: Vec::new(),
                 created_at: now.clone(),
                 last_used_at: now,
                 label: None,
