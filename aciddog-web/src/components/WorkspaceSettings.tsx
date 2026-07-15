@@ -7,6 +7,7 @@ import {
   GitBranch,
   Pin,
   Plus,
+  ScanSearch,
   Trash2,
 } from 'lucide-solid';
 
@@ -16,6 +17,7 @@ import {
   createMemoryVault,
   deleteMemoryVault,
   gitCreds,
+  pkgDiscoverTools,
   pkgHarnesses,
   memoryVaults,
   repoAdd,
@@ -804,6 +806,9 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
   const [availableVaults, setAvailableVaults] = createSignal<MemoryVault[]>([]);
   // harness name → toggleable-tool catalog, from /api/pkg/harnesses.
   const [harnessTools, setHarnessTools] = createSignal<Record<string, HarnessTool[]>>({});
+  // harness name → when its tool list was discovered (null = static table).
+  const [harnessToolsAt, setHarnessToolsAt] = createSignal<Record<string, string | null>>({});
+  const [discovering, setDiscovering] = createSignal(false);
   // Subscription accounts for the picker; [] when subman is unavailable.
   const [accounts, setAccounts] = createSignal<SubmanAccount[]>([]);
 
@@ -817,13 +822,33 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
       .catch(() => setAvailableVaults([]));
   });
   // Detected harnesses for the editor select; fall back to the static list.
-  void pkgHarnesses()
-    .then((hs) => {
-      const detected = hs.filter((h) => h.detected).map((h) => h.harness);
-      if (detected.length) setHarnessOptions(detected);
-      setHarnessTools(Object.fromEntries(hs.map((h) => [h.harness, h.tools ?? []])));
-    })
-    .catch(() => {});
+  // Re-run after tool discovery so the checkboxes reflect the new catalog.
+  const refreshHarnesses = () =>
+    pkgHarnesses()
+      .then((hs) => {
+        const detected = hs.filter((h) => h.detected).map((h) => h.harness);
+        if (detected.length) setHarnessOptions(detected);
+        setHarnessTools(Object.fromEntries(hs.map((h) => [h.harness, h.tools ?? []])));
+        setHarnessToolsAt(
+          Object.fromEntries(hs.map((h) => [h.harness, h.tools_discovered_at ?? null])),
+        );
+      })
+      .catch(() => {});
+  void refreshHarnesses();
+
+  // Probe the live harness for its real tool list (incl. MCP tools).
+  const discoverTools = async (harness: string) => {
+    setDiscovering(true);
+    try {
+      await pkgDiscoverTools(harness);
+      await refreshHarnesses();
+      props.notify('success', `Detected ${harness} tools`);
+    } catch (err) {
+      props.notify('danger', err instanceof Error ? err.message : String(err));
+    } finally {
+      setDiscovering(false);
+    }
+  };
   void submanAccounts()
     .then(setAccounts)
     .catch(() => setAccounts([]));
@@ -1113,13 +1138,31 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
               </For>
             </fieldset>
             <fieldset class="agent-def-field">
-              <legend>Tools</legend>
+              <legend>
+                Tools
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={ScanSearch}
+                  disabled={saving() || discovering()}
+                  title="Detect this harness's real tools, including MCP ones (spawns a headless session; needs the harness to be logged in; up to ~2 min)"
+                  onClick={() => void discoverTools(e().harness)}
+                >
+                  {discovering() ? 'Detecting…' : 'Detect tools'}
+                </Button>
+              </legend>
+              <Show when={harnessToolsAt()[e().harness]}>
+                <p class="ws-settings-hint">
+                  Detected from the harness{' '}
+                  {new Date(harnessToolsAt()[e().harness]!).toLocaleString()}
+                </p>
+              </Show>
               <Show
                 when={(harnessTools()[e().harness] ?? []).length}
                 fallback={
                   <p class="ws-settings-hint">
                     {Object.keys(harnessTools()).length
-                      ? 'This harness does not support disabling tools.'
+                      ? 'No toggleable tools known for this harness — try Detect tools.'
                       : 'Tool catalog unavailable.'}
                   </p>
                 }

@@ -308,37 +308,48 @@ fn slow(cfg: &crate::config::Config) -> Duration {
     Duration::from_secs(cfg.pkg_timeout_secs)
 }
 
-/// The static per-harness tool catalog (`aciddog-pkg harness tools --json`),
-/// keyed by harness name → tool ids. Cached for the bridge's lifetime — the
-/// catalog is a const table in the aciddog-pkg binary. Errors are the
-/// caller's to degrade on (agent-def saves skip validation rather than
-/// block).
+type ToolsMap = std::collections::HashMap<String, Vec<String>>;
+static TOOLS_CACHE: std::sync::RwLock<Option<std::sync::Arc<ToolsMap>>> =
+    std::sync::RwLock::new(None);
+
+/// The per-harness tool catalog (`aciddog-pkg harness tools --json` —
+/// runtime-discovered lists when available, static fallback), keyed by
+/// harness name → tool ids. Cached until discovery/install/update
+/// invalidates it. Errors are the caller's to degrade on (agent-def saves
+/// skip validation rather than block).
 pub(crate) async fn harness_tools(
     cfg: &crate::config::Config,
-) -> Result<&'static std::collections::HashMap<String, Vec<String>>, PkgError> {
-    static CACHE: tokio::sync::OnceCell<std::collections::HashMap<String, Vec<String>>> =
-        tokio::sync::OnceCell::const_new();
-    CACHE
-        .get_or_try_init(|| async {
-            let out = run_pkg(cfg, &["harness", "tools", "--json"], None, FAST_TIMEOUT).await?;
-            let v = json_result(out)?;
-            let mut map = std::collections::HashMap::new();
-            if let Some(obj) = v["tools"].as_object() {
-                for (harness, tools) in obj {
-                    let ids = tools
-                        .as_array()
-                        .map(|list| {
-                            list.iter()
-                                .filter_map(|t| t["id"].as_str().map(str::to_owned))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    map.insert(harness.clone(), ids);
-                }
-            }
-            Ok(map)
-        })
-        .await
+) -> Result<std::sync::Arc<ToolsMap>, PkgError> {
+    if let Some(map) = TOOLS_CACHE.read().unwrap().clone() {
+        return Ok(map);
+    }
+    // Fetch outside the lock; concurrent misses race harmlessly (same data,
+    // last write wins).
+    let out = run_pkg(cfg, &["harness", "tools", "--json"], None, FAST_TIMEOUT).await?;
+    let v = json_result(out)?;
+    let mut map = std::collections::HashMap::new();
+    if let Some(obj) = v["tools"].as_object() {
+        for (harness, tools) in obj {
+            let ids = tools
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|t| t["id"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            map.insert(harness.clone(), ids);
+        }
+    }
+    let map = std::sync::Arc::new(map);
+    *TOOLS_CACHE.write().unwrap() = Some(std::sync::Arc::clone(&map));
+    Ok(map)
+}
+
+/// Drop the cached catalog — tool discovery and harness install/update
+/// change the answer at runtime.
+pub(crate) fn invalidate_harness_tools() {
+    *TOOLS_CACHE.write().unwrap() = None;
 }
 
 /* ------------------------------- handlers -------------------------------- */
@@ -377,7 +388,34 @@ pub async fn harness_install_handler(
         slow(&state.cfg),
     )
     .await?;
-    Ok(Json(json!({ "output": text_result(out)? })))
+    let output = text_result(out)?;
+    invalidate_harness_tools(); // install auto-discovers tools
+    Ok(Json(json!({ "output": output })))
+}
+
+/// POST /api/pkg/harness/discover_tools — probe one live harness for its
+/// real tool list (`harness tools --discover <h> --json`; needs the harness
+/// to be logged in). One 120s subprocess per request, safely under the slow
+/// timeout; the Cloudflare tunnel edge (~100s) may cut the response for
+/// slow discoveries — same caveat as installs.
+pub async fn discover_tools_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<HarnessBody>,
+) -> Result<Json<Value>, ApiError> {
+    validate_harness(&body.harness)?;
+    // Discovery writes the pkg data dir — serialize with other mutations.
+    let _lock = state.pkg_lock.lock().await;
+    let out = run_pkg(
+        &state.cfg,
+        &["harness", "tools", "--discover", &body.harness, "--json"],
+        None,
+        slow(&state.cfg),
+    )
+    .await?;
+    let v = json_result(out)?;
+    invalidate_harness_tools();
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -398,7 +436,9 @@ pub async fn harness_update_handler(
     args.extend(body.harnesses.iter().map(String::as_str));
     let _lock = state.pkg_lock.lock().await;
     let out = run_pkg(&state.cfg, &args, None, slow(&state.cfg)).await?;
-    Ok(Json(json!({ "output": text_result(out)? })))
+    let output = text_result(out)?;
+    invalidate_harness_tools(); // update auto-discovers tools
+    Ok(Json(json!({ "output": output })))
 }
 
 pub async fn repos_handler(
@@ -701,6 +741,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::canonicalize(&root).unwrap()
+    }
+
+    #[test]
+    fn tools_cache_invalidation_clears_the_map() {
+        *TOOLS_CACHE.write().unwrap() = Some(std::sync::Arc::new(std::collections::HashMap::from(
+            [("claude".to_string(), vec!["Bash".to_string()])],
+        )));
+        assert!(TOOLS_CACHE.read().unwrap().is_some());
+        invalidate_harness_tools();
+        assert!(
+            TOOLS_CACHE.read().unwrap().is_none(),
+            "next harness_tools call must refetch"
+        );
     }
 
     #[test]

@@ -60,7 +60,7 @@ fn parse_harness(name: &str) -> Result<HarnessId> {
     })
 }
 
-fn binary_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn binary_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|d| d.join(name))
@@ -119,7 +119,13 @@ fn run_shell(cmd: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn install(name: &str, config: &Config, dry_run: bool) -> Result<()> {
+pub fn install(
+    name: &str,
+    config: &Config,
+    dirs: &crate::dirs::Dirs,
+    dry_run: bool,
+    no_discover: bool,
+) -> Result<()> {
     let id = parse_harness(name)?;
     let (cmd, from_config) = resolve_command(id, config, true)?;
     println!(
@@ -136,7 +142,12 @@ pub fn install(name: &str, config: &Config, dry_run: bool) -> Result<()> {
     }
     run_shell(&cmd)?;
     match version_of(id.name()) {
-        Some(v) => println!("{} installed: {v}", id.name()),
+        Some(v) => {
+            println!("{} installed: {v}", id.name());
+            if !no_discover {
+                discover_tools_best_effort(id, dirs, config);
+            }
+        }
         None => println!(
             "{} installed (binary not on PATH yet — you may need a new shell)",
             id.name()
@@ -145,11 +156,27 @@ pub fn install(name: &str, config: &Config, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+/// Post-install/update tool discovery: refreshes the toggleable-tool
+/// catalog for the new version. Best-effort — the harness is often not
+/// logged in yet (container first boot), and a failed discovery must never
+/// fail the install.
+fn discover_tools_best_effort(id: HarnessId, dirs: &crate::dirs::Dirs, config: &Config) {
+    match crate::tool_discovery::discover(id, dirs, config) {
+        Ok(record) => println!("{}: discovered {} tools", id.name(), record.tools.len()),
+        Err(e) => eprintln!(
+            "aciddog-pkg: warning: {} tool discovery skipped ({e:#}) — run 'aciddog-pkg harness tools --discover {}' after logging in",
+            id.name(),
+            id.name()
+        ),
+    }
+}
+
 pub fn update(
     names: &[String],
     config: &Config,
     dirs: &crate::dirs::Dirs,
     dry_run: bool,
+    no_discover: bool,
 ) -> Result<()> {
     let ids: Vec<HarnessId> = if names.is_empty() {
         let detected = detect_all(&dirs.home);
@@ -193,11 +220,14 @@ pub fn update(
             continue;
         }
         let after = version_of(id.name());
-        match (before, after) {
+        match (&before, &after) {
             (Some(b), Some(a)) if b == a => println!("{}: {a} (already current)", id.name()),
             (Some(b), Some(a)) => println!("{}: {b} -> {a}", id.name()),
             (_, Some(a)) => println!("{}: {a}", id.name()),
             _ => {}
+        }
+        if !no_discover && after.is_some() {
+            discover_tools_best_effort(id, dirs, config);
         }
     }
     if !failures.is_empty() {
@@ -215,8 +245,12 @@ pub struct HarnessStatus {
     pub binary: Option<String>,
     pub system_managed: bool,
     pub version: Option<String>,
-    /// Tools an agent definition can toggle off for this harness.
-    pub tools: &'static [crate::pkg::tools::ToolInfo],
+    /// Tools an agent definition can toggle off for this harness —
+    /// runtime-discovered when available, static fallback otherwise.
+    pub tools: Vec<crate::tool_discovery::ToolEntry>,
+    /// When the tool list was discovered from the live harness; None =
+    /// static fallback.
+    pub tools_discovered_at: Option<String>,
 }
 
 pub fn statuses(dirs: &crate::dirs::Dirs) -> Vec<HarnessStatus> {
@@ -224,13 +258,15 @@ pub fn statuses(dirs: &crate::dirs::Dirs) -> Vec<HarnessStatus> {
         .iter()
         .map(|&id| {
             let bin = binary_path(id.name());
+            let (tools, tools_discovered_at) = crate::tool_discovery::effective_tools(dirs, id);
             HarnessStatus {
                 harness: id.name(),
                 detected: harness_impl(id).detect(&dirs.home),
                 system_managed: bin.as_deref().is_some_and(system_managed),
                 binary: bin.map(|p| p.display().to_string()),
                 version: version_of(id.name()),
-                tools: crate::pkg::tools::tools(id),
+                tools,
+                tools_discovered_at,
             }
         })
         .collect()
@@ -265,39 +301,105 @@ pub fn list(dirs: &crate::dirs::Dirs, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// The static tool catalog, keyed by harness name. Unlike `list` this never
-/// probes binaries, so it is safe on hot paths (the aciddog-web bridge
-/// validates agent-definition saves against it).
-pub fn tools(json: bool) -> Result<()> {
+/// The tool catalog, keyed by harness name — runtime-discovered when a
+/// cache record exists, static fallback otherwise. The read path never
+/// probes binaries (one small JSON read per harness at most), so it is safe
+/// on hot paths (the aciddog-web bridge validates agent-definition saves
+/// against it). `--discover` probes the live harnesses first: a single
+/// named harness is a hard error on failure; the discover-all sweep warns
+/// per harness and fails only when every one failed.
+pub fn tools(
+    dirs: &crate::dirs::Dirs,
+    config: &Config,
+    discover: bool,
+    harness: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let mut discovered = serde_json::Map::new();
+    if discover {
+        let targets: Vec<HarnessId> = match harness {
+            Some(name) => vec![parse_harness(name)?],
+            None => {
+                let detected = detect_all(&dirs.home);
+                if detected.is_empty() {
+                    bail!("no harnesses detected to discover tools from");
+                }
+                detected
+            }
+        };
+        let mut failures = 0usize;
+        let total = targets.len();
+        for id in targets {
+            match crate::tool_discovery::discover(id, dirs, config) {
+                Ok(record) => {
+                    eprintln!(
+                        "aciddog-pkg: {}: discovered {} tools",
+                        id.name(),
+                        record.tools.len()
+                    );
+                    discovered.insert(
+                        id.name().to_string(),
+                        serde_json::json!({"ok": true, "count": record.tools.len()}),
+                    );
+                }
+                Err(e) => {
+                    failures += 1;
+                    eprintln!(
+                        "aciddog-pkg: warning: {} tool discovery failed: {e:#}",
+                        id.name()
+                    );
+                    discovered.insert(
+                        id.name().to_string(),
+                        serde_json::json!({"ok": false, "error": format!("{e:#}")}),
+                    );
+                }
+            }
+        }
+        if failures == total {
+            bail!("tool discovery failed for every targeted harness");
+        }
+    } else if harness.is_some() {
+        bail!("a harness argument only applies with --discover");
+    }
+
     if json {
         let map: serde_json::Map<String, serde_json::Value> = HarnessId::ALL
             .iter()
             .map(|&id| {
+                let (tools, _) = crate::tool_discovery::effective_tools(dirs, id);
                 (
                     id.name().to_string(),
-                    serde_json::to_value(crate::pkg::tools::tools(id)).unwrap_or_default(),
+                    serde_json::to_value(tools).unwrap_or_default(),
                 )
             })
             .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({ "tools": map }))?
-        );
+        let mut body = serde_json::json!({ "tools": map });
+        if discover {
+            body["discovered"] = serde_json::Value::Object(discovered);
+        }
+        println!("{}", serde_json::to_string_pretty(&body)?);
         return Ok(());
     }
     for id in HarnessId::ALL {
-        let list = crate::pkg::tools::tools(id);
+        let (tools, discovered_at) = crate::tool_discovery::effective_tools(dirs, id);
         println!(
-            "{}: {}",
+            "{}{}: {}",
             id.name(),
-            list.iter().map(|t| t.id).collect::<Vec<_>>().join(", ")
+            discovered_at
+                .map(|at| format!(" (discovered {at})"))
+                .unwrap_or_default(),
+            tools
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     Ok(())
 }
 
 /// First line of `<bin> --version`, trimmed.
-fn version_of(bin: &str) -> Option<String> {
+pub(crate) fn version_of(bin: &str) -> Option<String> {
     let out = Command::new(bin).arg("--version").output().ok()?;
     if !out.status.success() {
         return None;

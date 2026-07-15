@@ -207,8 +207,11 @@ export interface HarnessStatus {
   binary: string | null;
   system_managed: boolean;
   version: string | null;
-  // Static toggleable-tool catalog for this harness.
+  // Toggleable-tool catalog: discovered at runtime when available, static
+  // fallback otherwise.
   tools: HarnessTool[];
+  // When the tool list was discovered from the live harness; null = static.
+  tools_discovered_at?: string | null;
 }
 
 export interface HarnessTool {

@@ -121,6 +121,9 @@ pub enum HarnessCmd {
         /// Print the command without running it
         #[arg(long)]
         dry_run: bool,
+        /// Skip the automatic post-install tool discovery
+        #[arg(long)]
+        no_discover: bool,
     },
     /// Update harness CLIs (default: every detected harness)
     Update {
@@ -128,11 +131,23 @@ pub enum HarnessCmd {
         /// Print the commands without running them
         #[arg(long)]
         dry_run: bool,
+        /// Skip the automatic post-update tool discovery
+        #[arg(long)]
+        no_discover: bool,
     },
     /// List harnesses with detection status and versions
     List,
-    /// Print the per-harness toggleable-tool catalog (no binary probing)
-    Tools,
+    /// Print the per-harness toggleable-tool catalog (cached discovery when
+    /// available, static fallback; no binary probing)
+    Tools {
+        /// Probe harnesses at runtime (spawns each CLI headless on a cheap
+        /// model; needs the harness to be logged in) and cache the result
+        #[arg(long)]
+        discover: bool,
+        /// With --discover: restrict to one harness (default: every
+        /// detected harness)
+        harness: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]

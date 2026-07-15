@@ -1,12 +1,12 @@
-//! Static per-harness tool catalog — the tools an agent definition can
-//! toggle off. Harnesses cannot enumerate their tools at runtime, so this
-//! table is maintained by hand, verified against the installed CLIs
-//! (mid-2026). Ids are what each harness's own disable mechanism accepts:
-//! claude `--disallowedTools`, codex `-c tools.<id>=false`, copilot
-//! `--excluded-tools`, opencode `tools:{<id>:false}` config, pi
-//! `--exclude-tools`, omp `--tools` (allowlist complement). Unknown ids are
-//! harmless everywhere (ignored or warn-only), so a stale catalog degrades
-//! safely.
+//! Static per-harness tool catalog — the FALLBACK tools an agent definition
+//! can toggle off, used until runtime discovery has run for a harness
+//! (`harness tools --discover`, see `tool_discovery`). Maintained by hand,
+//! verified against the installed CLIs (mid-2026). Ids are what each
+//! harness's own disable mechanism accepts: claude `--disallowedTools`,
+//! codex `-c tools.<id>=false`, copilot `--excluded-tools`, opencode
+//! `tools:{<id>:false}` config, pi `--exclude-tools`, omp `--tools`
+//! (allowlist complement). Unknown ids are harmless everywhere (ignored or
+//! warn-only), so a stale catalog degrades safely.
 
 use serde::Serialize;
 
@@ -119,6 +119,12 @@ pub fn tools(h: HarnessId) -> &'static [ToolInfo] {
         HarnessId::Pi => PI,
         HarnessId::Omp => OMP,
     }
+}
+
+/// The static entry for one tool id — label/description backfill for
+/// runtime-discovered lists.
+pub fn static_info(h: HarnessId, id: &str) -> Option<&'static ToolInfo> {
+    tools(h).iter().find(|t| t.id == id)
 }
 
 #[cfg(test)]

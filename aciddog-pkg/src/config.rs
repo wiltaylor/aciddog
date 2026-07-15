@@ -26,6 +26,9 @@ pub struct HarnessOverrides {
     pub install_cmd: Option<String>,
     /// Override how `aciddog-pkg harness update` manages this harness.
     pub update_cmd: Option<String>,
+    /// Model tool discovery runs on (`harness tools --discover`); default is
+    /// a cheap per-harness pick.
+    pub discover_model: Option<String>,
 }
 
 impl Config {
@@ -64,6 +67,10 @@ impl Config {
                     .and_then(value_as_string),
                 update_cmd: block
                     .field("update_cmd")
+                    .and_then(|f| f.value().ok())
+                    .and_then(value_as_string),
+                discover_model: block
+                    .field("discover_model")
                     .and_then(|f| f.value().ok())
                     .and_then(value_as_string),
             };

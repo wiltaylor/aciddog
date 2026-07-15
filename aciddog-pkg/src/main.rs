@@ -3,6 +3,7 @@ mod config;
 mod dirs;
 mod harnesses;
 mod pkg;
+mod tool_discovery;
 
 use anyhow::Result;
 use clap::Parser;
@@ -28,19 +29,26 @@ fn run(cli: Cli) -> Result<i32> {
     match cli.command {
         Command::Harness(cmd) => {
             match cmd {
-                HarnessCmd::Install { harness, dry_run } => {
+                HarnessCmd::Install {
+                    harness,
+                    dry_run,
+                    no_discover,
+                } => {
                     no_json(cli.json)?;
-                    harnesses::install(&harness, &config, dry_run)?
+                    harnesses::install(&harness, &config, &dirs, dry_run, no_discover)?
                 }
                 HarnessCmd::Update {
                     harnesses: names,
                     dry_run,
+                    no_discover,
                 } => {
                     no_json(cli.json)?;
-                    harnesses::update(&names, &config, &dirs, dry_run)?
+                    harnesses::update(&names, &config, &dirs, dry_run, no_discover)?
                 }
                 HarnessCmd::List => harnesses::list(&dirs, cli.json)?,
-                HarnessCmd::Tools => harnesses::tools(cli.json)?,
+                HarnessCmd::Tools { discover, harness } => {
+                    harnesses::tools(&dirs, &config, discover, harness.as_deref(), cli.json)?
+                }
             }
             Ok(0)
         }

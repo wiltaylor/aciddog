@@ -20,6 +20,7 @@ import type {
   GitCredentialKind,
   GitStatus,
   HarnessStatus,
+  HarnessTool,
   InstalledPackage,
   PackageInfo,
   Pane,
@@ -419,6 +420,11 @@ export const pkgHarnesses = () =>
 
 export const pkgHarnessInstall = (harness: string) =>
   post<{ output: string }>('/api/pkg/harness/install', { harness });
+
+// Probe a live harness for its real tool list (spawns a headless session
+// server-side on a cheap model; needs the harness to be logged in).
+export const pkgDiscoverTools = (harness: string) =>
+  post<{ tools: Record<string, HarnessTool[]> }>('/api/pkg/harness/discover_tools', { harness });
 
 export const pkgHarnessUpdate = (harnesses?: string[]) =>
   post<{ output: string }>('/api/pkg/harness/update', { harnesses: harnesses ?? [] });
