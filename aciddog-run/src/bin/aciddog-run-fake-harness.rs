@@ -5,6 +5,7 @@
 //!   spin           show a spinner row (busy heuristic)
 //!   dialog         show a permission dialog (blocked heuristic)
 //!   prompt         show an idle prompt (idle heuristic)
+//!   /model         show a model picker (like the real harnesses)
 //!   report <state> send an authoritative state.report to $ACIDDOG_RUN_SOCKET
 //!   sleep <ms>     pause processing
 //!   exit <code>    exit with the given code
@@ -57,6 +58,9 @@ fn run_command(cmd: &str) {
         "spin" => display("⠹ Reticulating splines… (esc to interrupt)"),
         "dialog" => display("Do you want to proceed?\n❯ 1. Yes\n  2. No"),
         "prompt" => display("❯ "),
+        // A /model picker like the real harnesses pop; any keys sent after
+        // it (Down, Escape) just buffer on stdin until the next newline.
+        "/model" => display("Select model\n❯ 1. alpha\n  2. beta\n  3. gamma\n(esc to close)"),
         "report" => report(rest),
         "sleep" => {
             let ms: u64 = rest.parse().unwrap_or(100);

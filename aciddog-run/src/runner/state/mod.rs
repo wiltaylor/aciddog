@@ -223,8 +223,16 @@ pub async fn engine_loop(
 }
 
 fn scan(emu: &Arc<Mutex<Emulator>>, rules: &RuleSet) -> Option<AgentState> {
-    let rows = emu.lock().unwrap().bottom_rows(rules.scan_rows);
-    rules.classify(&rows)
+    // A freshly spawned TUI draws top-aligned, leaving blank rows below —
+    // the prompt lives at the bottom of the content, not of the grid. Trim
+    // trailing blank rows before taking the scan window.
+    let rows = emu.lock().unwrap().bottom_rows(u16::MAX);
+    let content_end = rows
+        .iter()
+        .rposition(|r| !r.trim().is_empty())
+        .map_or(0, |i| i + 1);
+    let start = content_end.saturating_sub(rules.scan_rows as usize);
+    rules.classify(&rows[start..content_end])
 }
 
 fn overlay_subagents(base: AgentState, subagents: i64) -> AgentState {
@@ -375,6 +383,42 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(state_rx.borrow().state, AgentState::Working);
+    }
+
+    #[tokio::test]
+    async fn top_aligned_prompt_above_blank_rows_is_scanned() {
+        // A fresh 24-row headless session: the harness draws its banner and
+        // prompt in the top rows and never touches the bottom half. The scan
+        // window must follow the content, not the grid bottom.
+        let emu = Arc::new(Mutex::new(Emulator::new(24, 80, 0)));
+        let (state_tx, state_rx) = watch::channel(StateSnapshot::initial());
+        let (events_tx, _keep) = broadcast::channel(16);
+        let (_signals_tx, signals_rx) = mpsc::channel(16);
+        let (activity_tx, activity_rx) = watch::channel(std::time::Instant::now());
+        let mut rules = heuristics::fallback(None);
+        rules.debounce_ms = 50;
+        tokio::spawn(engine_loop(
+            EngineParams {
+                rules,
+                trust_blocked_from_hooks: true,
+            },
+            Arc::clone(&emu),
+            signals_rx,
+            activity_rx,
+            state_tx,
+            events_tx,
+        ));
+
+        emu.lock()
+            .unwrap()
+            .feed(b"\x1b[2J\x1b[1;1HBanner v1.0\r\n\r\n > \r\n");
+        activity_tx.send(std::time::Instant::now()).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            state_rx.borrow().state,
+            AgentState::Idle,
+            "prompt at the top of an otherwise blank screen must be seen"
+        );
     }
 
     #[tokio::test]

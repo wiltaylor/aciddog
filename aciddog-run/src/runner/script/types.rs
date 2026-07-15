@@ -25,6 +25,8 @@ pub struct Launch {
     /// Task-daemon-driven session: handlers should disable tools that wait
     /// on a terminal user (questions go through `aciddog-task task ask`).
     pub task_session: bool,
+    /// Tool ids to disable, mapped to the harness's own mechanism.
+    pub disabled_tools: Vec<String>,
 }
 
 impl From<&LaunchCtx<'_>> for Launch {
@@ -37,6 +39,7 @@ impl From<&LaunchCtx<'_>> for Launch {
             model: ctx.model.to_string(),
             prompt: ctx.prompt.to_string(),
             task_session: ctx.task_session,
+            disabled_tools: ctx.disabled_tools.to_vec(),
         }
     }
 }

@@ -157,6 +157,7 @@ mod tests {
             model: "",
             prompt: "",
             task_session: false,
+            disabled_tools: &[],
         }
     }
 
@@ -180,6 +181,7 @@ mod tests {
             model,
             prompt,
             task_session: false,
+            disabled_tools: &[],
         };
         HarnessAdapter::prepare_launch(adapter, &ctx).unwrap()
     }
@@ -277,6 +279,150 @@ mod tests {
         assert!(plan.capabilities.hooks);
         assert!(plan.capabilities.waiting_subagents);
         assert!(plan.trust_blocked_from_hooks);
+    }
+
+    /// Plan with tool disables (and optional task_session), for the
+    /// per-harness disable-mapping tests.
+    fn plan_tools(
+        adapter: &ScriptAdapter,
+        home: &Path,
+        args: &[String],
+        disabled: &[String],
+        task_session: bool,
+    ) -> LaunchPlan {
+        let ctx = LaunchCtx {
+            task_session,
+            disabled_tools: disabled,
+            ..launch_ctx(home, home, args)
+        };
+        HarnessAdapter::prepare_launch(adapter, &ctx).unwrap()
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn disable_tool_maps_per_harness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        // claude: one combined --disallowedTools value.
+        let p = plan_tools(
+            &embedded("claude"),
+            home,
+            &[],
+            &strings(&["WebSearch", "Bash"]),
+            false,
+        );
+        let i = p
+            .args
+            .iter()
+            .position(|a| a == "--disallowedTools")
+            .unwrap();
+        assert_eq!(p.args[i + 1], "WebSearch,Bash");
+
+        // claude task session: AskUserQuestion appended once.
+        let p = plan_tools(
+            &embedded("claude"),
+            home,
+            &[],
+            &strings(&["WebSearch", "AskUserQuestion"]),
+            true,
+        );
+        let i = p
+            .args
+            .iter()
+            .position(|a| a == "--disallowedTools")
+            .unwrap();
+        assert_eq!(p.args[i + 1], "WebSearch,AskUserQuestion");
+
+        // codex: only web_search maps; unknown ids ignored.
+        let p = plan_tools(
+            &embedded("codex"),
+            home,
+            &[],
+            &strings(&["web_search", "bogus"]),
+            false,
+        );
+        let i = p.args.iter().position(|a| a == "-c").unwrap();
+        assert_eq!(p.args[i + 1], "tools.web_search=false");
+        assert!(!p.args.iter().any(|a| a.contains("bogus")));
+        // user --search wins.
+        let user = strings(&["--search"]);
+        let p = plan_tools(
+            &embedded("codex"),
+            home,
+            &user,
+            &strings(&["web_search"]),
+            false,
+        );
+        assert!(!p.args.iter().any(|a| a.contains("tools.web_search")));
+
+        // copilot: one --excluded-tools=<id> per tool, before --interactive.
+        let p = plan_tools(
+            &embedded("copilot"),
+            home,
+            &[],
+            &strings(&["shell", "fetch"]),
+            false,
+        );
+        assert!(p.args.iter().any(|a| a == "--excluded-tools=shell"));
+        assert!(p.args.iter().any(|a| a == "--excluded-tools=fetch"));
+
+        // opencode: OPENCODE_CONFIG_CONTENT env with tools:{id:false}.
+        let p = plan_tools(
+            &embedded("opencode"),
+            home,
+            &[],
+            &strings(&["bash", "edit"]),
+            false,
+        );
+        let (_, content) = p
+            .extra_env
+            .iter()
+            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+            .expect("config env");
+        let cfg: serde_json::Value = serde_json::from_str(content).unwrap();
+        assert_eq!(cfg["tools"]["bash"], false);
+        assert_eq!(cfg["tools"]["edit"], false);
+        // no disables -> no env override.
+        let p = plan_tools(&embedded("opencode"), home, &[], &[], false);
+        assert!(
+            p.extra_env
+                .iter()
+                .all(|(k, _)| k != "OPENCODE_CONFIG_CONTENT")
+        );
+
+        // pi: comma list via --exclude-tools; user tool flags win.
+        let p = plan_tools(
+            &embedded("pi"),
+            home,
+            &[],
+            &strings(&["bash", "ask_question"]),
+            false,
+        );
+        let i = p.args.iter().position(|a| a == "--exclude-tools").unwrap();
+        assert_eq!(p.args[i + 1], "bash,ask_question");
+        let user = strings(&["--tools", "read"]);
+        let p = plan_tools(&embedded("pi"), home, &user, &strings(&["bash"]), false);
+        assert!(!p.args.iter().any(|a| a == "--exclude-tools"));
+
+        // omp: allowlist complement, only when something is disabled.
+        let p = plan_tools(
+            &embedded("omp"),
+            home,
+            &[],
+            &strings(&["bash", "web_search"]),
+            false,
+        );
+        let i = p.args.iter().position(|a| a == "--tools").unwrap();
+        let kept = &p.args[i + 1];
+        assert!(!kept.split(',').any(|t| t == "bash" || t == "web_search"));
+        assert!(kept.split(',').any(|t| t == "read"));
+        assert!(kept.split(',').any(|t| t == "ask"));
+        let p = plan_tools(&embedded("omp"), home, &[], &[], false);
+        assert!(!p.args.iter().any(|a| a == "--tools"));
     }
 
     #[test]

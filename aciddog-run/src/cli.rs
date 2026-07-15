@@ -26,8 +26,9 @@ pub enum Command {
     Run {
         /// Harness to run: claude | codex | copilot | opencode | pi | omp
         harness: String,
-        /// Switch to this aciddog-subman account before launching
-        /// (claude/codex/copilot only)
+        /// Run under this aciddog-subman account. claude/codex: isolated
+        /// per-session credentials (concurrent sessions can use different
+        /// accounts); copilot: switches the global active account first
         #[arg(long)]
         subscription: Option<String>,
         /// Register this session as an agent in aciddog-task under this name
@@ -48,6 +49,10 @@ pub enum Command {
         /// harness's flag or positional
         #[arg(long, allow_hyphen_values = true)]
         prompt: Option<String>,
+        /// Disable a harness tool (repeatable); ids from
+        /// `aciddog-pkg harness tools`, mapped per harness by the handler
+        #[arg(long = "disable-tool")]
+        disable_tool: Vec<String>,
         /// Arguments passed through to the harness binary
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -100,6 +105,27 @@ pub enum Command {
     /// Run, check or get editor support for wscript automation/handler scripts
     #[command(subcommand)]
     Script(ScriptCmd),
+
+    /// Discover harness facts by driving a throwaway headless session
+    #[command(subcommand)]
+    Discover(DiscoverCmd),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DiscoverCmd {
+    /// Open the harness's /model picker and print the models it offers
+    Models {
+        /// Harness with a built-in scrape script: claude | codex | copilot
+        /// (or any harness with a <config>/discover/<name>.wscript)
+        harness: String,
+        /// Run under this aciddog-subman account (claude/codex: isolated
+        /// credentials; not valid for copilot — switch globally first)
+        #[arg(long)]
+        subscription: Option<String>,
+        /// Print {"harness","models":[…]} instead of one id per line
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

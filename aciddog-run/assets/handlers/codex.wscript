@@ -25,6 +25,25 @@ fn has_flag(args: List[string], flags: List[string]) -> bool {
     false
 }
 
+fn has_item(items: List[string], needle: string) -> bool {
+    for i in items {
+        if i == needle {
+            return true
+        }
+    }
+    false
+}
+
+// True if any user arg mentions this config key (e.g. `-c tools.web_search=…`).
+fn has_snippet(args: List[string], needle: string) -> bool {
+    for a in args {
+        if a.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
 fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
     let integrated = hooks_installed(ctx.home)
     if !integrated {
@@ -38,6 +57,14 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
         if !has_flag(args, ["--model", "-m"]) {
             args.push("--model")
             args.push(ctx.model)
+        }
+    }
+    // Tool disables: codex only exposes the web_search toggle; other ids
+    // are ignored. User `--search` / explicit config overrides win.
+    if has_item(ctx.disabled_tools, "web_search") {
+        if !has_flag(args, ["--search"]) && !has_snippet(args, "tools.web_search") {
+            args.push("-c")
+            args.push("tools.web_search=false")
         }
     }
     // `run --prompt`: codex starts its session with a trailing positional
@@ -68,9 +95,13 @@ fn map_hook_event(event: string, payload: Value) -> Option[Signal] {
 
 fn rules() -> Rules {
     Rules {
-        blocked: ["Allow command\\?", "Yes.*No", "press enter to approve", "❯\\s+1\\."],
+        // Codex draws its selectors with › (not ❯): trust dialog and the
+        // /model picker both carry `› N.` rows.
+        blocked: ["Allow command\\?", "Yes.*No", "press enter to approve", "[❯›]\\s+\\d+\\."],
         busy: ["[Ee]sc to interrupt", "[Ww]orking"],
-        idle: ["⏎ send", "^\\s*›\\s*$"],
+        // The composer is `› <placeholder or typed text>` — never bare. A
+        // numbered `› 1.` row is a selector, and blocked wins over idle.
+        idle: ["⏎ send", "^\\s*›\\s+\\S"],
         scan_rows: 0,
         idle_after_ms: 0,
         debounce_ms: 0,

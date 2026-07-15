@@ -3,6 +3,13 @@
 
 use harness
 
+fn is_empty(items: List[string]) -> bool {
+    for i in items {
+        return false
+    }
+    true
+}
+
 // True if the user already passed one of `flags` (as `--flag` or `--flag=`).
 fn has_flag(args: List[string], flags: List[string]) -> bool {
     for a in args {
@@ -24,6 +31,18 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
             args.push(ctx.model)
         }
     }
+    // Tool disables: --excluded-tools removes tools from the model's
+    // toolset (unknown names only produce a session warning). The `=` form
+    // keeps the variadic flag from swallowing later args. User args win.
+    if !is_empty(ctx.disabled_tools) {
+        if has_flag(args, ["--excluded-tools", "--available-tools"]) {
+            harness::warn("user --excluded-tools/--available-tools wins; per-run tool disables skipped")
+        } else {
+            for t in ctx.disabled_tools {
+                args.push("--excluded-tools=" + t)
+            }
+        }
+    }
     // `run --prompt`: -i/--interactive starts interactive mode and runs the
     // prompt (-p/--prompt would exit after completion instead).
     if ctx.prompt != "" {
@@ -43,7 +62,9 @@ fn rules() -> Rules {
     Rules {
         blocked: ["Do you want", "Allow .*\\?", "❯\\s+1\\.", "\\(y\\)es"],
         busy: ["[Ee]sc to cancel", "Working on it"],
-        idle: ["^\\s*>\\s*$", "how can I help"],
+        // The composer has no `>` prompt; its hint row is the stable
+        // idle anchor.
+        idle: ["^\\s*>\\s*$", "how can I help", "commands · \\? help"],
         scan_rows: 0,
         idle_after_ms: 0,
         debounce_ms: 0,

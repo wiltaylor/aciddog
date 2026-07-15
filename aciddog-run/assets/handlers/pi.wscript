@@ -4,6 +4,18 @@
 
 use harness
 
+fn join_comma(items: List[string]) -> string {
+    let out = ""
+    for i in items {
+        if out == "" {
+            out = i
+        } else {
+            out = out + "," + i
+        }
+    }
+    out
+}
+
 // True if the user already passed one of `flags` (as `--flag` or `--flag=`).
 fn has_flag(args: List[string], flags: List[string]) -> bool {
     for a in args {
@@ -24,6 +36,17 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
         if !has_flag(args, ["--model"]) {
             args.push("--model")
             args.push(ctx.model)
+        }
+    }
+    // Tool disables: pi's --exclude-tools takes a comma list and applies to
+    // built-in, extension and custom tools. User tool flags win.
+    let excluded = join_comma(ctx.disabled_tools)
+    if excluded != "" {
+        if has_flag(args, ["--exclude-tools", "-xt", "--tools", "-t", "--no-tools", "-nt"]) {
+            harness::warn("user tool flags win; per-run tool disables skipped")
+        } else {
+            args.push("--exclude-tools")
+            args.push(excluded)
         }
     }
     // `run --prompt`: pi starts interactive with trailing positional

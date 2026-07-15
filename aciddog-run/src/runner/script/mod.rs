@@ -125,6 +125,7 @@ mod tests {
             model: String::new(),
             prompt: String::new(),
             task_session: false,
+            disabled_tools: vec![],
         };
         let plan: Result<types::Plan, String> =
             vm.call_unit(&unit, "prepare_launch", (launch,)).unwrap();

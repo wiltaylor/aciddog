@@ -10,6 +10,7 @@ struct Launch {
     model: string,
     prompt: string,
     task_session: bool,
+    disabled_tools: List[string],
 }
 
 struct EnvVar {

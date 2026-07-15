@@ -4,6 +4,27 @@
 
 use harness
 
+fn has_item(items: List[string], needle: string) -> bool {
+    for i in items {
+        if i == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn join_comma(items: List[string]) -> string {
+    let out = ""
+    for i in items {
+        if out == "" {
+            out = i
+        } else {
+            out = out + "," + i
+        }
+    }
+    out
+}
+
 // True if the user already passed one of `flags` (as `--flag` or `--flag=`).
 fn has_flag(args: List[string], flags: List[string]) -> bool {
     for a in args {
@@ -24,6 +45,31 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
         if !has_flag(args, ["--model"]) {
             args.push("--model")
             args.push(ctx.model)
+        }
+    }
+    // Tool disables: omp has no exclude flag, only the --tools allowlist
+    // (default: all) — emit the complement of the disabled set, and only
+    // when something is actually disabled. Keep this list in sync with
+    // aciddog-pkg src/pkg/tools.rs; drift is fail-safe (new omp tools stay
+    // off until refreshed). User tool flags win.
+    let all_tools = ["read", "bash", "edit", "write", "grep", "glob", "lsp",
+                     "python", "notebook", "inspect_image", "browser", "task",
+                     "todo", "web_search", "ask"]
+    let keep = []
+    let dropped = false
+    for t in all_tools {
+        if has_item(ctx.disabled_tools, t) {
+            dropped = true
+        } else {
+            keep.push(t)
+        }
+    }
+    if dropped {
+        if has_flag(args, ["--tools", "--no-tools"]) {
+            harness::warn("user --tools/--no-tools wins; per-run tool disables skipped")
+        } else {
+            args.push("--tools")
+            args.push(join_comma(keep))
         }
     }
     // `run --prompt`: omp starts interactive with trailing positional

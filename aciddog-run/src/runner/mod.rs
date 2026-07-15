@@ -1,5 +1,7 @@
 pub mod chatlog;
 pub mod client;
+pub mod creds;
+pub mod discover;
 pub mod emu;
 pub mod integrate;
 pub mod keys;
@@ -49,6 +51,12 @@ pub struct RunParams<'a> {
     pub model: &'a str,
     /// Initial interactive prompt for the handler to map; empty = unset.
     pub prompt: &'a str,
+    /// Tool ids to disable; the harness handler maps each to its own
+    /// disable mechanism (unknown ids are harmless).
+    pub disabled_tools: &'a [String],
+    /// subman account for per-session credential isolation (claude/codex —
+    /// main.rs handles copilot's global switch before run_session).
+    pub subscription: Option<&'a str>,
     /// Print ready JSON on stdout and exit instead of attaching.
     pub detach: bool,
 }
@@ -132,6 +140,8 @@ fn run_host(
         agent_name,
         model,
         prompt,
+        disabled_tools,
+        subscription,
         ..
     } = *params;
     let overrides = config.runner.harness.get(harness);
@@ -167,6 +177,7 @@ fn run_host(
         model,
         prompt,
         task_session: task_activation.is_some(),
+        disabled_tools,
     };
     let plan = if hooks_wanted {
         adapter.prepare_launch(&launch_ctx)?
@@ -190,6 +201,18 @@ fn run_host(
     // client speak 256color, so guarantee it.
     if std::env::var("TERM").map_or(true, |t| t.is_empty() || t == "dumb") {
         envs.push(("TERM".to_string(), "xterm-256color".to_string()));
+    }
+    // Per-session credential isolation: materialize the chosen subman
+    // account into a private config dir and point the harness at it via
+    // env. The sweep first reclaims dirs left behind by killed hosts.
+    creds::sweep(dirs);
+    let mut cred_session = None;
+    if let Some(name) = subscription
+        && creds::isolated_provider(harness).is_some()
+    {
+        let (session, cred_env) = creds::materialize(dirs, harness, name, pid)?;
+        envs.extend(cred_env);
+        cred_session = Some(session);
     }
     envs.extend(plan.extra_env.iter().cloned());
 
@@ -472,6 +495,11 @@ fn run_host(
     }
     if let Some(capture) = chat_log {
         capture.finish(status.exit_code() as i32);
+    }
+    // Harness fully exited: sync refreshed tokens back into the subman
+    // store and drop the session dir (Drop covers the early-error paths).
+    if let Some(mut session) = cred_session {
+        session.finish();
     }
     Ok(status.exit_code() as i32)
 }

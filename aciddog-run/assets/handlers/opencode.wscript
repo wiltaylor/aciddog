@@ -5,6 +5,14 @@
 
 use harness
 use fs
+use json
+
+fn is_empty(items: List[string]) -> bool {
+    for i in items {
+        return false
+    }
+    true
+}
 
 // True if the user already passed one of `flags` (as `--flag` or `--flag=`).
 fn has_flag(args: List[string], flags: List[string]) -> bool {
@@ -39,9 +47,23 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
         args.push("--prompt")
         args.push(ctx.prompt)
     }
+    // Tool disables: opencode reads OPENCODE_CONFIG_CONTENT (merged after
+    // global+project configs) and `tools:{<id>:false}` becomes a permission
+    // deny, which survives --dangerously-skip-permissions ("auto-approve
+    // permissions that are not explicitly denied"). Note: this replaces any
+    // user-exported OPENCODE_CONFIG_CONTENT for the session.
+    let env = []
+    if !is_empty(ctx.disabled_tools) {
+        let tools = #{}
+        for t in ctx.disabled_tools {
+            tools[t] = Value::Bool(false)
+        }
+        let cfg = Value::Map(#{ "tools": Value::Map(tools) })
+        env.push(EnvVar { name: "OPENCODE_CONFIG_CONTENT", value: json::to_string(cfg) })
+    }
     Ok(Plan {
         args: args,
-        env: [],
+        env: env,
         hooks: integrated,
         waiting_subagents: false,
         trust_blocked_from_hooks: integrated,

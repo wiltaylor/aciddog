@@ -688,3 +688,280 @@ fn exit_code_propagates() {
         "aciddog-run must exit with the harness's code"
     );
 }
+
+/// `--subscription` on an isolation-capable harness (claude, bin-overridden
+/// to the fake) materializes credentials through the stubbed subman, injects
+/// the reported env into the harness child, collects back on teardown, and
+/// the startup sweep reclaims dirs whose owner pid is dead.
+#[test]
+fn subscription_isolation_materializes_and_collects() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path();
+    for sub in ["rt", "cfg", "cache", "data", "state"] {
+        std::fs::create_dir_all(base.join(sub)).unwrap();
+    }
+    let config_path = base.join("cfg/config.wcl");
+    std::fs::write(
+        &config_path,
+        format!(
+            "runner {{\n  harness \"claude\" {{\n    bin = \"{}\"\n  }}\n}}\n",
+            env!("CARGO_BIN_EXE_aciddog-run-fake-harness")
+        ),
+    )
+    .unwrap();
+
+    // Stub subman: records every invocation; materialize also fabricates a
+    // credential file and prints the JSON contract.
+    let calls = base.join("calls.log");
+    let stub = base.join("subman.sh");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> {calls}\nif [ \"$1\" = materialize ]; then\n  for a; do dir=$a; done\n  mkdir -p \"$dir/.claude\"\n  echo secret > \"$dir/.claude/.credentials.json\"\n  printf '{{\"dir\":\"%s\",\"env\":{{\"CLAUDE_CONFIG_DIR\":\"%s/.claude\"}},\"provider\":\"claude\",\"name\":\"%s\"}}' \"$dir\" \"$dir\" \"$3\"\nfi\nexit 0\n",
+            calls = calls.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    // A stale session dir owned by a dead pid: the sweep must collect+drop it.
+    let stale = base.join("rt/creds/2147483646");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(
+        stale.join(".aciddog-session.json"),
+        r#"{"provider":"claude","name":"old","pid":2147483646}"#,
+    )
+    .unwrap();
+
+    let envs = [
+        ("ACIDDOG_RUN_RUNTIME_DIR", base.join("rt")),
+        ("ACIDDOG_RUN_CONFIG_DIR", base.join("cfg")),
+        ("ACIDDOG_RUN_CACHE_DIR", base.join("cache")),
+        ("ACIDDOG_RUN_DATA_DIR", base.join("data")),
+        ("ACIDDOG_RUN_STATE_DIR", base.join("state")),
+        ("ACIDDOG_RUN_SUBMAN_BIN", stub.clone()),
+    ];
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    cmd.args([
+        "--config",
+        config_path.to_str().unwrap(),
+        "run",
+        "--detach",
+        "--subscription",
+        "alt",
+        "claude",
+    ])
+    .env("FAKE_SCRIPT", "sleep 30000")
+    .stdin(std::process::Stdio::null());
+    for (k, v) in &envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().expect("run --detach");
+    assert!(
+        output.status.success(),
+        "detach failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ready: Value = serde_json::from_slice(&output.stdout).expect("ready JSON");
+    let pid = ready["pid"].as_u64().expect("pid") as u32;
+    let socket = PathBuf::from(ready["socket"].as_str().expect("socket path"));
+
+    // Sweep reclaimed the stale dir (collect call recorded, dir gone).
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(
+        log.lines().any(|l| l.starts_with("collect claude old")),
+        "sweep collect missing: {log}"
+    );
+    assert!(!stale.exists(), "stale creds dir survived the sweep");
+    assert!(
+        log.lines().any(|l| l.starts_with("materialize claude alt")),
+        "materialize missing: {log}"
+    );
+
+    // The harness child sees the isolation env from the materialize JSON.
+    let info = rpc(&socket, "session.info", json!({}));
+    let child_pid = info["child_pid"].as_u64().expect("child pid") as u32;
+    let environ = std::fs::read(format!("/proc/{child_pid}/environ")).expect("child environ");
+    let cred_dir = base.join(format!("rt/creds/{pid}"));
+    let want = format!("CLAUDE_CONFIG_DIR={}/.claude", cred_dir.display());
+    assert!(
+        environ.split(|b| *b == 0).any(|kv| kv == want.as_bytes()),
+        "harness env missing {want}"
+    );
+    assert!(cred_dir.join(".claude/.credentials.json").exists());
+
+    // Teardown collects the session's credentials and removes its dir.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    cmd.args(["stop", "--session", &pid.to_string()]);
+    for (k, v) in &envs {
+        cmd.env(k, v);
+    }
+    assert!(cmd.output().unwrap().status.success());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = std::fs::read_to_string(&calls).unwrap();
+        let collected = log.lines().any(|l| l.starts_with("collect claude alt"));
+        if collected && !cred_dir.exists() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "collect never ran or dir survived: {log}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// User-override scrape script for the fake harness's /model picker: wait
+/// for the idle prompt (fallback heuristics), open the picker, scrape the
+/// `N. <name>` rows.
+const FAKE_DISCOVER: &str = r#"
+use screen
+use keys
+use state
+use time
+use re
+
+fn discover() -> Result[List[string], string] {
+    let deadline = time::now_ms() + 10000
+    let ready = false
+    while time::now_ms() < deadline {
+        if state::get()? == "idle" {
+            ready = true
+            break
+        }
+        time::sleep_ms(100)
+    }
+    if !ready {
+        return Err("timed out waiting for the fake prompt")
+    }
+    keys::text("/model")?
+    keys::send("Enter")?
+    match screen::wait_for("Select model", 5000) {
+        Ok(_) => {}
+        Err(e) => return Err(e)
+    }
+    let out = []
+    for row in screen::lines()? {
+        match re::captures("^\\s*❯?\\s*\\d+\\.\\s+(\\S+)", row)? {
+            Some(caps) => {
+                match caps.get(1) {
+                    Some(name) => {
+                        if !out.contains(name) {
+                            out.push(name)
+                        }
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+    if out.len() == 0 {
+        return Err("no picker rows matched")
+    }
+    Ok(out)
+}
+"#;
+
+/// Build the temp tree + env for `discover models fake` runs: fake-harness
+/// config plus the user-override scrape script.
+fn discover_tree(base: &Path) -> (PathBuf, [(&'static str, PathBuf); 5]) {
+    for sub in ["rt", "cfg", "cache", "data", "state"] {
+        std::fs::create_dir_all(base.join(sub)).unwrap();
+    }
+    let config_path = base.join("cfg/config.wcl");
+    std::fs::write(
+        &config_path,
+        format!(
+            "runner {{\n  harness \"fake\" {{\n    bin = \"{}\"\n  }}\n}}\n",
+            env!("CARGO_BIN_EXE_aciddog-run-fake-harness")
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir_all(base.join("cfg/discover")).unwrap();
+    std::fs::write(base.join("cfg/discover/fake.wscript"), FAKE_DISCOVER).unwrap();
+    let envs = [
+        ("ACIDDOG_RUN_RUNTIME_DIR", base.join("rt")),
+        ("ACIDDOG_RUN_CONFIG_DIR", base.join("cfg")),
+        ("ACIDDOG_RUN_CACHE_DIR", base.join("cache")),
+        ("ACIDDOG_RUN_DATA_DIR", base.join("data")),
+        ("ACIDDOG_RUN_STATE_DIR", base.join("state")),
+    ];
+    (config_path, envs)
+}
+
+/// `discover models` spawns a throwaway session, drives the /model picker
+/// through the user-override script, prints the scraped ids as JSON and
+/// tears the session down.
+#[test]
+fn discover_models_scrapes_the_fake_picker() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path();
+    let (config_path, envs) = discover_tree(base);
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    cmd.args([
+        "--config",
+        config_path.to_str().unwrap(),
+        "discover",
+        "models",
+        "fake",
+        "--json",
+    ])
+    .stdin(std::process::Stdio::null());
+    for (k, v) in &envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().expect("discover models");
+    assert!(
+        output.status.success(),
+        "discover failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json on stdout");
+    assert_eq!(value["harness"], "fake");
+    assert_eq!(value["models"], json!(["alpha", "beta", "gamma"]));
+
+    // The throwaway session is gone: no socket, no registry entry.
+    assert!(
+        find_socket(&base.join("rt")).is_none(),
+        "discovery session survived"
+    );
+}
+
+/// A harness that never reaches the idle prompt: discovery fails loud on
+/// stderr with a nonzero exit, and the session is still torn down.
+#[test]
+fn discover_models_fails_loud_when_never_ready() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path();
+    let (config_path, envs) = discover_tree(base);
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    cmd.args([
+        "--config",
+        config_path.to_str().unwrap(),
+        "discover",
+        "models",
+        "fake",
+        "--json",
+    ])
+    // A spinner forever: busy, never idle.
+    .env("FAKE_SCRIPT", "spin;sleep 60000")
+    .stdin(std::process::Stdio::null());
+    for (k, v) in &envs {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().expect("discover models");
+    assert!(!output.status.success(), "discover must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("timed out waiting for the fake prompt"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        find_socket(&base.join("rt")).is_none(),
+        "discovery session survived the failure"
+    );
+}

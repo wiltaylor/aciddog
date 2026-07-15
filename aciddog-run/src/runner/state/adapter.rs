@@ -26,6 +26,8 @@ pub struct LaunchCtx<'a> {
     /// interactive-only tools that wait on a terminal user should be
     /// disabled — questions go through `aciddog-task task ask`.
     pub task_session: bool,
+    /// Tool ids to disable, mapped per harness by the handler.
+    pub disabled_tools: &'a [String],
 }
 
 #[derive(Debug)]
@@ -77,8 +79,10 @@ impl HarnessAdapter for HeuristicsOnly {
     }
 
     fn prepare_launch(&self, ctx: &LaunchCtx) -> Result<LaunchPlan> {
-        if !ctx.model.is_empty() || !ctx.prompt.is_empty() {
-            tracing::warn!("--model/--prompt ignored: no handler for this harness maps them");
+        if !ctx.model.is_empty() || !ctx.prompt.is_empty() || !ctx.disabled_tools.is_empty() {
+            tracing::warn!(
+                "--model/--prompt/--disable-tool ignored: no handler for this harness maps them"
+            );
         }
         Ok(LaunchPlan {
             args: ctx.user_args.to_vec(),

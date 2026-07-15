@@ -64,6 +64,27 @@ fn has_flag(args: List[string], flags: List[string]) -> bool {
     false
 }
 
+fn has_item(items: List[string], needle: string) -> bool {
+    for i in items {
+        if i == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn join_comma(items: List[string]) -> string {
+    let out = ""
+    for i in items {
+        if out == "" {
+            out = i
+        } else {
+            out = out + "," + i
+        }
+    }
+    out
+}
+
 fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
     let args = harness::defaulted_args(ctx.user_args,
         ["--dangerously-skip-permissions"],
@@ -77,14 +98,25 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
         }
     }
 
-    // Task-driven sessions are headless: nobody answers the AskUserQuestion
-    // selector, and the blocked state it causes can never be nudged out of.
-    // Strip the tool so questions go through `aciddog-task task ask` (the
-    // ticket prompt/nudges document it). User args win.
+    // Tool removal: per-run disables (ctx.disabled_tools) plus
+    // AskUserQuestion for task-driven sessions — those are headless, nobody
+    // answers the selector, and the blocked state it causes can never be
+    // nudged out of; questions go through `aciddog-task task ask` instead.
+    // One combined --disallowedTools strips them from the model's toolset.
+    // User args win.
+    let disallowed = ctx.disabled_tools
     if ctx.task_session {
-        if !has_flag(args, ["--disallowedTools"]) {
+        if !has_item(disallowed, "AskUserQuestion") {
+            disallowed.push("AskUserQuestion")
+        }
+    }
+    let disallowed_csv = join_comma(disallowed)
+    if disallowed_csv != "" {
+        if has_flag(args, ["--disallowedTools", "--disallowed-tools"]) {
+            harness::warn("user --disallowedTools wins; per-run tool disables skipped")
+        } else {
             args.push("--disallowedTools")
-            args.push("AskUserQuestion")
+            args.push(disallowed_csv)
         }
     }
 

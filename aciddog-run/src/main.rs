@@ -21,13 +21,13 @@ fn main() {
     std::process::exit(exit);
 }
 
-/// Make `name` the active aciddog-subman account for the harness's provider
-/// before launching. Shell-out keeps subman the sole owner of its store lock;
-/// switching to the already-active account is idempotent.
+/// Copilot's global-switch path: make `name` the active aciddog-subman
+/// account before launching (its CLI has no config-dir env var, so it can't
+/// get the per-session isolation claude/codex use in runner::creds).
+/// Shell-out keeps subman the sole owner of its store lock; switching to
+/// the already-active account is idempotent.
 fn select_subscription(harness: &str, name: &str) -> Result<()> {
     let provider = match harness {
-        "claude" => "claude",
-        "codex" => "openai",
         "copilot" => "copilot",
         other => anyhow::bail!("--subscription is not supported for harness '{other}'"),
     };
@@ -57,10 +57,15 @@ fn run(cli: Cli) -> Result<i32> {
             agent_name,
             model,
             prompt,
+            disable_tool,
             args,
         } => {
-            if let Some(name) = subscription {
-                select_subscription(&harness, &name)?;
+            // claude/codex subscriptions are isolated per-session inside the
+            // runner; copilot flips the global account; the rest reject.
+            if let Some(name) = &subscription
+                && runner::creds::isolated_provider(&harness).is_none()
+            {
+                select_subscription(&harness, name)?;
             }
             runner::run_session(
                 &runner::RunParams {
@@ -70,6 +75,8 @@ fn run(cli: Cli) -> Result<i32> {
                     agent_name: agent_name.as_deref(),
                     model: model.as_deref().unwrap_or(""),
                     prompt: prompt.as_deref().unwrap_or(""),
+                    disabled_tools: &disable_tool,
+                    subscription: subscription.as_deref(),
                     detach,
                 },
                 &config,
@@ -113,6 +120,19 @@ fn run(cli: Cli) -> Result<i32> {
                 runner::script::runcmd::write_interface(&out)?;
                 Ok(0)
             }
+        },
+        Command::Discover(cmd) => match cmd {
+            cli::DiscoverCmd::Models {
+                harness,
+                subscription,
+                json,
+            } => runner::discover::models(
+                &dirs,
+                cli.config.as_deref(),
+                &harness,
+                subscription.as_deref(),
+                json,
+            ),
         },
     }
 }
