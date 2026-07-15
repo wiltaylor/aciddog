@@ -18,6 +18,7 @@ mod gitcred;
 mod gitrepo;
 mod memory;
 mod pkg;
+mod pkg_sync;
 mod preview;
 mod routes;
 mod sessions;
@@ -139,6 +140,11 @@ async fn main() -> Result<()> {
             }
         });
     }
+
+    // Declarative workspace packages are desired state too: converge every
+    // package-declaring workspace once at boot, detached (failures surface on
+    // the workspace's pkg_sync status).
+    pkg_sync::spawn_boot_reconcile(state.clone());
 
     // Pinned definitions are desired state, not one-shot launches. Reconcile
     // immediately after loading workspaces and periodically thereafter so a

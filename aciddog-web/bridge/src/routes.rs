@@ -89,6 +89,18 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/workspace/agent_def/save", post(agent_def_save))
         .route("/api/workspace/agent_def/delete", post(agent_def_delete))
+        .route(
+            "/api/workspace/package/add",
+            post(crate::pkg_sync::package_add_handler),
+        )
+        .route(
+            "/api/workspace/package/remove",
+            post(crate::pkg_sync::package_remove_handler),
+        )
+        .route(
+            "/api/workspace/packages/sync",
+            post(crate::pkg_sync::packages_sync_handler),
+        )
         .route("/api/memory/vaults", get(memory_vaults))
         .route("/api/memory/vault/create", post(memory_vault_create))
         .route("/api/memory/vault/delete", post(memory_vault_delete))

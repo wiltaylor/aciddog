@@ -76,6 +76,64 @@ pub struct RepoDef {
     pub credential: Option<String>,
 }
 
+/// A package declared in `workspace.wcl` (desired state — the bridge's
+/// package sync converges the workspace to this list via `aciddog-pkg sync`):
+///
+/// ```wcl
+/// package "rust-dev" {
+///   repo = "core"        // optional source repo qualifier
+///   version = "1.2.3"    // optional pin ([repo/]name[@version] spec parts)
+///   into = "myrepo"      // deploy into this workspace repo (default: workspace root)
+///   worktrees = false    // with `into`: also deploy into each worktree (default true)
+///   git_exclude = false  // hide deployed files from git status (default true)
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PackageDecl {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<String>,
+    #[serde(default = "default_true")]
+    pub worktrees: bool,
+    #[serde(default = "default_true")]
+    pub git_exclude: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl PackageDecl {
+    /// The `[repo/]name[@version]` spec `aciddog-pkg` consumes.
+    pub fn spec(&self) -> String {
+        let mut s = String::new();
+        if let Some(repo) = &self.repo {
+            s.push_str(repo);
+            s.push('/');
+        }
+        s.push_str(&self.name);
+        if let Some(version) = &self.version {
+            s.push('@');
+            s.push_str(version);
+        }
+        s
+    }
+}
+
+/// The version/tag grammar shared with the bridge's pkg spec validation:
+/// alphanumeric start, then [A-Za-z0-9._-], max 64 — structurally excludes
+/// a leading `-` (option injection) and path separators.
+pub(crate) fn valid_version_tag(s: &str) -> bool {
+    s.len() <= 64
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 #[derive(Debug, Clone)]
 pub struct StoredWorkspace {
     pub id: String,
@@ -84,6 +142,7 @@ pub struct StoredWorkspace {
     pub agents: Vec<AgentDef>,
     pub vaults: Vec<VaultDef>,
     pub repos: Vec<RepoDef>,
+    pub packages: Vec<PackageDecl>,
 }
 
 pub fn discover(base: &Path) -> Result<Vec<StoredWorkspace>> {
@@ -151,6 +210,7 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
         agents: read_agents(&doc, &config),
         vaults: read_vaults(&doc, &config),
         repos: read_repos(&doc, &config),
+        packages: read_packages(&doc, &config),
     })
 }
 
@@ -310,6 +370,74 @@ fn read_repos(doc: &Document, config: &Path) -> Vec<RepoDef> {
     repos
 }
 
+/// Parse the top-level `package "<name>" { … }` blocks. Same leniency
+/// contract as `read_repos`: an invalid block warns and is skipped, and a
+/// file with no package blocks parses to an empty list (full compat with
+/// existing workspaces).
+fn read_packages(doc: &Document, config: &Path) -> Vec<PackageDecl> {
+    let mut packages: Vec<PackageDecl> = Vec::new();
+    for block in doc.blocks().filter(|b| b.kind() == "package") {
+        let Some(name) = block
+            .labels()
+            .ok()
+            .and_then(|ls| ls.into_iter().next())
+            .as_ref()
+            .and_then(as_string)
+        else {
+            tracing::warn!(path = %config.display(), "skipping package block without a name label");
+            continue;
+        };
+        if !valid_slug(&name) {
+            tracing::warn!(path = %config.display(), package = %name, "skipping package: name must be a kebab-case slug");
+            continue;
+        }
+        if packages.iter().any(|p| p.name == name) {
+            tracing::warn!(path = %config.display(), package = %name, "skipping duplicate package declaration");
+            continue;
+        }
+        let field = |key: &str| {
+            block
+                .field(key)
+                .and_then(|f| f.value().ok())
+                .and_then(as_string)
+                .filter(|s| !s.is_empty())
+        };
+        let bool_field = |key: &str| {
+            block
+                .field(key)
+                .and_then(|f| f.value().ok())
+                .and_then(|value| match value {
+                    Value::Bool(value) => Some(*value),
+                    _ => None,
+                })
+        };
+        let repo = field("repo");
+        let into = field("into");
+        let version = field("version");
+        if repo.as_deref().is_some_and(|r| !valid_slug(r)) {
+            tracing::warn!(path = %config.display(), package = %name, "skipping package: repo must be a kebab-case slug");
+            continue;
+        }
+        if into.as_deref().is_some_and(|r| !valid_slug(r)) {
+            tracing::warn!(path = %config.display(), package = %name, "skipping package: into must name a workspace repo (kebab-case slug)");
+            continue;
+        }
+        if version.as_deref().is_some_and(|v| !valid_version_tag(v)) {
+            tracing::warn!(path = %config.display(), package = %name, "skipping package: invalid version tag");
+            continue;
+        }
+        packages.push(PackageDecl {
+            name,
+            repo,
+            version,
+            into,
+            worktrees: bool_field("worktrees").unwrap_or(true),
+            git_exclude: bool_field("git_exclude").unwrap_or(true),
+        });
+    }
+    packages
+}
+
 pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
     std::fs::create_dir_all(base)?;
     let display = if requested_name.trim().is_empty() {
@@ -333,6 +461,7 @@ pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
         agents: Vec::new(),
         vaults: Vec::new(),
         repos: Vec::new(),
+        packages: Vec::new(),
     };
     if let Err(e) = write(&ws) {
         let _ = std::fs::remove_dir(&ws.root);
@@ -358,6 +487,25 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         ));
         if let Some(credential) = &repo.credential {
             content.push_str(&format!("  credential = {}\n", quote(credential)));
+        }
+        content.push_str("}\n");
+    }
+    for pkg in &ws.packages {
+        content.push_str(&format!("\npackage \"{}\" {{\n", pkg.name));
+        if let Some(repo) = &pkg.repo {
+            content.push_str(&format!("  repo = {}\n", quote(repo)));
+        }
+        if let Some(version) = &pkg.version {
+            content.push_str(&format!("  version = {}\n", quote(version)));
+        }
+        if let Some(into) = &pkg.into {
+            content.push_str(&format!("  into = {}\n", quote(into)));
+        }
+        if !pkg.worktrees {
+            content.push_str("  worktrees = false\n");
+        }
+        if !pkg.git_exclude {
+            content.push_str("  git_exclude = false\n");
         }
         content.push_str("}\n");
     }
@@ -408,11 +556,11 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
     Ok(())
 }
 
-/// Rewrite only the identity, preserving the agent and repo definitions on
-/// disk (the in-memory `Workspace` doesn't carry the agents).
+/// Rewrite only the identity, preserving the agent, repo and package
+/// definitions on disk (the in-memory `Workspace` doesn't carry the agents).
 pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
-    let (agents, vaults, repos) = read(root)
-        .map(|ws| (ws.agents, ws.vaults, ws.repos))
+    let (agents, vaults, repos, packages) = read(root)
+        .map(|ws| (ws.agents, ws.vaults, ws.repos, ws.packages))
         .unwrap_or_default();
     write(&StoredWorkspace {
         id: id.to_string(),
@@ -421,6 +569,7 @@ pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
         agents,
         vaults,
         repos,
+        packages,
     })
 }
 
@@ -508,6 +657,32 @@ pub fn delete_repo(root: &Path, name: &str) -> Result<()> {
     ws.repos.retain(|r| r.name != name);
     if ws.repos.len() == before {
         bail!("no repo named \"{name}\"");
+    }
+    write(&ws)
+}
+
+/// Insert or replace a package declaration (keyed by name). `into` must name
+/// a declared workspace repo.
+pub fn upsert_package(root: &Path, decl: PackageDecl) -> Result<()> {
+    let mut ws = read(root)?;
+    if let Some(into) = &decl.into {
+        if !ws.repos.iter().any(|r| &r.name == into) {
+            bail!("no repo named \"{into}\" in this workspace");
+        }
+    }
+    match ws.packages.iter_mut().find(|p| p.name == decl.name) {
+        Some(slot) => *slot = decl,
+        None => ws.packages.push(decl),
+    }
+    write(&ws)
+}
+
+pub fn delete_package(root: &Path, name: &str) -> Result<()> {
+    let mut ws = read(root)?;
+    let before = ws.packages.len();
+    ws.packages.retain(|p| p.name != name);
+    if ws.packages.len() == before {
+        bail!("no package named \"{name}\"");
     }
     write(&ws)
 }
@@ -811,6 +986,95 @@ mod tests {
         let loaded = read(&ws.root).unwrap();
         assert_eq!(loaded.agents.len(), 1);
         assert_eq!(loaded.agents[0].harness, "claude");
+    }
+
+    #[test]
+    fn package_declarations_round_trip_and_survive_identity_rewrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = create(temp.path(), "Pkgs").unwrap();
+        ws.repos = vec![RepoDef {
+            name: "myrepo".into(),
+            url: "https://example.com/a.git".into(),
+            credential: None,
+        }];
+        ws.packages = vec![
+            PackageDecl {
+                name: "rust-dev".into(),
+                repo: Some("core".into()),
+                version: Some("1.2.3".into()),
+                into: Some("myrepo".into()),
+                worktrees: false,
+                git_exclude: false,
+            },
+            PackageDecl {
+                name: "base-skills".into(),
+                repo: None,
+                version: None,
+                into: None,
+                worktrees: true,
+                git_exclude: true,
+            },
+        ];
+        write(&ws).unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.packages, ws.packages);
+        assert_eq!(loaded.packages[0].spec(), "core/rust-dev@1.2.3");
+        assert_eq!(loaded.packages[1].spec(), "base-skills");
+
+        write_identity(&ws.root, &ws.id, "Renamed").unwrap();
+        assert_eq!(read(&ws.root).unwrap().packages, ws.packages);
+    }
+
+    #[test]
+    fn upsert_and_delete_package_validate_into() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Pkgs").unwrap();
+        let decl = PackageDecl {
+            name: "rust-dev".into(),
+            repo: None,
+            version: None,
+            into: None,
+            worktrees: true,
+            git_exclude: true,
+        };
+        upsert_package(&ws.root, decl.clone()).unwrap();
+        // into must reference a declared repo.
+        let bad = PackageDecl {
+            into: Some("nope".into()),
+            ..decl.clone()
+        };
+        assert!(upsert_package(&ws.root, bad).is_err());
+        // Replace in place.
+        let updated = PackageDecl {
+            version: Some("2.0.0".into()),
+            ..decl
+        };
+        upsert_package(&ws.root, updated.clone()).unwrap();
+        assert_eq!(read(&ws.root).unwrap().packages, vec![updated]);
+        delete_package(&ws.root, "rust-dev").unwrap();
+        assert!(read(&ws.root).unwrap().packages.is_empty());
+        assert!(delete_package(&ws.root, "rust-dev").is_err());
+    }
+
+    #[test]
+    fn invalid_package_blocks_are_skipped_not_fatal() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Pkgs").unwrap();
+        let content = format!(
+            "workspace {{\n  version = 1\n  id = \"{}\"\n  name = \"Pkgs\"\n}}\n\n\
+             package \"ok\" {{\n  repo = \"core\"\n}}\n\n\
+             package \"Bad Name\" {{}}\n\n\
+             package \"bad-version\" {{\n  version = \"-x\"\n}}\n\n\
+             package \"ok\" {{}}\n",
+            ws.id
+        );
+        std::fs::write(ws.root.join("workspace.wcl"), content).unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.packages.len(), 1);
+        assert_eq!(loaded.packages[0].repo.as_deref(), Some("core"));
+        // Defaults hold for unspecified booleans.
+        assert!(loaded.packages[0].worktrees);
+        assert!(loaded.packages[0].git_exclude);
     }
 
     #[test]

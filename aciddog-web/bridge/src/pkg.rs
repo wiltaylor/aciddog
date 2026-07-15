@@ -241,7 +241,7 @@ fn home_dir() -> PathBuf {
 /// Run aciddog-pkg to completion. Args are pre-validated; CWD defaults to
 /// $HOME (project-scope ops pass the workspace root — aciddog-pkg resolves
 /// project paths from its CWD).
-async fn run_pkg(
+pub(crate) async fn run_pkg(
     cfg: &crate::config::Config,
     args: &[&str],
     cwd: Option<&Path>,
@@ -304,7 +304,7 @@ pub(crate) fn cli_failure(out: std::process::Output) -> PkgError {
     }
 }
 
-fn slow(cfg: &crate::config::Config) -> Duration {
+pub(crate) fn slow(cfg: &crate::config::Config) -> Duration {
     Duration::from_secs(cfg.pkg_timeout_secs)
 }
 

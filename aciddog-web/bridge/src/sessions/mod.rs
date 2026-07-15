@@ -72,6 +72,35 @@ pub struct Workspace {
     /// Git repos declared in workspace.wcl (checkouts under the root); kept
     /// in the snapshot so the sidebar lists them without extra fetches.
     pub repos: Vec<crate::workspace_store::RepoDef>,
+    /// Packages declared in workspace.wcl — desired state, converged by the
+    /// bridge's package sync (boot reconcile + on-edit + manual).
+    pub packages: Vec<crate::workspace_store::PackageDecl>,
+    /// Last package-sync outcome (live state, not persisted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pkg_sync: Option<PkgSyncStatus>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PkgSyncStatus {
+    /// "syncing" | "ok" | "error"
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Unix seconds of the last transition.
+    pub at: u64,
+}
+
+impl PkgSyncStatus {
+    pub fn now(status: &str, error: Option<String>) -> Self {
+        PkgSyncStatus {
+            status: status.to_string(),
+            error,
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -298,7 +327,9 @@ impl Sessions {
         match crate::workspace_store::discover(base) {
             Ok(workspaces) if !workspaces.is_empty() => {
                 for ws in workspaces {
-                    if let Err(e) = self.register_workspace(ws.id, ws.name, ws.root, ws.repos) {
+                    if let Err(e) =
+                        self.register_workspace(ws.id, ws.name, ws.root, ws.repos, ws.packages)
+                    {
                         tracing::warn!("load workspace: {e}");
                     }
                 }
@@ -330,7 +361,7 @@ impl Sessions {
                 let requested = name.unwrap_or_else(|| "Workspace".into());
                 let ws = crate::workspace_store::create(base, &requested)
                     .map_err(|e| SessionError::Spawn(format!("create workspace: {e:#}")))?;
-                return self.register_workspace(ws.id, ws.name, ws.root, ws.repos);
+                return self.register_workspace(ws.id, ws.name, ws.root, ws.repos, ws.packages);
             }
         }
         let root = match root {
@@ -346,6 +377,7 @@ impl Sessions {
             name.unwrap_or_else(|| "workspace".into()),
             root,
             Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -355,6 +387,7 @@ impl Sessions {
         name: String,
         root: PathBuf,
         repos: Vec<crate::workspace_store::RepoDef>,
+        packages: Vec<crate::workspace_store::PackageDecl>,
     ) -> Result<String, SessionError> {
         let (ws_id, tab_id) = {
             let mut s = self.state.lock().unwrap();
@@ -372,6 +405,8 @@ impl Sessions {
                 name,
                 root: root.display().to_string(),
                 repos,
+                packages,
+                pkg_sync: None,
             });
             s.next_tab += 1;
             let tab_id = format!("t{}", s.next_tab);
@@ -534,6 +569,46 @@ impl Sessions {
             ws.repos = repos;
         }
         self.emit_state_changed("repos_changed");
+    }
+
+    /// Re-read the workspace's package declarations from workspace.wcl into
+    /// the snapshot and notify clients. Called after every package mutation.
+    pub fn refresh_workspace_packages(&self, id: &str) {
+        let Some(root) = self.workspace_root(id) else {
+            return;
+        };
+        let packages = if root.join("workspace.wcl").is_file() {
+            match crate::workspace_store::read(&root) {
+                Ok(ws) => ws.packages,
+                Err(e) => {
+                    tracing::warn!(workspace = %id, "refresh packages: {e:#}");
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        {
+            let mut s = self.state.lock().unwrap();
+            let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
+                return;
+            };
+            ws.packages = packages;
+        }
+        self.emit_state_changed("packages_changed");
+    }
+
+    /// Record the workspace's last package-sync outcome (live state shown in
+    /// the Packages panel; how boot-reconcile failures surface).
+    pub fn set_pkg_sync(&self, id: &str, status: PkgSyncStatus) {
+        {
+            let mut s = self.state.lock().unwrap();
+            let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
+                return;
+            };
+            ws.pkg_sync = Some(status);
+        }
+        self.emit_state_changed("pkg_sync");
     }
 
     pub fn attached_agent_pane(&self, workspace_id: &str, pid: u32) -> Option<Pane> {

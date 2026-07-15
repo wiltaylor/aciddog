@@ -774,6 +774,7 @@ pub async fn worktree_create_handler(
     let _repo = state.git_locks.repo(&dir);
     let _repo = _repo.lock().await;
     let created = create_worktree(&dir, &req.name).await?;
+    crate::pkg_sync::spawn_worktree_sync(&state, &root, &req.repo, &created);
     Ok(Json(json!({
         "path": created.display().to_string(),
         "branch": req.name,
@@ -908,7 +909,9 @@ pub async fn resolve_spawn_dir(
         (None, Some(wt)) => {
             let _repo = state.git_locks.repo(&dir);
             let _repo = _repo.lock().await;
-            Ok(create_worktree(&dir, wt).await?)
+            let created = create_worktree(&dir, wt).await?;
+            crate::pkg_sync::spawn_worktree_sync(state, root, repo, &created);
+            Ok(created)
         }
     }
 }
@@ -938,7 +941,9 @@ pub(crate) async fn resolve_ticket_dir(
             "ticket worktree {ticket} is not a directory"
         )));
     }
-    Ok(create_worktree(&dir, ticket).await?)
+    let created = create_worktree(&dir, ticket).await?;
+    crate::pkg_sync::spawn_worktree_sync(state, root, repo, &created);
+    Ok(created)
 }
 
 #[cfg(test)]
