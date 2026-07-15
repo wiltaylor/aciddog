@@ -173,9 +173,26 @@ pub fn validate_account(account: &str) -> Result<()> {
 
 pub fn repo_add(dirs: &Dirs, url: &str, name: Option<&str>) -> Result<()> {
     let cache = store::ensure_cloned(dirs, url)?;
-    gitio::fetch(&cache).ok();
-    let manifest = load::load_repo_manifest(&cache)
-        .with_context(|| format!("{url} does not contain a valid repo.wcl"))?;
+    let fetched = gitio::fetch(&cache);
+    // An empty repository clones fine but has nothing to read — say so
+    // instead of blaming a missing repo.wcl.
+    if gitio::rev_parse(&cache, "HEAD").is_err() && gitio::rev_parse(&cache, "origin/HEAD").is_err()
+    {
+        bail!(
+            "{url} is an empty repository — push an initial commit containing a repo.wcl, \
+             then retry{}",
+            match &fetched {
+                Ok(()) => String::new(),
+                Err(e) => format!(" (refreshing it also failed: {e:#})"),
+            }
+        );
+    }
+    let manifest = load::load_repo_manifest(&cache).with_context(|| match &fetched {
+        Ok(()) => format!("{url} does not contain a valid repo.wcl"),
+        // A swallowed fetch failure (bad/missing credentials) leaves a stale
+        // worktree; the real cause must reach the user.
+        Err(e) => format!("{url} does not contain a valid repo.wcl (refreshing it failed: {e:#})"),
+    })?;
     let name = name.unwrap_or(&manifest.name).to_string();
 
     let path = resolve::repos_file(dirs);

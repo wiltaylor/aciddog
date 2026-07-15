@@ -834,3 +834,33 @@ fn upstream_manifest_changes_are_visible_after_refresh() {
         .success();
     assert!(w.home.join(".claude/skills/late/SKILL.md").exists());
 }
+
+#[test]
+fn adding_an_empty_repository_says_so() {
+    let w = World::new();
+    let empty = w.home.parent().unwrap().join("empty-repo");
+    std::fs::create_dir_all(&empty).unwrap();
+    git(&empty, &["init", "--quiet", "--initial-branch=main"]);
+    let out = w
+        .pkg()
+        .args(["repo", "add", &format!("file://{}", empty.display())])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("empty repository"), "{stderr}");
+
+    // Once upstream gains a commit with a repo.wcl, the same add succeeds
+    // (the stale empty cache clone self-heals via fetch).
+    std::fs::write(
+        empty.join("repo.wcl"),
+        "repo \"late\" {\n  description = \"now real\"\n}\n",
+    )
+    .unwrap();
+    git(&empty, &["add", "."]);
+    git(&empty, &["commit", "--quiet", "-m", "init"]);
+    w.pkg()
+        .args(["repo", "add", &format!("file://{}", empty.display())])
+        .assert()
+        .success();
+}

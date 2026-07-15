@@ -34,14 +34,16 @@ export default function ReposPanel(props: {
   }
   onMount(() => void load());
 
-  async function run(fn: () => Promise<unknown>, ok: string) {
+  async function run(fn: () => Promise<unknown>, ok: string): Promise<boolean> {
     setBusy(true);
     try {
       await fn();
       props.notify('success', ok);
       await load();
+      return true;
     } catch (e) {
       props.notify('danger', e instanceof Error ? e.message : String(e));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -51,10 +53,13 @@ export default function ReposPanel(props: {
     const u = url().trim();
     if (!u) return;
     const n = name().trim();
+    // Keep the form (incl. the credential choice) on failure — a retry must
+    // not silently go out credential-less.
     void run(
       () => pkgRepoAdd(u, n || undefined, credential() || undefined),
       'Repository added',
-    ).then(() => {
+    ).then((ok) => {
+      if (!ok) return;
       setUrl('');
       setName('');
       setCredential('');
