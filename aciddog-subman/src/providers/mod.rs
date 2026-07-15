@@ -14,7 +14,8 @@ pub fn describe(id: ProviderId, home: &Path) -> (Option<String>, Option<String>)
     match id {
         ProviderId::Claude => claude::describe(home),
         ProviderId::Openai => openai::describe(home),
-        ProviderId::Copilot | ProviderId::Zai => (None, None),
+        ProviderId::Copilot => copilot::describe(home),
+        ProviderId::Zai => (None, None),
     }
 }
 

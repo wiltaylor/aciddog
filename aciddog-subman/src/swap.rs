@@ -40,13 +40,31 @@ pub fn resolve(root: &Path, spec: &CredPath) -> Vec<String> {
     }
 }
 
-/// Do the live required credential files for this provider exist?
+/// Do the live required credential files for this provider exist — with
+/// actual credentials in them? File presence alone can lie: copilot's
+/// config.json exists (token-less) from the CLI's first launch on, and only
+/// carries `copilotTokens` in keyring-less environments.
 pub fn live_required_present(home: &Path, id: ProviderId) -> bool {
     cred_paths(id)
         .iter()
         .filter(|s| s.required())
-        .all(|s| !resolve(home, s).is_empty())
+        .all(|s| !resolve(home, s).is_empty() && has_credential_content(home, id, s))
         && cred_paths(id).iter().any(|s| s.required())
+}
+
+/// Content check behind `live_required_present`. Everything but copilot's
+/// config.json is a pure credential file, where existing = logged in.
+fn has_credential_content(root: &Path, id: ProviderId, spec: &CredPath) -> bool {
+    match (id, spec) {
+        (
+            ProviderId::Copilot,
+            CredPath::File {
+                rel: ".copilot/config.json",
+                ..
+            },
+        ) => crate::providers::copilot::config_has_tokens(root),
+        _ => true,
+    }
 }
 
 /// Copy the live credential files into an account's snapshot. Stale glob
@@ -412,6 +430,18 @@ mod tests {
         );
     }
 
+    /// A copilot config.json body, as the CLI writes it: `//` comment
+    /// header, token only when logged in on a keyring-less system.
+    fn copilot_config(token: Option<&str>) -> String {
+        let tokens = match token {
+            Some(t) => format!("\"copilotTokens\": {{\"https://github.com:user\": \"{t}\"}},"),
+            None => String::new(),
+        };
+        format!(
+            "// This file is managed automatically.\n{{\n{tokens}\n\"lastLoggedInUser\": {{\"host\": \"https://github.com\", \"login\": \"testuser\"}}\n}}\n"
+        )
+    }
+
     #[test]
     fn glob_restore_removes_leftovers() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -420,7 +450,13 @@ mod tests {
         let live_old = d.home.join(".copilot/aaaa.tokens.json");
         std::fs::create_dir_all(live_old.parent().unwrap()).unwrap();
         std::fs::write(&live_old, "OLD").unwrap();
-        // Snapshot for the target account uses a different file name.
+        // Snapshot for the target account: config.json + a legacy token
+        // file under a different name.
+        store::write_private(
+            &store::files_dir(&d, ProviderId::Copilot, "w").join(".copilot/config.json"),
+            copilot_config(Some("gho_new")).as_bytes(),
+        )
+        .unwrap();
         store::write_private(
             &store::files_dir(&d, ProviderId::Copilot, "w").join(".copilot/bbbb.tokens.json"),
             b"NEW",
@@ -432,6 +468,28 @@ mod tests {
             std::fs::read_to_string(d.home.join(".copilot/bbbb.tokens.json")).unwrap(),
             "NEW"
         );
+    }
+
+    /// Copilot's config.json exists from first launch on; only a non-empty
+    /// `copilotTokens` map counts as being logged in.
+    #[test]
+    fn copilot_presence_needs_a_token_in_the_config() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let d = dirs(&tmp);
+        let config = d.home.join(".copilot/config.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+
+        std::fs::write(&config, copilot_config(None)).unwrap();
+        assert!(!live_required_present(&d.home, ProviderId::Copilot));
+        let err = import(&d, ProviderId::Copilot, "x").unwrap_err();
+        assert!(err.to_string().contains("keyring"), "{err}");
+
+        std::fs::write(&config, copilot_config(Some("gho_test"))).unwrap();
+        assert!(live_required_present(&d.home, ProviderId::Copilot));
+        import(&d, ProviderId::Copilot, "x").unwrap();
+        // The GitHub login lands on the account as its label.
+        let meta = store::load_meta(&d, ProviderId::Copilot, "x").unwrap();
+        assert_eq!(meta.label.as_deref(), Some("testuser"));
     }
 
     #[test]

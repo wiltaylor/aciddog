@@ -586,9 +586,13 @@ fn discover_replaces_models_via_stubbed_run() {
 #[test]
 fn copilot_discover_requires_the_active_account() {
     let tmp = TempDir::new().unwrap();
-    let tokens = tmp.path().join("home/.copilot/abc123.tokens.json");
-    std::fs::create_dir_all(tokens.parent().unwrap()).unwrap();
-    std::fs::write(&tokens, "COPILOT-TOKENS").unwrap();
+    let config = tmp.path().join("home/.copilot/config.json");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "// This file is managed automatically.\n{\"copilotTokens\": {\"https://github.com:user\": \"gho_test\"}}",
+    )
+    .unwrap();
     cmd(&tmp)
         .args(["import", "copilot", "one"])
         .assert()
@@ -744,4 +748,63 @@ fn login_survives_a_failed_discovery() {
     // Logged in fine, seeds intact.
     let v = json_stdout(cmd(&tmp).args(["active", "--json"]).assert().success());
     assert_eq!(v["active"]["claude"], "fresh");
+}
+
+/// Point `login copilot` at a stub standing in for `copilot login`.
+fn stub_copilot_login_config(tmp: &TempDir, config_body: &str) {
+    let login = write_stub(
+        tmp,
+        "copilot-login-stub.sh",
+        &format!(
+            "#!/bin/sh\nmkdir -p \"$ACIDDOG_SUBMAN_HOME_OVERRIDE/.copilot\"\n{{\necho '// This file is managed automatically.'\necho '{config_body}'\n}} > \"$ACIDDOG_SUBMAN_HOME_OVERRIDE/.copilot/config.json\"\n"
+        ),
+    );
+    let config_dir = tmp.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.wcl"),
+        format!(
+            "provider \"copilot\" {{\n  login_cmd = \"{}\"\n}}\n",
+            login.display()
+        ),
+    )
+    .unwrap();
+}
+
+/// The keyring-less flow (aciddog-web container): `copilot login` writes the
+/// token into ~/.copilot/config.json, which subman archives as the account.
+#[test]
+fn copilot_login_adopts_the_config_file_token() {
+    let tmp = TempDir::new().unwrap();
+    stub_copilot_login_config(
+        &tmp,
+        r#"{"copilotTokens": {"https://github.com:user": "gho_fresh"}, "lastLoggedInUser": {"host": "https://github.com", "login": "testuser"}}"#,
+    );
+
+    cmd(&tmp)
+        .args(["login", "copilot", "--name", "work", "--no-discover"])
+        .assert()
+        .success();
+    let v = json_stdout(cmd(&tmp).args(["list", "--json"]).assert().success());
+    assert_eq!(v["accounts"][0]["provider"], "copilot");
+    assert_eq!(v["accounts"][0]["name"], "work");
+    assert_eq!(v["accounts"][0]["active"], true);
+    assert_eq!(v["accounts"][0]["label"], "testuser");
+}
+
+/// The keyring flow (desktops): `copilot login` succeeds but the token goes
+/// to the OS keyring — config.json stays token-less, and subman must refuse
+/// with the keyring explanation rather than archive an empty login.
+#[test]
+fn copilot_login_refuses_a_keyring_only_token() {
+    let tmp = TempDir::new().unwrap();
+    stub_copilot_login_config(&tmp, r#"{"firstLaunchAt": "2026-07-15T00:00:00.000Z"}"#);
+
+    cmd(&tmp)
+        .args(["login", "copilot", "--name", "work", "--no-discover"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("keyring"));
+    let v = json_stdout(cmd(&tmp).args(["list", "--json"]).assert().success());
+    assert_eq!(v["accounts"], serde_json::json!([]));
 }

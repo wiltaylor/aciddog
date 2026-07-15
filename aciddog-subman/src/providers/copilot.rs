@@ -1,7 +1,9 @@
 //! GitHub Copilot — the CLI prefers the OS keyring; on keyring-less systems
-//! it writes `.copilot/<host-hash>.tokens.json`. For usage we take any
-//! GitHub OAuth token we can find (snapshot file → env → `gh auth token`)
-//! and hit the internal endpoint that backs the CLI's own quota display.
+//! it stores its token inside `.copilot/config.json` (`copilotTokens`;
+//! older CLIs wrote `.copilot/<host-hash>.tokens.json`). For usage we take
+//! any GitHub OAuth token we can find (snapshot files → env → `gh auth
+//! token`) and hit the internal endpoint that backs the CLI's own quota
+//! display.
 
 use std::path::Path;
 
@@ -11,6 +13,38 @@ use serde_json::Value;
 use crate::usage::{ProviderUsage, UsageWindow};
 
 const USAGE_URL: &str = "https://api.github.com/copilot_internal/user";
+
+/// Parse `.copilot/config.json`, which is JSON prefixed with `//` comment
+/// lines ("This file is managed automatically."). The file is machine
+/// generated, so line-level comment stripping is safe.
+fn parse_config(root: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(root.join(".copilot/config.json")).ok()?;
+    let json: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    serde_json::from_str(&json).ok()
+}
+
+/// Whether the config file carries a token. The file exists (token-less)
+/// from first launch on — presence alone means nothing.
+pub fn config_has_tokens(root: &Path) -> bool {
+    parse_config(root)
+        .and_then(|v| {
+            v.get("copilotTokens")
+                .and_then(Value::as_object)
+                .map(|m| !m.is_empty())
+        })
+        .unwrap_or(false)
+}
+
+/// (label, plan) hints for account meta: the logged-in GitHub user.
+pub fn describe(home: &Path) -> (Option<String>, Option<String>) {
+    let label = parse_config(home)
+        .and_then(|v| v["lastLoggedInUser"]["login"].as_str().map(str::to_string));
+    (label, None)
+}
 
 pub fn fetch_usage(
     client: &reqwest::blocking::Client,
@@ -66,9 +100,14 @@ pub fn parse_usage(v: &Value) -> Result<ProviderUsage> {
     })
 }
 
-/// Token source chain: the account snapshot's tokens.json → env vars →
-/// `gh auth token`.
+/// Token source chain: the snapshot's config.json → legacy tokens.json →
+/// env vars → `gh auth token`.
 fn find_token(root: &Path) -> Option<String> {
+    if let Some(config) = parse_config(root)
+        && let Some(t) = config.get("copilotTokens").and_then(find_gh_token)
+    {
+        return Some(t);
+    }
     if let Ok(entries) = std::fs::read_dir(root.join(".copilot")) {
         for item in entries.flatten() {
             let name = item.file_name();
@@ -145,5 +184,30 @@ mod tests {
         let v: Value = serde_json::json!({"a": {"b": [{"accessToken": "gho_abc123"}]}});
         assert_eq!(find_gh_token(&v).as_deref(), Some("gho_abc123"));
         assert!(find_gh_token(&serde_json::json!({"x": "not-a-token"})).is_none());
+    }
+
+    /// The CLI's config.json: `//` comment header, token under
+    /// `copilotTokens` keyed by host:login.
+    #[test]
+    fn config_json_with_comment_header_parses() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = tmp.path().join(".copilot/config.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+
+        std::fs::write(
+            &config,
+            "// User settings belong in settings.json.\n// This file is managed automatically.\n{\"firstLaunchAt\": \"2026-07-13\", \"copilotTokens\": {}}",
+        )
+        .unwrap();
+        assert!(!config_has_tokens(tmp.path()), "empty token map");
+
+        std::fs::write(
+            &config,
+            "// This file is managed automatically.\n{\"copilotTokens\": {\"https://github.com:user\": \"gho_zzz\"}, \"lastLoggedInUser\": {\"host\": \"https://github.com\", \"login\": \"user\"}}",
+        )
+        .unwrap();
+        assert!(config_has_tokens(tmp.path()));
+        assert_eq!(find_token(tmp.path()).as_deref(), Some("gho_zzz"));
+        assert_eq!(describe(tmp.path()).0.as_deref(), Some("user"));
     }
 }

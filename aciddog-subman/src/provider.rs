@@ -138,14 +138,25 @@ pub fn cred_paths(id: ProviderId) -> &'static [CredPath] {
             required: true,
         }],
         // Keyring-less environments only (e.g. the aciddog-web container):
-        // the copilot CLI prefers the OS keyring and falls back to
-        // ~/.copilot/<host-hash>.tokens.json. When the keyring is in play
-        // there is nothing on disk to swap — login/import detect and explain.
-        ProviderId::Copilot => &[CredPath::Glob {
-            dir: ".copilot",
-            suffix: ".tokens.json",
-            required: true,
-        }],
+        // the copilot CLI prefers the OS keyring and falls back to storing
+        // its token inside ~/.copilot/config.json (`copilotTokens`, next to
+        // `loggedInUsers` — swapped whole so login state travels with the
+        // token). Presence checks are content-aware: the file exists even
+        // when logged out (see swap::has_credential_content). Older CLIs
+        // wrote ~/.copilot/<host-hash>.tokens.json; still swapped when
+        // present. When the keyring is in play there is nothing on disk to
+        // swap — login/import detect and explain.
+        ProviderId::Copilot => &[
+            CredPath::File {
+                rel: ".copilot/config.json",
+                required: true,
+            },
+            CredPath::Glob {
+                dir: ".copilot",
+                suffix: ".tokens.json",
+                required: false,
+            },
+        ],
         ProviderId::Zai => &[],
     }
 }
@@ -181,10 +192,15 @@ pub fn login_flow(id: ProviderId) -> LoginFlow {
             args: &["login", "--device-auth"],
             note: "open the printed URL on any device and enter the code",
         },
+        // `copilot login` is the OAuth device flow: it prints a URL + code
+        // and exits when done — no TUI to drive. Keyring-less systems (the
+        // aciddog-web container) get the token in ~/.copilot/config.json;
+        // desktops store it in the OS keyring, which subman cannot manage
+        // (login detects that and explains).
         ProviderId::Copilot => LoginFlow::Command {
             bin: "copilot",
-            args: &[],
-            note: "run /login inside copilot, then /exit",
+            args: &["login"],
+            note: "open the printed URL on any device and enter the code",
         },
         ProviderId::Zai => LoginFlow::ApiKey,
     }
