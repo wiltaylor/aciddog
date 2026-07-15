@@ -6,6 +6,7 @@ pub mod model;
 pub mod ops;
 pub mod resolve;
 pub mod store;
+pub mod tools;
 pub mod vocab;
 pub mod wclout;
 

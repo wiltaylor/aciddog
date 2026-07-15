@@ -215,6 +215,8 @@ pub struct HarnessStatus {
     pub binary: Option<String>,
     pub system_managed: bool,
     pub version: Option<String>,
+    /// Tools an agent definition can toggle off for this harness.
+    pub tools: &'static [crate::pkg::tools::ToolInfo],
 }
 
 pub fn statuses(dirs: &crate::dirs::Dirs) -> Vec<HarnessStatus> {
@@ -228,6 +230,7 @@ pub fn statuses(dirs: &crate::dirs::Dirs) -> Vec<HarnessStatus> {
                 system_managed: bin.as_deref().is_some_and(system_managed),
                 binary: bin.map(|p| p.display().to_string()),
                 version: version_of(id.name()),
+                tools: crate::pkg::tools::tools(id),
             }
         })
         .collect()
@@ -257,6 +260,37 @@ pub fn list(dirs: &crate::dirs::Dirs, json: bool) -> Result<()> {
             if row.detected { "yes" } else { "no" },
             bin,
             row.version.unwrap_or_else(|| "-".to_string()),
+        );
+    }
+    Ok(())
+}
+
+/// The static tool catalog, keyed by harness name. Unlike `list` this never
+/// probes binaries, so it is safe on hot paths (the aciddog-web bridge
+/// validates agent-definition saves against it).
+pub fn tools(json: bool) -> Result<()> {
+    if json {
+        let map: serde_json::Map<String, serde_json::Value> = HarnessId::ALL
+            .iter()
+            .map(|&id| {
+                (
+                    id.name().to_string(),
+                    serde_json::to_value(crate::pkg::tools::tools(id)).unwrap_or_default(),
+                )
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "tools": map }))?
+        );
+        return Ok(());
+    }
+    for id in HarnessId::ALL {
+        let list = crate::pkg::tools::tools(id);
+        println!(
+            "{}: {}",
+            id.name(),
+            list.iter().map(|t| t.id).collect::<Vec<_>>().join(", ")
         );
     }
     Ok(())

@@ -40,6 +40,7 @@ fn run(cli: Cli) -> Result<i32> {
                     harnesses::update(&names, &config, &dirs, dry_run)?
                 }
                 HarnessCmd::List => harnesses::list(&dirs, cli.json)?,
+                HarnessCmd::Tools => harnesses::tools(cli.json)?,
             }
             Ok(0)
         }

@@ -131,6 +131,8 @@ pub enum HarnessCmd {
     },
     /// List harnesses with detection status and versions
     List,
+    /// Print the per-harness toggleable-tool catalog (no binary probing)
+    Tools,
 }
 
 #[derive(Subcommand, Debug)]
