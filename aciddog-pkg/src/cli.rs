@@ -14,7 +14,7 @@ pub struct Cli {
     pub config: Option<PathBuf>,
 
     /// Emit machine-readable JSON (read commands only: harness list,
-    /// repo list, search, info, list, sub list)
+    /// repo list, search, info, list, status, sub list)
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -135,6 +135,45 @@ pub enum Command {
         /// Default: project when the cwd has .aciddog-pkg/, else user
         #[arg(long, value_parser = ["user", "project", "sub"])]
         scope: Option<String>,
+        /// With --scope sub: the pair's subscription account
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Report local modifications to deployed packages (drift vs the
+    /// recorded deploy hashes)
+    Status {
+        packages: Vec<String>,
+        /// Default: project when the cwd has .aciddog-pkg/, else user
+        #[arg(long, value_parser = ["user", "project", "sub"])]
+        scope: Option<String>,
+        /// With --scope sub: the pair's harness
+        #[arg(long = "harness")]
+        harnesses: Vec<String>,
+        /// With --scope sub: the pair's subscription account
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Push a deployed package's local modifications back to its source repo
+    /// (copy files upstream, bump the version, commit, tag, push, re-lock)
+    Promote {
+        package: String,
+        #[arg(long, value_parser = ["patch", "minor", "major", "none"], default_value = "patch")]
+        bump: String,
+        /// Commit message (default: a generated summary)
+        #[arg(long, short = 'm', allow_hyphen_values = true)]
+        message: Option<String>,
+        /// Show what would be pushed without committing anything
+        #[arg(long)]
+        dry_run: bool,
+        /// Promote even when upstream gained a newer resolvable revision
+        #[arg(long)]
+        stale_ok: bool,
+        /// Default: project when the cwd has .aciddog-pkg/, else user
+        #[arg(long, value_parser = ["user", "project", "sub"])]
+        scope: Option<String>,
+        /// With --scope sub: the pair's harness
+        #[arg(long = "harness")]
+        harnesses: Vec<String>,
         /// With --scope sub: the pair's subscription account
         #[arg(long)]
         account: Option<String>,

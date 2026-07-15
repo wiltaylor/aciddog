@@ -127,6 +127,24 @@ pub struct CredEnv {
     disable_helpers: bool,
 }
 
+impl CredEnv {
+    /// The credential as plain env pairs for a child process that runs git
+    /// itself (e.g. `aciddog-pkg promote`), where the argv-based
+    /// `-c credential.helper=` isn't available: the helper-disable rides as
+    /// GIT_CONFIG_* env instead (git ≥ 2.31).
+    pub fn as_env_pairs(&self) -> Vec<(String, String)> {
+        let mut vars = self.vars.clone();
+        if self.disable_helpers {
+            vars.extend([
+                ("GIT_CONFIG_COUNT".into(), "1".into()),
+                ("GIT_CONFIG_KEY_0".into(), "credential.helper".into()),
+                ("GIT_CONFIG_VALUE_0".into(), String::new()),
+            ]);
+        }
+        vars
+    }
+}
+
 /// Resolve a repo's optional credential name into env for the child process.
 pub fn cred_env(
     cfg: &crate::config::Config,

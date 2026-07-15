@@ -153,7 +153,7 @@ fn copy_dir(
     Ok(())
 }
 
-fn walk_files(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
+pub(crate) fn walk_files(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {

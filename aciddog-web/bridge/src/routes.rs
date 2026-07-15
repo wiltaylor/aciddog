@@ -167,6 +167,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pkg/repo/refresh", post(pkg::repo_refresh_handler))
         .route("/api/pkg/packages", get(pkg::packages_handler))
         .route("/api/pkg/subs", get(pkg::subs_handler))
+        .route("/api/pkg/status", get(pkg::status_handler))
+        .route("/api/pkg/promote", post(pkg::promote_handler))
         .route("/api/pkg/available", get(pkg::available_handler))
         .route("/api/pkg/info", get(pkg::info_handler))
         .route("/api/pkg/install", post(pkg::install_handler))

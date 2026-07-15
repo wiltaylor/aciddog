@@ -93,7 +93,7 @@ impl<'a> Ctx<'a> {
         (sub.harness.name(), sub.account.as_str())
     }
 
-    fn lock_path(&self) -> PathBuf {
+    pub(crate) fn lock_path(&self) -> PathBuf {
         match self.scope {
             Scope::User => resolve::lock_path(self.dirs, None),
             Scope::Project => resolve::lock_path(self.dirs, Some(&self.project_root)),
@@ -104,7 +104,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn state_path(&self) -> PathBuf {
+    pub(crate) fn state_path(&self) -> PathBuf {
         match self.scope {
             Scope::User => self.dirs.user_deploy_state(),
             Scope::Project => self.project_root.join(".aciddog-pkg/state.json"),
@@ -115,7 +115,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn targets(&self) -> Targets<'_> {
+    pub(crate) fn targets(&self) -> Targets<'_> {
         Targets {
             home: self.overlay_root.as_deref().unwrap_or(&self.dirs.home),
             scope: self.scope,
@@ -123,7 +123,7 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn harness_ids(&self, requested: &[String]) -> Result<Vec<HarnessId>> {
+    pub(crate) fn harness_ids(&self, requested: &[String]) -> Result<Vec<HarnessId>> {
         if let Some(sub) = &self.sub {
             // The pair *is* the harness; detection of the real home is
             // irrelevant to an overlay. An explicit --harness must match.
@@ -537,6 +537,32 @@ pub fn deploy_cmd(
     Ok(())
 }
 
+/// Polyfills available to a plan: the package's own plus every installed
+/// package's. Shared by deploy and drift status (whose dest→src mapping
+/// re-runs the same pure plan).
+pub(crate) fn gather_polyfills<'a>(
+    manifest: &'a PackageManifest,
+    dep_manifests: &'a [PackageManifest],
+) -> Vec<AvailablePolyfill<'a>> {
+    let mut polyfills: Vec<AvailablePolyfill> = manifest
+        .polyfills
+        .iter()
+        .map(|decl| AvailablePolyfill {
+            pkg_root: &manifest.root,
+            decl,
+        })
+        .collect();
+    for m in dep_manifests {
+        if m.name != manifest.name {
+            polyfills.extend(m.polyfills.iter().map(|decl| AvailablePolyfill {
+                pkg_root: &m.root,
+                decl,
+            }));
+        }
+    }
+    polyfills
+}
+
 pub fn deploy_one(
     ctx: &Ctx,
     manifest: &PackageManifest,
@@ -552,22 +578,7 @@ pub fn deploy_one(
     // Polyfills come from the package itself plus everything installed.
     let lock = resolve::read_lock(&ctx.lock_path())?;
     let dep_manifests = resolve::locked_manifests(ctx.dirs, &lock);
-    let mut polyfills: Vec<AvailablePolyfill> = manifest
-        .polyfills
-        .iter()
-        .map(|decl| AvailablePolyfill {
-            pkg_root: &manifest.root,
-            decl,
-        })
-        .collect();
-    for m in &dep_manifests {
-        if m.name != manifest.name {
-            polyfills.extend(m.polyfills.iter().map(|decl| AvailablePolyfill {
-                pkg_root: &m.root,
-                decl,
-            }));
-        }
-    }
+    let polyfills = gather_polyfills(manifest, &dep_manifests);
 
     let plan = plan(&PlanRequest {
         manifest,
@@ -711,6 +722,54 @@ pub fn undeploy_cmd(
         );
     }
     state.save(&state_path)?;
+    Ok(())
+}
+
+// ---- status -------------------------------------------------------------------
+
+/// Drift report: which deployed packages have local modifications (edited /
+/// added / deleted files vs the recorded deploy hashes).
+pub fn status(ctx: &Ctx, packages: &[String], json: bool) -> Result<()> {
+    let statuses = super::deploy::status::package_status(ctx, packages)?;
+    if json {
+        let mut out = serde_json::json!({
+            "scope": format!("{:?}", ctx.scope).to_lowercase(),
+            "packages": statuses,
+        });
+        if let Some(sub) = &ctx.sub {
+            out["harness"] = serde_json::json!(sub.harness.name());
+            out["account"] = serde_json::json!(sub.account);
+        }
+        return print_json(&out);
+    }
+    if statuses.is_empty() {
+        println!("no packages installed at {:?} scope", ctx.scope);
+        return Ok(());
+    }
+    use super::deploy::status::{ChangeKind, DriftState};
+    for s in &statuses {
+        let state = match s.state {
+            DriftState::Clean => "clean",
+            DriftState::Modified => "modified",
+            DriftState::NotDeployed => "not deployed",
+            DriftState::StaleDeploy => "stale deploy (redeploy first)",
+        };
+        println!("{:<24} {:<10} {state}", s.name, s.version);
+        for c in &s.changes {
+            let kind = match c.kind {
+                ChangeKind::Modified => "modified",
+                ChangeKind::Added => "added",
+                ChangeKind::Deleted => "deleted",
+            };
+            match &c.src {
+                Some(src) => println!("  {kind:<9} {} <- {src}", c.dest),
+                None => println!("  {kind:<9} {} (not promotable)", c.dest),
+            }
+        }
+        for src in &s.conflicts {
+            println!("  conflict  {src}: deployed copies diverged from each other");
+        }
+    }
     Ok(())
 }
 

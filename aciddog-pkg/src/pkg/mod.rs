@@ -4,6 +4,7 @@ pub mod gitio;
 pub mod harness;
 pub mod model;
 pub mod ops;
+pub mod promote;
 pub mod resolve;
 pub mod store;
 pub mod tools;
@@ -111,6 +112,37 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
             let scope = scope_or(scope.as_deref(), detect_scope());
             let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?;
             ops::undeploy_cmd(&ctx, &packages, &harnesses, force)
+        }
+        Command::Status {
+            packages,
+            scope,
+            harnesses,
+            account,
+        } => {
+            let scope = scope_or(scope.as_deref(), detect_scope());
+            let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?;
+            ops::status(&ctx, &packages, json)
+        }
+        Command::Promote {
+            package,
+            bump,
+            message,
+            dry_run,
+            stale_ok,
+            scope,
+            harnesses,
+            account,
+        } => {
+            no_json(json)?;
+            let scope = scope_or(scope.as_deref(), detect_scope());
+            let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?;
+            let opts = promote::PromoteOpts {
+                bump: promote::Bump::parse(&bump).expect("clap value_parser"),
+                message,
+                dry_run,
+                stale_ok,
+            };
+            promote::promote(&ctx, &package, &opts)
         }
         Command::Sync {
             specs,

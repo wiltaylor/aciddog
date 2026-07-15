@@ -342,18 +342,33 @@ pub(crate) async fn run_pkg(
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<std::process::Output, PkgError> {
+    run_pkg_env(cfg, args, cwd, timeout, &[]).await
+}
+
+/// `run_pkg` plus extra env pairs — how git credentials reach the CLI's own
+/// git children (promote) without ever touching argv.
+pub(crate) async fn run_pkg_env(
+    cfg: &crate::config::Config,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    extra_env: &[(String, String)],
+) -> Result<std::process::Output, PkgError> {
     let bin = pkg_bin(cfg)?;
     let dir = cwd.map(Path::to_path_buf).unwrap_or_else(home_dir);
     // Harness detection/version probing and npm-installed harnesses live in
     // ~/.local/bin; make sure the child sees it even if the bridge doesn't.
     let path = std::env::var("PATH").unwrap_or_default();
     let path = format!("{}:{}", home_dir().join(".local/bin").display(), path);
-    let run = tokio::process::Command::new(&bin)
-        .args(args)
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(args)
         .current_dir(&dir)
         .env("PATH", path)
-        .kill_on_drop(true)
-        .output();
+        .kill_on_drop(true);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let run = cmd.output();
     match tokio::time::timeout(timeout, run).await {
         Ok(out) => out.map_err(|e| PkgError::CliFailed {
             status: None,
@@ -939,6 +954,109 @@ async fn deploy_or_undeploy(
     }
     let _lock = state.pkg_lock.lock().await;
     let out = run_pkg(&state.cfg, &args, target.cwd.as_deref(), slow(&state.cfg)).await?;
+    Ok(Json(json!({ "output": text_result(out)? })))
+}
+
+/// GET /api/pkg/status — drift report per target: which deployed packages
+/// have locally modified/added/deleted files. No network I/O in the CLI, no
+/// pkg_lock (read-only), so the panel can call it on every load.
+pub async fn status_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<ScopeQ>,
+) -> Result<Json<Value>, ApiError> {
+    let target = resolve_target(&state, q.scope, &q.workspace_root, &q.harness, &q.account).await?;
+    let mut args = vec!["status", "--json", "--scope", q.scope.as_str()];
+    args.extend(target.args.iter().map(String::as_str));
+    let out = run_pkg(&state.cfg, &args, target.cwd.as_deref(), FAST_TIMEOUT).await?;
+    Ok(Json(json_result(out)?))
+}
+
+#[derive(Deserialize)]
+pub struct PromoteBody {
+    package: String,
+    scope: Scope,
+    #[serde(default)]
+    workspace_root: Option<String>,
+    /// Sub scope: the pair's harness.
+    #[serde(default)]
+    harness: Option<String>,
+    /// Sub scope: the pair's subscription account.
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    bump: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    /// Optional gitcred credential name for the push (empty = ambient).
+    #[serde(default)]
+    credential: Option<String>,
+}
+
+/// POST /api/pkg/promote — push a package's local edits back to its source
+/// repo. Credentials travel as env only (never argv), same as workspace repo
+/// git operations.
+pub async fn promote_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<PromoteBody>,
+) -> Result<Json<Value>, ApiError> {
+    validate_pkg_spec(&body.package)?;
+    let bump = body.bump.as_deref().unwrap_or("patch");
+    if !["patch", "minor", "major", "none"].contains(&bump) {
+        return Err(PkgError::InvalidInput(format!("invalid bump '{bump}'")).into());
+    }
+    let message = match body.message.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(m) => {
+            if m.len() > 500 || m.chars().any(|c| c.is_control() && c != '\n') {
+                return Err(PkgError::InvalidInput(
+                    "commit message: max 500 chars, no control characters".into(),
+                )
+                .into());
+            }
+            Some(m.to_string())
+        }
+    };
+    let extra_env = match body.credential.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            validate_name(name)?;
+            crate::gitrepo::cred_env(&state.cfg, Some(name))
+                .map_err(|e| PkgError::InvalidInput(format!("credential: {e:?}")))?
+                .map(|c| c.as_env_pairs())
+                .unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+    let target = resolve_target(
+        &state,
+        body.scope,
+        &body.workspace_root,
+        &body.harness,
+        &body.account,
+    )
+    .await?;
+    let mut args = vec![
+        "promote",
+        body.package.as_str(),
+        "--scope",
+        body.scope.as_str(),
+        "--bump",
+        bump,
+    ];
+    args.extend(target.args.iter().map(String::as_str));
+    if let Some(m) = &message {
+        args.extend(["--message", m]);
+    }
+    let _lock = state.pkg_lock.lock().await;
+    let out = run_pkg_env(
+        &state.cfg,
+        &args,
+        target.cwd.as_deref(),
+        slow(&state.cfg),
+        &extra_env,
+    )
+    .await?;
     Ok(Json(json!({ "output": text_result(out)? })))
 }
 

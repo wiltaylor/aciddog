@@ -564,3 +564,173 @@ fn project_deploy_into_git_checkout_is_excluded() {
         false
     );
 }
+
+#[test]
+fn status_and_promote_round_trip() {
+    let w = World::new();
+    let base = w.home.parent().unwrap();
+
+    // A bare origin so pushes work (the World fixture is a working tree).
+    let origin = base.join("origin.git");
+    git(
+        &w.fixture,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            ".",
+            origin.to_str().unwrap(),
+        ],
+    );
+    let url = format!("file://{}", origin.display());
+    w.pkg().args(["repo", "add", &url]).assert().success();
+
+    w.pkg()
+        .args([
+            "install", "rust-dev", "--scope", "project", "--harness", "claude",
+        ])
+        .assert()
+        .success();
+
+    // Clean status.
+    let out = w
+        .pkg()
+        .args(["status", "--scope", "project", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let pkg = v["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "rust-dev")
+        .unwrap();
+    assert_eq!(pkg["state"], "clean", "{v}");
+
+    // Edit a deployed skill file, add a new one, delete another.
+    let skill_dir = w.cwd.join(".claude/skills/cargo-expert");
+    std::fs::write(skill_dir.join("SKILL.md"), "edited in the workspace\n").unwrap();
+    std::fs::write(skill_dir.join("notes.md"), "brand new\n").unwrap();
+    std::fs::remove_file(skill_dir.join("reference.md")).unwrap();
+
+    // Status reports all three with source mappings.
+    let out = w
+        .pkg()
+        .args(["status", "rust-dev", "--scope", "project", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let pkg = &v["packages"][0];
+    assert_eq!(pkg["state"], "modified", "{v}");
+    let changes = pkg["changes"].as_array().unwrap();
+    let by_kind = |kind: &str| {
+        changes
+            .iter()
+            .find(|c| c["kind"] == kind)
+            .unwrap_or_else(|| panic!("no {kind} change in {changes:?}"))
+    };
+    assert_eq!(
+        by_kind("modified")["src"],
+        "skills/cargo-expert/SKILL.md",
+        "{changes:?}"
+    );
+    assert_eq!(by_kind("added")["src"], "skills/cargo-expert/notes.md");
+    assert_eq!(by_kind("deleted")["src"], "skills/cargo-expert/reference.md");
+
+    // Dry run pushes nothing.
+    w.pkg()
+        .args(["promote", "rust-dev", "--scope", "project", "--dry-run"])
+        .assert()
+        .success();
+    let tags = Command::new("git")
+        .arg("-C")
+        .arg(&origin)
+        .args(["tag", "--list"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&tags.stdout).contains("v1.2.1"));
+
+    // Promote: patch bump, commit, tag, push, re-lock, redeploy.
+    let out = w
+        .pkg()
+        .args([
+            "promote", "rust-dev", "--scope", "project", "-m", "tweak from workspace",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Upstream has the tag, the edit, the new file, no deleted file, and the bump.
+    let show = |path: &str| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&origin)
+            .args(["show", &format!("v1.2.1:packages/rust-dev/{path}")])
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+        )
+    };
+    assert_eq!(
+        show("skills/cargo-expert/SKILL.md").1,
+        "edited in the workspace\n"
+    );
+    assert_eq!(show("skills/cargo-expert/notes.md").1, "brand new\n");
+    assert!(!show("skills/cargo-expert/reference.md").0);
+    assert!(show("package.wcl").1.contains("\"1.2.1\""));
+
+    // Local lock moved to the new version and the tree is clean again.
+    let lock = std::fs::read_to_string(w.cwd.join(".aciddog-pkg/project.lock.wcl")).unwrap();
+    assert!(lock.contains("version = \"1.2.1\""), "{lock}");
+    let out = w
+        .pkg()
+        .args(["status", "rust-dev", "--scope", "project", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["packages"][0]["state"], "clean", "{v}");
+    assert_eq!(
+        std::fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(),
+        "edited in the workspace\n",
+        "promote must not clobber the promoted files"
+    );
+
+    // Upstream moves (someone else promotes): a new local edit is stale.
+    let side = base.join("side-clone");
+    git(
+        origin.parent().unwrap(),
+        &[
+            "clone",
+            "--quiet",
+            origin.to_str().unwrap(),
+            side.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(side.join("packages/rust-dev/skills/cargo-expert/SKILL.md"), "upstream v2\n")
+        .unwrap();
+    let wcl = side.join("packages/rust-dev/package.wcl");
+    let s = std::fs::read_to_string(&wcl).unwrap().replace("1.2.1", "1.3.0");
+    std::fs::write(&wcl, s).unwrap();
+    git(&side, &["commit", "--quiet", "-am", "upstream change"]);
+    git(&side, &["tag", "v1.3.0"]);
+    git(&side, &["push", "--quiet", "origin", "HEAD", "--tags"]);
+
+    std::fs::write(skill_dir.join("SKILL.md"), "local edit two\n").unwrap();
+    let out = w
+        .pkg()
+        .args(["promote", "rust-dev", "--scope", "project"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("update"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
