@@ -101,6 +101,22 @@ aciddog-pkg package new my-pkg && aciddog-pkg package lint my-pkg
   hashes and maps each drifted file back to its package-source path (by
   re-running the pure planner — no state migration). Merged settings and
   polyfill-generated files show as drift but are not promotable.
+### Authoring
+
+- `repo inspect [path] --json` — a checkout's full tree: repo.wcl plus every
+  package manifest (broken packages carry an `error` instead of failing).
+- `repo add-package <name> [--dir] [--path]` — scaffold a package inside a
+  checkout and register it in repo.wcl (targeted insert; formatting and
+  comments survive, and the edit is reload-validated with rollback).
+- `package add skill|agent|command|hook <name> [--dir] [--event]` — scaffold
+  the item's file(s) and append its manifest block the same way. mcps and
+  settings have no backing files — edit package.wcl directly.
+- `package publish [--dir] [-m msg] [--bump …] [--dry-run] --json` — publish
+  a checkout's local edits: lint touched packages, bump their versions and
+  create the next repo tag when the repo uses semver tags (`--bump none` is
+  refused there — an untagged push is invisible to resolution), commit,
+  push branch+tag. aciddog-web's authoring UI drives this per draft.
+
 - `promote <pkg> [--bump patch|minor|major|none] [-m msg] [--dry-run]`
   copies the edits onto a detached worktree of the repo's cache clone, bumps
   `package.wcl`, lints, commits, tags (matching the repo's tag style —

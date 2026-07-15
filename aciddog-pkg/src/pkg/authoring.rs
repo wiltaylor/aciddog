@@ -544,10 +544,9 @@ mod tests {
         // Duplicate names are rejected at load: pre-insert one 'dup' skill.
         std::fs::create_dir_all(pkg.join("skills/dup")).unwrap();
         std::fs::write(pkg.join("skills/dup/SKILL.md"), "x").unwrap();
-        package_add_item(&pkg, "skill", "dup", "stop").unwrap_or_else(|_| {
-            // If path-exists refusal kicks in first, that's fine too — the
-            // point of this test is the refusal paths leave the tree valid.
-        });
+        // Either outcome is fine (path-exists refusal may fire first) — the
+        // point of this test is that refusal paths leave the tree valid.
+        let _ = package_add_item(&pkg, "skill", "dup", "stop");
         // Whatever happened, the manifest still loads and no half-state.
         load::load_package(&pkg).unwrap();
         let _ = before;

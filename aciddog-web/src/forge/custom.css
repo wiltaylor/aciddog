@@ -2445,13 +2445,20 @@ body.pane-dragging .pane-frame-head {
 /* Hover-revealed row actions + inline badges on authoring tree rows. */
 .tree-row .tree-actions {
   margin-left: auto;
-  display: inline-flex;
+  display: none; /* not visibility: it must not reserve space */
   gap: 2px;
-  visibility: hidden;
+  flex: 0 0 auto;
 }
 .tree-row:hover .tree-actions,
 .tree-row:focus-within .tree-actions {
-  visibility: visible;
+  display: inline-flex;
+}
+.pkg-author-side .tree-name {
+  flex: 0 1 auto;
+  min-width: 36px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tree-row .tree-badges {
   display: inline-flex;
@@ -2470,6 +2477,6 @@ body.pane-dragging .pane-frame-head {
   }
   /* No hover on touch: keep row actions visible. */
   .tree-row .tree-actions {
-    visibility: visible;
+    display: inline-flex;
   }
 }

@@ -216,6 +216,23 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
     `Workspace.pkg_sync`. Project-scope deploys inside a git checkout add
     their paths to the repo's common-dir `info/exclude` (opt out per decl
     with `git_exclude = false`).
+  **Package authoring** (`bridge/src/pkgdraft.rs` → `/api/pkg/draft/*`;
+  UI `pkg/PackageAuthoring.tsx` + `DraftNewModal`/`DraftPushModal`, the
+  editable `CodeEdit` CodeMirror variant in `FileBrowser.tsx`): one
+  bridge-managed writable checkout per configured package repo
+  (`cfg.pkg_drafts_dir`, default `~/.local/share/aciddog-web/pkg-drafts`,
+  override `HERDR_WEB_PKG_DRAFTS_DIR`), cloned/fetched with the repo's
+  pkgcred credential. Routes: repos (status: cloned/dirty/ahead/behind/
+  url_mismatch), ensure, reset, tree (`aciddog-pkg repo inspect` + root),
+  file GET/POST (draft-confined — NEVER `/api/fs/*`, fs_root may exclude
+  drafts; manifest saves lint), delete, package/new + item/add (the
+  authoring CLI: `repo add-package`, `package add <kind>`), and push:
+  `package publish` (lint, per-package version bumps + repo tag when the
+  repo uses semver tags, commit, push) followed by an update fan-out to
+  user scope, every sub pair, declarative workspaces (sync_workspace —
+  never under pkg_lock) and imperative project lockfiles, reported as
+  per-target rows. Draft mutations serialize on `git_locks.repo(draft)`;
+  behind drafts 400 on push (reset is the escape hatch — no merge flow).
   **Drift + promote**: `GET /api/pkg/status` (read, per target) reports
   locally modified/added/deleted deployed files with package-source
   mappings; `POST /api/pkg/promote` pushes them back to the package's
