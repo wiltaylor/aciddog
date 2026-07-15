@@ -248,6 +248,8 @@ export interface HarnessTool {
 export interface PkgRepo {
   name: string;
   url: string;
+  // Bridge-side git credential assignment (gitcred name; https repos only).
+  credential?: string | null;
 }
 
 export interface AvailablePackage {

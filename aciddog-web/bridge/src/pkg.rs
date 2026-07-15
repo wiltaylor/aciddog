@@ -590,12 +590,29 @@ pub async fn harness_update_handler(
     Ok(Json(json!({ "output": output })))
 }
 
+/// The per-repo credential env for a pkg invocation that may touch the
+/// network (clones/fetches of package repos).
+pub(crate) fn repo_cred_env(cfg: &crate::config::Config) -> Vec<(String, String)> {
+    crate::pkgcred::env_for_all(&cfg.gitcred_dir)
+}
+
 pub async fn repos_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
     let out = run_pkg(&state.cfg, &["repo", "list", "--json"], None, FAST_TIMEOUT).await?;
-    Ok(Json(json_result(out)?))
+    let mut v = json_result(out)?;
+    // Join the bridge-side credential assignments onto the CLI's rows.
+    let assigned = crate::pkgcred::assignments(&state.cfg.gitcred_dir);
+    if let Some(rows) = v["repos"].as_array_mut() {
+        for row in rows {
+            let name = row["name"].as_str().unwrap_or_default();
+            if let Some(a) = assigned.iter().find(|a| a.name == name) {
+                row["credential"] = json!(a.credential);
+            }
+        }
+    }
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -603,6 +620,10 @@ pub struct RepoAddBody {
     url: String,
     #[serde(default)]
     name: Option<String>,
+    /// Optional gitcred store entry for cloning/fetching this repo
+    /// (https sources only) — remembered for every later operation.
+    #[serde(default)]
+    credential: Option<String>,
 }
 
 pub async fn repo_add_handler(
@@ -611,14 +632,69 @@ pub async fn repo_add_handler(
     Json(body): Json<RepoAddBody>,
 ) -> Result<Json<Value>, ApiError> {
     let url = parse_repo_url(&body.url, &state.cfg.fs_root)?;
+    let credential = match body
+        .credential
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => {
+            validate_name(name)?;
+            if !url.starts_with("https://") {
+                return Err(PkgError::InvalidInput(
+                    "credentials only apply to https repo sources".into(),
+                )
+                .into());
+            }
+            // Fail now, not at clone time, when the credential is unusable.
+            crate::gitcred::load(&state.cfg.gitcred_dir, name)
+                .map_err(|e| PkgError::InvalidInput(format!("credential: {e:?}")))?;
+            Some(name.to_string())
+        }
+        None => None,
+    };
     let mut args = vec!["repo", "add", url.as_str()];
     if let Some(name) = &body.name {
         validate_name(name)?;
         args.extend(["--name", name]);
     }
+    // Existing assignments plus the candidate (not yet persisted).
+    let mut env = repo_cred_env(&state.cfg);
+    if let Some(cred) = &credential {
+        env = crate::pkgcred::git_env(&state.cfg.gitcred_dir, &{
+            let mut pairs: Vec<(String, String)> =
+                crate::pkgcred::assignments(&state.cfg.gitcred_dir)
+                    .into_iter()
+                    .map(|a| (a.url, a.credential))
+                    .collect();
+            pairs.push((url.clone(), cred.clone()));
+            pairs
+        });
+    }
     let _lock = state.pkg_lock.lock().await;
-    let out = run_pkg(&state.cfg, &args, None, slow(&state.cfg)).await?;
-    Ok(Json(json!({ "output": text_result(out)? })))
+    let out = run_pkg_env(&state.cfg, &args, None, slow(&state.cfg), &env).await?;
+    let output = text_result(out)?;
+    // Persist the assignment under the repo's real name (the CLI may derive
+    // it from the manifest when --name wasn't given).
+    if let Some(cred) = &credential {
+        let list = run_pkg(&state.cfg, &["repo", "list", "--json"], None, FAST_TIMEOUT).await?;
+        let v = json_result(list)?;
+        let name = v["repos"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|r| r["url"].as_str() == Some(url.as_str()))
+                    .and_then(|r| r["name"].as_str().map(str::to_owned))
+            })
+            .or(body.name.clone());
+        match name {
+            Some(name) => crate::pkgcred::assign(&state.cfg.gitcred_dir, &name, &url, cred)?,
+            None => {
+                tracing::warn!(url = %url, "added repo not found in list; credential not remembered")
+            }
+        }
+    }
+    Ok(Json(json!({ "output": output })))
 }
 
 #[derive(Deserialize)]
@@ -640,15 +716,25 @@ pub async fn repo_remove_handler(
         FAST_TIMEOUT,
     )
     .await?;
-    Ok(Json(json!({ "output": text_result(out)? })))
+    let output = text_result(out)?;
+    crate::pkgcred::unassign(&state.cfg.gitcred_dir, &body.name)?;
+    Ok(Json(json!({ "output": output })))
 }
 
 pub async fn repo_refresh_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
+    let env = repo_cred_env(&state.cfg);
     let _lock = state.pkg_lock.lock().await;
-    let out = run_pkg(&state.cfg, &["repo", "refresh"], None, slow(&state.cfg)).await?;
+    let out = run_pkg_env(
+        &state.cfg,
+        &["repo", "refresh"],
+        None,
+        slow(&state.cfg),
+        &env,
+    )
+    .await?;
     Ok(Json(json!({ "output": text_result(out)? })))
 }
 
@@ -729,11 +815,14 @@ pub async fn info_handler(
     Query(q): Query<InfoQ>,
 ) -> Result<Json<Value>, ApiError> {
     validate_pkg_spec(&q.package)?;
-    let out = run_pkg(
+    // info resolves the package (may clone a missing repo or external).
+    let env = repo_cred_env(&state.cfg);
+    let out = run_pkg_env(
         &state.cfg,
         &["info", &q.package, "--json"],
         None,
         FAST_TIMEOUT,
+        &env,
     )
     .await?;
     Ok(Json(json_result(out)?))
@@ -803,8 +892,16 @@ pub async fn install_handler(
     if body.no_deploy {
         args.push("--no-deploy");
     }
+    let env = repo_cred_env(&state.cfg);
     let _lock = state.pkg_lock.lock().await;
-    let out = run_pkg(&state.cfg, &args, target.cwd.as_deref(), slow(&state.cfg)).await?;
+    let out = run_pkg_env(
+        &state.cfg,
+        &args,
+        target.cwd.as_deref(),
+        slow(&state.cfg),
+        &env,
+    )
+    .await?;
     Ok(Json(json!({ "output": text_result(out)? })))
 }
 
@@ -888,8 +985,16 @@ pub async fn update_handler(
     args.extend(body.packages.iter().map(String::as_str));
     args.extend(["--scope", body.scope.as_str()]);
     args.extend(target.args.iter().map(String::as_str));
+    let env = repo_cred_env(&state.cfg);
     let _lock = state.pkg_lock.lock().await;
-    let out = run_pkg(&state.cfg, &args, target.cwd.as_deref(), slow(&state.cfg)).await?;
+    let out = run_pkg_env(
+        &state.cfg,
+        &args,
+        target.cwd.as_deref(),
+        slow(&state.cfg),
+        &env,
+    )
+    .await?;
     Ok(Json(json!({ "output": text_result(out)? })))
 }
 
@@ -1038,7 +1143,9 @@ pub async fn promote_handler(
                 .map(|c| c.as_env_pairs())
                 .unwrap_or_default()
         }
-        None => Vec::new(),
+        // No explicit credential: fall back to the per-repo assignments (the
+        // package's source repo is one of them), same as install/update.
+        None => repo_cred_env(&state.cfg),
     };
     let target = resolve_target(
         &state,

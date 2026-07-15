@@ -1,19 +1,23 @@
 import { createSignal, For, onMount, Show } from 'solid-js';
 import { Plus, RefreshCw, Trash2 } from 'lucide-solid';
 
-import { Button, Card } from '@forge/ui';
-import { pkgRepoAdd, pkgRepoRefresh, pkgRepoRemove, pkgRepos } from '../../api/client';
-import type { PkgRepo } from '../../api/types';
+import { Badge, Button, Card } from '@forge/ui';
+import { gitCreds, pkgRepoAdd, pkgRepoRefresh, pkgRepoRemove, pkgRepos } from '../../api/client';
+import type { GitCredential, PkgRepo } from '../../api/types';
 
 // Settings → Packages → Repositories: the git repos packages come from.
+// Private https repos take a stored git credential (Settings → Accounts →
+// Git credentials); the bridge remembers it for every later fetch.
 export default function ReposPanel(props: {
   notify: (tone: 'success' | 'danger', text: string) => void;
 }) {
   const [repos, setRepos] = createSignal<PkgRepo[]>([]);
+  const [creds, setCreds] = createSignal<GitCredential[]>([]);
   const [loading, setLoading] = createSignal(true);
   const [busy, setBusy] = createSignal(false);
   const [url, setUrl] = createSignal('');
   const [name, setName] = createSignal('');
+  const [credential, setCredential] = createSignal('');
 
   async function load() {
     setLoading(true);
@@ -24,6 +28,9 @@ export default function ReposPanel(props: {
     } finally {
       setLoading(false);
     }
+    gitCreds()
+      .then(setCreds)
+      .catch(() => setCreds([]));
   }
   onMount(() => void load());
 
@@ -44,9 +51,13 @@ export default function ReposPanel(props: {
     const u = url().trim();
     if (!u) return;
     const n = name().trim();
-    void run(() => pkgRepoAdd(u, n || undefined), 'Repository added').then(() => {
+    void run(
+      () => pkgRepoAdd(u, n || undefined, credential() || undefined),
+      'Repository added',
+    ).then(() => {
       setUrl('');
       setName('');
+      setCredential('');
     });
   };
 
@@ -80,6 +91,7 @@ export default function ReposPanel(props: {
                 <tr>
                   <th>Name</th>
                   <th>URL</th>
+                  <th>Credential</th>
                   <th />
                 </tr>
               </thead>
@@ -89,6 +101,11 @@ export default function ReposPanel(props: {
                     <tr>
                       <td>{r.name}</td>
                       <td class="col-mono">{r.url}</td>
+                      <td>
+                        <Show when={r.credential} keyed>
+                          {(c) => <Badge tone="info">{c}</Badge>}
+                        </Show>
+                      </td>
                       <td>
                         <span class="plug-actions">
                           <Button
@@ -134,6 +151,14 @@ export default function ReposPanel(props: {
             value={name()}
             onInput={(e) => setName(e.currentTarget.value)}
           />
+          <select
+            style={{ 'max-width': '200px', flex: '0 1 auto' }}
+            value={credential()}
+            onInput={(e) => setCredential(e.currentTarget.value)}
+          >
+            <option value="">no credential (public)</option>
+            <For each={creds()}>{(c) => <option value={c.name}>{c.name}</option>}</For>
+          </select>
           <Button size="sm" icon={Plus} type="submit" disabled={busy() || !url().trim()}>
             {busy() ? 'Adding…' : 'Add'}
           </Button>

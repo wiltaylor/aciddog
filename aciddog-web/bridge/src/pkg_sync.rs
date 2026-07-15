@@ -124,7 +124,10 @@ async fn run_groups(state: &AppState, groups: &[SyncGroup]) -> Result<String, Pk
         if g.no_git_exclude {
             args.push("--no-git-exclude");
         }
-        let out = pkg::run_pkg(&state.cfg, &args, Some(&g.dir), pkg::slow(&state.cfg)).await?;
+        // sync fetches the package repos — private ones need their creds.
+        let env = pkg::repo_cred_env(&state.cfg);
+        let out =
+            pkg::run_pkg_env(&state.cfg, &args, Some(&g.dir), pkg::slow(&state.cfg), &env).await?;
         let text = pkg::text_result(out)?;
         outputs.push(format!("[{}] {}", g.label, text));
     }

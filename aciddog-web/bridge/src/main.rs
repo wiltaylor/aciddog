@@ -19,6 +19,7 @@ mod gitrepo;
 mod memory;
 mod pkg;
 mod pkg_sync;
+mod pkgcred;
 mod preview;
 mod routes;
 mod sessions;

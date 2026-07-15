@@ -221,7 +221,14 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   mappings; `POST /api/pkg/promote` pushes them back to the package's
   source repo (commit + version bump + tag + push + re-lock; optional
   gitcred `credential` injected env-only via `CredEnv::as_env_pairs`). UI:
-  "modified · N" badges + `pkg/PromoteModal.tsx`. Safety: allowlisted
+  "modified · N" badges + `pkg/PromoteModal.tsx`.
+  **Private package repos**: the Repositories add form takes an optional
+  gitcred credential; `bridge/src/pkgcred.rs` persists the repo→credential
+  assignment (`<gitcred_dir>/pkg-repos.json`, names/urls only, no secrets)
+  and every network-touching pkg invocation injects per-URL command-scope
+  `credential.<url>.helper` git config via env (multiple credentials
+  coexist; unassigned repos keep ambient auth; https only — the CLI runs
+  with GIT_TERMINAL_PROMPT=0 so nothing ever prompts). Safety: allowlisted
   harness names, kebab-case/spec regexes (no leading `-`), https-only or
   fs_root-confined repo urls, one global `pkg_lock` mutex serializing
   mutations, timeout `HERDR_WEB_PKG_TIMEOUT_SECS` (default 300s).

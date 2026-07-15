@@ -441,8 +441,12 @@ export const pkgHarnessUpdate = (harnesses?: string[]) =>
 export const pkgRepos = () =>
   apiGet<{ repos: PkgRepo[] }>('/api/pkg/repos', {}).then((r) => r.repos ?? []);
 
-export const pkgRepoAdd = (url: string, name?: string) =>
-  post<{ output: string }>('/api/pkg/repo/add', { url, ...(name ? { name } : {}) });
+export const pkgRepoAdd = (url: string, name?: string, credential?: string) =>
+  post<{ output: string }>('/api/pkg/repo/add', {
+    url,
+    ...(name ? { name } : {}),
+    ...(credential ? { credential } : {}),
+  });
 
 export const pkgRepoRemove = (name: string) =>
   post<{ output: string }>('/api/pkg/repo/remove', { name });
