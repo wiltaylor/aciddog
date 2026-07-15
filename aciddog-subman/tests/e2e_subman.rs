@@ -14,6 +14,8 @@ fn cmd(tmp: &TempDir) -> Command {
         .env("ACIDDOG_SUBMAN_DATA_DIR", tmp.path().join("data"))
         // Keep the live-session check away from the real runtime dir.
         .env("ACIDDOG_RUN_RUNTIME_DIR", tmp.path().join("runtime"))
+        // Keep the package-overlay lookup away from the real aciddog-pkg data.
+        .env("ACIDDOG_PKG_DATA_DIR", tmp.path().join("pkgdata"))
         .current_dir(tmp.path());
     c
 }
@@ -807,4 +809,109 @@ fn copilot_login_refuses_a_keyring_only_token() {
         .stderr(predicates::str::contains("keyring"));
     let v = json_stdout(cmd(&tmp).args(["list", "--json"]).assert().success());
     assert_eq!(v["accounts"], serde_json::json!([]));
+}
+
+#[test]
+fn materialize_unions_package_overlay() {
+    let tmp = TempDir::new().unwrap();
+    write_live_claude(&tmp, "ACCOUNT-A");
+    let home_cfg = tmp.path().join("home/.claude");
+    std::fs::create_dir_all(home_cfg.join("skills/global-skill")).unwrap();
+    std::fs::write(home_cfg.join("skills/global-skill/SKILL.md"), "global").unwrap();
+    std::fs::write(
+        home_cfg.join("settings.json"),
+        r#"{"model":"opus","hooks":{"Stop":[{"hooks":[{"command":"user-hook"}]}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("home/.claude.json"),
+        r#"{"trusted":true,"mcpServers":{"global":{"command":"g"}}}"#,
+    )
+    .unwrap();
+    cmd(&tmp)
+        .args(["import", "claude", "work"])
+        .assert()
+        .success();
+
+    // The pair's package overlay, as `aciddog-pkg --scope sub` deploys it.
+    let overlay = tmp.path().join("pkgdata/subs/claude/work");
+    std::fs::create_dir_all(overlay.join(".claude/skills/sub-skill")).unwrap();
+    std::fs::write(overlay.join(".claude/skills/sub-skill/SKILL.md"), "sub").unwrap();
+    std::fs::write(
+        overlay.join(".claude/settings.json"),
+        r#"{"model":"sonnet","hooks":{"Stop":[{"_aicore":"pkg/fmt","hooks":[{"command":"pkg-hook"}]}]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        overlay.join(".claude.json"),
+        r#"{"mcpServers":{"sub":{"command":"s"}}}"#,
+    )
+    .unwrap();
+
+    let session = tmp.path().join("session-ov");
+    cmd(&tmp)
+        .args([
+            "materialize",
+            "claude",
+            "work",
+            "--dir",
+            session.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let cfg = session.join(".claude");
+
+    // Shared dir exploded into a real dir holding links from BOTH trees.
+    assert!(
+        !std::fs::symlink_metadata(cfg.join("skills"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(cfg.join("skills/global-skill/SKILL.md")).unwrap(),
+        "global"
+    );
+    assert_eq!(
+        std::fs::read_to_string(cfg.join("skills/sub-skill/SKILL.md")).unwrap(),
+        "sub"
+    );
+
+    // settings.json is a real merged copy: sub leaf wins, user hook kept,
+    // marked package hook appended.
+    let meta = std::fs::symlink_metadata(cfg.join("settings.json")).unwrap();
+    assert!(!meta.file_type().is_symlink());
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cfg.join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(settings["model"], "sonnet");
+    let stops = settings["hooks"]["Stop"].as_array().unwrap();
+    assert_eq!(stops.len(), 2, "{stops:?}");
+    assert!(stops.iter().any(|h| h["hooks"][0]["command"] == "user-hook"));
+    assert!(stops.iter().any(|h| h["_aicore"] == "pkg/fmt"));
+
+    // .claude.json: global copy + overlay MCP fragment, both servers present.
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cfg.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(state["trusted"], true);
+    assert_eq!(state["mcpServers"]["global"]["command"], "g");
+    assert_eq!(state["mcpServers"]["sub"]["command"], "s");
+
+    // Credentials still a private real copy.
+    let cred = cfg.join(".credentials.json");
+    assert_eq!(std::fs::read_to_string(&cred).unwrap(), "ACCOUNT-A");
+    assert!(
+        !std::fs::symlink_metadata(&cred)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Removing the account reports the leftover overlay (aciddog-pkg is not
+    // on PATH in this test env, so the purge shell-out falls back to a note).
+    cmd(&tmp)
+        .args(["remove", "claude", "work"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("aciddog-pkg sub purge claude work"));
 }

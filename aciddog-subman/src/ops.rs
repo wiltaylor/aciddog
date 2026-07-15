@@ -276,6 +276,26 @@ pub fn remove(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
     let mut state = store::load_state(dirs)?;
     let was_active = store::active_name(&state, id) == Some(name);
     std::fs::remove_dir_all(dirs.account_dir(id.name(), name))?;
+    // Per-subscription packages die with the account. Best-effort shell-out
+    // (aciddog-pkg owns the overlay + its lockfile/state); on failure the
+    // user gets the exact command to run.
+    if let Some(harness) = id.harness() {
+        let overlay = dirs.pkg_overlay_dir(harness, name);
+        if overlay.exists() {
+            let purged = std::process::Command::new("aciddog-pkg")
+                .args(["sub", "purge", harness, name])
+                .status()
+                .is_ok_and(|s| s.success());
+            if purged {
+                println!("purged per-subscription packages for {harness}/{name}");
+            } else {
+                eprintln!(
+                    "aciddog-subman: note: per-subscription packages remain for \
+                     {harness}/{name}; run 'aciddog-pkg sub purge {harness} {name}'"
+                );
+            }
+        }
+    }
     if was_active {
         state.active.remove(id.name());
         store::save_state(dirs, &state)?;
@@ -301,6 +321,16 @@ pub fn rename(dirs: &Dirs, id: ProviderId, old: &str, new: &str) -> Result<()> {
         dirs.account_dir(id.name(), old),
         dirs.account_dir(id.name(), new),
     )?;
+    // The overlay cannot be moved: its deploy state and hook commands record
+    // absolute paths under the old account name.
+    if let Some(harness) = id.harness()
+        && dirs.pkg_overlay_dir(harness, old).exists()
+    {
+        eprintln!(
+            "aciddog-subman: note: per-subscription packages were installed for '{old}'; \
+             run 'aciddog-pkg sub purge {harness} {old}' and reinstall them for '{new}'"
+        );
+    }
     let mut meta = store::load_meta(dirs, id, new)?;
     meta.name = new.to_string();
     store::save_meta(dirs, &meta)?;

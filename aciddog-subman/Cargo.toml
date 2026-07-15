@@ -10,6 +10,7 @@ name = "aciddog-subman"
 path = "src/main.rs"
 
 [dependencies]
+aciddog-merge = { path = "../aciddog-merge" }
 wcl_lang.workspace = true
 anyhow.workspace = true
 clap.workspace = true

@@ -82,6 +82,20 @@ pub fn isolation(id: ProviderId) -> Option<IsolationSpec> {
     }
 }
 
+/// Config-root-relative settings files composed by MERGING at materialize
+/// time — the global file first, then the account's package-overlay copy on
+/// top (overlay wins per leaf; `_aicore`-marked hook arrays append) — instead
+/// of the shadowing every other overlay path gets. Merging at materialize
+/// means later edits to the global settings always reach new sessions.
+pub fn overlay_merge_files(id: ProviderId) -> &'static [(&'static str, aciddog_merge::Fmt)] {
+    use aciddog_merge::Fmt;
+    match id {
+        ProviderId::Claude => &[("settings.json", Fmt::Json)],
+        ProviderId::Openai => &[("config.toml", Fmt::Toml), ("hooks.json", Fmt::Json)],
+        ProviderId::Copilot | ProviderId::Zai => &[],
+    }
+}
+
 /// Seed model list per provider — user-editable suggestions, not a contract
 /// (accounts store their own list; this is the empty-list fallback and the
 /// value new accounts start with). Current as of July 2026.

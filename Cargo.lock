@@ -116,6 +116,7 @@ dependencies = [
 name = "aciddog-subman"
 version = "0.1.0"
 dependencies = [
+ "aciddog-merge",
  "anyhow",
  "assert_cmd",
  "chrono",

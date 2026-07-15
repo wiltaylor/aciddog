@@ -48,6 +48,17 @@ impl Dirs {
         self.data.join(".lock")
     }
 
+    /// aciddog-pkg's per-subscription package overlay for a (harness,
+    /// account) pair — the fake $HOME that `aciddog-pkg --scope sub` deploys
+    /// into; materialize unions it over the real config dir. Read-only from
+    /// subman's side. Path resolution mirrors aciddog-pkg/src/dirs.rs.
+    pub fn pkg_overlay_dir(&self, harness: &str, account: &str) -> PathBuf {
+        let data = env_path("ACIDDOG_PKG_DATA_DIR").unwrap_or_else(|| {
+            xdg_dir("XDG_DATA_HOME", &self.home, ".local/share").join("aciddog-pkg")
+        });
+        data.join("subs").join(harness).join(account)
+    }
+
     /// aciddog-run's runtime dir (session registry) — read-only, used to warn
     /// about live harness sessions before a credential swap. Path resolution
     /// mirrors aciddog-run/src/dirs.rs.

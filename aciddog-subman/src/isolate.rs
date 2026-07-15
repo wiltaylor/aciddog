@@ -10,12 +10,13 @@
 //! any mix of accounts concurrently. Same-account sessions each get their
 //! own dir; collects serialize on the store flock, last write wins.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 use crate::dirs::{Dirs, ensure_private_dir};
-use crate::provider::{ProviderId, cred_paths, isolation};
+use crate::provider::{ProviderId, cred_paths, isolation, overlay_merge_files};
 use crate::store;
 use crate::swap;
 
@@ -58,24 +59,59 @@ pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bo
 
     // Symlink farm over the real config dir, so the session behaves like the
     // user's normal setup (settings, plugins, skills, sessions history).
+    //
+    // When the account has a per-subscription package overlay (deployed by
+    // `aciddog-pkg --scope sub` into a fake $HOME — layout contract in
+    // aciddog-pkg's ops.rs), the farm is the UNION of both trees: overlay
+    // entries win over global ones, and the files in overlay_merge_files()
+    // are merged (global first, overlay on top) into real session-local
+    // copies. Note the copies mean a harness's own mid-session writes to
+    // those files no longer reach the global config — acceptable, and only
+    // for pairs that actually have sub packages.
     let real_cfg = dirs.home.join(spec.config_rel);
     let session_cfg = dir.join(spec.config_rel);
     ensure_private_dir(&session_cfg)?;
-    if let Ok(entries) = std::fs::read_dir(&real_cfg) {
-        for item in entries.flatten() {
-            let Some(entry_name) = item.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let rel = format!("{}/{}", spec.config_rel, entry_name);
-            if cred_rels.contains(&rel)
-                || entry_name.ends_with(".subman-stash")
-                || entry_name.ends_with(".subman-tmp")
-                || (id == ProviderId::Claude && entry_name == CLAUDE_STATE_FILE)
-            {
-                continue;
+    let overlay_home = id.harness().map(|h| dirs.pkg_overlay_dir(h, name));
+    let overlay_cfg = overlay_home
+        .as_ref()
+        .map(|p| p.join(spec.config_rel))
+        .filter(|p| p.is_dir());
+    let excluded = |rel: &str, entry_name: &str, top: bool| -> bool {
+        cred_rels.iter().any(|c| c == rel)
+            || entry_name.ends_with(".subman-stash")
+            || entry_name.ends_with(".subman-tmp")
+            || (top && id == ProviderId::Claude && entry_name == CLAUDE_STATE_FILE)
+    };
+    match &overlay_cfg {
+        Some(overlay) => {
+            let merges: BTreeMap<String, aciddog_merge::Fmt> = overlay_merge_files(id)
+                .iter()
+                .map(|(rel, fmt)| (format!("{}/{}", spec.config_rel, rel), *fmt))
+                .collect();
+            union_farm(
+                &real_cfg,
+                overlay,
+                &session_cfg,
+                spec.config_rel,
+                true,
+                &excluded,
+                &merges,
+            )?;
+        }
+        None => {
+            if let Ok(entries) = std::fs::read_dir(&real_cfg) {
+                for item in entries.flatten() {
+                    let Some(entry_name) = item.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    let rel = format!("{}/{}", spec.config_rel, entry_name);
+                    if excluded(&rel, &entry_name, true) {
+                        continue;
+                    }
+                    std::os::unix::fs::symlink(item.path(), session_cfg.join(&entry_name))
+                        .with_context(|| format!("failed to link {rel}"))?;
+                }
             }
-            std::os::unix::fs::symlink(item.path(), session_cfg.join(&entry_name))
-                .with_context(|| format!("failed to link {rel}"))?;
         }
     }
 
@@ -100,6 +136,7 @@ pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bo
     // so overwrite it with this account's snapshot: the session must
     // display the account it actually runs as.
     if id == ProviderId::Claude {
+        let target = session_cfg.join(CLAUDE_STATE_FILE);
         let source = [
             real_cfg.join(CLAUDE_STATE_FILE),
             dirs.home.join(CLAUDE_STATE_FILE),
@@ -107,10 +144,32 @@ pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bo
         .into_iter()
         .find(|p| p.is_file());
         if let Some(source) = source {
-            let target = session_cfg.join(CLAUDE_STATE_FILE);
             store::copy_file_private(&source, &target)?;
             heal_claude_identity(dirs, name);
             patch_claude_identity(dirs, name, &target)?;
+        }
+        // Per-subscription state fragment (sub-scope MCP servers land here):
+        // the overlay's fake-home-root .claude.json merges on top of the
+        // session copy — overlay leaves win, global servers survive as
+        // siblings, and the patched identity keys are untouched (packages
+        // never write them).
+        if let Some(overlay_home) = &overlay_home {
+            let frag_path = overlay_home.join(CLAUDE_STATE_FILE);
+            if frag_path.is_file() {
+                let raw = std::fs::read_to_string(&frag_path)
+                    .with_context(|| format!("failed to read {}", frag_path.display()))?;
+                let fragment = aciddog_merge::parse_to_value(aciddog_merge::Fmt::Json, &raw)
+                    .with_context(|| format!("bad overlay fragment {}", frag_path.display()))?;
+                let current = std::fs::read_to_string(&target).ok();
+                let merged = aciddog_merge::merge_settings(
+                    aciddog_merge::Fmt::Json,
+                    current.as_deref(),
+                    &fragment,
+                    &[],
+                    true,
+                )?;
+                store::write_private(&target, merged.content.as_bytes())?;
+            }
         }
     }
 
@@ -131,6 +190,88 @@ pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bo
         );
     } else {
         println!("{}={env_value}", spec.env_var);
+    }
+    Ok(())
+}
+
+/// Build one level of the union farm: every name present in either tree is
+/// linked into the session — overlay wins on conflicts, shared directories
+/// become real dirs that recurse, and merge-designated settings files get a
+/// real merged copy (a symlink would leak session writes into the overlay or
+/// the global file).
+fn union_farm(
+    real: &Path,
+    overlay: &Path,
+    session: &Path,
+    rel: &str,
+    top: bool,
+    excluded: &dyn Fn(&str, &str, bool) -> bool,
+    merges: &BTreeMap<String, aciddog_merge::Fmt>,
+) -> Result<()> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for d in [real, overlay] {
+        if let Ok(entries) = std::fs::read_dir(d) {
+            for item in entries.flatten() {
+                if let Some(n) = item.file_name().to_str() {
+                    names.insert(n.to_string());
+                }
+            }
+        }
+    }
+    for name in names {
+        let child_rel = format!("{rel}/{name}");
+        if excluded(&child_rel, &name, top) {
+            continue;
+        }
+        let r = real.join(&name);
+        let o = overlay.join(&name);
+        let target = session.join(&name);
+
+        if let Some(fmt) = merges.get(&child_rel) {
+            let current = match std::fs::read_to_string(&r) {
+                Ok(s) => Some(s),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e).context(format!("failed to read {}", r.display())),
+            };
+            let fragment = match std::fs::read_to_string(&o) {
+                Ok(s) => aciddog_merge::parse_to_value(*fmt, &s)
+                    .with_context(|| format!("bad overlay fragment {}", o.display()))?,
+                Err(_) => serde_json::json!({}),
+            };
+            let merged =
+                aciddog_merge::merge_settings(*fmt, current.as_deref(), &fragment, &[], true)
+                    .with_context(|| format!("failed to merge {child_rel}"))?;
+            store::write_private(&target, merged.content.as_bytes())?;
+            continue;
+        }
+
+        match (r.exists(), o.exists()) {
+            (true, false) => {
+                std::os::unix::fs::symlink(&r, &target)
+                    .with_context(|| format!("failed to link {child_rel}"))?;
+            }
+            (false, true) => {
+                std::os::unix::fs::symlink(&o, &target)
+                    .with_context(|| format!("failed to link {child_rel}"))?;
+            }
+            (true, true) if r.is_dir() && o.is_dir() => {
+                ensure_private_dir(&target)?;
+                union_farm(&r, &o, &target, &child_rel, false, excluded, merges)?;
+            }
+            (true, true) => {
+                if r.is_dir() != o.is_dir() {
+                    eprintln!(
+                        "aciddog-subman: warning: {child_rel} is a {} globally but a {} in the \
+                         package overlay; the overlay wins",
+                        if r.is_dir() { "directory" } else { "file" },
+                        if o.is_dir() { "directory" } else { "file" },
+                    );
+                }
+                std::os::unix::fs::symlink(&o, &target)
+                    .with_context(|| format!("failed to link {child_rel}"))?;
+            }
+            (false, false) => {}
+        }
     }
     Ok(())
 }
