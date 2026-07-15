@@ -110,9 +110,11 @@ async fn follow(
     exited: &mut watch::Receiver<bool>,
 ) -> FollowEnd {
     // state.get gives the current state (subscribe only streams *changes*);
-    // state.subscribe keeps the connection fed.
+    // state.subscribe keeps the connection fed; session.info carries the
+    // session's model/subscription for the pane-header badges.
     let handshake = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"state.get\"}\n\
-                     {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"state.subscribe\"}\n";
+                     {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"state.subscribe\"}\n\
+                     {\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session.info\"}\n";
     if stream.write_all(handshake.as_bytes()).await.is_err() {
         return FollowEnd::Disconnected;
     }
@@ -135,6 +137,10 @@ async fn follow(
                 };
                 match message_state(&msg) {
                     Msg::State(state) => sessions.set_agent_state(pane_id, &state),
+                    Msg::Meta {
+                        model,
+                        subscription,
+                    } => sessions.set_agent_meta(pane_id, model, subscription),
                     Msg::Exited => return FollowEnd::SessionExited,
                     Msg::Other => {}
                 }
@@ -152,13 +158,19 @@ async fn follow(
 
 enum Msg {
     State(String),
+    Meta {
+        model: Option<String>,
+        subscription: Option<String>,
+    },
     Exited,
     Other,
 }
 
-/// Extract the agent state from either the `state.get` response
-/// (`{"id":1,"result":{"state":…}}`) or a `state.changed` notification
-/// (`{"method":"state.changed","params":{"state":…}}`).
+/// Classify a socket message: the `state.get` response
+/// (`{"id":1,"result":{"state":…}}`), a `state.changed` notification
+/// (`{"method":"state.changed","params":{"state":…}}`), or the
+/// `session.info` response (id 3 — it also carries a `state` field, so it
+/// must be matched by id before the generic result-state fallback).
 fn message_state(msg: &serde_json::Value) -> Msg {
     match msg.get("method").and_then(|m| m.as_str()) {
         Some("state.changed") => msg
@@ -168,6 +180,17 @@ fn message_state(msg: &serde_json::Value) -> Msg {
             .unwrap_or(Msg::Other),
         Some("session.exited") => Msg::Exited,
         Some(_) => Msg::Other,
+        None if msg.get("id").and_then(|i| i.as_u64()) == Some(3) => {
+            let field = |key: &str| {
+                msg.pointer(&format!("/result/{key}"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            };
+            Msg::Meta {
+                model: field("model"),
+                subscription: field("subscription"),
+            }
+        }
         None => msg
             .pointer("/result/state")
             .and_then(|s| s.as_str())
@@ -226,6 +249,7 @@ mod tests {
                 .write_all(
                     b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"state\":\"working\",\"since\":\"x\",\"source\":\"boot\"}}\n\
                       {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"subscribed\":true}}\n\
+                      {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"harness\":\"claude\",\"state\":\"working\",\"model\":\"fable\",\"subscription\":\"work\",\"attachments\":0}}\n\
                       {\"jsonrpc\":\"2.0\",\"method\":\"state.changed\",\"params\":{\"state\":\"idle\",\"prev\":\"working\",\"source\":\"screen\",\"ts\":\"x\"}}\n\
                       {\"jsonrpc\":\"2.0\",\"method\":\"session.exited\",\"params\":{\"exit_code\":0}}\n",
                 )
@@ -244,6 +268,9 @@ mod tests {
         let snap = sessions.snapshot();
         let pane = snap.panes.iter().find(|p| p.id == pane_id).unwrap();
         assert_eq!(pane.agent_state.as_deref(), Some("idle"));
+        // session.info's model/subscription land on the pane (badges).
+        assert_eq!(pane.agent_model.as_deref(), Some("fable"));
+        assert_eq!(pane.agent_subscription.as_deref(), Some("work"));
     }
 
     #[tokio::test]

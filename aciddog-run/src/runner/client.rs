@@ -72,6 +72,8 @@ pub fn list_sessions(dirs: &Dirs, json_output: bool) -> Result<()> {
                     "socket": s.socket,
                     "started_at": s.started_at,
                     "version": s.aciddog_run_version,
+                    "model": s.model,
+                    "subscription": s.subscription,
                     "agent_name": s.agent_name,
                     "pinned": s.pinned,
                     "mail_worker": s.mail_worker,

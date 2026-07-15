@@ -820,6 +820,21 @@ body.pane-dragging .pane-frame-head {
   flex: 0 0 auto;
 }
 
+/* Harness / model / subscription chips in an agent pane's header. */
+.pane-frame-agent-meta {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--fg-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 12ch;
+}
+
 /* ----- new-workspace inline form (sidebar) ------------------------------ */
 .ws-add-form {
   display: flex;

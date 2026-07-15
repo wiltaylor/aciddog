@@ -256,6 +256,24 @@ export default function PaneGrid(props: { session: SessionStore; tabId: string }
                         value={paneTitle(state, paneId)}
                         onRename={(title) => void props.session.renamePane(paneId, title)}
                       />
+                      <Show when={pane()!.agent}>
+                        <span class="pane-frame-agent-meta col-mono" title="harness">
+                          {pane()!.agent}
+                        </span>
+                        <Show when={pane()!.agent_model}>
+                          <span class="pane-frame-agent-meta col-mono" title="model">
+                            {pane()!.agent_model}
+                          </span>
+                        </Show>
+                        <Show when={pane()!.agent_subscription}>
+                          <span
+                            class="pane-frame-agent-meta col-mono"
+                            title="subscription account"
+                          >
+                            {pane()!.agent_subscription}
+                          </span>
+                        </Show>
+                      </Show>
                       <Show when={pane()!.agent && state.agentStates[paneId]}>
                         <span class="pane-frame-agent-state">
                           <Badge tone={agentBadge(state.agentStates[paneId]).tone} dot>

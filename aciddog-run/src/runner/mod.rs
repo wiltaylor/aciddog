@@ -317,6 +317,8 @@ fn run_host(
         interactive: true,
         capabilities: plan.capabilities,
         agent_name: agent_name.map(str::to_string),
+        model: (!model.is_empty()).then(|| model.to_string()),
+        subscription: subscription.map(str::to_string),
     });
 
     let attachments = Arc::new(terminal::Attachments::new(
@@ -356,6 +358,8 @@ fn run_host(
             socket: socket_path.display().to_string(),
             started_at,
             aciddog_run_version: env!("CARGO_PKG_VERSION").to_string(),
+            model: (!model.is_empty()).then(|| model.to_string()),
+            subscription: subscription.map(str::to_string),
             agent_name: agent_name.map(str::to_string),
             pinned,
             mail_worker,

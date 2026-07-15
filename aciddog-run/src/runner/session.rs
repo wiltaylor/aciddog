@@ -23,6 +23,12 @@ pub struct SessionMeta {
     /// Workspace agent-definition tag from `run --agent-name`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
+    /// `run --model` value; None = the harness's own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// subman account from `run --subscription`; None = the active login.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

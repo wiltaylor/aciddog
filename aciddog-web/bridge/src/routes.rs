@@ -377,6 +377,12 @@ pub(crate) struct RunnerSession {
     harness: String,
     pub(crate) cwd: String,
     started_at: String,
+    /// `run --model` value; absent = the harness default.
+    #[serde(default)]
+    model: Option<String>,
+    /// subman account from `run --subscription`; absent = the active login.
+    #[serde(default)]
+    subscription: Option<String>,
     /// Workspace agent-definition tag from `run --agent-name`.
     #[serde(default)]
     pub(crate) agent_name: Option<String>,
@@ -1566,6 +1572,8 @@ mod tests {
             harness: "claude".into(),
             cwd: "/workspace".into(),
             started_at: "now".into(),
+            model: None,
+            subscription: None,
             agent_name: Some(name.into()),
             pinned,
             mail_worker: false,

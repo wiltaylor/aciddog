@@ -45,6 +45,10 @@ export interface Pane {
   agent?: string; // harness name when the pane runs `aciddog-run run <harness>`
   agent_state?: AgentState;
   agent_session_pid?: number;
+  // Session metadata from the agent monitor's session.info fetch: the
+  // `--model` and `--subscription` the session runs with (header badges).
+  agent_model?: string | null;
+  agent_subscription?: string | null;
 }
 
 export interface RunnerSession {
@@ -52,6 +56,10 @@ export interface RunnerSession {
   harness: string;
   cwd: string;
   started_at: string;
+  // `run --model`; null = the harness default.
+  model?: string | null;
+  // subman account from `run --subscription`; null = the active login.
+  subscription?: string | null;
   // Workspace agent-definition tag (`aciddog-run run --agent-name`).
   agent_name?: string | null;
   pinned: boolean;

@@ -104,6 +104,13 @@ pub struct Pane {
     /// aciddog-run daemon pid when this pane is attached to an existing session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_session_pid: Option<u32>,
+    /// The session's `--model`, reported by the agent monitor's
+    /// session.info fetch (badge in the pane header).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    /// The session's `--subscription` account, same source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_subscription: Option<String>,
 }
 
 /// The `GET /api/state` body (see `src/api/types.ts`).
@@ -726,6 +733,9 @@ impl Sessions {
                 // settles; the monitor task corrects this shortly.
                 agent_state: req.agent.as_ref().map(|_| "working".to_string()),
                 agent_session_pid: attached_agent.as_ref().map(|v| v.1),
+                // Filled by the monitor task's session.info fetch.
+                agent_model: None,
+                agent_subscription: None,
             }
         };
 
@@ -877,6 +887,31 @@ impl Sessions {
             "agent_state",
             serde_json::json!({ "pane_id": pane_id, "state": state }),
         );
+    }
+
+    /// Record an agent pane's session metadata (model/subscription from the
+    /// monitor's session.info fetch — once per connection). Publishes
+    /// `state_changed` so clients refetch the snapshot the badges read from.
+    pub fn set_agent_meta(
+        &self,
+        pane_id: &str,
+        model: Option<String>,
+        subscription: Option<String>,
+    ) {
+        {
+            let mut s = self.state.lock().unwrap();
+            let Some(pane) = s.panes.iter_mut().find(|p| p.id == pane_id) else {
+                return;
+            };
+            if pane.agent.is_none()
+                || (pane.agent_model == model && pane.agent_subscription == subscription)
+            {
+                return;
+            }
+            pane.agent_model = model;
+            pane.agent_subscription = subscription;
+        }
+        self.emit_state_changed("agent_meta");
     }
 
     pub fn close_pane(&self, pane_id: &str) -> Result<(), SessionError> {
