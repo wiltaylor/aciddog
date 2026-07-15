@@ -58,6 +58,10 @@ pub enum Command {
         /// A specific account instead of the active one (requires a provider)
         #[arg(long)]
         name: Option<String>,
+        /// Every stored account, not just the active ones (parked accounts
+        /// read their snapshot tokens, which may be stale)
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
     },
     /// Materialize an account's credentials into a session-private config
     /// dir for per-session isolation (claude/openai only); prints the env

@@ -95,7 +95,10 @@ pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bo
     }
 
     // Claude state: prefer an existing config-dir copy, else the legacy
-    // home-root file. Missing is fine (fresh install).
+    // home-root file. Missing is fine (fresh install). The copy carries the
+    // ACTIVE login's identity (oauthAccount/userID — what /status shows),
+    // so overwrite it with this account's snapshot: the session must
+    // display the account it actually runs as.
     if id == ProviderId::Claude {
         let source = [
             real_cfg.join(CLAUDE_STATE_FILE),
@@ -104,7 +107,9 @@ pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bo
         .into_iter()
         .find(|p| p.is_file());
         if let Some(source) = source {
-            store::copy_file_private(&source, &session_cfg.join(CLAUDE_STATE_FILE))?;
+            let target = session_cfg.join(CLAUDE_STATE_FILE);
+            store::copy_file_private(&source, &target)?;
+            patch_claude_identity(dirs, name, &target)?;
         }
     }
 
@@ -127,6 +132,30 @@ pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bo
         println!("{}={env_value}", spec.env_var);
     }
     Ok(())
+}
+
+/// Overwrite the session state file's identity keys with the account's
+/// snapshot (written by `swap::sync_back` at import/login/switch time).
+/// Accounts predating the identity snapshot keep the copied identity.
+fn patch_claude_identity(dirs: &Dirs, name: &str, state_path: &Path) -> Result<()> {
+    let identity_path = dirs.account_dir("claude", name).join("identity.json");
+    let Ok(identity) = std::fs::read(&identity_path) else {
+        return Ok(());
+    };
+    let Ok(serde_json::Value::Object(identity)) = serde_json::from_slice(&identity) else {
+        return Ok(());
+    };
+    let bytes = std::fs::read(state_path)
+        .with_context(|| format!("failed to read {}", state_path.display()))?;
+    let Ok(mut state) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(()); // corrupt state copy: leave it for claude to handle
+    };
+    if let Some(obj) = state.as_object_mut() {
+        for (key, value) in identity {
+            obj.insert(key, value);
+        }
+    }
+    store::write_private(state_path, serde_json::to_string(&state)?.as_bytes())
 }
 
 pub fn collect(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path) -> Result<()> {

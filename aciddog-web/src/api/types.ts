@@ -287,6 +287,9 @@ export interface SubmanUsageWindow {
 export interface SubmanUsageReport {
   provider: SubmanProvider;
   name: string;
+  // Whether this account is the provider's active one (reports cover every
+  // account; the topbar pill shows active ones only).
+  active: boolean;
   ok: boolean;
   plan: string | null;
   windows: SubmanUsageWindow[];

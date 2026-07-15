@@ -29,6 +29,9 @@ pub struct ProviderUsage {
 pub struct UsageReport {
     pub provider: String,
     pub name: String,
+    /// Whether this account is the provider's active one (the UI pill
+    /// filters on it when reports cover every account).
+    pub active: bool,
     pub ok: bool,
     pub plan: Option<String>,
     pub windows: Vec<UsageWindow>,
@@ -36,13 +39,15 @@ pub struct UsageReport {
     pub fetched_at: String,
 }
 
-/// `usage [<provider>] [--name N]` — default target is the active account of
-/// each provider (all four when no provider is given).
+/// `usage [<provider>] [--name N | --all]` — default target is the active
+/// account of each provider (all four when no provider is given); `--all`
+/// reports every stored account, parked ones from their snapshots.
 pub fn run(
     dirs: &Dirs,
     config: &Config,
     provider: Option<ProviderId>,
     name: Option<String>,
+    all: bool,
     json: bool,
 ) -> Result<()> {
     if name.is_some() && provider.is_none() {
@@ -58,52 +63,68 @@ pub fn run(
         if provider.is_some_and(|p| p != id) {
             continue;
         }
-        let target = match &name {
-            Some(n) => Some(n.clone()),
-            None => store::active_name(&state, id).map(str::to_string),
+        let targets: Vec<String> = if all {
+            store::list_accounts(dirs, Some(id))?
+                .into_iter()
+                .map(|m| m.name)
+                .collect()
+        } else {
+            match &name {
+                Some(n) => vec![n.clone()],
+                None => store::active_name(&state, id)
+                    .map(str::to_string)
+                    .into_iter()
+                    .collect(),
+            }
         };
-        let Some(account) = target else {
-            // Sweeping all providers: silently skip ones with nothing active.
-            // An explicit provider with no active account is worth a report.
-            if provider.is_some() {
+        if targets.is_empty() {
+            // Sweeping all providers: silently skip ones with nothing to
+            // report. An explicit provider with no active account is worth
+            // a report (unless --all, where empty just means no accounts).
+            if provider.is_some() && !all {
                 reports.push(error_report(id, "-", "no active account"));
             }
             continue;
-        };
-        if !store::account_exists(dirs, id, &account) {
-            reports.push(error_report(id, &account, "no such account"));
-            continue;
         }
-        let is_active = store::active_name(&state, id) == Some(account.as_str());
-        // Active accounts read the live files (freshest tokens); parked ones
-        // read their snapshot. zai always reads its snapshot (no live files).
-        let root = if is_active && id != ProviderId::Zai {
-            dirs.home.clone()
-        } else {
-            store::files_dir(dirs, id, &account)
-        };
-        let plan_hint = store::load_meta(dirs, id, &account)
-            .ok()
-            .and_then(|m| m.plan);
-        let url_override = config.overrides(id.name()).usage_url;
-        let report =
-            match crate::providers::fetch_usage(id, &client, &root, url_override.as_deref()) {
-                Ok(u) => UsageReport {
-                    provider: id.name().to_string(),
-                    name: account,
-                    ok: true,
-                    plan: u.plan.or(plan_hint),
-                    windows: u.windows,
-                    error: None,
-                    fetched_at: store::now_iso(),
-                },
-                Err(e) => {
-                    let mut r = error_report(id, &account, &format!("{e:#}"));
-                    r.plan = plan_hint;
-                    r
-                }
+        for account in targets {
+            if !store::account_exists(dirs, id, &account) {
+                reports.push(error_report(id, &account, "no such account"));
+                continue;
+            }
+            let is_active = store::active_name(&state, id) == Some(account.as_str());
+            // Active accounts read the live files (freshest tokens); parked
+            // ones read their snapshot. zai always reads its snapshot (no
+            // live files).
+            let root = if is_active && id != ProviderId::Zai {
+                dirs.home.clone()
+            } else {
+                store::files_dir(dirs, id, &account)
             };
-        reports.push(report);
+            let plan_hint = store::load_meta(dirs, id, &account)
+                .ok()
+                .and_then(|m| m.plan);
+            let url_override = config.overrides(id.name()).usage_url;
+            let report =
+                match crate::providers::fetch_usage(id, &client, &root, url_override.as_deref()) {
+                    Ok(u) => UsageReport {
+                        provider: id.name().to_string(),
+                        name: account,
+                        active: is_active,
+                        ok: true,
+                        plan: u.plan.or(plan_hint),
+                        windows: u.windows,
+                        error: None,
+                        fetched_at: store::now_iso(),
+                    },
+                    Err(e) => {
+                        let mut r = error_report(id, &account, &format!("{e:#}"));
+                        r.plan = plan_hint;
+                        r.active = is_active;
+                        r
+                    }
+                };
+            reports.push(report);
+        }
     }
 
     if json {
@@ -156,6 +177,7 @@ fn error_report(id: ProviderId, name: &str, error: &str) -> UsageReport {
     UsageReport {
         provider: id.name().to_string(),
         name: name.to_string(),
+        active: false,
         ok: false,
         plan: None,
         windows: Vec::new(),

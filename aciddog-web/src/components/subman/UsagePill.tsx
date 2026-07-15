@@ -12,7 +12,7 @@ export default function UsagePill(props: { onOpen: () => void }) {
 
   const segments = createMemo(() =>
     usageReports()
-      .filter((r) => r.ok && r.windows.length > 0)
+      .filter((r) => r.active && r.ok && r.windows.length > 0)
       .map((r) => {
         const w = r.windows.reduce((a, b) => (b.used_pct > a.used_pct ? b : a));
         return { provider: r.provider, name: r.name, window: w };
@@ -21,6 +21,7 @@ export default function UsagePill(props: { onOpen: () => void }) {
 
   const title = createMemo(() =>
     usageReports()
+      .filter((r) => r.active)
       .map((r) =>
         r.ok
           ? `${r.provider}/${r.name}: ${r.windows

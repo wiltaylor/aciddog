@@ -15,22 +15,42 @@ const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 /// Code itself.
 const USER_AGENT: &str = "claude-code/2.1.206";
 
+/// Claude's top-level state file (`.claude.json`): newer installs keep it
+/// inside the config dir, older ones at the home root.
+pub fn state_file(home: &Path) -> Option<std::path::PathBuf> {
+    [home.join(".claude/.claude.json"), home.join(".claude.json")]
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// The account identity claude displays (/status email, organization):
+/// `oauthAccount` + `userID` from the state file. Snapshotted per account
+/// so isolated sessions can show the account they actually run as.
+pub fn read_identity(home: &Path) -> Option<Value> {
+    let bytes = std::fs::read(state_file(home)?).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let mut out = serde_json::Map::new();
+    for key in ["oauthAccount", "userID"] {
+        if let Some(val) = v.get(key).filter(|val| !val.is_null()) {
+            out.insert(key.to_string(), val.clone());
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
 pub fn describe(home: &Path) -> (Option<String>, Option<String>) {
     let plan = read_creds(home).ok().and_then(|c| {
         c["claudeAiOauth"]["subscriptionType"]
             .as_str()
             .map(str::to_string)
     });
-    // ~/.claude.json mixes account info with project history — read the
+    // The state file mixes account info with project history — read the
     // email for the label, never swap the file.
-    let label = std::fs::read(home.join(".claude.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| {
-            v["oauthAccount"]["emailAddress"]
-                .as_str()
-                .map(str::to_string)
-        });
+    let label = read_identity(home).and_then(|v| {
+        v["oauthAccount"]["emailAddress"]
+            .as_str()
+            .map(str::to_string)
+    });
     (label, plan)
 }
 

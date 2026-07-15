@@ -506,10 +506,13 @@ export const pkgUndeploy = (
 export const submanAccounts = () =>
   apiGet<{ accounts: SubmanAccount[] }>('/api/subman/accounts', {}).then((r) => r.accounts ?? []);
 
+// Usage reports for every stored account (parked accounts read their
+// snapshot tokens server-side; the pill filters to active ones).
 export const submanUsage = (provider?: string) =>
-  apiGet<{ reports: SubmanUsageReport[] }>('/api/subman/usage', provider ? { provider } : {}).then(
-    (r) => r.reports ?? [],
-  );
+  apiGet<{ reports: SubmanUsageReport[] }>('/api/subman/usage', {
+    all: 'true',
+    ...(provider ? { provider } : {}),
+  }).then((r) => r.reports ?? []);
 
 export const submanSwitch = (provider: string, name: string) =>
   post<{ output: string }>('/api/subman/switch', { provider, name });

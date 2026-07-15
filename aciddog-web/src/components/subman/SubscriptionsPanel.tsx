@@ -248,7 +248,7 @@ export default function SubscriptionsPanel(props: {
                             </Show>
                           </td>
                           <td class="sub-usage-cell">
-                            <UsageBars report={usageFor(provider, a.name)} active={a.active} />
+                            <UsageBars report={usageFor(provider, a.name)} />
                           </td>
                           <td>
                             <span class="plug-actions">
@@ -299,49 +299,48 @@ export default function SubscriptionsPanel(props: {
   );
 }
 
-// Per-window usage bars for the account's usage report. Only the active
-// account is fetched (parked snapshots may hold stale tokens).
-function UsageBars(props: { report?: SubmanUsageReport; active: boolean }) {
+// Per-window usage bars for the account's usage report. Every account gets
+// one (parked accounts are fetched from their snapshots server-side; a
+// stale token shows as "unavailable" with the reason in the tooltip).
+function UsageBars(props: { report?: SubmanUsageReport }) {
   return (
-    <Show when={props.active} fallback={<span class="sub-muted">—</span>}>
-      <Show when={props.report} fallback={<span class="sub-muted">…</span>}>
-        {(report) => (
-          <Show
-            when={report().ok}
-            fallback={
-              <span class="sub-usage-error" title={report().error ?? undefined}>
-                unavailable
-              </span>
-            }
-          >
-            <div class="sub-usage">
-              <For each={report().windows}>
-                {(w) => (
-                  <div
-                    class="sub-usage-row"
-                    title={
-                      w.resets_at ? `Resets ${new Date(w.resets_at).toLocaleString()}` : undefined
-                    }
-                  >
-                    <span class="sub-usage-label">{w.label}</span>
-                    <div class="sub-usage-bar">
-                      <div
-                        class="sub-usage-fill"
-                        classList={{
-                          'is-warning': w.used_pct >= 70 && w.used_pct < 90,
-                          'is-danger': w.used_pct >= 90,
-                        }}
-                        style={{ width: `${Math.min(100, Math.max(0, w.used_pct))}%` }}
-                      />
-                    </div>
-                    <span class="sub-usage-pct col-mono">{Math.round(w.used_pct)} %</span>
+    <Show when={props.report} fallback={<span class="sub-muted">…</span>}>
+      {(report) => (
+        <Show
+          when={report().ok}
+          fallback={
+            <span class="sub-usage-error" title={report().error ?? undefined}>
+              unavailable
+            </span>
+          }
+        >
+          <div class="sub-usage">
+            <For each={report().windows}>
+              {(w) => (
+                <div
+                  class="sub-usage-row"
+                  title={
+                    w.resets_at ? `Resets ${new Date(w.resets_at).toLocaleString()}` : undefined
+                  }
+                >
+                  <span class="sub-usage-label">{w.label}</span>
+                  <div class="sub-usage-bar">
+                    <div
+                      class="sub-usage-fill"
+                      classList={{
+                        'is-warning': w.used_pct >= 70 && w.used_pct < 90,
+                        'is-danger': w.used_pct >= 90,
+                      }}
+                      style={{ width: `${Math.min(100, Math.max(0, w.used_pct))}%` }}
+                    />
                   </div>
-                )}
-              </For>
-            </div>
-          </Show>
-        )}
-      </Show>
+                  <span class="sub-usage-pct col-mono">{Math.round(w.used_pct)} %</span>
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
+      )}
     </Show>
   );
 }

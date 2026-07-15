@@ -67,12 +67,17 @@ fn run(cli: Cli) -> Result<i32> {
         Command::Active { provider } => {
             ops::active(&dirs, opt_provider(provider.as_deref())?, cli.json)?;
         }
-        Command::Usage { provider, name } => {
+        Command::Usage {
+            provider,
+            name,
+            all,
+        } => {
             usage::run(
                 &dirs,
                 &config,
                 opt_provider(provider.as_deref())?,
                 name,
+                all,
                 cli.json,
             )?;
         }

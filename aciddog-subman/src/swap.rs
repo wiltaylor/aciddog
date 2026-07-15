@@ -70,7 +70,20 @@ fn has_credential_content(root: &Path, id: ProviderId, spec: &CredPath) -> bool 
 /// Copy the live credential files into an account's snapshot. Stale glob
 /// matches in the snapshot are dropped so it always mirrors live exactly;
 /// a live `File` entry that is missing keeps its previous snapshot (warn).
+/// Callers guarantee the live login IS this account (import/login/
+/// switch-away), so the display identity is snapshotted alongside.
 pub fn sync_back(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
+    // Claude keeps what /status shows (oauthAccount/userID) in its state
+    // file, which subman never swaps — snapshot it so `materialize` can
+    // patch isolated sessions to display the account they run as.
+    if id == ProviderId::Claude
+        && let Some(identity) = crate::providers::claude::read_identity(&dirs.home)
+    {
+        store::write_private(
+            &dirs.account_dir(id.name(), name).join("identity.json"),
+            serde_json::to_string_pretty(&identity)?.as_bytes(),
+        )?;
+    }
     let files = store::files_dir(dirs, id, name);
     for spec in cred_paths(id) {
         let live = resolve(&dirs.home, spec);
@@ -507,6 +520,44 @@ mod tests {
             std::fs::read_to_string(d.home.join(".claude/.credentials.json")).unwrap(),
             "MINE"
         );
+    }
+
+    /// An isolated session must display the account it runs as: materialize
+    /// copies the live state file (which carries the ACTIVE login's
+    /// oauthAccount) and patches in the account's own snapshot.
+    #[test]
+    fn materialized_session_shows_its_own_identity() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let d = dirs(&tmp);
+        // Log in as A, adopt as account "a".
+        write_live_claude(&d, "TOKEN-A");
+        std::fs::write(
+            d.home.join(".claude.json"),
+            r#"{"userID":"user-a","oauthAccount":{"emailAddress":"a@example.com"}}"#,
+        )
+        .unwrap();
+        import(&d, ProviderId::Claude, "a").unwrap();
+        // Re-login by hand as B, adopt as "b" — now the active login.
+        write_live_claude(&d, "TOKEN-B");
+        std::fs::write(
+            d.home.join(".claude.json"),
+            r#"{"userID":"user-b","oauthAccount":{"emailAddress":"b@example.com"}}"#,
+        )
+        .unwrap();
+        import(&d, ProviderId::Claude, "b").unwrap();
+
+        // A session pinned to "a" gets a's token AND a's identity.
+        let session = tmp.path().join("session");
+        crate::isolate::materialize(&d, ProviderId::Claude, "a", &session, false).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(session.join(".claude/.credentials.json")).unwrap(),
+            "TOKEN-A"
+        );
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(session.join(".claude/.claude.json")).unwrap())
+                .unwrap();
+        assert_eq!(state["oauthAccount"]["emailAddress"], "a@example.com");
+        assert_eq!(state["userID"], "user-a");
     }
 
     #[test]

@@ -161,9 +161,13 @@ pub async fn accounts_handler(
 pub struct UsageQ {
     #[serde(default)]
     provider: Option<String>,
+    /// Report every stored account, not just the active ones (parked
+    /// accounts read their snapshot tokens).
+    #[serde(default)]
+    all: bool,
 }
 
-/// GET /api/subman/usage[?provider=…] — usage reports for active accounts.
+/// GET /api/subman/usage[?provider=…][&all=true] — usage reports.
 pub async fn usage_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -178,6 +182,9 @@ pub async fn usage_handler(
     {
         validate_provider(p)?;
         args.push(p);
+    }
+    if q.all {
+        args.push("--all");
     }
     args.push("--json");
     let out = run_subman(&state.cfg, &args, None, USAGE_TIMEOUT).await?;
