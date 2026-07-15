@@ -38,6 +38,9 @@ pub struct Ctx<'a> {
     pub sub: Option<SubTarget>,
     /// Cached overlay root for the sub target (acts as `home` in Targets).
     overlay_root: Option<PathBuf>,
+    /// Project scope only: hide deployed paths from `git status` via the
+    /// repo's info/exclude when the root is inside a git work tree.
+    pub git_exclude: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -52,7 +55,13 @@ impl<'a> Ctx<'a> {
             project_root,
             sub: None,
             overlay_root: None,
+            git_exclude: true,
         })
+    }
+
+    pub fn with_git_exclude(mut self, on: bool) -> Self {
+        self.git_exclude = on;
+        self
     }
 
     pub fn new_sub(dirs: &'a Dirs, harness: HarnessId, account: &str) -> Result<Self> {
@@ -75,6 +84,7 @@ impl<'a> Ctx<'a> {
                 account: account.to_string(),
             }),
             overlay_root: Some(overlay_root),
+            git_exclude: true,
         })
     }
 
@@ -628,6 +638,28 @@ pub fn deploy_one(
     let mut state = DeployState::load(&state_path)?;
     let report = apply(&plan, manifest, &mut state, via, force)?;
     state.save(&state_path)?;
+
+    // Inside a git checkout/worktree, hide what we just wrote (plus our own
+    // bookkeeping dir) from `git status` — packages are managed artifacts,
+    // promoted upstream via the package repo, not committed to the project.
+    if ctx.scope == Scope::Project && ctx.git_exclude {
+        let mut dests: Vec<PathBuf> = plan
+            .actions
+            .iter()
+            .map(|a| match &a.action {
+                Action::CopyDir { dst, .. }
+                | Action::CopyFile { dst, .. }
+                | Action::WriteFile { dst, .. } => dst.clone(),
+                Action::MergeSettings { file, .. } => file.clone(),
+            })
+            .collect();
+        dests.push(ctx.project_root.join(".aciddog-pkg"));
+        match super::deploy::gitexclude::ensure_excluded(&ctx.project_root, &dests) {
+            Ok(0) => {}
+            Ok(n) => println!("git-exclude: {n} pattern(s) added to info/exclude"),
+            Err(e) => eprintln!("warning: git exclude failed: {e}"),
+        }
+    }
 
     for w in &report.warnings {
         eprintln!("warning: {w}");

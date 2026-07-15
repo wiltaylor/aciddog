@@ -501,3 +501,66 @@ fn sync_converges_to_declared_set() {
     let lock = std::fs::read_to_string(base.join("xdg/config/user.lock.wcl")).unwrap_or_default();
     assert!(!lock.contains("package \""), "{lock}");
 }
+
+#[test]
+fn project_deploy_into_git_checkout_is_excluded() {
+    let w = World::new();
+    w.pkg().args(["repo", "add", &w.url()]).assert().success();
+
+    // Make the project cwd a git checkout with a worktree-style common dir.
+    git(&w.cwd, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(w.cwd.join("README.md"), "x").unwrap();
+    git(&w.cwd, &["add", "."]);
+    git(&w.cwd, &["commit", "--quiet", "-m", "init"]);
+
+    w.pkg()
+        .args([
+            "install", "base-skills", "--scope", "project", "--harness", "claude",
+        ])
+        .assert()
+        .success();
+
+    let exclude = std::fs::read_to_string(w.cwd.join(".git/info/exclude")).unwrap();
+    assert!(exclude.contains("# aciddog-pkg deployed packages"), "{exclude}");
+    assert!(exclude.contains("/.claude/"), "{exclude}");
+    assert!(exclude.contains("/.aciddog-pkg/"), "{exclude}");
+
+    // Deployed artifacts are invisible to git status.
+    let out = Command::new("git")
+        .args(["-C"])
+        .arg(&w.cwd)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    let status = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !status.contains(".claude") && !status.contains(".aciddog-pkg"),
+        "{status}"
+    );
+
+    // Idempotent: redeploy adds no duplicate lines.
+    w.pkg()
+        .args(["deploy", "base-skills", "--scope", "project", "--harness", "claude"])
+        .assert()
+        .success();
+    let exclude2 = std::fs::read_to_string(w.cwd.join(".git/info/exclude")).unwrap();
+    assert_eq!(exclude, exclude2);
+
+    // Opt-out flag: a fresh repo stays untouched.
+    let other = w.cwd.parent().unwrap().join("project2");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "--quiet", "--initial-branch=main"]);
+    let mut cmd = w.pkg();
+    cmd.current_dir(&other);
+    cmd.args([
+        "install", "base-skills", "--scope", "project", "--harness", "claude",
+        "--no-git-exclude",
+    ])
+    .assert()
+    .success();
+    assert_eq!(
+        std::fs::read_to_string(other.join(".git/info/exclude")).unwrap_or_default()
+            .contains("aciddog-pkg"),
+        false
+    );
+}

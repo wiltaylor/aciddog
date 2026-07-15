@@ -52,9 +52,11 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
             harnesses,
             account,
             no_deploy,
+            no_git_exclude,
         } => {
             no_json(json)?;
-            let ctx = make_ctx(dirs, parse_scope(&scope), &harnesses, account.as_deref())?;
+            let ctx = make_ctx(dirs, parse_scope(&scope), &harnesses, account.as_deref())?
+                .with_git_exclude(!no_git_exclude);
             ops::install(&ctx, &package, &harnesses, no_deploy, "direct")
         }
         Command::Remove {
@@ -72,13 +74,15 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
         Command::Update {
             packages,
             dry_run,
+            no_git_exclude,
             scope,
             harnesses,
             account,
         } => {
             no_json(json)?;
             let scope = scope_or(scope.as_deref(), detect_scope());
-            let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?;
+            let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?
+                .with_git_exclude(!no_git_exclude);
             ops::update(&ctx, &packages, dry_run)
         }
         Command::Deploy {
@@ -89,9 +93,11 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
             dry_run,
             strict,
             force,
+            no_git_exclude,
         } => {
             no_json(json)?;
-            let ctx = make_ctx(dirs, parse_scope(&scope), &harnesses, account.as_deref())?;
+            let ctx = make_ctx(dirs, parse_scope(&scope), &harnesses, account.as_deref())?
+                .with_git_exclude(!no_git_exclude);
             ops::deploy_cmd(&ctx, &packages, &harnesses, dry_run, strict, force)
         }
         Command::Undeploy {
@@ -113,10 +119,12 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
             account,
             dry_run,
             empty_ok,
+            no_git_exclude,
         } => {
             no_json(json)?;
             let scope = scope_or(scope.as_deref(), detect_scope());
-            let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?;
+            let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?
+                .with_git_exclude(!no_git_exclude);
             ops::sync(&ctx, &specs, &harnesses, dry_run, empty_ok)
         }
         Command::Sub(sub) => match sub {

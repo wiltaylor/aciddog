@@ -63,6 +63,10 @@ pub enum Command {
         account: Option<String>,
         #[arg(long)]
         no_deploy: bool,
+        /// Project scope: skip adding deployed paths to the repo's git
+        /// info/exclude
+        #[arg(long)]
+        no_git_exclude: bool,
     },
     /// Remove a package (undeploy + drop from store and lockfile)
     Remove {
@@ -84,6 +88,10 @@ pub enum Command {
         packages: Vec<String>,
         #[arg(long)]
         dry_run: bool,
+        /// Project scope: skip adding deployed paths to the repo's git
+        /// info/exclude
+        #[arg(long)]
+        no_git_exclude: bool,
         /// Default: project when the cwd has .aciddog-pkg/, else user
         #[arg(long, value_parser = ["user", "project", "sub"])]
         scope: Option<String>,
@@ -112,6 +120,10 @@ pub enum Command {
         /// Overwrite files/settings the user has edited since deploy
         #[arg(long)]
         force: bool,
+        /// Project scope: skip adding deployed paths to the repo's git
+        /// info/exclude
+        #[arg(long)]
+        no_git_exclude: bool,
     },
     /// Undeploy packages from harnesses
     Undeploy {
@@ -145,6 +157,10 @@ pub enum Command {
         /// Allow an empty SPECS list (removes every package at the scope)
         #[arg(long)]
         empty_ok: bool,
+        /// Project scope: skip adding deployed paths to the repo's git
+        /// info/exclude
+        #[arg(long)]
+        no_git_exclude: bool,
     },
     /// Per-subscription package targets (harness + account overlays)
     #[command(subcommand)]
