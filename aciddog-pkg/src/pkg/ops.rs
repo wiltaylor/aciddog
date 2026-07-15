@@ -1149,25 +1149,7 @@ pub fn doctor(ctx: &Ctx, matrix: bool) -> Result<()> {
 // ---- scaffolding -------------------------------------------------------------
 
 pub fn package_new(name: &str) -> Result<()> {
-    let dir = Path::new(name);
-    if dir.exists() {
-        bail!("{name} already exists");
-    }
-    std::fs::create_dir_all(dir.join("skills"))?;
-    std::fs::write(
-        dir.join("package.wcl"),
-        format!(
-            r#"package "{name}" {{
-  version     = "0.1.0"
-  description = "TODO: describe {name}"
-
-  // skill "example" {{
-  //   path = "./skills/example"
-  // }}
-}}
-"#
-        ),
-    )?;
+    super::authoring::scaffold_package(Path::new(name), name)?;
     println!("created {name}/package.wcl");
     Ok(())
 }

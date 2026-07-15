@@ -277,6 +277,23 @@ pub enum RepoCmd {
     List,
     /// Fetch latest manifests for all repositories
     Refresh,
+    /// Dump a repo checkout's full authoring tree (repo.wcl + every
+    /// package manifest); broken packages carry an error instead of failing
+    Inspect {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// Scaffold a new package inside a repo checkout and register it in
+    /// repo.wcl (default location: ./packages/<name>)
+    AddPackage {
+        name: String,
+        /// The repo checkout (must contain repo.wcl)
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Package directory relative to the checkout root
+        #[arg(long)]
+        path: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -305,5 +322,18 @@ pub enum PackageCmd {
     Lint {
         #[arg(default_value = ".")]
         path: PathBuf,
+    },
+    /// Scaffold an item into a package and register it in package.wcl.
+    /// mcps/settings have no backing files — edit package.wcl directly.
+    Add {
+        #[arg(value_parser = ["skill", "agent", "command", "hook"])]
+        kind: String,
+        name: String,
+        /// The package directory (must contain package.wcl)
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Hook event (hooks only)
+        #[arg(long, default_value = "stop")]
+        event: String,
     },
 }

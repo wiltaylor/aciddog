@@ -1,3 +1,4 @@
+pub mod authoring;
 pub mod capability;
 pub mod deploy;
 pub mod gitio;
@@ -33,6 +34,11 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
             RepoCmd::Refresh => {
                 no_json(json)?;
                 ops::repo_refresh(dirs)
+            }
+            RepoCmd::Inspect { path } => authoring::repo_inspect(&path, json),
+            RepoCmd::AddPackage { name, dir, path } => {
+                no_json(json)?;
+                authoring::repo_add_package(&dir, &name, path.as_deref())
             }
         },
         Command::Search { term } => ops::search(dirs, &term, json),
@@ -189,6 +195,12 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
             match pkg {
                 PackageCmd::New { name } => ops::package_new(&name),
                 PackageCmd::Lint { path } => ops::package_lint(&path),
+                PackageCmd::Add {
+                    kind,
+                    name,
+                    dir,
+                    event,
+                } => authoring::package_add_item(&dir, &kind, &name, &event),
             }
         }
         other => anyhow::bail!("unexpected command routed to pkg: {other:?}"),

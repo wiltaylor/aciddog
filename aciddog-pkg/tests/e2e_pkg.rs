@@ -864,3 +864,111 @@ fn adding_an_empty_repository_says_so() {
         .assert()
         .success();
 }
+
+#[test]
+fn repo_inspect_and_authoring_scaffolds() {
+    let w = World::new();
+
+    // Inspect the fixture checkout directly (pure read, no repo add needed).
+    let out = w
+        .pkg()
+        .args(["repo", "inspect", w.fixture.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["name"], "testrepo");
+    let rust_dev = v["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "rust-dev")
+        .unwrap();
+    assert_eq!(rust_dev["version"], "1.2.0");
+    assert_eq!(rust_dev["skills"][0]["name"], "cargo-expert");
+    assert_eq!(
+        rust_dev["skills"][0]["file"],
+        "./skills/cargo-expert/SKILL.md"
+    );
+    assert_eq!(rust_dev["hooks"][0]["event"], "stop");
+    assert_eq!(rust_dev["mcps"][0]["name"], "rust-analyzer");
+    assert!(rust_dev["error"].is_null());
+
+    // A broken package appears with an error, siblings intact.
+    std::fs::write(
+        w.fixture.join("packages/base-skills/package.wcl"),
+        "package \"base-skills\" {\n  version = \"1.0.0\"\n  skill \"gone\" { path = \"./skills/missing\" }\n}\n",
+    )
+    .unwrap();
+    let out = w
+        .pkg()
+        .args(["repo", "inspect", w.fixture.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let broken = v["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "base-skills")
+        .unwrap();
+    assert!(broken["error"].is_string(), "{broken}");
+    assert!(
+        v["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "rust-dev" && p["error"].is_null())
+    );
+
+    // Scaffold a package + items through the CLI, inspect sees them.
+    w.pkg()
+        .args([
+            "repo",
+            "add-package",
+            "fresh",
+            "--dir",
+            w.fixture.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let pkg_dir = w.fixture.join("packages/fresh");
+    w.pkg()
+        .args([
+            "package",
+            "add",
+            "skill",
+            "greeter",
+            "--dir",
+            pkg_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    w.pkg()
+        .args([
+            "package",
+            "add",
+            "hook",
+            "tidy",
+            "--event",
+            "post_tool",
+            "--dir",
+            pkg_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let out = w
+        .pkg()
+        .args(["repo", "inspect", w.fixture.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let fresh = v["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "fresh")
+        .unwrap();
+    assert_eq!(fresh["skills"][0]["name"], "greeter");
+    assert_eq!(fresh["hooks"][0]["event"], "post_tool");
+}
