@@ -60,6 +60,9 @@ pub struct Config {
     /// Git credential store (0700 dir; secrets 0600). Override:
     /// HERDR_WEB_GITCRED_DIR (tests point it at a temp tree).
     pub gitcred_dir: PathBuf,
+    /// Bridge-managed writable package-repo checkouts (authoring drafts),
+    /// one per configured package repo. Override: HERDR_WEB_PKG_DRAFTS_DIR.
+    pub pkg_drafts_dir: PathBuf,
 }
 
 impl Config {
@@ -128,6 +131,15 @@ impl Config {
             .join("aciddog-web/git-credentials"),
         };
 
+        let pkg_drafts_dir = match std::env::var("HERDR_WEB_PKG_DRAFTS_DIR") {
+            Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+            _ => match std::env::var("XDG_DATA_HOME") {
+                Ok(d) if !d.trim().is_empty() => PathBuf::from(d),
+                _ => home.join(".local/share"),
+            }
+            .join("aciddog-web/pkg-drafts"),
+        };
+
         let tunnel_url_file = match std::env::var("HERDR_WEB_TUNNEL_URL_FILE") {
             Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
             _ => webui_dir.join("cloudflared").join("url"),
@@ -176,6 +188,7 @@ impl Config {
             },
             workspaces_dir,
             gitcred_dir,
+            pkg_drafts_dir,
         })
     }
 }

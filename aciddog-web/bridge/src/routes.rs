@@ -169,6 +169,34 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pkg/subs", get(pkg::subs_handler))
         .route("/api/pkg/status", get(pkg::status_handler))
         .route("/api/pkg/promote", post(pkg::promote_handler))
+        .route("/api/pkg/draft/repos", get(crate::pkgdraft::repos_handler))
+        .route(
+            "/api/pkg/draft/ensure",
+            post(crate::pkgdraft::ensure_handler),
+        )
+        .route("/api/pkg/draft/reset", post(crate::pkgdraft::reset_handler))
+        .route("/api/pkg/draft/tree", get(crate::pkgdraft::tree_handler))
+        .route(
+            "/api/pkg/draft/file",
+            get(crate::pkgdraft::file_get_handler),
+        )
+        .route(
+            "/api/pkg/draft/file",
+            post(crate::pkgdraft::file_write_handler),
+        )
+        .route(
+            "/api/pkg/draft/delete",
+            post(crate::pkgdraft::delete_handler),
+        )
+        .route(
+            "/api/pkg/draft/package/new",
+            post(crate::pkgdraft::package_new_handler),
+        )
+        .route(
+            "/api/pkg/draft/item/add",
+            post(crate::pkgdraft::item_add_handler),
+        )
+        .route("/api/pkg/draft/push", post(crate::pkgdraft::push_handler))
         .route("/api/pkg/available", get(pkg::available_handler))
         .route("/api/pkg/info", get(pkg::info_handler))
         .route("/api/pkg/install", post(pkg::install_handler))
