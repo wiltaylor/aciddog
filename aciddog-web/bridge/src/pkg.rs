@@ -138,11 +138,19 @@ fn parse_repo_url(s: &str, fs_root: &Path) -> Result<String, PkgError> {
     )))
 }
 
+/// Harnesses that support per-subscription package overlays: exactly the
+/// ones aciddog-subman can isolate via a config-dir env var (mirrors
+/// subman's provider isolation and aciddog-pkg's sub_capable — keep in
+/// sync). Copilot has a provider but no config-dir isolation; opencode/pi/
+/// omp have no subscription concept.
+pub const SUB_HARNESSES: &[&str] = &["claude", "codex"];
+
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     User,
     Project,
+    Sub,
 }
 
 impl Scope {
@@ -150,25 +158,53 @@ impl Scope {
         match self {
             Scope::User => "user",
             Scope::Project => "project",
+            Scope::Sub => "sub",
         }
     }
 }
 
-/// The scope↔root cross-check: user scope must not carry a workspace root
-/// (silently ignoring a confinement-relevant field is how bugs hide); project
-/// scope requires one, canonicalised + confined + a directory — it becomes
-/// the CLI's CWD, which *is* the write confinement for project deploys.
-fn resolve_scope_dir(
+/// Where a pkg invocation runs and the extra target argv it carries.
+struct ResolvedTarget {
+    cwd: Option<PathBuf>,
+    /// `["--harness", h, "--account", a]` for sub scope, empty otherwise
+    /// (callers add `--scope` themselves).
+    args: Vec<String>,
+}
+
+/// The scope↔field cross-checks, pure and unit-testable (never silently
+/// ignore a field): user scope carries nothing extra; project scope requires
+/// a workspace root, canonicalised + confined + a directory — it becomes the
+/// CLI's CWD, which *is* the write confinement for project deploys; sub
+/// scope requires a sub-capable harness plus an account name and no root.
+fn resolve_target_pure(
     fs_root: &Path,
     scope: Scope,
     workspace_root: &Option<String>,
-) -> Result<Option<PathBuf>, PkgError> {
-    match (scope, workspace_root.as_deref().map(str::trim)) {
-        (Scope::User, None) | (Scope::User, Some("")) => Ok(None),
-        (Scope::User, Some(_)) => Err(PkgError::InvalidInput(
-            "workspace_root is only valid with workspace (project) scope".into(),
-        )),
-        (Scope::Project, Some(d)) if !d.is_empty() => {
+    harness: &Option<String>,
+    account: &Option<String>,
+) -> Result<ResolvedTarget, PkgError> {
+    if scope != Scope::Sub && (harness.is_some() || account.is_some()) {
+        return Err(PkgError::InvalidInput(
+            "harness/account are only valid with subscription (sub) scope".into(),
+        ));
+    }
+    let root = workspace_root.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    match scope {
+        Scope::User => match root {
+            None => Ok(ResolvedTarget {
+                cwd: None,
+                args: Vec::new(),
+            }),
+            Some(_) => Err(PkgError::InvalidInput(
+                "workspace_root is only valid with workspace (project) scope".into(),
+            )),
+        },
+        Scope::Project => {
+            let Some(d) = root else {
+                return Err(PkgError::InvalidInput(
+                    "workspace (project) scope requires workspace_root".into(),
+                ));
+            };
             let p = files::resolve(fs_root, d)?;
             if !p.is_dir() {
                 return Err(PkgError::InvalidInput(format!(
@@ -176,12 +212,71 @@ fn resolve_scope_dir(
                     p.display()
                 )));
             }
-            Ok(Some(p))
+            Ok(ResolvedTarget {
+                cwd: Some(p),
+                args: Vec::new(),
+            })
         }
-        (Scope::Project, _) => Err(PkgError::InvalidInput(
-            "workspace (project) scope requires workspace_root".into(),
-        )),
+        Scope::Sub => {
+            if root.is_some() {
+                return Err(PkgError::InvalidInput(
+                    "workspace_root is only valid with workspace (project) scope".into(),
+                ));
+            }
+            let Some(h) = harness.as_deref() else {
+                return Err(PkgError::InvalidInput(
+                    "subscription scope requires a harness".into(),
+                ));
+            };
+            validate_harness(h)?;
+            if !SUB_HARNESSES.contains(&h) {
+                return Err(PkgError::InvalidInput(format!(
+                    "harness '{h}' cannot host per-subscription packages (no isolated \
+                     config dir); only {} can",
+                    SUB_HARNESSES.join(", ")
+                )));
+            }
+            let Some(a) = account.as_deref() else {
+                return Err(PkgError::InvalidInput(
+                    "subscription scope requires an account".into(),
+                ));
+            };
+            validate_name(a)?;
+            Ok(ResolvedTarget {
+                cwd: None,
+                args: vec![
+                    "--harness".into(),
+                    h.to_string(),
+                    "--account".into(),
+                    a.to_string(),
+                ],
+            })
+        }
     }
+}
+
+/// The full target resolution: pure cross-checks plus, for sub scope, the
+/// subman account-existence check (a helpful 400 instead of a CLI error).
+async fn resolve_target(
+    state: &AppState,
+    scope: Scope,
+    workspace_root: &Option<String>,
+    harness: &Option<String>,
+    account: &Option<String>,
+) -> Result<ResolvedTarget, PkgError> {
+    let target = resolve_target_pure(&state.cfg.fs_root, scope, workspace_root, harness, account)?;
+    if scope == Scope::Sub {
+        let h = harness.as_deref().expect("validated by resolve_target_pure");
+        let a = account.as_deref().expect("validated by resolve_target_pure");
+        let provider = crate::subman::provider_for_harness(h)
+            .expect("sub harnesses always map to a provider");
+        if !crate::subman::account_exists(state, provider, a).await? {
+            return Err(PkgError::InvalidInput(format!(
+                "no {provider} account named '{a}' — add one in Settings → Accounts"
+            )));
+        }
+    }
+    Ok(target)
 }
 
 /// Failure output back to the UI: ANSI-stripped, credentials redacted, tail
@@ -540,22 +635,34 @@ pub struct ScopeQ {
     scope: Scope,
     #[serde(default)]
     workspace_root: Option<String>,
+    /// Sub scope: the pair's harness.
+    #[serde(default)]
+    harness: Option<String>,
+    /// Sub scope: the pair's subscription account.
+    #[serde(default)]
+    account: Option<String>,
 }
 
-/// GET /api/pkg/packages?scope=user|project[&workspace_root=…]
+/// GET /api/pkg/packages?scope=user|project|sub[&workspace_root=…][&harness=…&account=…]
 pub async fn packages_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
     Query(q): Query<ScopeQ>,
 ) -> Result<Json<Value>, ApiError> {
-    let dir = resolve_scope_dir(&state.cfg.fs_root, q.scope, &q.workspace_root)?;
-    let out = run_pkg(
-        &state.cfg,
-        &["list", "--json", "--scope", q.scope.as_str()],
-        dir.as_deref(),
-        FAST_TIMEOUT,
-    )
-    .await?;
+    let target = resolve_target(&state, q.scope, &q.workspace_root, &q.harness, &q.account).await?;
+    let mut args = vec!["list", "--json", "--scope", q.scope.as_str()];
+    args.extend(target.args.iter().map(String::as_str));
+    let out = run_pkg(&state.cfg, &args, target.cwd.as_deref(), FAST_TIMEOUT).await?;
+    Ok(Json(json_result(out)?))
+}
+
+/// GET /api/pkg/subs — every (harness, account) pair with per-subscription
+/// packages installed.
+pub async fn subs_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let out = run_pkg(&state.cfg, &["sub", "list", "--json"], None, FAST_TIMEOUT).await?;
     Ok(Json(json_result(out)?))
 }
 
@@ -610,14 +717,35 @@ pub async fn info_handler(
     Ok(Json(json_result(out)?))
 }
 
+/// Sub scope carries the singular pair fields (`harness`/`account`); the
+/// plural `harnesses` deploy restriction is redundant there and rejected to
+/// keep the two from being confused.
+fn reject_harness_restriction_for_sub(scope: Scope, harnesses: &[String]) -> Result<(), PkgError> {
+    if scope == Scope::Sub && !harnesses.is_empty() {
+        return Err(PkgError::InvalidInput(
+            "sub scope targets exactly its pair's harness — use the singular 'harness' field, \
+             not 'harnesses'"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct InstallBody {
     package: String,
     scope: Scope,
     #[serde(default)]
     workspace_root: Option<String>,
+    /// Deploy restriction (user/project scope).
     #[serde(default)]
     harnesses: Vec<String>,
+    /// Sub scope: the pair's harness.
+    #[serde(default)]
+    harness: Option<String>,
+    /// Sub scope: the pair's subscription account.
+    #[serde(default)]
+    account: Option<String>,
     #[serde(default)]
     no_deploy: bool,
 }
@@ -631,7 +759,15 @@ pub async fn install_handler(
     for h in &body.harnesses {
         validate_harness(h)?;
     }
-    let dir = resolve_scope_dir(&state.cfg.fs_root, body.scope, &body.workspace_root)?;
+    reject_harness_restriction_for_sub(body.scope, &body.harnesses)?;
+    let target = resolve_target(
+        &state,
+        body.scope,
+        &body.workspace_root,
+        &body.harness,
+        &body.account,
+    )
+    .await?;
     let mut args = vec![
         "install",
         body.package.as_str(),
@@ -641,11 +777,12 @@ pub async fn install_handler(
     for h in &body.harnesses {
         args.extend(["--harness", h]);
     }
+    args.extend(target.args.iter().map(String::as_str));
     if body.no_deploy {
         args.push("--no-deploy");
     }
     let _lock = state.pkg_lock.lock().await;
-    let out = run_pkg(&state.cfg, &args, dir.as_deref(), slow(&state.cfg)).await?;
+    let out = run_pkg(&state.cfg, &args, target.cwd.as_deref(), slow(&state.cfg)).await?;
     Ok(Json(json!({ "output": text_result(out)? })))
 }
 
@@ -655,6 +792,12 @@ pub struct RemoveBody {
     scope: Scope,
     #[serde(default)]
     workspace_root: Option<String>,
+    /// Sub scope: the pair's harness.
+    #[serde(default)]
+    harness: Option<String>,
+    /// Sub scope: the pair's subscription account.
+    #[serde(default)]
+    account: Option<String>,
     #[serde(default)]
     keep_files: bool,
 }
@@ -665,18 +808,26 @@ pub async fn remove_handler(
     Json(body): Json<RemoveBody>,
 ) -> Result<Json<Value>, ApiError> {
     validate_pkg_spec(&body.package)?;
-    let dir = resolve_scope_dir(&state.cfg.fs_root, body.scope, &body.workspace_root)?;
+    let target = resolve_target(
+        &state,
+        body.scope,
+        &body.workspace_root,
+        &body.harness,
+        &body.account,
+    )
+    .await?;
     let mut args = vec![
         "remove",
         body.package.as_str(),
         "--scope",
         body.scope.as_str(),
     ];
+    args.extend(target.args.iter().map(String::as_str));
     if body.keep_files {
         args.push("--keep-files");
     }
     let _lock = state.pkg_lock.lock().await;
-    let out = run_pkg(&state.cfg, &args, dir.as_deref(), slow(&state.cfg)).await?;
+    let out = run_pkg(&state.cfg, &args, target.cwd.as_deref(), slow(&state.cfg)).await?;
     Ok(Json(json!({ "output": text_result(out)? })))
 }
 
@@ -687,6 +838,12 @@ pub struct UpdateBody {
     scope: Scope,
     #[serde(default)]
     workspace_root: Option<String>,
+    /// Sub scope: the pair's harness.
+    #[serde(default)]
+    harness: Option<String>,
+    /// Sub scope: the pair's subscription account.
+    #[serde(default)]
+    account: Option<String>,
 }
 
 pub async fn update_handler(
@@ -697,12 +854,20 @@ pub async fn update_handler(
     for p in &body.packages {
         validate_pkg_spec(p)?;
     }
-    let dir = resolve_scope_dir(&state.cfg.fs_root, body.scope, &body.workspace_root)?;
+    let target = resolve_target(
+        &state,
+        body.scope,
+        &body.workspace_root,
+        &body.harness,
+        &body.account,
+    )
+    .await?;
     let mut args = vec!["update"];
     args.extend(body.packages.iter().map(String::as_str));
     args.extend(["--scope", body.scope.as_str()]);
+    args.extend(target.args.iter().map(String::as_str));
     let _lock = state.pkg_lock.lock().await;
-    let out = run_pkg(&state.cfg, &args, dir.as_deref(), slow(&state.cfg)).await?;
+    let out = run_pkg(&state.cfg, &args, target.cwd.as_deref(), slow(&state.cfg)).await?;
     Ok(Json(json!({ "output": text_result(out)? })))
 }
 
@@ -710,11 +875,18 @@ pub async fn update_handler(
 pub struct DeployBody {
     #[serde(default)]
     packages: Vec<String>,
+    /// Deploy restriction (user/project scope).
     #[serde(default)]
     harnesses: Vec<String>,
     scope: Scope,
     #[serde(default)]
     workspace_root: Option<String>,
+    /// Sub scope: the pair's harness.
+    #[serde(default)]
+    harness: Option<String>,
+    /// Sub scope: the pair's subscription account.
+    #[serde(default)]
+    account: Option<String>,
     #[serde(default)]
     force: bool,
 }
@@ -746,18 +918,27 @@ async fn deploy_or_undeploy(
     for h in &body.harnesses {
         validate_harness(h)?;
     }
-    let dir = resolve_scope_dir(&state.cfg.fs_root, body.scope, &body.workspace_root)?;
+    reject_harness_restriction_for_sub(body.scope, &body.harnesses)?;
+    let target = resolve_target(
+        &state,
+        body.scope,
+        &body.workspace_root,
+        &body.harness,
+        &body.account,
+    )
+    .await?;
     let mut args = vec![op];
     args.extend(body.packages.iter().map(String::as_str));
     for h in &body.harnesses {
         args.extend(["--harness", h]);
     }
     args.extend(["--scope", body.scope.as_str()]);
+    args.extend(target.args.iter().map(String::as_str));
     if body.force {
         args.push("--force");
     }
     let _lock = state.pkg_lock.lock().await;
-    let out = run_pkg(&state.cfg, &args, dir.as_deref(), slow(&state.cfg)).await?;
+    let out = run_pkg(&state.cfg, &args, target.cwd.as_deref(), slow(&state.cfg)).await?;
     Ok(Json(json!({ "output": text_result(out)? })))
 }
 
@@ -850,21 +1031,92 @@ mod tests {
     }
 
     #[test]
-    fn scope_dir_cross_check() {
+    fn scope_target_cross_check() {
         let root = test_root("scope-dir");
         std::fs::create_dir(root.join("ws")).unwrap();
         let ws = root.join("ws").display().to_string();
+        let none: Option<String> = None;
+        let resolve = |scope, wsr: &Option<String>, h: &Option<String>, a: &Option<String>| {
+            resolve_target_pure(&root, scope, wsr, h, a)
+        };
 
-        assert_eq!(resolve_scope_dir(&root, Scope::User, &None).unwrap(), None);
-        assert!(resolve_scope_dir(&root, Scope::User, &Some("".into())).is_ok());
-        assert!(resolve_scope_dir(&root, Scope::User, &Some(ws.clone())).is_err());
-        assert!(resolve_scope_dir(&root, Scope::Project, &Some(ws)).is_ok());
-        assert!(resolve_scope_dir(&root, Scope::Project, &None).is_err());
-        assert!(resolve_scope_dir(&root, Scope::Project, &Some("/etc".into())).is_err());
-
+        // user/project: the original scope↔root rules.
+        assert!(
+            resolve(Scope::User, &None, &none, &none)
+                .unwrap()
+                .cwd
+                .is_none()
+        );
+        assert!(resolve(Scope::User, &Some("".into()), &none, &none).is_ok());
+        assert!(resolve(Scope::User, &Some(ws.clone()), &none, &none).is_err());
+        assert!(
+            resolve(Scope::Project, &Some(ws.clone()), &none, &none)
+                .unwrap()
+                .cwd
+                .is_some()
+        );
+        assert!(resolve(Scope::Project, &None, &none, &none).is_err());
+        assert!(resolve(Scope::Project, &Some("/etc".into()), &none, &none).is_err());
         std::fs::write(root.join("file"), "x").unwrap();
         let file = root.join("file").display().to_string();
-        assert!(resolve_scope_dir(&root, Scope::Project, &Some(file)).is_err());
+        assert!(resolve(Scope::Project, &Some(file), &none, &none).is_err());
+
+        // harness/account are sub-only fields.
+        assert!(resolve(Scope::User, &None, &Some("claude".into()), &none).is_err());
+        assert!(
+            resolve(
+                Scope::Project,
+                &Some(ws.clone()),
+                &none,
+                &Some("work".into())
+            )
+            .is_err()
+        );
+
+        // sub: harness must be sub-capable, account required + validated.
+        let t = resolve(
+            Scope::Sub,
+            &None,
+            &Some("claude".into()),
+            &Some("work".into()),
+        )
+        .unwrap();
+        assert!(t.cwd.is_none());
+        assert_eq!(t.args, vec!["--harness", "claude", "--account", "work"]);
+        assert!(resolve(Scope::Sub, &None, &Some("claude".into()), &none).is_err());
+        assert!(resolve(Scope::Sub, &None, &none, &Some("work".into())).is_err());
+        assert!(
+            resolve(
+                Scope::Sub,
+                &None,
+                &Some("copilot".into()),
+                &Some("work".into())
+            )
+            .is_err()
+        );
+        assert!(
+            resolve(
+                Scope::Sub,
+                &None,
+                &Some("claude".into()),
+                &Some("-x".into())
+            )
+            .is_err()
+        );
+        assert!(
+            resolve(
+                Scope::Sub,
+                &Some(ws),
+                &Some("claude".into()),
+                &Some("work".into())
+            )
+            .is_err()
+        );
+
+        // The plural deploy restriction is rejected for sub scope.
+        assert!(reject_harness_restriction_for_sub(Scope::Sub, &["claude".into()]).is_err());
+        assert!(reject_harness_restriction_for_sub(Scope::Sub, &[]).is_ok());
+        assert!(reject_harness_restriction_for_sub(Scope::User, &["claude".into()]).is_ok());
     }
 
     #[test]
