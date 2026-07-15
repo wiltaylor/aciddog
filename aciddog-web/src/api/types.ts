@@ -13,6 +13,31 @@ export interface Workspace {
   root: string;
   // Git repos declared in workspace.wcl (checkouts under the root).
   repos: RepoDef[];
+  // Packages declared in workspace.wcl — desired state, converged by the
+  // bridge's package sync.
+  packages: PackageDecl[];
+  // Last package-sync outcome (live state; how boot-sync failures surface).
+  pkg_sync?: PkgSyncStatus | null;
+}
+
+// A package declared in workspace.wcl (bridge-owned `package` block).
+export interface PackageDecl {
+  name: string;
+  repo?: string | null;
+  version?: string | null;
+  // Deploy into this workspace repo's checkout (default: workspace root).
+  into?: string | null;
+  // With `into`: also deploy into each of the repo's worktrees.
+  worktrees: boolean;
+  // Hide deployed files from git status via the repo's info/exclude.
+  git_exclude: boolean;
+}
+
+export interface PkgSyncStatus {
+  status: 'syncing' | 'ok' | 'error';
+  error?: string | null;
+  // Unix seconds of the last transition.
+  at: number;
 }
 
 // A git repo declared in the workspace's workspace.wcl (bridge-owned).
@@ -510,10 +535,61 @@ export interface TaskMessage {
 // Known harness names (aciddog-run's allowlist) — agent-definition form fallback.
 export const TASK_HARNESSES = ['claude', 'codex', 'copilot', 'opencode', 'pi', 'omp'];
 
-export type PkgScope = 'user' | 'project';
+export type PkgScope = 'user' | 'project' | 'sub';
 
-// user = "Global" in the UI; project = "Workspace" (deploys into workspace_root).
+// user = "Global" in the UI; project = "Workspace" (deploys into
+// workspace_root, which may be the workspace root, a repo checkout or a
+// worktree); sub = "Subscription" (a harness+account overlay dir that subman
+// unions into that account's isolated sessions).
 export interface PkgTarget {
   scope: PkgScope;
   workspace_root?: string;
+  // Sub scope only: the pair.
+  harness?: string;
+  account?: string;
+}
+
+// Harnesses with per-subscription package overlays (mirrors the bridge's
+// SUB_HARNESSES: exactly the ones subman can isolate via a config-dir env
+// var — copilot can't; opencode/pi/omp have no subscription concept).
+export const PKG_SUB_HARNESSES = ['claude', 'codex'] as const;
+
+// Which subman provider owns a sub-capable harness's accounts.
+export const PKG_SUB_PROVIDER: Record<string, SubmanProvider> = {
+  claude: 'claude',
+  codex: 'openai',
+};
+
+// One (harness, account) pair from `aciddog-pkg sub list`.
+export interface PkgSubPair {
+  harness: string;
+  account: string;
+  packages: number;
+}
+
+// --- package drift status (GET /api/pkg/status) ----------------------------
+
+export type PkgChangeKind = 'modified' | 'added' | 'deleted';
+
+export interface PkgFileChange {
+  // Absolute deployed path.
+  dest: string;
+  // Path inside the package source; null = not promotable (generated or
+  // merged content, or a stale deploy).
+  src: string | null;
+  kind: PkgChangeKind;
+  harnesses: string[];
+}
+
+export type PkgDriftState = 'clean' | 'modified' | 'not_deployed' | 'stale_deploy';
+
+export interface PkgStatusEntry {
+  name: string;
+  version: string;
+  rev: string;
+  deployed: string[];
+  state: PkgDriftState;
+  changes: PkgFileChange[];
+  // Source paths whose deployed copies diverged from each other.
+  conflicts: string[];
 }

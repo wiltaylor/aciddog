@@ -27,6 +27,8 @@ import type {
   PaneKind,
   PkgRepo,
   PkgScope,
+  PkgStatusEntry,
+  PkgSubPair,
   PkgTarget,
   RepoInfo,
   SplitDir,
@@ -413,6 +415,8 @@ export async function ensureDesktop(workspaceId: string): Promise<number> {
 const targetParams = (t: PkgTarget): Record<string, string> => ({
   scope: t.scope,
   ...(t.workspace_root ? { workspace_root: t.workspace_root } : {}),
+  ...(t.harness ? { harness: t.harness } : {}),
+  ...(t.account ? { account: t.account } : {}),
 });
 
 // Bridge-cached (probing the CLIs takes seconds); refresh forces a re-probe,
@@ -507,6 +511,55 @@ export const pkgUndeploy = (
     force: force ?? false,
     ...target,
   });
+
+// (Harness, account) pairs with per-subscription packages installed.
+export const pkgSubs = () =>
+  apiGet<{ pairs: PkgSubPair[] }>('/api/pkg/subs', {}).then((r) => r.pairs ?? []);
+
+// Drift report: which deployed packages have local modifications.
+export const pkgStatus = (target: PkgTarget) =>
+  apiGet<{ packages: PkgStatusEntry[] }>('/api/pkg/status', targetParams(target)).then(
+    (r) => r.packages ?? [],
+  );
+
+// Push a package's local edits back to its source repo. `credential` names
+// a stored git credential for the push (empty = ambient).
+export const pkgPromote = (
+  target: PkgTarget,
+  pkg: string,
+  opts?: { bump?: string; message?: string; credential?: string },
+) =>
+  post<{ output: string }>('/api/pkg/promote', {
+    package: pkg,
+    ...target,
+    ...(opts?.bump ? { bump: opts.bump } : {}),
+    ...(opts?.message ? { message: opts.message } : {}),
+    ...(opts?.credential ? { credential: opts.credential } : {}),
+  });
+
+// --- Declarative workspace packages (package blocks in workspace.wcl) ------
+// Add/remove edit the declaration then converge inline; sync just converges.
+
+export const wsPackageAdd = (
+  workspaceId: string,
+  decl: {
+    name: string;
+    repo?: string;
+    version?: string;
+    into?: string;
+    worktrees?: boolean;
+    git_exclude?: boolean;
+  },
+) => post<{ output: string }>('/api/workspace/package/add', { workspace_id: workspaceId, ...decl });
+
+export const wsPackageRemove = (workspaceId: string, name: string) =>
+  post<{ output: string }>('/api/workspace/package/remove', {
+    workspace_id: workspaceId,
+    name,
+  });
+
+export const wsPackagesSync = (workspaceId: string) =>
+  post<{ output: string }>('/api/workspace/packages/sync', { workspace_id: workspaceId });
 
 // --- Settings: subscription manager (aciddog-subman) -----------------------
 // Bridge routes that shell out to aciddog-subman. Read routes pass the CLI's

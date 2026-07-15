@@ -2346,3 +2346,53 @@ body.pane-dragging .pane-frame-head {
   resize: vertical;
   padding: 8px 9px;
 }
+
+/* Packages: promote-upstream modal (reuses the taskman modal shell). */
+.pkg-promote-files {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin: var(--sp-3) 0;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.pkg-promote-file {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 24px;
+  font-size: 13px;
+}
+.pkg-promote-file.is-excluded {
+  color: var(--text-2);
+}
+.pkg-promote-conflict {
+  color: var(--danger);
+  font-size: 13px;
+}
+.pkg-promote-row {
+  display: flex;
+  gap: var(--sp-3);
+}
+.pkg-promote-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  flex: 1;
+  font-size: 12px;
+  color: var(--text-2);
+  margin-bottom: var(--sp-3);
+}
+.pkg-promote-field textarea,
+.pkg-promote-field select {
+  background: var(--bg-0);
+  color: var(--text-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  font: 13px var(--font-sans);
+  padding: 6px 8px;
+}
+.pkg-promote-field textarea {
+  font-family: var(--font-mono);
+  resize: vertical;
+}
