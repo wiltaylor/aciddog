@@ -547,7 +547,7 @@ pub async fn package_new_handler(
     Ok(Json(json!({ "output": pkg::text_result(out)? })))
 }
 
-pub const ITEM_KINDS: &[&str] = &["skill", "agent", "command", "hook"];
+pub const ITEM_KINDS: &[&str] = &["skill", "agent", "command", "hook", "settings"];
 /// Keep in sync with aciddog-pkg's authoring::HOOK_EVENTS / model/load.rs.
 pub const HOOK_EVENTS: &[&str] = &[
     "stop",
@@ -557,15 +557,21 @@ pub const HOOK_EVENTS: &[&str] = &[
     "session_start",
     "notification",
 ];
+/// Keep in sync with aciddog-pkg's authoring::SETTINGS_SCOPES.
+pub const SETTINGS_SCOPES: &[&str] = &["any", "user", "project", "sub"];
 
 #[derive(Deserialize)]
 pub struct ItemAddReq {
     repo: String,
     package: String,
     kind: String,
+    /// Item name; for settings: the target harness.
     name: String,
     #[serde(default)]
     event: Option<String>,
+    /// Settings only: any | user | project | sub.
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 /// POST /api/pkg/draft/item/add — scaffold an item into a package.
@@ -590,6 +596,21 @@ pub async fn item_add_handler(
         return Err(PkgError::InvalidInput(format!(
             "unknown hook event '{event}' ({})",
             HOOK_EVENTS.join(" | ")
+        ))
+        .into());
+    }
+    let scope = req.scope.as_deref().unwrap_or("any");
+    if !SETTINGS_SCOPES.contains(&scope) {
+        return Err(PkgError::InvalidInput(format!(
+            "unknown settings scope '{scope}' ({})",
+            SETTINGS_SCOPES.join(" | ")
+        ))
+        .into());
+    }
+    if req.kind == "settings" && !crate::sessions::HARNESSES.contains(&req.name.as_str()) {
+        return Err(PkgError::InvalidInput(format!(
+            "settings items are named after a harness (expected one of: {})",
+            crate::sessions::HARNESSES.join(", ")
         ))
         .into());
     }
@@ -633,6 +654,8 @@ pub async fn item_add_handler(
             &req.name,
             "--dir",
             &pkg_dir.display().to_string(),
+            "--scope",
+            scope,
             "--event",
             event,
         ],

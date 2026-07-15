@@ -582,14 +582,15 @@ export const pkgDraftItemAdd = (
   pkg: string,
   kind: PkgDraftItemKind,
   name: string,
-  event?: string,
+  opts?: { event?: string; scope?: string },
 ) =>
   post<{ output: string }>('/api/pkg/draft/item/add', {
     repo,
     package: pkg,
     kind,
     name,
-    ...(event ? { event } : {}),
+    ...(opts?.event ? { event: opts.event } : {}),
+    ...(opts?.scope ? { scope: opts.scope } : {}),
   });
 
 export const pkgDraftPush = (repo: string, message: string, bump?: string) =>

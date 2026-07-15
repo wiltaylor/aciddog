@@ -589,8 +589,16 @@ export interface PkgDraftRepo {
   draft: PkgDraftStatus;
 }
 
-export type PkgDraftItemKind = 'skill' | 'agent' | 'command' | 'hook';
-export const PKG_DRAFT_ITEM_KINDS: PkgDraftItemKind[] = ['skill', 'agent', 'command', 'hook'];
+export type PkgDraftItemKind = 'skill' | 'agent' | 'command' | 'hook' | 'settings';
+export const PKG_DRAFT_ITEM_KINDS: PkgDraftItemKind[] = [
+  'skill',
+  'agent',
+  'command',
+  'hook',
+  'settings',
+];
+// Settings-fragment scopes (deploy-time merge targets).
+export const PKG_SETTINGS_SCOPES = ['any', 'user', 'project', 'sub'] as const;
 export const PKG_HOOK_EVENTS = [
   'stop',
   'user_prompt',

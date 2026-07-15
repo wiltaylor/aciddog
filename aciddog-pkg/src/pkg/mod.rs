@@ -218,7 +218,8 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
                     name,
                     dir,
                     event,
-                } => authoring::package_add_item(&dir, &kind, &name, &event),
+                    scope,
+                } => authoring::package_add_item(&dir, &kind, &name, &event, &scope),
             }
         }
         other => anyhow::bail!("unexpected command routed to pkg: {other:?}"),

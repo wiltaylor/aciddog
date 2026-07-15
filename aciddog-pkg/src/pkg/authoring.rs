@@ -245,7 +245,16 @@ pub const HOOK_EVENTS: &[&str] = &[
 /// Add a file-backed item to a package: scaffold the file(s) and append the
 /// matching block to package.wcl. mcps/settings are deliberately not
 /// scaffoldable — they are pure manifest; edit package.wcl directly.
-pub fn package_add_item(pkg_dir: &Path, kind: &str, name: &str, event: &str) -> Result<()> {
+/// Settings-fragment scopes — keep in sync with the deploy planner.
+pub const SETTINGS_SCOPES: &[&str] = &["any", "user", "project", "sub"];
+
+pub fn package_add_item(
+    pkg_dir: &Path,
+    kind: &str,
+    name: &str,
+    event: &str,
+    scope: &str,
+) -> Result<()> {
     require_kebab("item name", name)?;
     let manifest = load::load_package(pkg_dir)
         .with_context(|| format!("{} is not a valid package", pkg_dir.display()))?;
@@ -255,16 +264,54 @@ pub fn package_add_item(pkg_dir: &Path, kind: &str, name: &str, event: &str) -> 
         "agent" => manifest.agents.iter().any(|x| x.name == name),
         "command" => manifest.commands.iter().any(|x| x.name == name),
         "hook" => manifest.hooks.iter().any(|x| x.name == name),
-        other => bail!("unknown item kind '{other}' (skill | agent | command | hook)"),
+        // One fragment per (harness, scope): a second one would just be a
+        // confusing split of the same merge target.
+        "settings" => manifest
+            .settings
+            .iter()
+            .any(|x| x.harness == name && x.scope == scope),
+        other => bail!("unknown item kind '{other}' (skill | agent | command | hook | settings)"),
     };
     if exists {
         bail!(
-            "package '{}' already has a {kind} named '{name}'",
+            "package '{}' already has a {kind} for '{name}'",
             manifest.name
         );
     }
     if kind == "hook" && !HOOK_EVENTS.contains(&event) {
         bail!("unknown hook event '{event}' ({})", HOOK_EVENTS.join(" | "));
+    }
+
+    // Settings are pure manifest: the harness-native fragment lives in the
+    // values block and is MERGED into the harness's real settings file on
+    // deploy (three-way; user edits win). No file to scaffold.
+    if kind == "settings" {
+        if super::capability::HarnessId::parse(name).is_none() {
+            bail!(
+                "settings blocks are named after a harness (claude | codex | copilot | \
+                 opencode | pi | omp), got '{name}'"
+            );
+        }
+        if !SETTINGS_SCOPES.contains(&scope) {
+            bail!(
+                "unknown settings scope '{scope}' ({})",
+                SETTINGS_SCOPES.join(" | ")
+            );
+        }
+        let block = format!(
+            "\n  settings \"{name}\" {{\n    scope = \"{scope}\"\n    values {{\n      \
+             // Harness-native settings, merged into {name}'s real settings\n      \
+             // file on deploy (user edits are kept). Example:\n      \
+             // permissions {{ allow = [\"Bash(cargo build:*)\"] }}\n    }}\n  }}\n"
+        );
+        let manifest_path = pkg_dir.join("package.wcl");
+        let previous = insert_before_final_brace(&manifest_path, &block)?;
+        if let Err(e) = load::load_package(pkg_dir) {
+            let _ = std::fs::write(&manifest_path, previous);
+            return Err(e).context("adding the settings block broke package.wcl (rolled back)");
+        }
+        println!("added settings '{name}' (scope {scope}) — fill in the values block");
+        return Ok(());
     }
 
     // (relative file to create, its contents, the manifest block)
@@ -521,7 +568,7 @@ mod tests {
         )
         .unwrap();
 
-        package_add_item(&pkg, "skill", "helper", "stop").unwrap();
+        package_add_item(&pkg, "skill", "helper", "stop", "any").unwrap();
         let after = std::fs::read_to_string(&manifest).unwrap();
         assert!(after.contains("// precious"), "{after}");
         assert!(after.contains("skill \"helper\""), "{after}");
@@ -546,7 +593,7 @@ mod tests {
         std::fs::write(pkg.join("skills/dup/SKILL.md"), "x").unwrap();
         // Either outcome is fine (path-exists refusal may fire first) — the
         // point of this test is that refusal paths leave the tree valid.
-        let _ = package_add_item(&pkg, "skill", "dup", "stop");
+        let _ = package_add_item(&pkg, "skill", "dup", "stop", "any");
         // Whatever happened, the manifest still loads and no half-state.
         load::load_package(&pkg).unwrap();
         let _ = before;
@@ -557,12 +604,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let pkg = tmp.path().join("demo");
         write_pkg(&pkg);
-        package_add_item(&pkg, "agent", "reviewer", "stop").unwrap();
-        assert!(package_add_item(&pkg, "agent", "reviewer", "stop").is_err());
-        assert!(package_add_item(&pkg, "agent", "-bad", "stop").is_err());
-        assert!(package_add_item(&pkg, "agent", "Has Space", "stop").is_err());
-        assert!(package_add_item(&pkg, "hook", "h", "no-such-event").is_err());
-        assert!(package_add_item(&pkg, "wibble", "x", "stop").is_err());
+        package_add_item(&pkg, "agent", "reviewer", "stop", "any").unwrap();
+        assert!(package_add_item(&pkg, "agent", "reviewer", "stop", "any").is_err());
+        assert!(package_add_item(&pkg, "agent", "-bad", "stop", "any").is_err());
+        assert!(package_add_item(&pkg, "agent", "Has Space", "stop", "any").is_err());
+        assert!(package_add_item(&pkg, "hook", "h", "no-such-event", "any").is_err());
+        assert!(package_add_item(&pkg, "wibble", "x", "stop", "any").is_err());
     }
 
     #[test]
@@ -571,7 +618,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let pkg = tmp.path().join("demo");
         write_pkg(&pkg);
-        package_add_item(&pkg, "hook", "fmt", "post_tool").unwrap();
+        package_add_item(&pkg, "hook", "fmt", "post_tool", "any").unwrap();
         let mode = std::fs::metadata(pkg.join("hooks/fmt.sh"))
             .unwrap()
             .permissions()
@@ -579,6 +626,30 @@ mod tests {
         assert_eq!(mode & 0o111, 0o111);
         let m = load::load_package(&pkg).unwrap();
         assert_eq!(m.hooks[0].event, "post_tool");
+    }
+
+    #[test]
+    fn settings_item_scaffolds_a_mergeable_fragment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("demo");
+        write_pkg(&pkg);
+        package_add_item(&pkg, "settings", "claude", "stop", "any").unwrap();
+        let m = load::load_package(&pkg).unwrap();
+        assert_eq!(m.settings.len(), 1);
+        assert_eq!(m.settings[0].harness, "claude");
+        assert_eq!(m.settings[0].scope, "any");
+        // Comment-only values block parses to an empty fragment (a no-op
+        // merge until the user fills it in).
+        assert_eq!(m.settings[0].values, serde_json::json!({}));
+
+        // Same harness at a different scope is fine; same (harness, scope)
+        // is refused; non-harness names and bad scopes are refused.
+        package_add_item(&pkg, "settings", "claude", "stop", "project").unwrap();
+        assert!(package_add_item(&pkg, "settings", "claude", "stop", "any").is_err());
+        assert!(package_add_item(&pkg, "settings", "not-a-harness", "stop", "any").is_err());
+        assert!(package_add_item(&pkg, "settings", "codex", "stop", "galaxy").is_err());
+        // The manifest still loads after the refusals.
+        assert_eq!(load::load_package(&pkg).unwrap().settings.len(), 2);
     }
 
     #[test]

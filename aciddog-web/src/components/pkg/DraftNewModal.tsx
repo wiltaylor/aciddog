@@ -3,7 +3,13 @@ import { Plus } from 'lucide-solid';
 
 import { Button } from '@forge/ui';
 import { pkgDraftItemAdd, pkgDraftPackageNew } from '../../api/client';
-import { PKG_DRAFT_ITEM_KINDS, PKG_HOOK_EVENTS, type PkgDraftItemKind } from '../../api/types';
+import {
+  PKG_DRAFT_ITEM_KINDS,
+  PKG_HOOK_EVENTS,
+  PKG_SETTINGS_SCOPES,
+  TASK_HARNESSES,
+  type PkgDraftItemKind,
+} from '../../api/types';
 
 const KEBAB = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
@@ -19,24 +25,26 @@ export default function DraftNewModal(props: {
   const [name, setName] = createSignal('');
   const [kind, setKind] = createSignal<PkgDraftItemKind>('skill');
   const [event, setEvent] = createSignal('stop');
+  const [harness, setHarness] = createSignal('claude');
+  const [scope, setScope] = createSignal('any');
   const [busy, setBusy] = createSignal(false);
 
   const isItem = () => !!props.pkg;
-  const valid = () => KEBAB.test(name().trim()) && name().trim().length <= 64;
+  const isSettings = () => isItem() && kind() === 'settings';
+  // Settings items are named after the harness they configure.
+  const effectiveName = () => (isSettings() ? harness() : name().trim());
+  const valid = () => isSettings() || (KEBAB.test(name().trim()) && name().trim().length <= 64);
 
   async function submit() {
     if (!valid() || busy()) return;
     setBusy(true);
-    const n = name().trim();
+    const n = effectiveName();
     try {
       if (isItem()) {
-        await pkgDraftItemAdd(
-          props.repo,
-          props.pkg!,
-          kind(),
-          n,
-          kind() === 'hook' ? event() : undefined,
-        );
+        await pkgDraftItemAdd(props.repo, props.pkg!, kind(), n, {
+          event: kind() === 'hook' ? event() : undefined,
+          scope: isSettings() ? scope() : undefined,
+        });
         props.notify('success', `Added ${kind()} ${n}`);
         props.onCreated({ name: n, kind: kind() });
       } else {
@@ -83,18 +91,45 @@ export default function DraftNewModal(props: {
                   </select>
                 </label>
               </Show>
+              <Show when={isSettings()}>
+                <label class="pkg-promote-field">
+                  Harness
+                  <select value={harness()} onInput={(e) => setHarness(e.currentTarget.value)}>
+                    <For each={TASK_HARNESSES}>{(h) => <option value={h}>{h}</option>}</For>
+                  </select>
+                </label>
+                <label class="pkg-promote-field">
+                  Scope
+                  <select value={scope()} onInput={(e) => setScope(e.currentTarget.value)}>
+                    <For each={[...PKG_SETTINGS_SCOPES]}>
+                      {(s) => <option value={s}>{s}</option>}
+                    </For>
+                  </select>
+                </label>
+              </Show>
             </div>
           </Show>
-          <label class="pkg-promote-field">
-            Name
-            <input
-              placeholder="kebab-case-name"
-              value={name()}
-              onInput={(e) => setName(e.currentTarget.value)}
-            />
-          </label>
-          <Show when={name().trim() && !valid()}>
-            <p class="pkg-promote-conflict">Names are kebab-case: a-z, 0-9, dashes.</p>
+          <Show
+            when={!isSettings()}
+            fallback={
+              <p class="sub">
+                Adds a settings block for {harness()} — the harness-native config fragment in its
+                values block is merged into {harness()}'s real settings file on deploy (your
+                existing settings are kept; package fragments merge together).
+              </p>
+            }
+          >
+            <label class="pkg-promote-field">
+              Name
+              <input
+                placeholder="kebab-case-name"
+                value={name()}
+                onInput={(e) => setName(e.currentTarget.value)}
+              />
+            </label>
+            <Show when={name().trim() && !valid()}>
+              <p class="pkg-promote-conflict">Names are kebab-case: a-z, 0-9, dashes.</p>
+            </Show>
           </Show>
           <div class="taskman-modal-actions">
             <Button variant="ghost" type="button" onClick={() => props.onClose()}>

@@ -339,10 +339,12 @@ pub enum PackageCmd {
         dry_run: bool,
     },
     /// Scaffold an item into a package and register it in package.wcl.
-    /// mcps/settings have no backing files — edit package.wcl directly.
+    /// `settings <harness>` adds a per-harness config fragment (merged into
+    /// the harness's settings file on deploy); mcps stay manifest-only.
     Add {
-        #[arg(value_parser = ["skill", "agent", "command", "hook"])]
+        #[arg(value_parser = ["skill", "agent", "command", "hook", "settings"])]
         kind: String,
+        /// Item name; for settings: the harness (claude, codex, ...)
         name: String,
         /// The package directory (must contain package.wcl)
         #[arg(long, default_value = ".")]
@@ -350,5 +352,8 @@ pub enum PackageCmd {
         /// Hook event (hooks only)
         #[arg(long, default_value = "stop")]
         event: String,
+        /// Settings scope (settings only)
+        #[arg(long, value_parser = ["any", "user", "project", "sub"], default_value = "any")]
+        scope: String,
     },
 }

@@ -470,12 +470,17 @@ export default function PackageAuthoring(props: {
                 const tree = trees()[target.repo];
                 if (typeof tree === 'object') {
                   const p = tree.packages.find((x) => x.name === target.pkg);
-                  const kindKey = `${created.kind ?? 'skill'}s`;
-                  const item = p
-                    ? (p[kindKey as 'skills'] ?? []).find((i) => i.name === created.name)
-                    : undefined;
-                  const rel = p && item ? itemRel(p, item, kindKey) : null;
-                  if (rel) void openPath(target.repo, rel);
+                  if (created.kind === 'settings') {
+                    // Manifest-only: the fragment lives in package.wcl.
+                    if (p) void openPath(target.repo, `${pkgRel(p)}/package.wcl`);
+                  } else {
+                    const kindKey = `${created.kind ?? 'skill'}s`;
+                    const item = p
+                      ? (p[kindKey as 'skills'] ?? []).find((i) => i.name === created.name)
+                      : undefined;
+                    const rel = p && item ? itemRel(p, item, kindKey) : null;
+                    if (rel) void openPath(target.repo, rel);
+                  }
                 }
                 void loadRepos();
               });
