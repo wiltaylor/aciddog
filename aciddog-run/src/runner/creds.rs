@@ -37,15 +37,15 @@ fn subman_bin() -> String {
 }
 
 /// The subman providers whose subscriptions this harness can run under an
-/// isolated, shared per-account workspace. The copilot HARNESS has no
-/// config-dir environment variable and retains its global switch-at-spawn
-/// behavior — but pi/omp can isolate copilot-provider credentials fine.
-/// Mirrors aciddog-subman's provider::harnesses() capability map.
+/// isolated, shared per-account workspace. Copilot stays 1:1 with its own
+/// CLI (which has no config-dir env var and keeps the global
+/// switch-at-spawn path). Mirrors aciddog-subman's provider::harnesses()
+/// capability map.
 pub fn isolated_providers(harness: &str) -> &'static [&'static str] {
     match harness {
         "claude" => &["claude"],
         "codex" => &["openai"],
-        "pi" | "omp" => &["claude", "openai", "copilot", "zai"],
+        "pi" | "omp" => &["claude", "openai", "zai"],
         _ => &[],
     }
 }
@@ -125,7 +125,6 @@ pub fn pi_provider_key(provider: &str) -> &'static str {
     match provider {
         "claude" => "anthropic",
         "openai" => "openai-codex",
-        "copilot" => "github-copilot",
         "zai" => "zai",
         _ => "",
     }
@@ -731,10 +730,8 @@ mod tests {
             resolve_subscription("omp", "openai/main").unwrap(),
             ("openai".to_string(), "main".to_string())
         );
-        assert_eq!(
-            resolve_subscription("omp", "copilot/main").unwrap(),
-            ("copilot".to_string(), "main".to_string())
-        );
+        // Copilot subscriptions stay 1:1 with the copilot harness.
+        assert!(resolve_subscription("omp", "copilot/main").is_err());
         assert_eq!(
             resolve_subscription("pi", "zai/glm").unwrap(),
             ("zai".to_string(), "glm".to_string())

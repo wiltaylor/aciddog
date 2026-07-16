@@ -49,7 +49,7 @@ pub type SubmanLock = Arc<tokio::sync::Mutex<()>>;
 /// in sync.
 pub const HARNESSES_FOR_PROVIDER: &[(&str, &[&str])] = &[
     ("claude", &["claude", "pi", "omp"]),
-    ("copilot", &["copilot", "pi", "omp"]),
+    ("copilot", &["copilot"]),
     ("openai", &["codex", "pi", "omp"]),
     ("zai", &["pi", "omp"]),
 ];

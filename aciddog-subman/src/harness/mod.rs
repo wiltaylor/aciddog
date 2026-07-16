@@ -81,12 +81,14 @@ pub(crate) fn expects_api_key(id: ProviderId) -> bool {
     matches!(id, ProviderId::Zai)
 }
 
-/// The provider id pi/omp key their credential entries by.
+/// The provider id pi/omp key their credential entries by. None = the
+/// provider's subscriptions never ride in pi/omp (copilot stays 1:1 with
+/// its own CLI).
 pub fn pi_provider_key(id: ProviderId) -> Option<&'static str> {
     match id {
         ProviderId::Claude => Some("anthropic"),
         ProviderId::Openai => Some("openai-codex"),
-        ProviderId::Copilot => Some("github-copilot"),
+        ProviderId::Copilot => None,
         ProviderId::Zai => Some("zai"),
     }
 }
@@ -353,7 +355,7 @@ mod tests {
         assert!(subtree(ProviderId::Claude, "pi").is_some());
         assert!(subtree(ProviderId::Claude, "codex").is_none());
         assert!(subtree(ProviderId::Copilot, "copilot").is_none()); // no env var
-        assert!(subtree(ProviderId::Copilot, "omp").is_some());
+        assert!(subtree(ProviderId::Copilot, "omp").is_none()); // copilot stays 1:1
         assert!(subtree(ProviderId::Zai, "pi").is_some()); // API key rides along
         assert!(subtree(ProviderId::Zai, "claude").is_none());
     }

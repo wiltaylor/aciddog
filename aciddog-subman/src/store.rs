@@ -121,13 +121,21 @@ pub fn effective_models(meta: &Meta) -> Vec<String> {
 }
 
 /// The harnesses this account is enabled for, falling back to the
-/// provider's home harness when the stored list is empty.
+/// provider's home harness when the stored list is empty. Entries the
+/// capability map no longer supports are dropped, so metas written before
+/// a capability was withdrawn (copilot once rode in pi/omp) self-heal.
 pub fn effective_harnesses(meta: &Meta) -> Vec<String> {
+    let id = ProviderId::parse(&meta.provider);
     if !meta.harnesses.is_empty() {
-        return meta.harnesses.clone();
+        let supported = id.map(|id| id.harnesses()).unwrap_or(&[]);
+        return meta
+            .harnesses
+            .iter()
+            .filter(|h| supported.contains(&h.as_str()))
+            .cloned()
+            .collect();
     }
-    ProviderId::parse(&meta.provider)
-        .and_then(|id| id.home_harness())
+    id.and_then(|id| id.home_harness())
         .map(|h| vec![h.to_string()])
         .unwrap_or_default()
 }

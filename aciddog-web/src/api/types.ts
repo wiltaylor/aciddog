@@ -318,10 +318,10 @@ export const SUBMAN_DISCOVER_PROVIDERS: SubmanProvider[] = ['claude', 'openai', 
 
 // provider → harnesses that can run its subscriptions (mirrors the bridge's
 // HARNESSES_FOR_PROVIDER / subman's capability map). zai has no CLI of its
-// own, but pi/omp can consume its API key.
+// own, but pi/omp can consume its API key. Copilot stays 1:1 with its CLI.
 export const HARNESSES_FOR_PROVIDER: Record<SubmanProvider, string[]> = {
   claude: ['claude', 'pi', 'omp'],
-  copilot: ['copilot', 'pi', 'omp'],
+  copilot: ['copilot'],
   openai: ['codex', 'pi', 'omp'],
   zai: ['pi', 'omp'],
 };

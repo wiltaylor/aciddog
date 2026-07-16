@@ -1335,45 +1335,35 @@ fn zai_key_rides_into_pi_and_omp() {
 }
 
 #[test]
-fn copilot_sub_rides_into_pi_and_omp() {
+fn copilot_subscriptions_stay_on_the_copilot_harness() {
     let tmp = TempDir::new().unwrap();
-    // Live copilot login: comment-prefixed JSON, keyring-less token layout.
     let cfg = tmp.path().join("home/.copilot/config.json");
     std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
     std::fs::write(
         &cfg,
-        "// User settings belong in settings.json.\n// This file is managed automatically.\n{\"copilotTokens\": {\"https://github.com:user\": \"gho_ride\"}, \"lastLoggedInUser\": {\"host\": \"https://github.com\", \"login\": \"user\"}}",
+        "// This file is managed automatically.\n{\"copilotTokens\": {\"https://github.com:user\": \"gho_solo\"}, \"lastLoggedInUser\": {\"host\": \"https://github.com\", \"login\": \"user\"}}",
     )
     .unwrap();
     cmd(&tmp).args(["import", "copilot", "main"]).assert().success();
+
+    // Copilot is 1:1 with its own CLI: no other harness can be enabled,
+    // and per-harness materialization is refused.
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["harnesses", "copilot", "main", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["harnesses"], serde_json::json!(["copilot"]));
     cmd(&tmp)
         .args(["harnesses", "copilot", "main", "--set", "pi"])
         .assert()
-        .success();
-
-    // The pi subtree carries the gho token as a github-copilot oauth entry
-    // (refresh = the long-lived gho; pi mints its short-lived bearer from
-    // it on first use, expires 0 forcing that mint).
-    let ws = tmp.path().join("ws");
+        .failure()
+        .stderr(predicates::str::contains("does not support"));
     cmd(&tmp)
         .args(["materialize", "copilot", "main", "--harness", "pi", "--dir"])
-        .arg(&ws)
+        .arg(tmp.path().join("ws"))
         .assert()
-        .success();
-    let auth: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(ws.join("pi/.pi/agent/auth.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(auth["github-copilot"]["type"], "oauth");
-    assert_eq!(auth["github-copilot"]["refresh"], "gho_ride");
-
-    // sync across the workspace is a no-op (nothing rotates) and must not
-    // fail on copilot's whole-file-swapped snapshot.
-    std::fs::write(ws.join(".aciddog-session.json"), "{}").unwrap();
-    cmd(&tmp)
-        .args(["sync", "copilot", "main", "--from", "pi", "--dir"])
-        .arg(&ws)
-        .assert()
-        .success()
-        .stdout(predicates::str::contains("0 targets updated"));
+        .failure()
+        .stderr(predicates::str::contains("cannot be credential-isolated"));
 }

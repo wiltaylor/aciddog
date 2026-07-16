@@ -46,10 +46,11 @@ impl ProviderId {
     /// their own multi-provider credential stores; adapters in
     /// `crate::harness` translate tokens. zai has no home harness at all
     /// (its API key lives only in the snapshot) but pi/omp can consume it.
+    /// Copilot stays 1:1 with its own CLI.
     pub fn harnesses(&self) -> &'static [&'static str] {
         match self {
             ProviderId::Claude => &["claude", "pi", "omp"],
-            ProviderId::Copilot => &["copilot", "pi", "omp"],
+            ProviderId::Copilot => &["copilot"],
             ProviderId::Openai => &["codex", "pi", "omp"],
             ProviderId::Zai => &["pi", "omp"],
         }
