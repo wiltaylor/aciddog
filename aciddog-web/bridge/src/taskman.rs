@@ -204,11 +204,17 @@ fn notification_event(line: &str) -> Option<Value> {
 }
 
 /// A task actively entering an automation-bound column wants its agent or
-/// script launched. Queued entries carry no binding until they dequeue.
+/// script launched. Queued entries carry no binding until they dequeue;
+/// an unblock is a fresh column entry (the daemon stamps the binding only
+/// when the card comes out active and unassigned).
 fn dispatch_request(line: &str) -> Option<DispatchRequest> {
     let v: Value = serde_json::from_str(line).ok()?;
     let kind = v.pointer("/params/kind").and_then(Value::as_str)?;
-    if kind != "task.moved" && kind != "task.created" && kind != "task.dequeued" {
+    if kind != "task.moved"
+        && kind != "task.created"
+        && kind != "task.dequeued"
+        && kind != "task.unblocked"
+    {
         return None;
     }
     let payload = v.pointer("/params/payload")?;
@@ -993,6 +999,26 @@ pub async fn task_reassign_handler(
     proxy(&state, "task.reassign", params).await
 }
 
+/// Blocking from the web is a human action. The daemon requires a non-empty
+/// reason, so a missing or blank one gets the default — the card toggle
+/// sends none, the detail drawer's reason field is optional.
+pub async fn task_block_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let mut params = pick(&body, &["id", "reason"]);
+    if params
+        .get("reason")
+        .and_then(Value::as_str)
+        .is_none_or(|r| r.trim().is_empty())
+    {
+        params["reason"] = json!("Blocked by user");
+    }
+    params["author"] = json!("user");
+    proxy(&state, "task.block", params).await
+}
+
 /// Unblocking from the web is a human action. The daemon refuses while
 /// unanswered questions remain (answering them is the unblock).
 pub async fn task_unblock_handler(
@@ -1094,6 +1120,35 @@ mod tests {
                 task: "t-1".into(),
                 definition: "worker".into(),
             })
+        );
+        // An unblock into a free slot is a fresh entry and dispatches too;
+        // a queued or assigned re-entry carries no binding.
+        assert_eq!(
+            dispatch_request(&line(
+                "task.unblocked",
+                "\"worker\"",
+                "null",
+                "null",
+                "null"
+            )),
+            Some(DispatchRequest::Agent {
+                task: "t-1".into(),
+                definition: "worker".into(),
+            })
+        );
+        assert_eq!(
+            dispatch_request(&line("task.unblocked", "null", "null", "null", "null")),
+            None
+        );
+        assert_eq!(
+            dispatch_request(&line(
+                "task.unblocked",
+                "\"worker\"",
+                "null",
+                "\"a-1\"",
+                "null"
+            )),
+            None
         );
         // No binding, already assigned, or an unrelated kind → no dispatch.
         assert_eq!(

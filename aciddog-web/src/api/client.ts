@@ -914,8 +914,14 @@ export const taskReassign = (id: string, target: { board?: string; workspace?: s
 export const taskWorklog = (id: string, text: string) =>
   post<{ task: TaskItem }>('/api/task/worklog', { id, text });
 
+// Block a card for manual attention. The bridge defaults a missing reason to
+// "Blocked by user". Blocked cards hold no WIP slot and are never dispatched.
+export const taskBlock = (id: string, reason?: string) =>
+  post<{ task: TaskItem }>('/api/task/block', reason ? { id, reason } : { id });
+
 // Clear a reason-only block. Refused (409) while unanswered questions remain
-// — answering them is the unblock.
+// — answering them is the unblock. The card re-enters its column through the
+// WIP check: it queues when the column is full, else column automation runs.
 export const taskUnblock = (id: string) => post<{ task: TaskItem }>('/api/task/unblock', { id });
 
 // Submit answers to a card's questions (any unanswered subset). Answering the

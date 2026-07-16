@@ -2495,6 +2495,7 @@ body.pane-dragging .pane-frame-head {
 
 /* Cards */
 .task-card {
+  position: relative;
   padding: 8px 10px;
   background: var(--bg-2);
   border: 1px solid var(--border);
@@ -2503,6 +2504,40 @@ body.pane-dragging .pane-frame-head {
   user-select: none;
   -webkit-user-select: none;
   touch-action: none;
+}
+/* Hover-revealed one-click block toggle; unblock is the badge itself. */
+.task-card-block-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-3);
+  opacity: 0;
+  cursor: pointer;
+}
+.task-card:hover .task-card-block-btn {
+  opacity: 1;
+}
+.task-card-block-btn:hover {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+}
+.task-blocked-toggle {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.task-blocked-toggle:hover {
+  filter: brightness(1.25);
 }
 .task-card:hover {
   border-color: var(--border-strong);

@@ -12,6 +12,7 @@ import {
 import { Badge, Button, Input } from '@forge/ui';
 import {
   taskAssign,
+  taskBlock,
   taskCreate,
   taskDelete,
   taskMove,
@@ -60,6 +61,8 @@ export default function TaskDetail(props: {
   const [tags, setTags] = createSignal<string[]>([]);
   const [metadataDirty, setMetadataDirty] = createSignal(false);
   const [showQuestions, setShowQuestions] = createSignal(false);
+  const [showBlockInput, setShowBlockInput] = createSignal(false);
+  const [blockReason, setBlockReason] = createSignal('');
 
   // Reset the edit buffers whenever another task is opened.
   createEffect(() => {
@@ -72,6 +75,8 @@ export default function TaskDetail(props: {
       setDescDirty(false);
       setTitleDirty(false);
       setMetadataDirty(false);
+      setShowBlockInput(false);
+      setBlockReason('');
     }
   });
   createEffect(() => {
@@ -251,7 +256,45 @@ export default function TaskDetail(props: {
               </For>
             </select>
           </Show>
+          <Show when={!task()!.blocked}>
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={OctagonPause}
+              onClick={() => setShowBlockInput((v) => !v)}
+            >
+              Block
+            </Button>
+          </Show>
         </div>
+
+        <Show when={showBlockInput() && !task()!.blocked}>
+          <div class="task-detail-section">
+            <div class="eyebrow">Block task</div>
+            <div class="task-assign-row">
+              <Input
+                placeholder="Reason (optional)"
+                value={blockReason()}
+                onInput={(e) => setBlockReason(e.currentTarget.value)}
+              />
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() =>
+                  void run(
+                    () => taskBlock(task()!.id, blockReason().trim() || undefined),
+                    'Task blocked',
+                  ).then(() => {
+                    setShowBlockInput(false);
+                    setBlockReason('');
+                  })
+                }
+              >
+                Block
+              </Button>
+            </div>
+          </div>
+        </Show>
 
         <Show when={task()!.blocked || (task()!.questions ?? []).length > 0}>
           <div class="task-detail-section task-blocked-section">

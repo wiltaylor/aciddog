@@ -8,7 +8,7 @@ import {
 } from 'lucide-solid';
 
 import { Badge, Button } from '@forge/ui';
-import { taskMove } from '../../api/client';
+import { taskBlock, taskMove, taskUnblock } from '../../api/client';
 import type { TaskItem } from '../../api/types';
 import {
   allowedTransitions,
@@ -55,6 +55,15 @@ export default function KanbanBoard(props: {
     if (!ok) props.notify('danger', 'Move failed');
   };
 
+  // One-click toggle from the card. Blocking uses the bridge's default
+  // reason; question-blocked cards can't toggle (answering is the unblock).
+  const toggleBlock = async (task: TaskItem) => {
+    const ok = await taskman.mutate(() =>
+      task.blocked ? taskUnblock(task.id) : taskBlock(task.id),
+    );
+    if (!ok) props.notify('danger', task.blocked ? 'Unblock failed' : 'Block failed');
+  };
+
   // --- drag ------------------------------------------------------------------
 
   const legalDrops = (fromColumnId: string) =>
@@ -99,8 +108,9 @@ export default function KanbanBoard(props: {
     const inCol = state.tasks.filter((t) => t.column === colId);
     return [...inCol.filter((t) => !t.queued_at), ...inCol.filter((t) => t.queued_at)];
   };
+  // Mirrors the daemon's slot math: queued and blocked cards hold no slot.
   const activeCount = (colId: string) =>
-    state.tasks.filter((t) => t.column === colId && !t.queued_at).length;
+    state.tasks.filter((t) => t.column === colId && !t.queued_at && !t.blocked).length;
   const queuedCount = (colId: string) =>
     state.tasks.filter((t) => t.column === colId && t.queued_at).length;
   const doneId = () => doneColumnId(state.columns);
@@ -176,6 +186,7 @@ export default function KanbanBoard(props: {
                       doneId={doneId()}
                       tags={state.tags.filter((tag) => task.tags?.includes(tag.id))}
                       onPointerDown={onCardPointerDown(task)}
+                      onToggleBlock={() => void toggleBlock(task)}
                     />
                   )}
                 </For>
@@ -220,6 +231,7 @@ function TaskCard(props: {
   doneId: string | null;
   tags: import('../../api/types').TaskTag[];
   onPointerDown: (e: PointerEvent) => void;
+  onToggleBlock: () => void;
 }) {
   const doneCount = () => props.subtasks.filter((t) => t.column === props.doneId).length;
   const openQuestions = () => unansweredQuestions(props.task).length;
@@ -232,6 +244,17 @@ function TaskCard(props: {
       }}
       onPointerDown={(e) => props.onPointerDown(e)}
     >
+      <Show when={!props.task.blocked}>
+        <button
+          type="button"
+          class="task-card-block-btn"
+          title="Block"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => props.onToggleBlock()}
+        >
+          <OctagonPause size={11} />
+        </button>
+      </Show>
       <Show when={props.parentTitle}>
         <div class="task-card-parent">
           <CornerDownRight size={12} strokeWidth={1.5} /> {props.parentTitle}
@@ -248,10 +271,27 @@ function TaskCard(props: {
       <div class="task-card-title">{props.task.title}</div>
       <Show when={props.task.blocked || props.task.queued_at || openQuestions() > 0}>
         <div class="task-card-labels">
-          <Show when={props.task.blocked}>
-            <Badge tone="warning">
-              <OctagonPause size={11} /> blocked
-            </Badge>
+          <Show
+            when={props.task.blocked && openQuestions() === 0}
+            fallback={
+              <Show when={props.task.blocked}>
+                <Badge tone="warning">
+                  <OctagonPause size={11} /> blocked
+                </Badge>
+              </Show>
+            }
+          >
+            <button
+              type="button"
+              class="task-blocked-toggle"
+              title={`Blocked: ${props.task.blocked!.reason} — click to unblock`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => props.onToggleBlock()}
+            >
+              <Badge tone="warning">
+                <OctagonPause size={11} /> blocked
+              </Badge>
+            </button>
           </Show>
           <Show when={openQuestions() > 0}>
             <span class="task-card-questions" title="Questions awaiting your answer">

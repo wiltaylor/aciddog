@@ -309,6 +309,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/task/assign", post(taskman::task_assign_handler))
         .route("/api/task/unassign", post(taskman::task_unassign_handler))
         .route("/api/task/reassign", post(taskman::task_reassign_handler))
+        .route("/api/task/block", post(taskman::task_block_handler))
         .route("/api/task/unblock", post(taskman::task_unblock_handler))
         .route(
             "/api/task/questions/answer",

@@ -39,6 +39,14 @@ fn migrate(mut state: State) -> State {
             task.worktree = Some(task.id.clone());
         }
     }
+    // Blocked supersedes queued (blocking now clears `queued_at`, and a
+    // blocked card holds no WIP slot). Older states could carry both; the
+    // freed slots promote lazily on the next mutation touching the column.
+    for task in &mut state.tasks {
+        if task.blocked.is_some() {
+            task.queued_at = None;
+        }
+    }
     state
 }
 
@@ -1465,12 +1473,14 @@ impl Store {
         Ok(changed.len() as u32)
     }
 
-    /// Tasks actively occupying a column (queued cards don't hold a slot).
+    /// Tasks actively occupying a column (queued and blocked cards don't
+    /// hold a slot — blocked cards re-enter through the WIP check when
+    /// they unblock).
     fn active_count(&self, column_id: &str) -> usize {
         self.state
             .tasks
             .iter()
-            .filter(|t| t.column == column_id && t.queued_at.is_none())
+            .filter(|t| t.column == column_id && t.queued_at.is_none() && t.blocked.is_none())
             .count()
     }
 
@@ -1495,12 +1505,13 @@ impl Store {
                 return;
             }
             // min_by keeps the first of equal elements, so same-second
-            // enqueues fall back to insertion order.
+            // enqueues fall back to insertion order. Blocked cards never
+            // promote (blocking clears queued_at, but old state may not).
             let Some(next_id) = self
                 .state
                 .tasks
                 .iter()
-                .filter(|t| t.column == column_id && t.queued_at.is_some())
+                .filter(|t| t.column == column_id && t.queued_at.is_some() && t.blocked.is_none())
                 .min_by(|a, b| a.queued_at.cmp(&b.queued_at))
                 .map(|t| t.id.clone())
             else {
@@ -1521,6 +1532,41 @@ impl Store {
                 json!({"task": task, "column_agent": col.agent, "column_script": col.script, "workspace": workspace}),
             );
         }
+    }
+
+    /// Clear `blocked` and re-enter the column through the WIP check, as if
+    /// the card just arrived. A full column queues it — unless it is
+    /// assigned, which keeps it active with its assignee (transiently over
+    /// the limit, like a lowered `max_tasks`). Returns the updated task plus
+    /// the `task.unblocked` dispatch payload: the column binding when the
+    /// card comes out active and unassigned, else nothing.
+    fn reenter_after_unblock(
+        &mut self,
+        id: &str,
+        now: &str,
+    ) -> (Task, Option<String>, Option<String>, Option<String>) {
+        let task = self.task(id).expect("caller resolved the task").clone();
+        let col = self.column(&task.column).cloned();
+        // The entry check runs while the card is still blocked, so it does
+        // not count itself: a max=1 column holding only this card unblocks
+        // to active, not to its own queue.
+        let queues = task.assignee.is_none() && col.as_ref().is_some_and(|c| self.entry_queues(c));
+        let t = self
+            .state
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .expect("resolved above");
+        t.blocked = None;
+        t.queued_at = queues.then(|| now.to_string());
+        t.updated_at = now.to_string();
+        let task = t.clone();
+        let (agent, script) = match col {
+            Some(c) if !queues && task.assignee.is_none() => (c.agent, c.script),
+            _ => (None, None),
+        };
+        let workspace = self.board_workspace(&task.board);
+        (task, agent, script, workspace)
     }
 
     /// Move a task to another column on its board. The destination must be an
@@ -1554,7 +1600,9 @@ impl Store {
                 if dests.is_empty() { "none" } else { &dests },
             )));
         }
-        let queues = self.entry_queues(&to);
+        // Blocked cards ride between columns out-of-flow: they hold no WIP
+        // slot and take the entry check when they unblock, not here.
+        let queues = task.blocked.is_none() && self.entry_queues(&to);
         let now = now_iso();
         let from_column = task.column.clone();
         let t = self
@@ -1742,14 +1790,23 @@ impl Store {
                 })
                 .map(|tag| tag.id.clone())
                 .collect();
-            let queues = match &mut free {
-                Some(0) => true,
-                Some(n) => {
-                    *n -= 1;
-                    false
-                }
-                None => false,
-            };
+            // Blocked cards ride along out-of-flow: they take no slot and
+            // no queue position; the WIP check happens when they unblock.
+            let blocked = self
+                .state
+                .tasks
+                .iter()
+                .find(|t| &t.id == tid)
+                .is_some_and(|t| t.blocked.is_some());
+            let queues = !blocked
+                && match &mut free {
+                    Some(0) => true,
+                    Some(n) => {
+                        *n -= 1;
+                        false
+                    }
+                    None => false,
+                };
             let t = self
                 .state
                 .tasks
@@ -1918,6 +1975,9 @@ impl Store {
             by: actor.to_string(),
             at: now.clone(),
         });
+        // Blocked supersedes queued: the card leaves the WIP flow entirely
+        // and takes the entry check again when it unblocks.
+        t.queued_at = None;
         t.worklog.push(WorklogEntry {
             at: now.clone(),
             author: actor.to_string(),
@@ -1927,11 +1987,16 @@ impl Store {
         t.updated_at = now;
         let task = t.clone();
         self.emit("task.blocked", json!({"task": task}));
+        // Blocking an active card frees its WIP slot for the next queued one.
+        self.promote_queued(&task.column);
         Ok(task)
     }
 
     /// Clear the blocked state. Refused while unanswered questions remain —
-    /// those unblock by being answered. Idempotent when not blocked.
+    /// those unblock by being answered. Idempotent when not blocked. The
+    /// card re-enters its column through the WIP check: a full column
+    /// queues it, a free slot dispatches the column automation (event
+    /// carries the binding like `task.moved`).
     pub fn unblock_task(&mut self, id: &str, actor: &str) -> Result<Task> {
         self.validate_author(actor)?;
         let task = self
@@ -1949,22 +2014,28 @@ impl Store {
             )));
         }
         let now = now_iso();
-        let t = self
-            .state
-            .tasks
-            .iter_mut()
-            .find(|t| t.id == id)
-            .expect("task resolved above");
-        t.blocked = None;
-        t.worklog.push(WorklogEntry {
-            at: now.clone(),
-            author: actor.to_string(),
-            text: "unblocked".into(),
-            attachment: None,
-        });
-        t.updated_at = now;
-        let task = t.clone();
-        self.emit("task.unblocked", json!({"task": task}));
+        {
+            let t = self
+                .state
+                .tasks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .expect("task resolved above");
+            t.worklog.push(WorklogEntry {
+                at: now.clone(),
+                author: actor.to_string(),
+                text: "unblocked".into(),
+                attachment: None,
+            });
+        }
+        let (task, agent, script, workspace) = self.reenter_after_unblock(id, &now);
+        self.emit(
+            "task.unblocked",
+            json!({"task": task, "column_agent": agent, "column_script": script, "workspace": workspace}),
+        );
+        if task.queued_at.is_some() {
+            self.emit("task.queued", json!({"task": task}));
+        }
         Ok(task)
     }
 
@@ -2027,6 +2098,9 @@ impl Store {
                 by: author.to_string(),
                 at: now.clone(),
             });
+            // Blocked supersedes queued; the freed slot goes to the next
+            // queued card below.
+            t.queued_at = None;
         }
         t.updated_at = now;
         let task = t.clone();
@@ -2036,6 +2110,7 @@ impl Store {
         );
         if auto_block {
             self.emit("task.blocked", json!({"task": task}));
+            self.promote_queued(&task.column);
         }
         Ok(task)
     }
@@ -2143,21 +2218,31 @@ impl Store {
             );
         }
         if task.questions.iter().all(|q| q.answer.is_some()) && task.blocked.is_some() {
-            let t = self
-                .state
-                .tasks
-                .iter_mut()
-                .find(|t| t.id == task_id)
-                .expect("task resolved above");
-            t.blocked = None;
-            t.worklog.push(WorklogEntry {
-                at: now.clone(),
-                author: author.to_string(),
-                text: "answered all questions; unblocked".into(),
-                attachment: None,
-            });
-            task = t.clone();
-            self.emit("task.unblocked", json!({"task": task}));
+            {
+                let t = self
+                    .state
+                    .tasks
+                    .iter_mut()
+                    .find(|t| t.id == task_id)
+                    .expect("task resolved above");
+                t.worklog.push(WorklogEntry {
+                    at: now.clone(),
+                    author: author.to_string(),
+                    text: "answered all questions; unblocked".into(),
+                    attachment: None,
+                });
+            }
+            // Same re-entry rule as a manual unblock: a full column queues
+            // the card unless it kept its assignee.
+            let (updated, agent, script, workspace) = self.reenter_after_unblock(task_id, &now);
+            task = updated;
+            self.emit(
+                "task.unblocked",
+                json!({"task": task, "column_agent": agent, "column_script": script, "workspace": workspace}),
+            );
+            if task.queued_at.is_some() {
+                self.emit("task.queued", json!({"task": task}));
+            }
             // Wake the assigned agent with the full Q&A. Best-effort: a gone
             // or archived mailbox must not fail the user's answers.
             if let Some(assignee) = task.assignee.clone() {
@@ -3307,6 +3392,179 @@ mod tests {
     }
 
     #[test]
+    fn blocked_cards_free_wip_slot_and_reenter_on_unblock() {
+        let (_tmp, mut s) = store_ws1();
+        let doing = s.resolve_column("ws1", "In Progress").unwrap().id.clone();
+        s.update_column(
+            &doing,
+            None,
+            None,
+            None,
+            None,
+            Some(Some("worker".into())),
+            None,
+            Some(Some(1)),
+        )
+        .unwrap();
+        let a = s
+            .create_task("ws1", "a", String::new(), None, Some(&doing))
+            .unwrap();
+        let b = s
+            .create_task("ws1", "b", String::new(), None, Some(&doing))
+            .unwrap();
+        assert!(b.queued_at.is_some());
+        s.commit().unwrap();
+        // Blocking the active card frees its slot: the queued card dequeues
+        // with the dispatch payload a fresh entry would carry.
+        let a = s
+            .block_task(&a.id, "waiting on design", ACTOR_USER)
+            .unwrap();
+        assert!(a.blocked.is_some());
+        let events = s.commit().unwrap();
+        assert!(events.iter().any(|e| e.kind == "task.blocked"));
+        let dq = events.iter().find(|e| e.kind == "task.dequeued").unwrap();
+        assert_eq!(dq.payload["task"]["id"], b.id);
+        assert_eq!(dq.payload["column_agent"], "worker");
+        // Unblocking is a fresh entry: the column is full again (b holds the
+        // slot), so the card queues instead of dispatching.
+        let a = s.unblock_task(&a.id, ACTOR_USER).unwrap();
+        assert!(a.blocked.is_none());
+        assert!(a.queued_at.is_some());
+        let events = s.commit().unwrap();
+        let ub = events.iter().find(|e| e.kind == "task.unblocked").unwrap();
+        assert!(
+            ub.payload["column_agent"].is_null(),
+            "queued re-entry must not dispatch"
+        );
+        assert!(events.iter().any(|e| e.kind == "task.queued"));
+        // The queued re-entry dequeues normally when the slot frees.
+        s.move_task(&b.id, "Review").unwrap();
+        let events = s.commit().unwrap();
+        let dq = events.iter().find(|e| e.kind == "task.dequeued").unwrap();
+        assert_eq!(dq.payload["task"]["id"], a.id);
+        // With a free slot the unblock dispatches the column binding.
+        s.block_task(&a.id, "hold", ACTOR_USER).unwrap();
+        s.commit().unwrap();
+        let a = s.unblock_task(&a.id, ACTOR_USER).unwrap();
+        assert_eq!(a.queued_at, None);
+        let events = s.commit().unwrap();
+        let ub = events.iter().find(|e| e.kind == "task.unblocked").unwrap();
+        assert_eq!(ub.payload["column_agent"], "worker");
+        assert_eq!(ub.payload["workspace"], "ws1");
+    }
+
+    #[test]
+    fn blocked_cards_ride_out_of_flow() {
+        let (_tmp, mut s) = store_ws1();
+        let doing = s.resolve_column("ws1", "In Progress").unwrap().id.clone();
+        s.update_column(&doing, None, None, None, None, None, None, Some(Some(1)))
+            .unwrap();
+        let a = s
+            .create_task("ws1", "a", String::new(), None, Some(&doing))
+            .unwrap();
+        let b = s
+            .create_task("ws1", "b", String::new(), None, Some(&doing))
+            .unwrap();
+        s.commit().unwrap();
+        // Blocking a queued card just pulls it out of the queue; the active
+        // card's slot is untouched and nothing dequeues.
+        let b = s.block_task(&b.id, "later", ACTOR_USER).unwrap();
+        assert!(b.queued_at.is_none());
+        let events = s.commit().unwrap();
+        assert!(!events.iter().any(|e| e.kind == "task.dequeued"));
+        // A blocked card moved into a full column neither queues nor takes a
+        // slot — blocked survives the move, and the WIP check waits for the
+        // unblock.
+        let c = s
+            .create_task("ws1", "c", String::new(), None, Some("Ready"))
+            .unwrap();
+        s.block_task(&c.id, "parked", ACTOR_USER).unwrap();
+        s.commit().unwrap();
+        let c = s.move_task(&c.id, &doing).unwrap();
+        assert!(c.blocked.is_some(), "blocked survives the move");
+        assert_eq!(c.queued_at, None);
+        let events = s.commit().unwrap();
+        assert!(!events.iter().any(|e| e.kind == "task.queued"));
+        // An assigned card never queues on unblock: it stays active with its
+        // assignee (transiently over the limit) and carries no binding.
+        let agent = s
+            .register_agent(
+                None,
+                Some("dev"),
+                Some("ws1".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        s.assign_task(&c.id, &agent.id).unwrap();
+        s.commit().unwrap();
+        let c = s.unblock_task(&c.id, ACTOR_USER).unwrap();
+        assert_eq!(c.queued_at, None);
+        assert_eq!(c.assignee.as_deref(), Some(agent.id.as_str()));
+        let events = s.commit().unwrap();
+        let ub = events.iter().find(|e| e.kind == "task.unblocked").unwrap();
+        assert!(ub.payload["column_agent"].is_null());
+        assert!(!events.iter().any(|e| e.kind == "task.queued"));
+    }
+
+    #[test]
+    fn question_block_and_answer_follow_wip_reentry() {
+        let (_tmp, mut s) = store_ws1();
+        let agent = s
+            .register_agent(
+                None,
+                Some("dev"),
+                Some("ws1".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let doing = s.resolve_column("ws1", "In Progress").unwrap().id.clone();
+        s.update_column(&doing, None, None, None, None, None, None, Some(Some(1)))
+            .unwrap();
+        let a = s
+            .create_task("ws1", "a", String::new(), None, Some(&doing))
+            .unwrap();
+        let b = s
+            .create_task("ws1", "b", String::new(), None, Some(&doing))
+            .unwrap();
+        assert!(b.queued_at.is_some());
+        s.commit().unwrap();
+        // The auto-block frees the slot like a manual block.
+        let a = s
+            .add_question(&a.id, &agent.id, "How?", QuestionKind::Freetext, vec![])
+            .unwrap();
+        assert!(a.blocked.is_some());
+        let events = s.commit().unwrap();
+        let dq = events.iter().find(|e| e.kind == "task.dequeued").unwrap();
+        assert_eq!(dq.payload["task"]["id"], b.id);
+        // Answering the last question re-enters through the WIP check: the
+        // column is full (b took the slot), so the unassigned card queues.
+        let q = a.questions[0].id.clone();
+        let a = s
+            .answer_questions(
+                &a.id,
+                vec![AnswerInput {
+                    question: q,
+                    selected: vec![],
+                    text: Some("like this".into()),
+                    follow_up: None,
+                }],
+                ACTOR_USER,
+            )
+            .unwrap();
+        assert!(a.blocked.is_none());
+        assert!(a.queued_at.is_some());
+        let events = s.commit().unwrap();
+        assert!(events.iter().any(|e| e.kind == "task.unblocked"));
+        assert!(events.iter().any(|e| e.kind == "task.queued"));
+    }
+
+    #[test]
     fn v2_state_migrates_in_place() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("state.json");
@@ -3422,6 +3680,45 @@ mod tests {
         assert_eq!(cols.len(), 2);
         assert_eq!(s.done_column("ws1").unwrap().id, "c-2");
         assert_eq!(cols[0].transitions, None);
+    }
+
+    #[test]
+    fn load_clears_queued_at_on_blocked_cards() {
+        // Older states could hold blocked+queued cards (blocking didn't
+        // clear the queue position); blocked now supersedes queued.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("state.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": 4,
+                "seq": 3,
+                "boards": [{"id": "ws1", "workspace": "ws1", "name": "Main", "created_at": "2026-01-01T00:00:00Z"}],
+                "default_columns": [{"name": "Todo"}],
+                "columns": [{"id": "c-1", "board": "ws1", "name": "Todo", "order": 0}],
+                "agents": [],
+                "tasks": [{
+                    "id": "t-a1b2c3d4e5f6",
+                    "board": "ws1",
+                    "title": "stuck",
+                    "description": "",
+                    "column": "c-1",
+                    "tags": [],
+                    "worklog": [],
+                    "blocked": {"reason": "old", "by": "user", "at": "2026-01-01T00:00:00Z"},
+                    "queued_at": "2026-01-01T00:00:00Z",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }],
+                "messages": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let s = Store::load_or_init(&path).unwrap();
+        let t = s.task("t-a1b2c3d4e5f6").unwrap();
+        assert!(t.blocked.is_some());
+        assert_eq!(t.queued_at, None);
     }
 
     #[test]
