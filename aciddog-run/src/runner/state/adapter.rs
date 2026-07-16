@@ -9,7 +9,6 @@ use crate::config::HarnessOverrides;
 use crate::runner::script::host::SessionIoHost;
 use crate::runner::session::Capabilities;
 
-#[allow(dead_code)]
 pub struct LaunchCtx<'a> {
     pub socket_path: &'a Path,
     pub cache_dir: &'a Path,
@@ -46,9 +45,6 @@ pub struct LaunchPlan {
 }
 
 pub trait HarnessAdapter: Send + Sync {
-    #[allow(dead_code)]
-    fn name(&self) -> &str;
-
     /// Compute the final argv/env for launch, injecting state-reporting
     /// hooks where the harness supports per-run injection.
     fn prepare_launch(&self, ctx: &LaunchCtx) -> Result<LaunchPlan>;
@@ -78,10 +74,6 @@ pub trait HarnessAdapter: Send + Sync {
 pub struct HeuristicsOnly;
 
 impl HarnessAdapter for HeuristicsOnly {
-    fn name(&self) -> &str {
-        "heuristics-only"
-    }
-
     fn prepare_launch(&self, ctx: &LaunchCtx) -> Result<LaunchPlan> {
         if !ctx.model.is_empty()
             || !ctx.prompt.is_empty()

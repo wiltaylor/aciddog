@@ -71,11 +71,6 @@ impl Emulator {
         self.seq
     }
 
-    #[allow(dead_code)]
-    pub fn seq(&self) -> u64 {
-        self.seq
-    }
-
     pub fn resize(&mut self, rows: u16, cols: u16) {
         self.term
             .resize(TermSize::new(cols as usize, rows as usize));

@@ -2,12 +2,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::session::SessionShared;
-use super::state::{AgentState, SignalClass, StateSignal};
+use super::state::{AgentState, StateSignal};
 
+// The wire "jsonrpc" version field is accepted and ignored (serde skips
+// unknown keys); we don't validate it.
 #[derive(Debug, Deserialize)]
 pub struct Request {
-    #[allow(dead_code)]
-    pub jsonrpc: Option<String>,
     pub id: Option<Value>,
     pub method: String,
     pub params: Option<Value>,
@@ -159,7 +159,6 @@ pub async fn dispatch(
                 StateSignal::Proposal {
                     source,
                     proposed,
-                    class: SignalClass::Authoritative,
                     detail: params.get("detail").cloned(),
                 }
             };

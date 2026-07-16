@@ -411,7 +411,6 @@ fn run_host(
                             let _ = signals_tx.blocking_send(state::StateSignal::Proposal {
                                 source: "output:error".into(),
                                 proposed: state::AgentState::Error,
-                                class: state::SignalClass::Strong,
                                 detail: Some(serde_json::json!({
                                     "kind": "terminal_error",
                                     "message": message,

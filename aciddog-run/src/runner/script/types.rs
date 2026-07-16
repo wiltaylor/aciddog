@@ -7,7 +7,7 @@ use wscript::std_modules::DynValue;
 
 use crate::runner::session::Capabilities;
 use crate::runner::state::adapter::{LaunchCtx, LaunchPlan};
-use crate::runner::state::{AgentState, SignalClass, StateSignal};
+use crate::runner::state::{AgentState, StateSignal};
 
 use super::jsonconv;
 
@@ -119,13 +119,11 @@ impl Signal {
             Signal::Propose(state) => StateSignal::Proposal {
                 source,
                 proposed: state.into(),
-                class: SignalClass::Authoritative,
                 detail: None,
             },
             Signal::ProposeDetail(state, detail) => StateSignal::Proposal {
                 source,
                 proposed: state.into(),
-                class: SignalClass::Authoritative,
                 detail: Some(jsonconv::to_serde(&detail)),
             },
             Signal::SubagentDelta(delta) => StateSignal::SubagentDelta { source, delta },

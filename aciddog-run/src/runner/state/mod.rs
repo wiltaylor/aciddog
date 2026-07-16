@@ -57,26 +57,16 @@ pub struct StateChanged {
     pub detail: Option<serde_json::Value>,
 }
 
-/// How much weight a proposal carries when the engine reconciles conflicts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[allow(dead_code)]
-pub enum SignalClass {
-    /// Screen heuristics.
-    Weak,
-    /// Transcript tails and other near-authoritative observations.
-    Strong,
-    /// Native hooks/plugins/extensions.
-    Authoritative,
-}
-
-/// A raw observation flowing into the state engine.
+/// A raw observation flowing into the state engine. Proposals come from
+/// trusted sources only (hooks, transcript tails, `state.report`); screen
+/// heuristics enter through the engine's periodic scan
+/// (`apply_heuristic_view`), never as proposals.
 #[derive(Debug, Clone)]
 pub enum StateSignal {
     Proposal {
-        /// e.g. "hook:claude:Stop", "heuristic:blocked"
+        /// e.g. "hook:claude:Stop", "transcript:idle"
         source: String,
         proposed: AgentState,
-        class: SignalClass,
         detail: Option<serde_json::Value>,
     },
     /// A subagent was spawned (+1) or finished (-1). Claude only, today.
@@ -141,7 +131,7 @@ pub async fn engine_loop(
             sig = signals_rx.recv() => {
                 let Some(sig) = sig else { break };
                 match sig {
-                    StateSignal::Proposal { source, proposed, class, detail } => {
+                    StateSignal::Proposal { source, proposed, detail } => {
                         let is_output_error = source == "output:error"
                             && proposed == AgentState::Error;
                         if is_output_error {
@@ -150,24 +140,9 @@ pub async fn engine_loop(
                             tracing::debug!(%source, ?proposed, "ignoring state while terminal error awaits user recovery");
                             continue;
                         }
-                        match class {
-                            SignalClass::Authoritative | SignalClass::Strong => {
-                                last_auth = Some((proposed, Instant::now()));
-                                let effective = overlay_subagents(proposed, subagents);
-                                publish(&state_tx, &events_tx, effective, &source, detail);
-                            }
-                            SignalClass::Weak => {
-                                apply_heuristic_view(
-                                    Some(proposed),
-                                    &source,
-                                    &params,
-                                    &last_auth,
-                                    subagents,
-                                    &state_tx,
-                                    &events_tx,
-                                );
-                            }
-                        }
+                        last_auth = Some((proposed, Instant::now()));
+                        let effective = overlay_subagents(proposed, subagents);
+                        publish(&state_tx, &events_tx, effective, &source, detail);
                     }
                     StateSignal::SubagentDelta { source, delta } => {
                         subagents = (subagents + delta).max(0);
@@ -360,7 +335,6 @@ mod tests {
             .send(StateSignal::Proposal {
                 source: "output:error".into(),
                 proposed: AgentState::Error,
-                class: SignalClass::Strong,
                 detail: Some(serde_json::json!({"kind": "terminal_error"})),
             })
             .await
@@ -374,7 +348,6 @@ mod tests {
             .send(StateSignal::Proposal {
                 source: "hook:claude:Stop".into(),
                 proposed: AgentState::Idle,
-                class: SignalClass::Authoritative,
                 detail: None,
             })
             .await
@@ -392,7 +365,6 @@ mod tests {
             .send(StateSignal::Proposal {
                 source: "hook:claude:Stop".into(),
                 proposed: AgentState::Idle,
-                class: SignalClass::Authoritative,
                 detail: None,
             })
             .await
@@ -452,7 +424,6 @@ mod tests {
             .send(StateSignal::Proposal {
                 source: "hook:test:UserPromptSubmit".into(),
                 proposed: AgentState::Working,
-                class: SignalClass::Authoritative,
                 detail: None,
             })
             .await
@@ -543,7 +514,6 @@ mod tests {
             .send(StateSignal::Proposal {
                 source: "hook:claude:UserPromptSubmit".into(),
                 proposed: AgentState::Working,
-                class: SignalClass::Authoritative,
                 detail: None,
             })
             .await

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::runner::emu::Emulator;
 use crate::runner::keys::key_to_bytes;
-use crate::runner::state::{AgentState, SignalClass, StateSignal, StateSnapshot};
+use crate::runner::state::{AgentState, StateSignal, StateSnapshot};
 
 #[derive(Debug, Clone)]
 pub enum KeyItem {
@@ -128,7 +128,6 @@ impl ScriptHost for SessionIoHost {
             .try_send(StateSignal::Proposal {
                 source: "script:automation".to_string(),
                 proposed: state,
-                class: SignalClass::Authoritative,
                 detail: None,
             })
             .map_err(|e| format!("state engine unavailable: {e}"))

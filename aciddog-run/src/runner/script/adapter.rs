@@ -54,10 +54,6 @@ impl ScriptAdapter {
 }
 
 impl HarnessAdapter for ScriptAdapter {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
     fn prepare_launch(&self, ctx: &LaunchCtx) -> Result<LaunchPlan> {
         install_print_hook();
         let mut vm = Vm::new(&self.ctx);
@@ -138,7 +134,7 @@ mod tests {
 
     use super::*;
     use crate::runner::script::loader::EMBEDDED;
-    use crate::runner::state::{AgentState, SignalClass};
+    use crate::runner::state::AgentState;
 
     fn embedded(name: &str) -> ScriptAdapter {
         let (_, source) = EMBEDDED
@@ -657,14 +653,10 @@ mod tests {
 
         match adapter.map_hook_event("Stop", &json!({})).unwrap() {
             StateSignal::Proposal {
-                source,
-                proposed,
-                class,
-                ..
+                source, proposed, ..
             } => {
                 assert_eq!(source, "hook:claude:Stop");
                 assert_eq!(proposed, AgentState::Idle);
-                assert_eq!(class, SignalClass::Authoritative);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -689,13 +681,9 @@ mod tests {
                 .unwrap()
             {
                 StateSignal::Proposal {
-                    proposed,
-                    class,
-                    detail,
-                    ..
+                    proposed, detail, ..
                 } => {
                     assert_eq!(proposed, AgentState::Blocked, "{tool} blocks on the user");
-                    assert_eq!(class, SignalClass::Authoritative);
                     assert_eq!(detail.unwrap()["message"], tool);
                 }
                 other => panic!("unexpected {other:?}"),
