@@ -15,9 +15,10 @@ use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::routes::AppState;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SystemPromptMode {
+    #[default]
     Append,
     Replace,
 }
@@ -36,12 +37,6 @@ impl SystemPromptMode {
             "replace" => Some(Self::Replace),
             _ => None,
         }
-    }
-}
-
-impl Default for SystemPromptMode {
-    fn default() -> Self {
-        Self::Append
     }
 }
 

@@ -896,13 +896,11 @@ pub async fn worktree_delete_handler(
 /// checkout, an existing worktree, or a freshly created one.
 pub async fn resolve_spawn_dir(
     state: &AppState,
-    workspace_id: &str,
     root: &Path,
     repo: Option<&str>,
     worktree: Option<&str>,
     new_worktree: Option<&str>,
 ) -> Result<PathBuf, ApiError> {
-    let _ = workspace_id;
     let Some(repo) = repo else {
         if worktree.is_some() || new_worktree.is_some() {
             return Err(ApiError::bad_request("worktree targeting requires a repo"));

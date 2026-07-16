@@ -904,7 +904,7 @@ async fn assign_definition(state: &AppState, id: &str, definition: &str) -> Resu
         return Ok(());
     }
     let cwd = if repository.is_some() && !def.task_worktree {
-        crate::gitrepo::resolve_spawn_dir(state, workspace, &root, repository, None, None).await?
+        crate::gitrepo::resolve_spawn_dir(state, &root, repository, None, None).await?
     } else {
         task_cwd
     };

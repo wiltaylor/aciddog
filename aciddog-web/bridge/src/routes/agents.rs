@@ -1,478 +1,23 @@
-//! The bridge's HTTP surface, merged into forge-server's router: health, the
-//! session/state API, per-pane terminal WebSockets, files/git, plugins, the
-//! preview-cookie gate, and desktop lifecycle. Login, JWT issuance, the event
-//! stream (`/api/events` + `/api/ws`) and the VNC widget are forge-server's.
-//! Everything here requires a valid forge JWT (via [`AuthUser`]) except health.
+//! Agent definitions, headless spawns, the pinned/mail supervisor loop, and
+//! script definitions.
 
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{DefaultBodyLimit, FromRef, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
-use base64::Engine;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::AuthUser;
-use crate::config::Config;
-use crate::desktop::{self, Desktops};
 use crate::error::ApiError;
-use crate::files;
-use crate::pkg;
-use crate::sessions::{OpenPane, PaneKind, Sessions, SplitTarget, SubmanLogin};
-use crate::subman;
-use crate::taskman;
-use crate::term;
+use crate::sessions::{OpenPane, PaneKind};
 
-/// Shared axum state for the bridge's own routes: config, the live
-/// per-workspace desktops, and the session store.
-#[derive(Clone)]
-pub struct AppState {
-    pub cfg: Arc<Config>,
-    pub desktops: Desktops,
-    pub sessions: Arc<Sessions>,
-    pub pkg_lock: pkg::PkgLock,
-    pub subman_lock: subman::SubmanLock,
-    /// Per-repo git mutation locks + the workspace.wcl rewrite lock.
-    pub git_locks: crate::gitrepo::GitLocks,
-    /// Whether the aciddog-task daemon connection is currently up.
-    pub taskd_available: tokio::sync::watch::Receiver<bool>,
-    pub agent_supervisor: Arc<tokio::sync::Mutex<AgentSupervisorState>>,
-    pub agent_supervisor_notify: Arc<tokio::sync::Notify>,
-    /// Task+column keys with a column script currently running.
-    pub script_runs: Arc<tokio::sync::Mutex<HashSet<String>>>,
-    /// Serializes UI-owned aciddog-run harness-default writes.
-    pub runner_config_lock: Arc<tokio::sync::Mutex<()>>,
-}
-
-#[derive(Default)]
-pub struct AgentSupervisorState {
-    mail_retries: HashMap<String, MailRetry>,
-}
-
-struct MailRetry {
-    last_unread: u64,
-    attempts: u32,
-    next_spawn: std::time::Instant,
-}
-
-impl FromRef<AppState> for Arc<Config> {
-    fn from_ref(state: &AppState) -> Arc<Config> {
-        state.cfg.clone()
-    }
-}
-
-/// Pasted screenshots can be large; axum's default 2 MB Json limit is too tight.
-const IMAGE_BODY_LIMIT: usize = 32 * 1024 * 1024;
-
-pub fn router(state: AppState) -> Router {
-    Router::new()
-        // forge-server owns `/api/health` (liveness + auth_enabled); this is the
-        // bridge's own info surface (features, preview default, tunnel URL).
-        .route("/api/bridge/info", get(bridge_info))
-        // Session state + mutations (the bridge owns the model).
-        .route("/api/state", get(state_snapshot))
-        .route("/api/workspace/create", post(workspace_create))
-        .route("/api/workspace/close", post(workspace_close))
-        .route("/api/workspace/rename", post(workspace_rename))
-        .route("/api/workspace/agents", get(workspace_agents))
-        .route("/api/workspace/agent/attach", post(workspace_agent_attach))
-        .route("/api/workspace/agent/spawn", post(workspace_agent_spawn))
-        .route("/api/workspace/agent/stop", post(workspace_agent_stop))
-        .route("/api/chatlogs", get(crate::chatlogs::list_handler))
-        .route("/api/chatlogs/read", get(crate::chatlogs::read_handler))
-        .route("/api/chatlogs/asset", get(crate::chatlogs::asset_handler))
-        .route(
-            "/api/chatlogs/delete",
-            post(crate::chatlogs::delete_handler),
-        )
-        .route("/api/workspace/agent_def/save", post(agent_def_save))
-        .route("/api/workspace/agent_def/delete", post(agent_def_delete))
-        .route(
-            "/api/runner/harness-defaults",
-            get(crate::runner_defaults::list_handler),
-        )
-        .route(
-            "/api/runner/harness-default",
-            post(crate::runner_defaults::save_handler),
-        )
-        .route("/api/workspace/script_def/save", post(script_def_save))
-        .route("/api/workspace/script_def/delete", post(script_def_delete))
-        .route(
-            "/api/workspace/package/add",
-            post(crate::pkg_sync::package_add_handler),
-        )
-        .route(
-            "/api/workspace/package/remove",
-            post(crate::pkg_sync::package_remove_handler),
-        )
-        .route(
-            "/api/workspace/packages/sync",
-            post(crate::pkg_sync::packages_sync_handler),
-        )
-        .route("/api/memory/vaults", get(memory_vaults))
-        .route("/api/memory/vault/create", post(memory_vault_create))
-        .route("/api/memory/vault/delete", post(memory_vault_delete))
-        .route("/api/tab/create", post(tab_create))
-        .route("/api/tab/close", post(tab_close))
-        .route("/api/tab/rename", post(tab_rename))
-        .route("/api/pane/open", post(pane_open))
-        .route("/api/pane/close", post(pane_close))
-        .route("/api/pane/rename", post(pane_rename))
-        .route("/api/pane/focus", post(pane_focus))
-        .route("/api/pane/move", post(pane_move))
-        .route("/api/pane/set_url", post(pane_set_url))
-        .route("/api/layout/ratio", post(layout_ratio))
-        // Terminal byte stream (auth handled inside: WS needs close codes).
-        .route("/api/term/{pane_id}", get(term::term_ws))
-        // Mint the path-scoped preview cookie after a forge login (iframe
-        // subresources can't carry a Bearer header).
-        .route("/api/preview/session", post(preview_session))
-        .route(
-            "/api/agent/image",
-            post(agent_image).layer(DefaultBodyLimit::max(IMAGE_BODY_LIMIT)),
-        )
-        .route("/api/desktop/ensure", post(desktop_ensure))
-        .route("/api/fs/list", get(files::list_handler))
-        .route("/api/fs/read", get(files::read_handler))
-        .route("/api/fs/write", post(files::write_handler))
-        .route("/api/git/status", get(files::status_handler))
-        .route("/api/git/diff", get(files::diff_handler))
-        .route("/api/git/branch_status", get(files::branch_status_handler))
-        .route("/api/git/branch_diff", get(files::branch_diff_handler))
-        // Settings: git credential store (named creds referenced by repos).
-        .route("/api/gitcred/list", get(crate::gitcred::list_handler))
-        .route("/api/gitcred/save", post(crate::gitcred::save_handler))
-        .route("/api/gitcred/delete", post(crate::gitcred::delete_handler))
-        // Workspace git repos + worktrees.
-        .route("/api/repo/list", get(crate::gitrepo::list_handler))
-        .route("/api/repo/add", post(crate::gitrepo::add_handler))
-        .route("/api/repo/remove", post(crate::gitrepo::remove_handler))
-        .route("/api/repo/info", get(crate::gitrepo::info_handler))
-        .route("/api/repo/fetch", post(crate::gitrepo::fetch_handler))
-        .route("/api/repo/pull", post(crate::gitrepo::pull_handler))
-        .route(
-            "/api/repo/worktree/create",
-            post(crate::gitrepo::worktree_create_handler),
-        )
-        .route(
-            "/api/repo/worktree/delete",
-            post(crate::gitrepo::worktree_delete_handler),
-        )
-        // Settings: package/harness manager (shells out to aciddog-pkg).
-        .route("/api/pkg/harnesses", get(pkg::harnesses_handler))
-        .route(
-            "/api/pkg/harness/install",
-            post(pkg::harness_install_handler),
-        )
-        .route("/api/pkg/harness/update", post(pkg::harness_update_handler))
-        .route(
-            "/api/pkg/harness/discover_tools",
-            post(pkg::discover_tools_handler),
-        )
-        .route("/api/pkg/repos", get(pkg::repos_handler))
-        .route("/api/pkg/repo/add", post(pkg::repo_add_handler))
-        .route("/api/pkg/repo/remove", post(pkg::repo_remove_handler))
-        .route("/api/pkg/repo/refresh", post(pkg::repo_refresh_handler))
-        .route("/api/pkg/packages", get(pkg::packages_handler))
-        .route("/api/pkg/subs", get(pkg::subs_handler))
-        .route("/api/pkg/status", get(pkg::status_handler))
-        .route("/api/pkg/promote", post(pkg::promote_handler))
-        .route("/api/pkg/draft/repos", get(crate::pkgdraft::repos_handler))
-        .route(
-            "/api/pkg/draft/github/owners",
-            get(crate::pkgdraft::github_owners_handler),
-        )
-        .route(
-            "/api/pkg/draft/repo",
-            post(crate::pkgdraft::repo_connect_handler),
-        )
-        .route(
-            "/api/pkg/draft/ensure",
-            post(crate::pkgdraft::ensure_handler),
-        )
-        .route("/api/pkg/draft/reset", post(crate::pkgdraft::reset_handler))
-        .route("/api/pkg/draft/tree", get(crate::pkgdraft::tree_handler))
-        .route(
-            "/api/pkg/draft/file",
-            get(crate::pkgdraft::file_get_handler),
-        )
-        .route(
-            "/api/pkg/draft/file",
-            post(crate::pkgdraft::file_write_handler),
-        )
-        .route(
-            "/api/pkg/draft/delete",
-            post(crate::pkgdraft::delete_handler),
-        )
-        .route(
-            "/api/pkg/draft/package/new",
-            post(crate::pkgdraft::package_new_handler),
-        )
-        .route(
-            "/api/pkg/draft/package",
-            post(crate::pkgdraft::package_save_handler),
-        )
-        .route(
-            "/api/pkg/draft/package/delete",
-            post(crate::pkgdraft::package_delete_handler),
-        )
-        .route(
-            "/api/pkg/draft/item/add",
-            post(crate::pkgdraft::item_add_handler),
-        )
-        .route(
-            "/api/pkg/draft/item",
-            get(crate::pkgdraft::item_get_handler),
-        )
-        .route(
-            "/api/pkg/draft/item",
-            post(crate::pkgdraft::item_save_handler),
-        )
-        .route(
-            "/api/pkg/draft/item/delete",
-            post(crate::pkgdraft::item_delete_handler),
-        )
-        .route(
-            "/api/pkg/draft/skill/tree",
-            get(crate::pkgdraft::skill_tree_handler),
-        )
-        .route(
-            "/api/pkg/draft/skill/file",
-            get(crate::pkgdraft::skill_file_get_handler),
-        )
-        .route(
-            "/api/pkg/draft/skill/file",
-            post(crate::pkgdraft::skill_file_save_handler),
-        )
-        .route(
-            "/api/pkg/draft/skill/folder",
-            post(crate::pkgdraft::skill_folder_create_handler),
-        )
-        .route(
-            "/api/pkg/draft/skill/delete",
-            post(crate::pkgdraft::skill_path_delete_handler),
-        )
-        .route("/api/pkg/draft/push", post(crate::pkgdraft::push_handler))
-        .route("/api/pkg/available", get(pkg::available_handler))
-        .route("/api/pkg/info", get(pkg::info_handler))
-        .route("/api/pkg/install", post(pkg::install_handler))
-        .route("/api/pkg/remove", post(pkg::remove_handler))
-        .route("/api/pkg/update", post(pkg::update_handler))
-        .route("/api/pkg/deploy", post(pkg::deploy_handler))
-        .route("/api/pkg/undeploy", post(pkg::undeploy_handler))
-        // Settings: subscription manager (shells out to aciddog-subman).
-        .route("/api/subman/accounts", get(subman::accounts_handler))
-        .route("/api/subman/usage", get(subman::usage_handler))
-        .route("/api/subman/switch", post(subman::switch_handler))
-        .route("/api/subman/import", post(subman::import_handler))
-        .route("/api/subman/remove", post(subman::remove_handler))
-        .route("/api/subman/login_key", post(subman::login_key_handler))
-        .route("/api/subman/models", post(subman::models_handler))
-        .route(
-            "/api/subman/discover_models",
-            post(subman::discover_models_handler),
-        )
-        // Task manager (proxies the aciddog-task daemon's unix socket).
-        .route("/api/task/info", get(taskman::info_handler))
-        .route("/api/task/board", get(taskman::board_handler))
-        .route("/api/task/boards", get(taskman::boards_handler))
-        .route(
-            "/api/task/board/create",
-            post(taskman::board_create_handler),
-        )
-        .route(
-            "/api/task/board/rename",
-            post(taskman::board_rename_handler),
-        )
-        .route(
-            "/api/task/board/delete",
-            post(taskman::board_delete_handler),
-        )
-        .route("/api/task/task", get(taskman::task_get_handler))
-        .route("/api/task/agents", get(taskman::agents_handler))
-        .route(
-            "/api/task/defaults",
-            get(taskman::defaults_get_handler).post(taskman::defaults_set_handler),
-        )
-        .route("/api/task/mailboxes", get(taskman::mailboxes_handler))
-        .route("/api/task/mailbox", get(taskman::mailbox_handler))
-        .route("/api/task/create", post(taskman::task_create_handler))
-        .route("/api/task/update", post(taskman::task_update_handler))
-        .route("/api/task/delete", post(taskman::task_delete_handler))
-        .route("/api/task/move", post(taskman::task_move_handler))
-        .route("/api/task/assign", post(taskman::task_assign_handler))
-        .route("/api/task/unassign", post(taskman::task_unassign_handler))
-        .route("/api/task/reassign", post(taskman::task_reassign_handler))
-        .route("/api/task/block", post(taskman::task_block_handler))
-        .route("/api/task/unblock", post(taskman::task_unblock_handler))
-        .route(
-            "/api/task/questions/answer",
-            post(taskman::task_answer_handler),
-        )
-        .route("/api/task/worklog", post(taskman::worklog_handler))
-        .route(
-            "/api/task/column/create",
-            post(taskman::column_create_handler),
-        )
-        .route(
-            "/api/task/column/update",
-            post(taskman::column_update_handler),
-        )
-        .route(
-            "/api/task/column/delete",
-            post(taskman::column_delete_handler),
-        )
-        .route("/api/task/tag/create", post(taskman::tag_create_handler))
-        .route("/api/task/tag/update", post(taskman::tag_update_handler))
-        .route("/api/task/tag/delete", post(taskman::tag_delete_handler))
-        .route(
-            "/api/task/tag/add_defaults",
-            post(taskman::tag_add_defaults_handler),
-        )
-        .route(
-            "/api/task/agent/deregister",
-            post(taskman::agent_deregister_handler),
-        )
-        .route(
-            "/api/task/agent/remove",
-            post(taskman::agent_remove_handler),
-        )
-        .route("/api/task/mailbox/send", post(taskman::mail_send_handler))
-        .route("/api/task/mailbox/ack", post(taskman::mail_ack_handler))
-        // Web-pane preview proxy (all methods; gated on the preview cookie).
-        .route(
-            "/preview/{*target}",
-            axum::routing::any(crate::preview::handle),
-        )
-        .with_state(state)
-}
-
-/* ----------------------------- bridge info ------------------------------ */
-
-async fn bridge_info(State(state): State<AppState>) -> Json<Value> {
-    let cfg = &state.cfg;
-    let snap = state.sessions.snapshot();
-    // Public tunnel URL, written by the cloudflared launcher. Read per request
-    // (health isn't polled — login + SSE reconnects only) so a restarted quick
-    // tunnel's fresh URL shows up. Not a secret: it's the address visitors use
-    // to reach the login page in the first place. Require an http(s) prefix
-    // since the UI renders it as a link.
-    let tunnel_url = tokio::fs::read_to_string(&cfg.tunnel_url_file)
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
-    Json(json!({
-        "status": "ok",
-        "workspaces": snap.workspaces.len(),
-        "panes": snap.panes.len(),
-        "features": { "desktop": cfg.feature_desktop, "preview": cfg.feature_preview },
-        "previewDefaultUrl": cfg.preview_default_url,
-        "tunnelUrl": tunnel_url,
-    }))
-}
-
-/* ---------------------------- preview cookie ---------------------------- */
-
-/// Cookie carrying the JWT for `/preview/` (iframe subresources can't send a
-/// Bearer header; a path-scoped HttpOnly cookie flows automatically). The
-/// preview proxy validates it in-handler.
-pub const PREVIEW_COOKIE: &str = "herdr_preview";
-
-/// Set the path-scoped preview cookie from the caller's (already-validated)
-/// forge JWT. The frontend calls this right after `POST /api/auth/login`.
-async fn preview_session(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let token = bearer_from(&headers).ok_or_else(ApiError::unauthorized)?;
-    let mut resp = StatusCode::NO_CONTENT.into_response();
-    // No `Secure` flag: the demo serves plaintext HTTP; a fronting TLS proxy is
-    // the documented deployment for anything beyond a trusted network.
-    let cookie = format!(
-        "{PREVIEW_COOKIE}={token}; Max-Age={}; Path=/preview; HttpOnly; SameSite=Strict",
-        state.cfg.token_ttl_secs
-    );
-    if let Ok(v) = HeaderValue::from_str(&cookie) {
-        resp.headers_mut().insert(header::SET_COOKIE, v);
-    }
-    Ok(resp)
-}
-
-fn bearer_from(headers: &HeaderMap) -> Option<String> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    value
-        .strip_prefix("Bearer ")
-        .or_else(|| value.strip_prefix("bearer "))
-        .map(|s| s.trim().to_string())
-}
-
-/* ---------------------------- session state ------------------------------ */
-
-async fn state_snapshot(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-) -> Json<crate::sessions::StateSnapshot> {
-    Json(state.sessions.snapshot())
-}
-
-#[derive(Deserialize)]
-struct WorkspaceCreateReq {
-    #[serde(default)]
-    name: Option<String>,
-}
-
-async fn workspace_create(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<WorkspaceCreateReq>,
-) -> Result<Json<Value>, ApiError> {
-    let id = state.sessions.create_workspace(req.name, None)?;
-    Ok(Json(json!({ "workspace_id": id })))
-}
-
-#[derive(Deserialize)]
-struct WorkspaceIdReq {
-    workspace_id: String,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    confirm: bool,
-}
-
-async fn workspace_close(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<WorkspaceIdReq>,
-) -> Result<StatusCode, ApiError> {
-    if !req.confirm {
-        return Err(ApiError::bad_request(
-            "workspace deletion requires confirmation",
-        ));
-    }
-    state.sessions.close_workspace(&req.workspace_id)?;
-    // Cascade: all the workspace's task boards (columns + tasks) go with it.
-    // Best-effort — the daemon may be down or never have seen this workspace.
-    // Legacy in-memory workspaces closed internally (sessions/mod.rs
-    // last-tab close) bypass this handler by design.
-    let _ = crate::taskman::call(
-        &state.cfg.taskd_sock,
-        "workspace.delete",
-        serde_json::json!({"workspace": req.workspace_id}),
-    )
-    .await;
-    Ok(StatusCode::NO_CONTENT)
-}
+use super::{AppState, MailRetry};
 
 #[derive(Debug, Deserialize)]
-struct WorkspaceAgentsQuery {
+pub(super) struct WorkspaceAgentsQuery {
     workspace_id: String,
 }
 
@@ -585,7 +130,7 @@ pub(crate) fn script_defs(
         .scripts)
 }
 
-async fn workspace_agents(
+pub(super) async fn workspace_agents(
     _auth: AuthUser,
     State(state): State<AppState>,
     Query(query): Query<WorkspaceAgentsQuery>,
@@ -599,7 +144,7 @@ async fn workspace_agents(
 }
 
 #[derive(Deserialize)]
-struct AgentDefSaveReq {
+pub(super) struct AgentDefSaveReq {
     workspace_id: String,
     name: String,
     harness: String,
@@ -630,7 +175,7 @@ fn default_task_worktree() -> bool {
     true
 }
 
-async fn agent_def_save(
+pub(super) async fn agent_def_save(
     _auth: AuthUser,
     State(state): State<AppState>,
     Json(req): Json<AgentDefSaveReq>,
@@ -787,126 +332,18 @@ async fn agent_def_save(
     .await
     .map_err(|e| ApiError::internal(format!("save agent: {e}")))?
     .map_err(|e| ApiError::bad_request(format!("save agent: {e:#}")))?;
-    let _ = crate::memory::revoke_agent(
+    if let Err(error) = crate::memory::revoke_agent(
         &state.cfg,
         &workspace_id,
         previous_name.as_deref().unwrap_or(&agent_name),
     )
-    .await;
+    .await
+    {
+        tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
+            "revoke memory capabilities on agent save failed; stale tokens may remain until expiry");
+    }
     state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
-}
-
-#[derive(Deserialize)]
-struct MemoryVaultQuery {
-    #[serde(default)]
-    workspace_id: Option<String>,
-}
-
-async fn memory_vaults(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Query(query): Query<MemoryVaultQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let values = crate::memory::list(&state.cfg)
-        .await
-        .map_err(|e| ApiError::internal(format!("memory vaults: {e:#}")))?;
-    let filtered = values
-        .into_iter()
-        .filter(|vault| {
-            vault["scope"] == "global"
-                || query
-                    .workspace_id
-                    .as_deref()
-                    .is_some_and(|id| vault["workspace"].as_str() == Some(id))
-        })
-        .collect::<Vec<_>>();
-    Ok(Json(json!({"vaults": filtered})))
-}
-
-#[derive(Deserialize)]
-struct MemoryVaultReq {
-    name: String,
-    scope: String,
-    #[serde(default)]
-    workspace_id: Option<String>,
-}
-
-async fn memory_vault_create(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<MemoryVaultReq>,
-) -> Result<Json<Value>, ApiError> {
-    if !crate::workspace_store::valid_slug(&req.name) {
-        return Err(ApiError::bad_request(
-            "vault name must be a kebab-case slug",
-        ));
-    }
-    let value = match req.scope.as_str() {
-        "global" => crate::memory::create_global(&state.cfg, &req.name).await,
-        "workspace" => {
-            let workspace = req
-                .workspace_id
-                .as_deref()
-                .ok_or_else(|| ApiError::bad_request("workspace_id is required"))?;
-            let root = state
-                .sessions
-                .workspace_root(workspace)
-                .ok_or_else(|| ApiError::not_found(format!("workspace {workspace}")))?;
-            let value =
-                crate::memory::create_workspace(&state.cfg, workspace, &root, &req.name).await;
-            if value.is_ok() {
-                crate::workspace_store::add_vault(&root, &req.name)
-                    .map_err(|e| ApiError::internal(format!("save workspace vault: {e:#}")))?;
-            }
-            value
-        }
-        _ => return Err(ApiError::bad_request("scope must be global or workspace")),
-    }
-    .map_err(|e| ApiError::internal(format!("create vault: {e:#}")))?;
-    Ok(Json(value))
-}
-
-async fn memory_vault_delete(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<MemoryVaultReq>,
-) -> Result<Json<Value>, ApiError> {
-    let value = match req.scope.as_str() {
-        "global" => {
-            let value = crate::memory::remove_global(&state.cfg, &req.name).await;
-            if value.is_ok() {
-                let selector = format!("global/{}", req.name);
-                for workspace in state.sessions.snapshot().workspaces {
-                    let _ = crate::workspace_store::remove_vault_grants(
-                        std::path::Path::new(&workspace.root),
-                        &selector,
-                    );
-                }
-            }
-            value
-        }
-        "workspace" => {
-            let workspace = req
-                .workspace_id
-                .as_deref()
-                .ok_or_else(|| ApiError::bad_request("workspace_id is required"))?;
-            let root = state
-                .sessions
-                .workspace_root(workspace)
-                .ok_or_else(|| ApiError::not_found(format!("workspace {workspace}")))?;
-            let value = crate::memory::remove_workspace(&state.cfg, workspace, &req.name).await;
-            if value.is_ok() {
-                crate::workspace_store::delete_vault(&root, &req.name)
-                    .map_err(|e| ApiError::internal(format!("save workspace vault: {e:#}")))?;
-            }
-            value
-        }
-        _ => return Err(ApiError::bad_request("scope must be global or workspace")),
-    }
-    .map_err(|e| ApiError::internal(format!("delete vault: {e:#}")))?;
-    state.agent_supervisor_notify.notify_one();
-    Ok(Json(value))
 }
 
 /// Maintain exactly one live instance for every pinned definition. This is
@@ -1064,12 +501,12 @@ pub(crate) async fn ensure_pinned_agent(
 }
 
 #[derive(Deserialize)]
-struct AgentDefDeleteReq {
+pub(super) struct AgentDefDeleteReq {
     workspace_id: String,
     name: String,
 }
 
-async fn agent_def_delete(
+pub(super) async fn agent_def_delete(
     _auth: AuthUser,
     State(state): State<AppState>,
     Json(req): Json<AgentDefDeleteReq>,
@@ -1088,13 +525,16 @@ async fn agent_def_delete(
     .await
     .map_err(|e| ApiError::internal(format!("delete agent: {e}")))?
     .map_err(|e| ApiError::bad_request(format!("delete agent: {e:#}")))?;
-    let _ = crate::memory::revoke_agent(&state.cfg, &workspace_id, &agent_name).await;
+    if let Err(error) = crate::memory::revoke_agent(&state.cfg, &workspace_id, &agent_name).await {
+        tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
+            "revoke memory capabilities on agent delete failed; stale tokens may remain until expiry");
+    }
     state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
 }
 
 #[derive(Deserialize)]
-struct ScriptDefSaveReq {
+pub(super) struct ScriptDefSaveReq {
     workspace_id: String,
     name: String,
     command: String,
@@ -1108,7 +548,7 @@ fn default_script_timeout_secs() -> u64 {
     crate::workspace_store::DEFAULT_SCRIPT_TIMEOUT_SECS
 }
 
-async fn script_def_save(
+pub(super) async fn script_def_save(
     _auth: AuthUser,
     State(state): State<AppState>,
     Json(req): Json<ScriptDefSaveReq>,
@@ -1149,12 +589,12 @@ async fn script_def_save(
 }
 
 #[derive(Deserialize)]
-struct ScriptDefDeleteReq {
+pub(super) struct ScriptDefDeleteReq {
     workspace_id: String,
     name: String,
 }
 
-async fn script_def_delete(
+pub(super) async fn script_def_delete(
     _auth: AuthUser,
     State(state): State<AppState>,
     Json(req): Json<ScriptDefDeleteReq>,
@@ -1175,7 +615,7 @@ async fn script_def_delete(
 }
 
 #[derive(Deserialize)]
-struct AgentSpawnReq {
+pub(super) struct AgentSpawnReq {
     workspace_id: String,
     /// Agent-definition name from workspace.wcl.
     agent: String,
@@ -1192,7 +632,7 @@ struct AgentSpawnReq {
 /// Spawn a headless instance of an agent definition: `aciddog-run run
 /// --detach` prints ready JSON once the session socket is bound. No pane is
 /// opened — attach is an explicit follow-up action.
-async fn workspace_agent_spawn(
+pub(super) async fn workspace_agent_spawn(
     _auth: AuthUser,
     State(state): State<AppState>,
     Json(req): Json<AgentSpawnReq>,
@@ -1209,7 +649,6 @@ async fn workspace_agent_spawn(
         .map_err(|e| ApiError::internal(format!("canonicalize workspace root: {e}")))?;
     let cwd = crate::gitrepo::resolve_spawn_dir(
         &state,
-        &req.workspace_id,
         &root,
         req.repo.as_deref(),
         req.worktree.as_deref(),
@@ -1389,12 +828,12 @@ fn ticket_prompt(base: Option<&str>, task: &str) -> String {
 }
 
 #[derive(Deserialize)]
-struct AgentStopReq {
+pub(super) struct AgentStopReq {
     workspace_id: String,
     pid: u32,
 }
 
-async fn workspace_agent_stop(
+pub(super) async fn workspace_agent_stop(
     _auth: AuthUser,
     State(state): State<AppState>,
     Json(req): Json<AgentStopReq>,
@@ -1429,14 +868,14 @@ async fn workspace_agent_stop(
 }
 
 #[derive(Deserialize)]
-struct AgentAttachReq {
+pub(super) struct AgentAttachReq {
     workspace_id: String,
     pid: u32,
     #[serde(default)]
     tab_id: Option<String>,
 }
 
-async fn workspace_agent_attach(
+pub(super) async fn workspace_agent_attach(
     _auth: AuthUser,
     State(state): State<AppState>,
     Json(req): Json<AgentAttachReq>,
@@ -1481,293 +920,9 @@ async fn workspace_agent_attach(
     Ok(Json(pane))
 }
 
-async fn workspace_rename(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<WorkspaceIdReq>,
-) -> Result<StatusCode, ApiError> {
-    let name = req
-        .name
-        .ok_or_else(|| ApiError::bad_request("missing 'name'"))?;
-    state.sessions.rename_workspace(&req.workspace_id, name)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-struct TabCreateReq {
-    workspace_id: String,
-    #[serde(default)]
-    name: Option<String>,
-}
-
-async fn tab_create(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<TabCreateReq>,
-) -> Result<Json<Value>, ApiError> {
-    let id = state.sessions.create_tab(&req.workspace_id, req.name)?;
-    Ok(Json(json!({ "tab_id": id })))
-}
-
-#[derive(Deserialize)]
-struct TabIdReq {
-    tab_id: String,
-    #[serde(default)]
-    name: Option<String>,
-}
-
-async fn tab_close(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<TabIdReq>,
-) -> Result<StatusCode, ApiError> {
-    state.sessions.close_tab(&req.tab_id)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn tab_rename(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<TabIdReq>,
-) -> Result<StatusCode, ApiError> {
-    let name = req
-        .name
-        .ok_or_else(|| ApiError::bad_request("missing 'name'"))?;
-    state.sessions.rename_tab(&req.tab_id, name)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-struct PaneOpenReq {
-    tab_id: String,
-    kind: PaneKind,
-    #[serde(default)]
-    cwd: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    target: Option<SplitTarget>,
-    /// Launch `aciddog-run run <harness>` in the pane instead of the shell.
-    #[serde(default)]
-    agent: Option<String>,
-    /// Launch `aciddog-subman login <provider> --name <name>` in the pane
-    /// (interactive subscription login). Mutually exclusive with `agent`.
-    #[serde(default)]
-    subman_login: Option<SubmanLogin>,
-}
-
-async fn pane_open(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<PaneOpenReq>,
-) -> Result<Json<crate::sessions::Pane>, ApiError> {
-    let pane = state.sessions.open_pane(OpenPane {
-        tab_id: req.tab_id,
-        kind: req.kind,
-        cwd: req.cwd.map(PathBuf::from),
-        url: req.url,
-        target: req.target,
-        agent: req.agent,
-        subman_login: req.subman_login,
-    })?;
-    Ok(Json(pane))
-}
-
-#[derive(Deserialize)]
-struct PaneIdReq {
-    pane_id: String,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    url: Option<String>,
-}
-
-async fn pane_close(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<PaneIdReq>,
-) -> Result<StatusCode, ApiError> {
-    state.sessions.close_pane(&req.pane_id)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn pane_rename(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<PaneIdReq>,
-) -> Result<StatusCode, ApiError> {
-    let title = req
-        .title
-        .ok_or_else(|| ApiError::bad_request("missing 'title'"))?;
-    state.sessions.rename_pane(&req.pane_id, title)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-async fn pane_focus(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<PaneIdReq>,
-) -> Result<StatusCode, ApiError> {
-    state.sessions.focus_pane(&req.pane_id)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-struct PaneMoveReq {
-    pane_id: String,
-    /// Destination tab; omitted → a new tab in the pane's workspace.
-    #[serde(default)]
-    to_tab_id: Option<String>,
-    /// Where in the destination tree; omitted → focused/first leaf, row-after.
-    #[serde(default)]
-    target: Option<SplitTarget>,
-}
-
-/// Returns the destination tab id so the client can select the (possibly
-/// newly created) tab without guessing.
-async fn pane_move(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<PaneMoveReq>,
-) -> Result<Json<Value>, ApiError> {
-    let tab_id = state
-        .sessions
-        .move_pane(&req.pane_id, req.to_tab_id.as_deref(), req.target)?;
-    Ok(Json(json!({ "tab_id": tab_id })))
-}
-
-async fn pane_set_url(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<PaneIdReq>,
-) -> Result<StatusCode, ApiError> {
-    let url = req
-        .url
-        .ok_or_else(|| ApiError::bad_request("missing 'url'"))?;
-    state.sessions.set_pane_url(&req.pane_id, url)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize)]
-struct RatioReq {
-    tab_id: String,
-    split_id: u64,
-    ratio: f32,
-}
-
-async fn layout_ratio(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<RatioReq>,
-) -> Result<StatusCode, ApiError> {
-    state
-        .sessions
-        .set_ratio(&req.tab_id, req.split_id, req.ratio)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/* ---------------------------- agent: image ------------------------------ */
-
-#[derive(Deserialize)]
-struct ImageReq {
-    pane_id: String,
-    #[serde(default)]
-    filename: Option<String>,
-    data_base64: String,
-}
-
-/// Accept a pasted image from the browser, write it to the pastes dir, and
-/// type its path into the pane's shell (agents attach an image by path).
-async fn agent_image(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<ImageReq>,
-) -> Result<Json<Value>, ApiError> {
-    // Accept a bare base64 string or a full `data:...;base64,...` URL.
-    let b64 = req
-        .data_base64
-        .rsplit_once(",")
-        .map(|(_, d)| d)
-        .unwrap_or(&req.data_base64);
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64.trim())
-        .map_err(|e| ApiError::bad_request(format!("bad image data: {e}")))?;
-
-    let name = sanitize_filename(req.filename.as_deref());
-    tokio::fs::create_dir_all(&state.cfg.pastes_dir)
-        .await
-        .map_err(|e| ApiError::internal(format!("pastes dir: {e}")))?;
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let path = state.cfg.pastes_dir.join(format!("{ms}-{name}"));
-    tokio::fs::write(&path, &bytes)
-        .await
-        .map_err(|e| ApiError::internal(format!("write image: {e}")))?;
-
-    let path_str = path.display().to_string();
-    state
-        .sessions
-        .write_to_pane(&req.pane_id, format!("{path_str} ").as_bytes())?;
-
-    Ok(Json(json!({ "path": path_str })))
-}
-
-/* --------------------------- desktop: ensure ---------------------------- */
-
-#[derive(Deserialize)]
-struct EnsureReq {
-    workspace_id: String,
-}
-
-/// Ensure the isolated desktop for a workspace is running; returns the display
-/// number the browser uses as the websockify `?token`.
-async fn desktop_ensure(
-    _auth: AuthUser,
-    State(state): State<AppState>,
-    Json(req): Json<EnsureReq>,
-) -> Result<Json<Value>, ApiError> {
-    match desktop::ensure_for_workspace(&state.desktops, &state.sessions, &req.workspace_id).await {
-        Some(n) => Ok(Json(json!({ "number": n }))),
-        None => Err(ApiError::not_found("workspace not found")),
-    }
-}
-
-fn sanitize_filename(name: Option<&str>) -> String {
-    let base = name
-        .and_then(|n| n.rsplit(['/', '\\']).next())
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("paste.png");
-    base.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sanitize_filename_defaults_and_strips_paths() {
-        assert_eq!(sanitize_filename(None), "paste.png");
-        assert_eq!(sanitize_filename(Some("")), "paste.png");
-        assert_eq!(sanitize_filename(Some("   ")), "paste.png");
-        assert_eq!(sanitize_filename(Some("shot.png")), "shot.png");
-        assert_eq!(sanitize_filename(Some("/etc/passwd")), "passwd");
-        assert_eq!(
-            sanitize_filename(Some("..\\..\\evil sh.png")),
-            "evil_sh.png"
-        );
-        assert_eq!(sanitize_filename(Some("a/b/c.jpg")), "c.jpg");
-    }
 
     #[test]
     fn agent_cwd_matching_accepts_descendants_not_sibling_prefixes() {
