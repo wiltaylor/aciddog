@@ -123,6 +123,9 @@ export interface ScriptDef {
   name: string;
   command: string;
   timeout_secs?: number;
+  // Give the script a task-daemon mailbox: each incoming message runs the
+  // command once (ACIDDOG_MAIL_* env), acked on exit 0.
+  mailbox?: boolean;
 }
 
 export interface VaultGrant {

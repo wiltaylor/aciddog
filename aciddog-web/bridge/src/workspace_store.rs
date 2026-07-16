@@ -67,13 +67,17 @@ fn default_script_timeout() -> u64 {
     DEFAULT_SCRIPT_TIMEOUT_SECS
 }
 
-/// A deterministic shell command bound to a task-board column.
+/// A deterministic shell command bound to a task-board column, and — when
+/// `mailbox` is set — to a task-daemon mailbox: each incoming message runs
+/// the command once (message in `ACIDDOG_MAIL_*` env), acked on exit 0.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScriptDef {
     pub name: String,
     pub command: String,
     #[serde(default = "default_script_timeout")]
     pub timeout_secs: u64,
+    #[serde(default)]
+    pub mailbox: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -316,10 +320,19 @@ fn read_scripts(doc: &Document, config: &Path) -> Vec<ScriptDef> {
             tracing::warn!(path = %config.display(), script = %name, "skipping script: timeout must be 1-86400 seconds");
             continue;
         }
+        let mailbox = block
+            .field("mailbox")
+            .and_then(|field| field.value().ok())
+            .and_then(|value| match value {
+                Value::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(false);
         scripts.push(ScriptDef {
             name,
             command,
             timeout_secs,
+            mailbox,
         });
     }
     scripts
@@ -706,6 +719,9 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         ));
         if script.timeout_secs != DEFAULT_SCRIPT_TIMEOUT_SECS {
             content.push_str(&format!("  timeout = {}\n", script.timeout_secs));
+        }
+        if script.mailbox {
+            content.push_str("  mailbox = true\n");
         }
         content.push_str("}\n");
     }
@@ -1121,14 +1137,18 @@ mod tests {
             name: "lint".into(),
             command: "printf '%s\\n' \"quoted\"\ncargo clippy".into(),
             timeout_secs: 90,
+            mailbox: true,
         }];
         write(&ws).unwrap();
         assert_eq!(read(&ws.root).unwrap().scripts, ws.scripts);
+        let source = std::fs::read_to_string(ws.root.join("workspace.wcl")).unwrap();
+        assert!(source.contains("mailbox = true"));
 
         let renamed = ScriptDef {
             name: "check".into(),
             command: "cargo test".into(),
             timeout_secs: DEFAULT_SCRIPT_TIMEOUT_SECS,
+            mailbox: false,
         };
         upsert_script(&ws.root, renamed.clone(), Some("lint")).unwrap();
         assert_eq!(read(&ws.root).unwrap().scripts, vec![renamed]);

@@ -11,6 +11,7 @@ interface ScriptEditor {
   name: string;
   command: string;
   timeout: string;
+  mailbox: boolean;
 }
 
 export default function ScriptDefsSection(props: { workspaceId: string; notify: Notify }) {
@@ -40,8 +41,9 @@ export default function ScriptDefsSection(props: { workspaceId: string; notify: 
             name: script.name,
             command: script.command,
             timeout: String(script.timeout_secs ?? 600),
+            mailbox: script.mailbox ?? false,
           }
-        : { prevName: null, name: '', command: '', timeout: '600' },
+        : { prevName: null, name: '', command: '', timeout: '600', mailbox: false },
     );
 
   const save = async () => {
@@ -60,6 +62,7 @@ export default function ScriptDefsSection(props: { workspaceId: string; notify: 
           name: value.name.trim(),
           command: value.command,
           timeout_secs: timeout,
+          mailbox: value.mailbox,
         },
         value.prevName ?? undefined,
       );
@@ -117,6 +120,9 @@ export default function ScriptDefsSection(props: { workspaceId: string; notify: 
                 <code title={script.command}>{script.command}</code>
               </span>
               <Badge tone="neutral">{script.timeout_secs ?? 600}s</Badge>
+              <Show when={script.mailbox}>
+                <Badge tone="info">mailbox</Badge>
+              </Show>
               <span class="ws-settings-def-actions">
                 <Button size="sm" variant="ghost" onClick={() => openEditor(script)}>
                   Edit
@@ -175,6 +181,23 @@ export default function ScriptDefsSection(props: { workspaceId: string; notify: 
                 disabled={saving()}
                 onInput={(event) => setEditor({ ...value(), command: event.currentTarget.value })}
               />
+            </label>
+            <label class="pinned-agent-control">
+              <input
+                type="checkbox"
+                checked={value().mailbox}
+                disabled={saving()}
+                onChange={(event) => setEditor({ ...value(), mailbox: event.currentTarget.checked })}
+              />
+              <span class="pinned-agent-switch" aria-hidden="true" />
+              <span>
+                <strong>Give this script a mailbox</strong>
+                <small>
+                  Mail addressed to it runs the command once per message (in the workspace root,
+                  with <code>ACIDDOG_MAIL_FROM</code>/<code>BODY</code>/<code>ID</code> set);
+                  exit 0 marks the message read.
+                </small>
+              </span>
             </label>
             <div class="agent-def-editor-actions">
               <Button

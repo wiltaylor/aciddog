@@ -429,14 +429,36 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
                 continue;
             }
         };
+        let scripts = match script_defs(state, &workspace.id) {
+            Ok(scripts) => scripts,
+            Err(error) => {
+                tracing::warn!(workspace = %workspace.id, error = ?error, "read scripts");
+                Vec::new()
+            }
+        };
         // Only mailbox-enabled definitions are reconciled into task-daemon
         // mailboxes; the daemon archives rows for names missing from the
         // list, so toggling a def's mailbox off retires it (history kept).
-        let names = defs
+        // Mailbox scripts share the same name-keyed mailbox space — an
+        // agent-def name wins a collision (the script is skipped, loudly).
+        let mut names = defs
             .iter()
             .filter(|def| def.mailbox)
             .map(|def| def.name.clone())
             .collect::<Vec<_>>();
+        let mailbox_scripts: Vec<_> = scripts
+            .iter()
+            .filter(|script| script.mailbox)
+            .filter(|script| {
+                let collides = defs.iter().any(|def| def.name == script.name);
+                if collides {
+                    tracing::warn!(workspace = %workspace.id, script = %script.name,
+                        "mailbox script shares a name with an agent definition; the agent owns the mailbox");
+                }
+                !collides
+            })
+            .collect();
+        names.extend(mailbox_scripts.iter().map(|script| script.name.clone()));
         let mailboxes = match crate::taskman::call(
             &state.cfg.taskd_sock,
             "agent.definitions.reconcile",
@@ -536,7 +558,147 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
                 tracing::warn!(workspace = %workspace.id, agent = %def.name, error = ?error, retry_seconds = seconds, "start mail worker");
             }
         }
+
+        // Mailbox scripts: unread mail runs the script once per message
+        // (message in ACIDDOG_MAIL_* env), acked on exit 0. Failures leave
+        // the message unread and back off like mail workers do.
+        for script in mailbox_scripts {
+            let Some(mailbox) = mailboxes.iter().find(|agent| {
+                agent["name"].as_str() == Some(&script.name)
+                    && agent["mailbox_status"].as_str() == Some("active")
+            }) else {
+                continue;
+            };
+            let Some(agent_id) = mailbox["id"].as_str() else {
+                continue;
+            };
+            let count = unread.get(agent_id).and_then(Value::as_u64).unwrap_or(0);
+            let retry_key = format!("{}:{}", workspace.id, agent_id);
+            if count == 0 {
+                supervisor.mail_retries.remove(&retry_key);
+                continue;
+            }
+            let now = std::time::Instant::now();
+            let retry = supervisor
+                .mail_retries
+                .entry(retry_key)
+                .or_insert(MailRetry {
+                    last_unread: count,
+                    attempts: 0,
+                    next_spawn: now,
+                });
+            if count < retry.last_unread {
+                retry.attempts = 0;
+                retry.next_spawn = now;
+            }
+            retry.last_unread = count;
+            if now < retry.next_spawn {
+                continue;
+            }
+            let drained =
+                run_script_mailbox(state, &workspace.id, &workspace.root, script, agent_id).await;
+            if drained {
+                retry.attempts = 0;
+                retry.next_spawn = now;
+            } else {
+                retry.attempts = retry.attempts.saturating_add(1);
+                let seconds = (1u64 << retry.attempts.min(8)).min(300);
+                retry.next_spawn = now + std::time::Duration::from_secs(seconds);
+            }
+        }
     }
+}
+
+/// Deliver a script mailbox's unread messages: run the script once per
+/// message, oldest first, acking each on exit 0. Stops at the first
+/// failure (that message stays unread for the retry/backoff loop).
+/// Returns whether every message was delivered.
+async fn run_script_mailbox(
+    state: &AppState,
+    workspace_id: &str,
+    workspace_root: &str,
+    script: &crate::workspace_store::ScriptDef,
+    agent_id: &str,
+) -> bool {
+    let messages = match crate::taskman::call(
+        &state.cfg.taskd_sock,
+        "mail.list",
+        json!({"mailbox": agent_id, "unread_only": true}),
+    )
+    .await
+    {
+        Ok(value) => value["messages"].as_array().cloned().unwrap_or_default(),
+        Err(error) => {
+            tracing::warn!(workspace = %workspace_id, script = %script.name, error = ?error, "list script mailbox");
+            return false;
+        }
+    };
+    for message in messages {
+        let Some(id) = message["id"].as_str() else {
+            continue;
+        };
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(&script.command)
+            .current_dir(workspace_root)
+            .env("ACIDDOG_TASK_WORKSPACE", workspace_id)
+            .env("ACIDDOG_TASK_SOCKET", &state.cfg.taskd_sock)
+            .env("ACIDDOG_MAIL_ID", id)
+            .env("ACIDDOG_MAIL_FROM", message["from"].as_str().unwrap_or(""))
+            .env("ACIDDOG_MAIL_BODY", message["body"].as_str().unwrap_or(""))
+            .env("PATH", crate::taskman::script_path(state))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(task) = message["task"].as_str() {
+            command.env("ACIDDOG_MAIL_TASK", task);
+        }
+        let outcome = match command.spawn() {
+            Ok(child) => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(script.timeout_secs),
+                    child.wait_with_output(),
+                )
+                .await
+                {
+                    Ok(Ok(output)) if output.status.success() => Ok(()),
+                    Ok(Ok(output)) => Err(format!(
+                        "exit {:?}: {}",
+                        output.status.code(),
+                        String::from_utf8_lossy(&output.stderr)
+                            .chars()
+                            .take(400)
+                            .collect::<String>()
+                            .trim()
+                    )),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(_) => Err(format!("timed out after {}s", script.timeout_secs)),
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        match outcome {
+            Ok(()) => {
+                if let Err(error) = crate::taskman::call(
+                    &state.cfg.taskd_sock,
+                    "mail.ack",
+                    json!({"ids": [id]}),
+                )
+                .await
+                {
+                    tracing::warn!(workspace = %workspace_id, script = %script.name, error = ?error, "ack script mail");
+                    return false;
+                }
+            }
+            Err(detail) => {
+                tracing::warn!(workspace = %workspace_id, script = %script.name, message = %id, "script mailbox delivery failed: {detail}");
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(crate) async fn ensure_pinned_agent(
@@ -606,6 +768,8 @@ pub(super) struct ScriptDefSaveReq {
     #[serde(default = "default_script_timeout_secs")]
     timeout_secs: u64,
     #[serde(default)]
+    mailbox: bool,
+    #[serde(default)]
     prev_name: Option<String>,
 }
 
@@ -641,6 +805,7 @@ pub(super) async fn script_def_save(
         name: req.name,
         command: req.command.trim_end().to_string(),
         timeout_secs: req.timeout_secs,
+        mailbox: req.mailbox,
     };
     let prev_name = req.prev_name;
     let scripts = tokio::task::spawn_blocking(move || {
@@ -650,6 +815,7 @@ pub(super) async fn script_def_save(
     .await
     .map_err(|e| ApiError::internal(format!("save script: {e}")))?
     .map_err(|e| ApiError::bad_request(format!("save script: {e:#}")))?;
+    state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"scripts": scripts})))
 }
 
@@ -676,6 +842,7 @@ pub(super) async fn script_def_delete(
     .await
     .map_err(|e| ApiError::internal(format!("delete script: {e}")))?
     .map_err(|e| ApiError::bad_request(format!("delete script: {e:#}")))?;
+    state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"scripts": scripts})))
 }
 

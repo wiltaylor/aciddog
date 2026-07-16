@@ -356,7 +356,7 @@ async fn report_script_failure(
     }
 }
 
-fn script_path(state: &AppState) -> String {
+pub(crate) fn script_path(state: &AppState) -> String {
     let current = std::env::var("PATH").unwrap_or_default();
     let mut prepend = Vec::new();
     if let Ok(home) = std::env::var("HOME") {

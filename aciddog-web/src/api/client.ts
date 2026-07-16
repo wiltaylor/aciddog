@@ -216,6 +216,7 @@ export const saveScriptDef = (workspaceId: string, def: ScriptDef, prevName?: st
     name: def.name,
     command: def.command,
     timeout_secs: def.timeout_secs ?? 600,
+    mailbox: def.mailbox ?? false,
     ...(prevName ? { prev_name: prevName } : {}),
   }).then((r) => r.scripts);
 
