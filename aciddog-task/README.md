@@ -43,7 +43,6 @@ Config (`~/.config/aciddog-task/config.wcl`, optional):
 
 ```wcl
 task {
-  run_bin = "aciddog-run"   // binary used to spawn ephemeral agents
-  prune_days = 30           // default age for `mail prune`
+  prune_days = 30           // default age for `mail prune` (CLI --older-than overrides)
 }
 ```

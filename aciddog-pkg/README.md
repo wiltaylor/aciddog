@@ -162,8 +162,13 @@ harness "opencode" {
 
 ## Configuration
 
-`~/.config/aciddog-pkg/config.wcl` (all optional) — only harness install/update
-overrides live here; see the block above.
+`~/.config/aciddog-pkg/config.wcl` (all optional) — per-harness `harness "<name>"`
+blocks with:
+
+- `install_cmd` / `update_cmd` — override how `harness install`/`harness update`
+  manage the harness (see the block above);
+- `discover_model` — the model `harness tools --discover` drives the harness
+  with (default: a cheap per-harness pick).
 
 ## Development
 
