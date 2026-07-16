@@ -24,6 +24,7 @@ import {
   type SubmanAccount,
   type Workspace,
 } from '../../api/types';
+import { createResourceList } from '../../state/resourceList';
 import type { SessionStore } from '../../state/session';
 import PackageAuthoring from './PackageAuthoring';
 import PackageInstallModal, { type PackageInstallChoice } from './PackageInstallModal';
@@ -50,7 +51,8 @@ export default function PackagesPanel(props: {
   const [dirOverride, setDirOverride] = createSignal('');
   const [subHarness, setSubHarness] = createSignal<string>('claude');
   const [subAccount, setSubAccount] = createSignal<string>('');
-  const [accounts, setAccounts] = createSignal<SubmanAccount[] | null>(null);
+  const accounts = createResourceList<SubmanAccount>(submanAccounts);
+  let accountsRequested = false;
 
   const workspace = (): Workspace | undefined =>
     state.workspaces.find((w) => w.id === wsId()) ??
@@ -66,14 +68,13 @@ export default function PackagesPanel(props: {
   };
 
   const subAccounts = () =>
-    (accounts() ?? []).filter((a) => a.provider === PKG_SUB_PROVIDER[subHarness()]);
+    accounts.items().filter((a) => a.provider === PKG_SUB_PROVIDER[subHarness()]);
 
   // Lazily fetch accounts the first time the Subscription target is picked.
   createEffect(() => {
-    if (scope() === 'sub' && accounts() === null) {
-      submanAccounts()
-        .then(setAccounts)
-        .catch(() => setAccounts([]));
+    if (scope() === 'sub' && !accountsRequested) {
+      accountsRequested = true;
+      void accounts.reload();
     }
   });
   // Keep the account choice valid for the picked harness.
@@ -312,7 +313,9 @@ export default function PackagesPanel(props: {
               when={subAccounts().length > 0}
               fallback={
                 <span class="sub">
-                  No {PKG_SUB_PROVIDER[subHarness()]} accounts — add one in Settings → Accounts.
+                  {accounts.error()
+                    ? `Couldn't load accounts: ${accounts.error()}`
+                    : `No ${PKG_SUB_PROVIDER[subHarness()]} accounts — add one in Settings → Accounts.`}
                 </span>
               }
             >

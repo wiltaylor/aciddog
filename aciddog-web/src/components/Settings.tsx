@@ -1,8 +1,8 @@
-import { createSignal, onCleanup, Show } from 'solid-js';
+import { createSignal, Show } from 'solid-js';
 import { ArrowLeft, Blocks, Brain, KeyRound, Lock, SquareKanban, Wrench } from 'lucide-solid';
 
-import { Toast } from '@forge/ui';
 import type { createSessionStore } from '../state/session';
+import { createToast, ToastHost } from './taskman/notify';
 import HarnessesPanel from './pkg/HarnessesPanel';
 import PackagesPanel from './pkg/PackagesPanel';
 import SubscriptionsPanel from './subman/SubscriptionsPanel';
@@ -25,15 +25,7 @@ export default function Settings(props: {
   initialPage?: SettingsPage;
 }) {
   const [page, setPage] = createSignal<SettingsPage>(props.initialPage ?? 'packages');
-  const [toast, setToast] = createSignal<{ tone: 'success' | 'danger'; text: string } | null>(null);
-
-  let toastTimer: number | undefined;
-  const notify = (tone: 'success' | 'danger', text: string) => {
-    setToast({ tone, text });
-    if (toastTimer != null) clearTimeout(toastTimer);
-    toastTimer = window.setTimeout(() => setToast(null), 3500);
-  };
-  onCleanup(() => toastTimer != null && clearTimeout(toastTimer));
+  const { notify, toast } = createToast();
 
   return (
     <div class="settings-view">
@@ -108,11 +100,7 @@ export default function Settings(props: {
         </div>
       </div>
 
-      <Show when={toast()}>
-        <div class="cfg-toast">
-          <Toast tone={toast()!.tone}>{toast()!.text}</Toast>
-        </div>
-      </Show>
+      <ToastHost toast={toast} />
     </div>
   );
 }

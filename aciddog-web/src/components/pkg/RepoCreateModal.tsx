@@ -4,6 +4,7 @@ import { GitBranchPlus, Github, Link2 } from 'lucide-solid';
 import { Button } from '@forge/ui';
 import { gitCreds, pkgDraftGithubOwners, pkgDraftRepoConnect } from '../../api/client';
 import type { GitCredential, PkgGithubOwner } from '../../api/types';
+import { createResourceList } from '../../state/resourceList';
 
 const KEBAB = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -13,7 +14,7 @@ export default function RepoCreateModal(props: {
   notify: (tone: 'success' | 'danger', text: string) => void;
 }) {
   const [mode, setMode] = createSignal<'github' | 'connect'>('github');
-  const [credentials, setCredentials] = createSignal<GitCredential[]>([]);
+  const credentials = createResourceList<GitCredential>(gitCreds);
   const [credential, setCredential] = createSignal('');
   const [owners, setOwners] = createSignal<PkgGithubOwner[]>([]);
   const [owner, setOwner] = createSignal('');
@@ -24,7 +25,7 @@ export default function RepoCreateModal(props: {
   const [busy, setBusy] = createSignal(false);
   const [loadingOwners, setLoadingOwners] = createSignal(false);
 
-  const githubCredentials = () => credentials().filter((c) => c.kind === 'github_token');
+  const githubCredentials = () => credentials.items().filter((c) => c.kind === 'github_token');
   const validName = () => KEBAB.test(name().trim()) && name().trim().length <= 64;
   const valid = () =>
     validName() &&
@@ -43,12 +44,9 @@ export default function RepoCreateModal(props: {
   }
 
   onMount(() => {
-    void gitCreds()
-      .then((rows) => {
-        setCredentials(rows);
-        setCredential(rows.find((c) => c.kind === 'github_token')?.name ?? '');
-      })
-      .catch(() => setCredentials([]));
+    void credentials.reload().then(() => {
+      setCredential(credentials.items().find((c) => c.kind === 'github_token')?.name ?? '');
+    });
   });
 
   createEffect(() => {
@@ -184,7 +182,7 @@ export default function RepoCreateModal(props: {
                     onInput={(e) => setCredential(e.currentTarget.value)}
                   >
                     <option value="">No credential</option>
-                    <For each={credentials()}>
+                    <For each={credentials.items()}>
                       {(c) => <option value={c.name}>{c.label || c.name}</option>}
                     </For>
                   </select>
@@ -229,6 +227,12 @@ export default function RepoCreateModal(props: {
                 Save a GitHub token under Git credentials before creating a repository.
               </p>
             </Show>
+          </Show>
+
+          <Show when={credentials.error()}>
+            <p class="pkg-promote-conflict">
+              Failed to load git credentials: {credentials.error()}
+            </p>
           </Show>
 
           <div class="taskman-modal-actions">

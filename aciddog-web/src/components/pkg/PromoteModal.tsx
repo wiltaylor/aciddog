@@ -4,6 +4,7 @@ import { GitBranch } from 'lucide-solid';
 import { Badge, Button } from '@forge/ui';
 import { gitCreds, pkgPromote } from '../../api/client';
 import type { GitCredential, PkgStatusEntry, PkgTarget } from '../../api/types';
+import { createResourceList } from '../../state/resourceList';
 
 // "Push upstream" dialog: shows the drifted files of one package and
 // promotes them to the package's source repo (commit + version bump + tag +
@@ -18,14 +19,10 @@ export default function PromoteModal(props: {
   const [message, setMessage] = createSignal('');
   const [bump, setBump] = createSignal('patch');
   const [credential, setCredential] = createSignal('');
-  const [creds, setCreds] = createSignal<GitCredential[]>([]);
+  const creds = createResourceList<GitCredential>(gitCreds);
   const [busy, setBusy] = createSignal(false);
 
-  onMount(() => {
-    gitCreds()
-      .then(setCreds)
-      .catch(() => setCreds([]));
-  });
+  onMount(() => void creds.reload());
 
   const promotable = () => props.status.changes.filter((c) => c.src !== null);
   const excluded = () => props.status.changes.filter((c) => c.src === null);
@@ -115,10 +112,14 @@ export default function PromoteModal(props: {
             Push credential
             <select value={credential()} onInput={(e) => setCredential(e.currentTarget.value)}>
               <option value="">ambient (ssh agent / helpers)</option>
-              <For each={creds()}>{(c) => <option value={c.name}>{c.name}</option>}</For>
+              <For each={creds.items()}>{(c) => <option value={c.name}>{c.name}</option>}</For>
             </select>
           </label>
         </div>
+
+        <Show when={creds.error()}>
+          <p class="pkg-promote-conflict">Failed to load git credentials: {creds.error()}</p>
+        </Show>
 
         <div class="taskman-modal-actions">
           <Button variant="ghost" onClick={() => props.onClose()}>

@@ -1,9 +1,10 @@
-import { createSignal, For, onMount, Show } from 'solid-js';
+import { createSignal, For, Show } from 'solid-js';
 import { Plus, Trash2 } from 'lucide-solid';
 
 import { Badge, Button, Card } from '@forge/ui';
 import { gitCredDelete, gitCreds, gitCredSave } from '../../api/client';
 import type { GitCredential, GitCredentialKind } from '../../api/types';
+import { createResourceList } from '../../state/resourceList';
 
 const KIND_LABEL: Record<GitCredentialKind, string> = {
   ssh_key: 'SSH key',
@@ -17,8 +18,7 @@ const KIND_LABEL: Record<GitCredentialKind, string> = {
 export default function GitCredentialsPanel(props: {
   notify: (tone: 'success' | 'danger', text: string) => void;
 }) {
-  const [creds, setCreds] = createSignal<GitCredential[]>([]);
-  const [loading, setLoading] = createSignal(true);
+  const creds = createResourceList<GitCredential>(gitCreds);
   const [busy, setBusy] = createSignal(false);
   const [name, setName] = createSignal('');
   const [kind, setKind] = createSignal<GitCredentialKind>('github_token');
@@ -26,22 +26,13 @@ export default function GitCredentialsPanel(props: {
   const [label, setLabel] = createSignal('');
   const [secret, setSecret] = createSignal('');
 
-  async function load() {
-    setLoading(true);
-    try {
-      setCreds(await gitCreds());
-    } catch (e) {
-      props.notify('danger', e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  }
-  onMount(() => void load());
+  // Kick the fetch off during setup so the first render sees loading().
+  void creds.reload();
 
   const save = async () => {
     setBusy(true);
     try {
-      setCreds(
+      creds.set(
         await gitCredSave({
           name: name().trim(),
           kind: kind(),
@@ -65,7 +56,7 @@ export default function GitCredentialsPanel(props: {
   const remove = async (credName: string) => {
     setBusy(true);
     try {
-      setCreds(await gitCredDelete(credName));
+      creds.set(await gitCredDelete(credName));
       props.notify('success', `Removed ${credName}`);
     } catch (e) {
       props.notify('danger', e instanceof Error ? e.message : String(e));
@@ -86,10 +77,16 @@ export default function GitCredentialsPanel(props: {
       </p>
 
       <Card title="Stored credentials" padded={false}>
-        <Show when={!loading()} fallback={<p class="sub plug-busy">Loading…</p>}>
+        <Show when={!creds.loading()} fallback={<p class="sub plug-busy">Loading…</p>}>
           <Show
-            when={creds().length > 0}
-            fallback={<p class="sub plug-busy">No git credentials stored.</p>}
+            when={creds.items().length > 0}
+            fallback={
+              <p class="sub plug-busy">
+                {creds.error()
+                  ? `Failed to load git credentials: ${creds.error()}`
+                  : 'No git credentials stored.'}
+              </p>
+            }
           >
             <table class="ftable">
               <thead>
@@ -102,7 +99,7 @@ export default function GitCredentialsPanel(props: {
                 </tr>
               </thead>
               <tbody>
-                <For each={creds()}>
+                <For each={creds.items()}>
                   {(c) => (
                     <tr>
                       <td>{c.name}</td>

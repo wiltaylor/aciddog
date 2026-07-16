@@ -1,6 +1,8 @@
 import { createEffect, createSignal } from 'solid-js';
 import { ArrowLeft, ArrowRight, RotateCw, ArrowUpRight } from 'lucide-solid';
 
+import { createBrowserHistory } from '../state/history';
+
 // In-app browser that previews container-side web apps through the /preview
 // reverse proxy. The proxy serves the target under our own origin, so the
 // iframe is same-origin and we can read its location to sync the URL bar.
@@ -9,21 +11,18 @@ export default function Browser(props: { url?: string; onUrlChange?: (u: string)
   const start = props.url?.trim() ? normalize(props.url) : '';
 
   let iframe: HTMLIFrameElement | undefined;
-  // Suppress the history push triggered by our own programmatic navigations
-  // (back/forward/go); only user-initiated link clicks inside the iframe push.
-  let suppressPush = true;
 
-  const [stack, setStack] = createSignal<string[]>(start ? [start] : []);
-  const [idx, setIdx] = createSignal(start ? 0 : -1);
+  // Back/forward stack + the suppress-push flag (see state/history.ts): only
+  // user-initiated link clicks inside the iframe push; our own programmatic
+  // navigations (back/forward/go/refresh) do not.
+  const history = createBrowserHistory(start || undefined);
+  const { current, canBack, canForward } = history;
+
   const [urlInput, setUrlInput] = createSignal(start);
   const [src, setSrc] = createSignal(start ? toPreview(start) : '');
 
-  const current = () => stack()[idx()];
-  const canBack = () => idx() > 0;
-  const canForward = () => idx() < stack().length - 1;
-
   const loadTarget = (target: string) => {
-    suppressPush = true;
+    history.suppressNext();
     setUrlInput(target);
     setSrc(toPreview(target));
     props.onUrlChange?.(target);
@@ -31,10 +30,7 @@ export default function Browser(props: { url?: string; onUrlChange?: (u: string)
 
   const go = (raw: string) => {
     const target = normalize(raw);
-    const next = stack().slice(0, idx() + 1);
-    next.push(target);
-    setStack(next);
-    setIdx(next.length - 1);
+    history.push(target);
     loadTarget(target);
   };
 
@@ -48,17 +44,15 @@ export default function Browser(props: { url?: string; onUrlChange?: (u: string)
   });
 
   const back = () => {
-    if (!canBack()) return;
-    setIdx(idx() - 1);
-    loadTarget(current());
+    const target = history.back();
+    if (target != null) loadTarget(target);
   };
   const forward = () => {
-    if (!canForward()) return;
-    setIdx(idx() + 1);
-    loadTarget(current());
+    const target = history.forward();
+    if (target != null) loadTarget(target);
   };
   const refresh = () => {
-    suppressPush = true;
+    history.suppressNext();
     try {
       iframe?.contentWindow?.location.reload();
     } catch {
@@ -77,22 +71,14 @@ export default function Browser(props: { url?: string; onUrlChange?: (u: string)
       /* cross-origin (external redirect) — leave the bar as-is */
     }
     if (!actual) {
-      suppressPush = false;
+      history.recordLoad(null);
       return;
     }
     setUrlInput(actual);
     props.onUrlChange?.(actual);
-    if (suppressPush) {
-      suppressPush = false;
-      return;
-    }
-    // A navigation originating inside the page: record it in history.
-    if (actual !== current()) {
-      const next = stack().slice(0, idx() + 1);
-      next.push(actual);
-      setStack(next);
-      setIdx(next.length - 1);
-    }
+    // A navigation originating inside the page: record it in history
+    // (no-op when suppressed or already the current entry).
+    history.recordLoad(actual);
   };
 
   return (

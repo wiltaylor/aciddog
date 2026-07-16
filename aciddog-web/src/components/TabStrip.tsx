@@ -8,10 +8,6 @@ import type { SessionStore } from '../state/session';
 import { dropTarget, paneDrag } from '../state/paneDrag';
 import InlineEdit from './InlineEdit';
 
-// Fallback when /api/pkg/harnesses is unavailable (aciddog-pkg missing in
-// dev): offer every known harness; a missing binary just errors in the pane.
-const ALL_HARNESSES = ['claude', 'codex', 'copilot', 'opencode', 'pi', 'omp'];
-
 // Tab bar across the top of the active workspace: the workspace's tabs, then a
 // new-tab button and add-pane buttons (which split a pane into the active tab).
 export default function TabStrip(props: { session: SessionStore }) {
@@ -24,8 +20,18 @@ export default function TabStrip(props: { session: SessionStore }) {
   const [agentMenu, setAgentMenu] = createSignal(false);
   const [menuPos, setMenuPos] = createSignal({ top: 0, left: 0 });
   const [harnesses, setHarnesses] = createSignal<HarnessStatus[] | null>(null);
+  const [harnessError, setHarnessError] = createSignal(false);
   const [loadingHarnesses, setLoadingHarnesses] = createSignal(false);
   let agentBtn: HTMLButtonElement | undefined;
+
+  const loadHarnesses = () => {
+    setLoadingHarnesses(true);
+    setHarnessError(false);
+    pkgHarnesses()
+      .then((list) => setHarnesses(list.filter((h) => h.detected)))
+      .catch(() => setHarnessError(true))
+      .finally(() => setLoadingHarnesses(false));
+  };
 
   const toggleAgentMenu = () => {
     const open = !agentMenu();
@@ -37,25 +43,7 @@ export default function TabStrip(props: { session: SessionStore }) {
       });
     }
     setAgentMenu(open);
-    if (open && harnesses() === null && !loadingHarnesses()) {
-      setLoadingHarnesses(true);
-      pkgHarnesses()
-        .then((list) => setHarnesses(list.filter((h) => h.detected)))
-        .catch(() =>
-          setHarnesses(
-            ALL_HARNESSES.map((h) => ({
-              harness: h,
-              detected: true,
-              binary: null,
-              system_managed: false,
-              version: null,
-              tools: [],
-              system_prompt_modes: h === 'copilot' ? [] : ['append', 'replace'],
-            })),
-          ),
-        )
-        .finally(() => setLoadingHarnesses(false));
-    }
+    if (open && harnesses() === null && !loadingHarnesses()) loadHarnesses();
   };
 
   const launchAgent = (harness: string) => {
@@ -173,19 +161,31 @@ export default function TabStrip(props: { session: SessionStore }) {
                     fallback={<span class="agent-menu-note">Loading…</span>}
                   >
                     <Show
-                      when={(harnesses() ?? []).length > 0}
-                      fallback={<span class="agent-menu-note">No agents installed</span>}
-                    >
-                      <For each={harnesses() ?? []}>
-                        {(h) => (
-                          <button role="menuitem" onClick={() => launchAgent(h.harness)}>
-                            <span>{h.harness}</span>
-                            <Show when={h.version}>
-                              <span class="agent-menu-version">{h.version}</span>
-                            </Show>
+                      when={!harnessError()}
+                      fallback={
+                        <>
+                          <span class="agent-menu-note">Could not load agents</span>
+                          <button role="menuitem" onClick={loadHarnesses}>
+                            Retry
                           </button>
-                        )}
-                      </For>
+                        </>
+                      }
+                    >
+                      <Show
+                        when={(harnesses() ?? []).length > 0}
+                        fallback={<span class="agent-menu-note">No agents installed</span>}
+                      >
+                        <For each={harnesses() ?? []}>
+                          {(h) => (
+                            <button role="menuitem" onClick={() => launchAgent(h.harness)}>
+                              <span>{h.harness}</span>
+                              <Show when={h.version}>
+                                <span class="agent-menu-version">{h.version}</span>
+                              </Show>
+                            </button>
+                          )}
+                        </For>
+                      </Show>
                     </Show>
                   </Show>
                 </div>

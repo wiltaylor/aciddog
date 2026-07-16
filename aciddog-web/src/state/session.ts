@@ -238,6 +238,11 @@ export function createSessionStore() {
     setState('error', null);
   }
 
+  // For failures that happen outside guard()ed mutations (e.g. image paste).
+  function reportError(message: string) {
+    setState('error', message);
+  }
+
   function dismissExternalUrl() {
     setState('externalUrl', null);
   }
@@ -525,6 +530,7 @@ export function createSessionStore() {
     updatePaneUrl,
     setActivePane,
     clearError,
+    reportError,
     dismissExternalUrl,
   };
 }

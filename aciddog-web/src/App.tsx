@@ -113,7 +113,11 @@ function Dashboard() {
         const blob = item.getAsFile();
         if (blob) {
           e.preventDefault();
-          void sendImageToPane(paneId, blob).catch(() => {});
+          void sendImageToPane(paneId, blob).catch((err) =>
+            session.reportError(
+              `Image paste failed: ${err instanceof Error ? err.message : String(err)}`,
+            ),
+          );
           return;
         }
       }

@@ -30,6 +30,7 @@ import {
   taskman,
   unansweredQuestions,
 } from '../../state/taskman';
+import { createResourceList } from '../../state/resourceList';
 import type { SessionStore } from '../../state/session';
 import type { Notify } from './notify';
 import QuestionsModal from './QuestionsModal';
@@ -55,7 +56,9 @@ export default function TaskDetail(props: {
   const [logText, setLogText] = createSignal('');
   const [subTitle, setSubTitle] = createSignal('');
   const [assignTarget, setAssignTarget] = createSignal('');
-  const [agentDefs, setAgentDefs] = createSignal<AgentDef[]>([]);
+  const agentDefs = createResourceList<AgentDef>(() =>
+    workspaceAgents(state.workspace!).then((result) => result.defs),
+  );
   const [launching, setLaunching] = createSignal(false);
   const [repository, setRepository] = createSignal('');
   const [tags, setTags] = createSignal<string[]>([]);
@@ -80,11 +83,8 @@ export default function TaskDetail(props: {
     }
   });
   createEffect(() => {
-    const workspace = state.workspace;
-    if (!workspace) return;
-    void workspaceAgents(workspace)
-      .then((result) => setAgentDefs(result.defs))
-      .catch(() => setAgentDefs([]));
+    if (!state.workspace) return;
+    void agentDefs.reload();
   });
 
   const close = () => void taskman.openTask(null);
@@ -101,7 +101,7 @@ export default function TaskDetail(props: {
   const answeredQuestions = createMemo(() => (task()?.questions ?? []).filter((q) => q.answer));
 
   const assignee = createMemo(() => state.agents.find((a) => a.id === task()?.assignee));
-  const assignableAgents = createMemo(() => agentDefs());
+  const assignableAgents = createMemo(() => agentDefs.items());
 
   const otherWorkspaces = createMemo(() =>
     props.session.state.workspaces.filter((w) => w.id !== state.workspace),
@@ -367,6 +367,9 @@ export default function TaskDetail(props: {
                 >
                   {launching() ? 'Launching…' : 'Launch & assign'}
                 </Button>
+                <Show when={agentDefs.error()}>
+                  <small>Couldn't load agents: {agentDefs.error()}</small>
+                </Show>
               </div>
             }
           >
