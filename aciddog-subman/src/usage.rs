@@ -100,9 +100,16 @@ pub fn run(
             } else {
                 store::files_dir(dirs, id, &account)
             };
-            let plan_hint = store::load_meta(dirs, id, &account)
-                .ok()
-                .and_then(|m| m.plan);
+            let plan_hint = match store::load_meta(dirs, id, &account) {
+                Ok(m) => m.plan,
+                Err(e) => {
+                    eprintln!(
+                        "aciddog-subman: warning: unreadable meta for {}/{account}: {e:#}",
+                        id.name()
+                    );
+                    None
+                }
+            };
             let url_override = config.overrides(id.name()).usage_url;
             let report =
                 match crate::providers::fetch_usage(id, &client, &root, url_override.as_deref()) {

@@ -18,13 +18,23 @@ const USAGE_URL: &str = "https://api.github.com/copilot_internal/user";
 /// lines ("This file is managed automatically."). The file is machine
 /// generated, so line-level comment stripping is safe.
 fn parse_config(root: &Path) -> Option<Value> {
-    let text = std::fs::read_to_string(root.join(".copilot/config.json")).ok()?;
+    let path = root.join(".copilot/config.json");
+    let text = std::fs::read_to_string(&path).ok()?;
     let json: String = text
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n");
-    serde_json::from_str(&json).ok()
+    match serde_json::from_str(&json) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!(
+                "aciddog-subman: warning: unparseable {} (Copilot changed its format?): {e}",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 /// Whether the config file carries a token. The file exists (token-less)

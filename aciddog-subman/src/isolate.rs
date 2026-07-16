@@ -237,7 +237,8 @@ fn union_farm(
             let fragment = match std::fs::read_to_string(&o) {
                 Ok(s) => aciddog_merge::parse_to_value(*fmt, &s)
                     .with_context(|| format!("bad overlay fragment {}", o.display()))?,
-                Err(_) => serde_json::json!({}),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+                Err(e) => return Err(e).context(format!("failed to read {}", o.display())),
             };
             let merged =
                 aciddog_merge::merge_settings(*fmt, current.as_deref(), &fragment, &[], true)

@@ -102,7 +102,15 @@ mod base64_decode {
     pub fn jwt_claims(jwt: &str) -> Option<Value> {
         let payload = jwt.split('.').nth(1)?;
         let bytes = b64url(payload)?;
-        serde_json::from_slice(&bytes).ok()
+        match serde_json::from_slice(&bytes) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!(
+                    "aciddog-subman: warning: unparseable JWT claims (OpenAI changed its token format?): {e}"
+                );
+                None
+            }
+        }
     }
 
     fn b64url(s: &str) -> Option<Vec<u8>> {
