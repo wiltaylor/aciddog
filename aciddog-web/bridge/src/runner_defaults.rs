@@ -192,8 +192,8 @@ pub fn write(home: &Path, defaults: &BTreeMap<String, HarnessPromptDefault>) -> 
     Ok(())
 }
 
-fn supports(harness: &str) -> bool {
-    matches!(harness, "claude" | "codex" | "opencode" | "pi" | "omp")
+pub(crate) fn supports(harness: &str) -> bool {
+    matches!(harness, "claude" | "codex" | "pi" | "omp")
 }
 
 pub async fn list_handler(

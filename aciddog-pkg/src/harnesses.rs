@@ -36,10 +36,6 @@ fn defaults(id: HarnessId) -> Defaults {
             install: "npm install -g @github/copilot@latest",
             update: "npm install -g @github/copilot@latest",
         },
-        HarnessId::Opencode => Defaults {
-            install: "curl -fsSL https://opencode.ai/install | bash",
-            update: "opencode upgrade",
-        },
         HarnessId::Pi => Defaults {
             install: "npm install -g @earendil-works/pi-coding-agent@latest",
             update: "npm install -g @earendil-works/pi-coding-agent@latest",
@@ -435,14 +431,14 @@ mod tests {
     #[test]
     fn config_override_wins() {
         let cfg = config_with(
-            "opencode",
+            "pi",
             HarnessOverrides {
-                update_cmd: Some("paru -S opencode".to_string()),
+                update_cmd: Some("paru -S pi".to_string()),
                 ..Default::default()
             },
         );
-        let (cmd, from_config) = resolve_command(HarnessId::Opencode, &cfg, false).unwrap();
-        assert_eq!(cmd, "paru -S opencode");
+        let (cmd, from_config) = resolve_command(HarnessId::Pi, &cfg, false).unwrap();
+        assert_eq!(cmd, "paru -S pi");
         assert!(from_config);
     }
 

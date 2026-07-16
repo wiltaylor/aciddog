@@ -127,7 +127,7 @@ fn discover_model(id: HarnessId, config: &Config) -> Option<String> {
         HarnessId::Claude => Some("haiku".into()),
         HarnessId::Codex => Some("gpt-5.4-mini".into()),
         HarnessId::Copilot => Some("claude-haiku-4.5".into()),
-        HarnessId::Opencode | HarnessId::Pi | HarnessId::Omp => None,
+        HarnessId::Pi | HarnessId::Omp => None,
     }
 }
 
@@ -215,13 +215,6 @@ fn run_once(
             if let Some(m) = model {
                 cmd.args(["--model", m]);
             }
-        }
-        HarnessId::Opencode => {
-            cmd.arg("run");
-            if let Some(m) = model {
-                cmd.args(["-m", m]);
-            }
-            cmd.arg(ASK_PROMPT);
         }
         HarnessId::Pi | HarnessId::Omp => {
             cmd.arg("-p").arg(ASK_PROMPT);

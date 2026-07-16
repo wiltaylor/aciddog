@@ -242,13 +242,6 @@ mod tests {
         let i = p.args.iter().position(|a| a == "--interactive").unwrap();
         assert_eq!(p.args[i + 1], "go");
 
-        // opencode: --model (provider/model verbatim) + `--prompt <prompt>`.
-        let p = plan_mp(&embedded("opencode"), tmp.path(), &[], "anthropic/x", "go");
-        let i = p.args.iter().position(|a| a == "--model").unwrap();
-        assert_eq!(p.args[i + 1], "anthropic/x");
-        let i = p.args.iter().position(|a| a == "--prompt").unwrap();
-        assert_eq!(p.args[i + 1], "go");
-
         // pi/omp: extension flag stays first; --model + trailing prompt.
         for name in ["pi", "omp"] {
             let p = plan_mp(&embedded(name), tmp.path(), &[], "m1", "go");
@@ -300,42 +293,6 @@ mod tests {
             std::fs::read_to_string(path).unwrap(),
             "Be exact.\nQuote evidence."
         );
-
-        let append = plan_system(&embedded("opencode"), tmp.path(), Append);
-        let config: serde_json::Value = serde_json::from_str(
-            &append
-                .extra_env
-                .iter()
-                .find(|(name, _)| name == "OPENCODE_CONFIG_CONTENT")
-                .unwrap()
-                .1,
-        )
-        .unwrap();
-        let file = config["instructions"][0].as_str().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(file).unwrap(),
-            "Be exact.\nQuote evidence."
-        );
-        let replace = plan_system(&embedded("opencode"), tmp.path(), Replace);
-        assert!(
-            replace
-                .args
-                .windows(2)
-                .any(|pair| { pair == ["--agent".to_string(), "aciddog-run-system".to_string()] })
-        );
-        let config: serde_json::Value = serde_json::from_str(
-            &replace
-                .extra_env
-                .iter()
-                .find(|(name, _)| name == "OPENCODE_CONFIG_CONTENT")
-                .unwrap()
-                .1,
-        )
-        .unwrap();
-        assert_eq!(
-            config["agent"]["aciddog-run-system"]["prompt"],
-            "Be exact.\nQuote evidence."
-        );
     }
 
     #[test]
@@ -364,15 +321,6 @@ mod tests {
                 .count(),
             1
         );
-        let user = vec!["--agent".into(), "review".into()];
-        let plan = plan_system_args(&embedded("opencode"), tmp.path(), Replace, &user);
-        assert_eq!(plan.args.iter().filter(|arg| *arg == "--agent").count(), 1);
-        assert!(
-            !plan
-                .extra_env
-                .iter()
-                .any(|(name, _)| name == "OPENCODE_CONFIG_CONTENT")
-        );
     }
 
     #[test]
@@ -391,7 +339,7 @@ mod tests {
         assert!(!p.args.iter().any(|a| a == "--model"));
 
         let user = vec!["--model=user-pick".to_string()];
-        let p = plan_mp(&embedded("opencode"), tmp.path(), &user, "other", "");
+        let p = plan_mp(&embedded("pi"), tmp.path(), &user, "other", "");
         assert_eq!(
             p.args.iter().filter(|a| a.starts_with("--model")).count(),
             1
@@ -515,30 +463,6 @@ mod tests {
         );
         assert!(p.args.iter().any(|a| a == "--excluded-tools=shell"));
         assert!(p.args.iter().any(|a| a == "--excluded-tools=fetch"));
-
-        // opencode: OPENCODE_CONFIG_CONTENT env with tools:{id:false}.
-        let p = plan_tools(
-            &embedded("opencode"),
-            home,
-            &[],
-            &strings(&["bash", "edit"]),
-            false,
-        );
-        let (_, content) = p
-            .extra_env
-            .iter()
-            .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
-            .expect("config env");
-        let cfg: serde_json::Value = serde_json::from_str(content).unwrap();
-        assert_eq!(cfg["tools"]["bash"], false);
-        assert_eq!(cfg["tools"]["edit"], false);
-        // no disables -> no env override.
-        let p = plan_tools(&embedded("opencode"), home, &[], &[], false);
-        assert!(
-            p.extra_env
-                .iter()
-                .all(|(k, _)| k != "OPENCODE_CONFIG_CONTENT")
-        );
 
         // pi: comma list via --exclude-tools; user tool flags win.
         let p = plan_tools(
@@ -836,23 +760,6 @@ mod tests {
         let user = vec!["--yolo".to_string()];
         let p = plan(&adapter, tmp.path(), tmp.path(), &user);
         assert_eq!(p.args, user, "equivalent user flag suppresses injection");
-    }
-
-    #[test]
-    fn opencode_detects_plugin_installation() {
-        let tmp = tempfile::tempdir().unwrap();
-        let adapter = embedded("opencode");
-        let p = plan(&adapter, tmp.path(), tmp.path(), &[]);
-        assert_eq!(p.args, vec!["--dangerously-skip-permissions"]);
-        assert!(!p.capabilities.hooks);
-
-        let plugin = tmp
-            .path()
-            .join(".config/opencode/plugins/aciddog-run-agent-state.js");
-        std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
-        std::fs::write(&plugin, "// plugin").unwrap();
-        let p = plan(&adapter, tmp.path(), tmp.path(), &[]);
-        assert!(p.capabilities.hooks);
     }
 
     #[test]

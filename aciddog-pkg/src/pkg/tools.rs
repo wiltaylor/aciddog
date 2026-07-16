@@ -3,10 +3,10 @@
 //! (`harness tools --discover`, see `tool_discovery`). Maintained by hand,
 //! verified against the installed CLIs (mid-2026). Ids are what each
 //! harness's own disable mechanism accepts: claude `--disallowedTools`,
-//! codex `-c tools.<id>=false`, copilot `--excluded-tools`, opencode
-//! `tools:{<id>:false}` config, pi `--exclude-tools`, omp `--tools`
-//! (allowlist complement). Unknown ids are harmless everywhere (ignored or
-//! warn-only), so a stale catalog degrades safely.
+//! codex `-c tools.<id>=false`, copilot `--excluded-tools`, pi
+//! `--exclude-tools`, omp `--tools` (allowlist complement). Unknown ids are
+//! harmless everywhere (ignored or warn-only), so a stale catalog degrades
+//! safely.
 
 use serde::Serialize;
 
@@ -63,25 +63,6 @@ const COPILOT: &[ToolInfo] = &[
     tool("ask_user", "Ask user", "Interactive question prompt"),
 ];
 
-const OPENCODE: &[ToolInfo] = &[
-    tool("bash", "Bash", "Run shell commands"),
-    tool(
-        "edit",
-        "Edit / Write / Patch",
-        "File mutations (edit, write and patch collapse)",
-    ),
-    tool("read", "Read", "Read files"),
-    tool("grep", "Grep", "Search file contents"),
-    tool("glob", "Glob", "Find files by pattern"),
-    tool("list", "List", "List directories"),
-    tool("webfetch", "Web fetch", "Fetch a URL"),
-    tool("websearch", "Web search", "Search the web"),
-    tool("todowrite", "Todo list", "Track a task list"),
-    tool("task", "Subagents", "Spawn subagents"),
-    tool("skill", "Skills", "Invoke installed skills"),
-    tool("question", "Ask user", "Interactive question prompt"),
-];
-
 const PI: &[ToolInfo] = &[
     tool("bash", "Bash", "Run shell commands"),
     tool("read", "Read", "Read files"),
@@ -115,7 +96,6 @@ pub fn tools(h: HarnessId) -> &'static [ToolInfo] {
         HarnessId::Claude => CLAUDE,
         HarnessId::Codex => CODEX,
         HarnessId::Copilot => COPILOT,
-        HarnessId::Opencode => OPENCODE,
         HarnessId::Pi => PI,
         HarnessId::Omp => OMP,
     }

@@ -1,7 +1,7 @@
 # aciddog-run
 
 A Rust CLI that wraps any AI coding-agent harness (**Claude Code, Codex CLI,
-Copilot CLI, opencode, pi, omp**) in a PTY so you use it exactly as normal,
+Copilot CLI, pi, omp**) in a PTY so you use it exactly as normal,
 while exposing a Unix-socket JSON-RPC API for automation: read the screen, send
 keys, and track agent state. All configuration is
 [WCL](https://github.com/wiltaylor/wcl).
@@ -40,9 +40,9 @@ screen heuristics as a fallback (and for Copilot, which has no hooks).
   Tracks subagents: `PreToolUse(Task)` / `SubagentStop`.
 - **pi / omp** — a state-reporting extension injected per-run
   (`-e` / `--hook`).
-- **codex / opencode** — install-once, env-gated integrations:
-  `aciddog-run integrate codex` / `aciddog-run integrate opencode` (both inert
-  outside aciddog-run sessions; `--remove` uninstalls).
+- **codex** — install-once, env-gated integration:
+  `aciddog-run integrate codex` (inert outside aciddog-run sessions;
+  `--remove` uninstalls).
 - Key names: `Enter`, `Escape`, `Up`, `F1`…, modifiers `C-c`, `M-x`, `C-Up`,
   `S-Tab`; `{"paste": "…"}` uses bracketed paste.
 

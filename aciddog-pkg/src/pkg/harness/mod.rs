@@ -5,7 +5,6 @@ pub mod claude;
 pub mod codex;
 pub mod copilot;
 pub mod omp;
-pub mod opencode;
 pub mod pi;
 
 use std::path::{Path, PathBuf};
@@ -153,7 +152,6 @@ pub fn harness_impl(id: HarnessId) -> &'static dyn PkgHarness {
         HarnessId::Claude => &claude::ClaudePkg,
         HarnessId::Codex => &codex::CodexPkg,
         HarnessId::Copilot => &copilot::CopilotPkg,
-        HarnessId::Opencode => &opencode::OpencodePkg,
         HarnessId::Pi => &pi::PiPkg,
         HarnessId::Omp => &omp::OmpPkg,
     }
@@ -181,8 +179,8 @@ pub(crate) fn unsupported(harness: &str, what: &str) -> PlanError {
     }
 }
 
-/// The `mcpServers`-style JSON entry shared by claude and omp; codex and
-/// opencode transform it further.
+/// The `mcpServers`-style JSON entry shared by claude and omp; codex
+/// transforms it further.
 pub(crate) fn mcp_entry(mcp: &McpDecl) -> Value {
     if let Some(url) = &mcp.url {
         json!({"type": mcp.transport, "url": url})

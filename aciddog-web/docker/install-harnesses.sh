@@ -44,7 +44,6 @@ harness() {
 harness HARNESS_CLAUDE_CODE claude
 harness HARNESS_CODEX       codex
 harness HARNESS_COPILOT     copilot
-harness HARNESS_OPENCODE    opencode
 harness HARNESS_PI          pi
 harness HARNESS_OMP         omp
 

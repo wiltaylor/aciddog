@@ -289,7 +289,7 @@ pub fn package_add_item(
         if super::capability::HarnessId::parse(name).is_none() {
             bail!(
                 "settings blocks are named after a harness (claude | codex | copilot | \
-                 opencode | pi | omp), got '{name}'"
+                 pi | omp), got '{name}'"
             );
         }
         if !SETTINGS_SCOPES.contains(&scope) {

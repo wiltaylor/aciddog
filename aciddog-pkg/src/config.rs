@@ -11,9 +11,9 @@ use wcl_lang::Document;
 /// instead of its upstream installer) and the tool-discovery model.
 ///
 /// ```wcl
-/// harness "opencode" {
-///   install_cmd    = "paru -S opencode"
-///   update_cmd     = "paru -S opencode"
+/// harness "pi" {
+///   install_cmd    = "paru -S pi"
+///   update_cmd     = "paru -S pi"
 ///   discover_model = "big-pro-max"    // model `harness tools --discover` uses
 /// }
 /// ```
@@ -104,14 +104,14 @@ mod tests {
     fn harness_overrides() {
         let cfg = parse(
             r#"
-harness "opencode" {
-  install_cmd = "paru -S opencode"
-  update_cmd = "paru -S opencode"
+harness "pi" {
+  install_cmd = "paru -S pi"
+  update_cmd = "paru -S pi"
 }
 "#,
         );
-        let h = &cfg.harness["opencode"];
-        assert_eq!(h.install_cmd.as_deref(), Some("paru -S opencode"));
-        assert_eq!(h.update_cmd.as_deref(), Some("paru -S opencode"));
+        let h = &cfg.harness["pi"];
+        assert_eq!(h.install_cmd.as_deref(), Some("paru -S pi"));
+        assert_eq!(h.update_cmd.as_deref(), Some("paru -S pi"));
     }
 }

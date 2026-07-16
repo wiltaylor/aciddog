@@ -66,7 +66,6 @@ services:
       HARNESS_CLAUDE_CODE: "1"   # Claude Code            -> claude
       HARNESS_CODEX: "1"         # OpenAI Codex CLI       -> codex
       HARNESS_COPILOT: "1"       # GitHub Copilot CLI     -> copilot
-      HARNESS_OPENCODE: "0"      # opencode               -> opencode
       HARNESS_PI: "1"            # Pi coding agent        -> pi
       HARNESS_OMP: "1"           # Oh My Pi (omp)         -> omp
       # Also run `aciddog-pkg harness update` on the detected ones each start:

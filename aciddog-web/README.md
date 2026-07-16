@@ -92,7 +92,7 @@ independent.
   `rust`/`cargo`, `starship`, and `fastfetch` are installed for real work.
 - **AI harnesses:** set `HARNESS_*` env vars in `docker-compose.yml`
   (`HARNESS_CLAUDE_CODE: "1"`, `HARNESS_CODEX`, `HARNESS_COPILOT`,
-  `HARNESS_OPENCODE`, `HARNESS_PI`, `HARNESS_OMP`, or `HARNESS_EXTRA_NPM` for
+  `HARNESS_PI`, `HARNESS_OMP`, or `HARNESS_EXTRA_NPM` for
   arbitrary npm globals) to auto-install those CLIs on start via
   `aciddog-pkg harness install` — the same tool the Settings → Packages screen
   uses to install and update them later. They install into the persistent home

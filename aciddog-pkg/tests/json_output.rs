@@ -31,15 +31,12 @@ fn harness_list_json_covers_all_harnesses() {
             .success(),
     );
     let rows = v["harnesses"].as_array().expect("harnesses array");
-    assert_eq!(rows.len(), 6);
+    assert_eq!(rows.len(), 5);
     let names: Vec<&str> = rows
         .iter()
         .map(|r| r["harness"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        names,
-        ["claude", "codex", "copilot", "opencode", "pi", "omp"]
-    );
+    assert_eq!(names, ["claude", "codex", "copilot", "pi", "omp"]);
     for r in rows {
         assert!(r["detected"].is_boolean());
         assert!(r["system_managed"].is_boolean());

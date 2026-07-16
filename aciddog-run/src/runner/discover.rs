@@ -204,7 +204,7 @@ mod tests {
             cache: tmp.path().join("cache"),
             state: tmp.path().join("state"),
         };
-        let err = resolve_script(&dirs, "opencode").unwrap_err();
+        let err = resolve_script(&dirs, "nonexistent").unwrap_err();
         assert!(err.to_string().contains("not supported"), "{err}");
     }
 }

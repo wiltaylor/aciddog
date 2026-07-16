@@ -25,10 +25,6 @@ pub const EMBEDDED: &[(&str, &str)] = &[
         "copilot",
         include_str!("../../../assets/handlers/copilot.wscript"),
     ),
-    (
-        "opencode",
-        include_str!("../../../assets/handlers/opencode.wscript"),
-    ),
     ("pi", include_str!("../../../assets/handlers/pi.wscript")),
     ("omp", include_str!("../../../assets/handlers/omp.wscript")),
 ];

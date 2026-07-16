@@ -4,8 +4,6 @@ use serde_json::{Value, json};
 use crate::dirs::Dirs;
 use crate::runner::state::adapter::hook_command;
 
-const OPENCODE_PLUGIN: &str = include_str!("../../assets/opencode-state.js");
-
 /// Codex events wired to `aciddog-run _hook codex <Event>`.
 const CODEX_EVENTS: &[&str] = &[
     "SessionStart",
@@ -18,7 +16,6 @@ const CODEX_EVENTS: &[&str] = &[
 pub fn integrate(harness: &str, remove: bool, dirs: &Dirs) -> Result<()> {
     match harness {
         "codex" => codex(remove, dirs),
-        "opencode" => opencode(remove, dirs),
         other => anyhow::bail!(
             "no persistent integration for '{other}' — claude/pi/omp are injected per-run, \
              copilot has no hook surface (heuristics only)"
@@ -97,28 +94,4 @@ fn is_aciddog_run_codex_hook(hook: &Value) -> bool {
     hook["command"]
         .as_str()
         .is_some_and(|c| c.contains("aciddog-run") && c.contains("_hook codex"))
-}
-
-/// Install the env-gated state-reporting plugin for opencode.
-fn opencode(remove: bool, dirs: &Dirs) -> Result<()> {
-    let path = dirs
-        .home
-        .join(".config/opencode/plugins/aciddog-run-agent-state.js");
-    if remove {
-        match std::fs::remove_file(&path) {
-            Ok(()) => println!("removed {}", path.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                println!("not installed: {}", path.display())
-            }
-            Err(e) => return Err(e).context(format!("failed to remove {}", path.display())),
-        }
-        return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, OPENCODE_PLUGIN)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    println!("installed {}", path.display());
-    Ok(())
 }

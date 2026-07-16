@@ -220,7 +220,7 @@ pub enum Command {
 
 #[derive(Subcommand, Debug)]
 pub enum HarnessCmd {
-    /// Install a harness CLI (claude, codex, copilot, opencode, pi, omp)
+    /// Install a harness CLI (claude, codex, copilot, pi, omp)
     Install {
         harness: String,
         /// Print the command without running it

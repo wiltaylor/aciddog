@@ -1,7 +1,7 @@
 //! Workspace-local, append-only chat transcripts. Native harness records are
 //! normalized just enough for a common viewer and retained verbatim in `raw`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -103,17 +103,8 @@ fn run_capture(bundle: PathBuf, meta: Metadata, rx: mpsc::Receiver<i32>) {
 
     let mut offsets = HashMap::<PathBuf, u64>::new();
     let mut copied = HashMap::<PathBuf, String>::new();
-    let mut seen = HashSet::<String>::new();
     let exit_code = loop {
-        ingest(
-            &bundle,
-            &meta,
-            &mut out,
-            &mut seq,
-            &mut offsets,
-            &mut copied,
-            &mut seen,
-        );
+        ingest(&bundle, &meta, &mut out, &mut seq, &mut offsets, &mut copied);
         write_manifest(&bundle, &meta, "active", seq, None, None);
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(code) => break code,
@@ -124,15 +115,7 @@ fn run_capture(bundle: PathBuf, meta: Metadata, rx: mpsc::Receiver<i32>) {
     // Native clients commonly flush their final assistant/tool records just
     // before exit. A short final drain catches them without delaying shutdown.
     thread::sleep(Duration::from_millis(250));
-    ingest(
-        &bundle,
-        &meta,
-        &mut out,
-        &mut seq,
-        &mut offsets,
-        &mut copied,
-        &mut seen,
-    );
+    ingest(&bundle, &meta, &mut out, &mut seq, &mut offsets, &mut copied);
     let ended_ms = now_ms();
     append(
         &mut out,
@@ -159,7 +142,6 @@ fn ingest(
     seq: &mut u64,
     offsets: &mut HashMap<PathBuf, u64>,
     copied: &mut HashMap<PathBuf, String>,
-    seen: &mut HashSet<String>,
 ) {
     for path in native_candidates(meta) {
         if !source_belongs(&path, meta) {
@@ -209,9 +191,6 @@ fn ingest(
             );
         }
     }
-    if meta.harness == "opencode" {
-        ingest_opencode(bundle, meta, out, seq, copied, seen);
-    }
     let _ = out.flush();
 }
 
@@ -223,7 +202,6 @@ fn native_candidates(meta: &Metadata) -> Vec<PathBuf> {
         "claude" => &[home.join(".claude/projects")],
         "codex" => &[home.join(".codex/sessions")],
         "copilot" => &[home.join(".copilot/session-state")],
-        "opencode" => &[],
         "pi" => &[home.join(".pi/agent/sessions")],
         "omp" => &[home.join(".omp/agent/sessions")],
         _ => &[],
@@ -253,67 +231,6 @@ fn source_belongs(path: &Path, meta: &Metadata) -> bool {
         }
     }
     !saw_cwd
-}
-
-fn ingest_opencode(
-    bundle: &Path,
-    meta: &Metadata,
-    out: &mut File,
-    seq: &mut u64,
-    copied: &mut HashMap<PathBuf, String>,
-    seen: &mut HashSet<String>,
-) {
-    let Some(home) = dirs::home_dir() else { return };
-    let db = home.join(".local/share/opencode/opencode.db");
-    if !db.is_file() {
-        return;
-    }
-    let cwd = meta.cwd.replace('\'', "''");
-    let query = format!(
-        "SELECT 'message' AS record_type,m.id,m.time_created,m.data FROM message m JOIN session s ON s.id=m.session_id WHERE s.directory='{cwd}' AND s.time_created>={} UNION ALL SELECT 'part',p.id,p.time_created,p.data FROM part p JOIN session s ON s.id=p.session_id WHERE s.directory='{cwd}' AND s.time_created>={} ORDER BY time_created",
-        meta.started_ms, meta.started_ms
-    );
-    let Ok(output) = std::process::Command::new("sqlite3")
-        .args(["-json", db.to_string_lossy().as_ref(), &query])
-        .output()
-    else {
-        return;
-    };
-    if !output.status.success() {
-        return;
-    }
-    let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&output.stdout) else {
-        return;
-    };
-    for row in rows {
-        let key = format!(
-            "{}:{}",
-            row["record_type"].as_str().unwrap_or("event"),
-            row["id"].as_str().unwrap_or("")
-        );
-        if !seen.insert(key) {
-            continue;
-        }
-        let data = row["data"]
-            .as_str()
-            .and_then(|value| serde_json::from_str::<Value>(value).ok())
-            .unwrap_or(Value::Null);
-        let raw = json!({
-            "type": format!("opencode.{}", row["record_type"].as_str().unwrap_or("event")),
-            "id": row["id"], "time_created": row["time_created"], "data": data,
-        });
-        *seq += 1;
-        let assets = capture_assets(bundle, &raw, copied);
-        append(
-            out,
-            &json!({
-                "record": "event", "seq": *seq, "at": event_time(&raw),
-                "kind": event_kind(&raw), "role": event_role(&raw),
-                "content": event_content(&raw), "source": db,
-                "assets": assets, "raw": raw,
-            }),
-        );
-    }
 }
 
 fn collect_jsonl(dir: &Path, after_ms: u128, out: &mut Vec<PathBuf>) {

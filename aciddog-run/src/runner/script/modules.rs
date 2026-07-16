@@ -15,13 +15,7 @@ use crate::runner::state::adapter::{defaulted_args, hook_command, materialize_as
 use super::host::{KeyItem, LateHost, state_name};
 
 /// Embedded extension assets handler scripts can materialize into the cache.
-const ASSETS: &[(&str, &str)] = &[
-    ("pi-state.ts", include_str!("../../../assets/pi-state.ts")),
-    (
-        "opencode-state.js",
-        include_str!("../../../assets/opencode-state.js"),
-    ),
-];
+const ASSETS: &[(&str, &str)] = &[("pi-state.ts", include_str!("../../../assets/pi-state.ts"))];
 
 thread_local! {
     /// Blocking host fns (wait_for, sleep_ms, state::wait) are only legal on

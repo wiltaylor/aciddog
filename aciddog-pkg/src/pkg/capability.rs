@@ -9,17 +9,15 @@ pub enum HarnessId {
     Claude,
     Codex,
     Copilot,
-    Opencode,
     Pi,
     Omp,
 }
 
 impl HarnessId {
-    pub const ALL: [HarnessId; 6] = [
+    pub const ALL: [HarnessId; 5] = [
         HarnessId::Claude,
         HarnessId::Codex,
         HarnessId::Copilot,
-        HarnessId::Opencode,
         HarnessId::Pi,
         HarnessId::Omp,
     ];
@@ -29,7 +27,6 @@ impl HarnessId {
             "claude" => Some(HarnessId::Claude),
             "codex" => Some(HarnessId::Codex),
             "copilot" => Some(HarnessId::Copilot),
-            "opencode" => Some(HarnessId::Opencode),
             "pi" => Some(HarnessId::Pi),
             "omp" => Some(HarnessId::Omp),
             _ => None,
@@ -41,7 +38,6 @@ impl HarnessId {
             HarnessId::Claude => "claude",
             HarnessId::Codex => "codex",
             HarnessId::Copilot => "copilot",
-            HarnessId::Opencode => "opencode",
             HarnessId::Pi => "pi",
             HarnessId::Omp => "omp",
         }
@@ -100,7 +96,7 @@ pub enum Support {
 /// Verified against the harnesses installed on this machine (mid-2026):
 /// - copilot has no extension surface beyond settings.json
 /// - pi is deliberately minimal: subagents/mcp/hooks only via extensions
-/// - opencode/omp hook systems are JS/TS plugins, not shell hooks (v1: skip)
+/// - omp's hook system is JS/TS plugins, not shell hooks (v1: skip)
 pub const fn support(h: HarnessId, c: Capability) -> Support {
     use Capability as C;
     use HarnessId as H;
@@ -109,7 +105,7 @@ pub const fn support(h: HarnessId, c: Capability) -> Support {
         (_, C::Settings) => Native,
         (H::Copilot, _) => Unsupported,
         (H::Pi, C::Subagents | C::Mcp | C::Hooks) => Polyfill,
-        (H::Opencode | H::Omp, C::Hooks) => Unsupported,
+        (H::Omp, C::Hooks) => Unsupported,
         _ => Native,
     }
 }

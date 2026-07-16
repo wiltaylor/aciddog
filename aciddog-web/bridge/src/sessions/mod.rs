@@ -22,7 +22,7 @@ use pty::PtySession;
 
 /// Harnesses `aciddog-run run <name>` accepts. The name becomes an argv
 /// element of the spawned runner, so it is allowlisted, never sanitized.
-pub const HARNESSES: &[&str] = &["claude", "codex", "copilot", "opencode", "pi", "omp"];
+pub const HARNESSES: &[&str] = &["claude", "codex", "copilot", "pi", "omp"];
 
 /// Subscription providers with an interactive (terminal-hosted) login flow.
 /// Must stay a subset of aciddog-subman's providers; zai (API key) is

@@ -1,8 +1,7 @@
 # aciddog-pkg
 
 A Rust CLI that manages **core packages** and the **harness CLIs** for AI
-coding-agent harnesses (**Claude Code, Codex CLI, Copilot CLI, opencode, pi,
-omp**):
+coding-agent harnesses (**Claude Code, Codex CLI, Copilot CLI, pi, omp**):
 
 - One normalized package format (skills, agents, commands, MCP servers, hooks,
   settings fragments) deployable into every harness's native layout, with
@@ -154,9 +153,9 @@ npm). Binaries under `/usr` or `/opt` are treated as system-managed and
 refused — set a per-harness override in `config.wcl` instead:
 
 ```wcl
-harness "opencode" {
-  install_cmd = "paru -S opencode"
-  update_cmd  = "paru -S opencode"
+harness "pi" {
+  install_cmd = "paru -S pi"
+  update_cmd  = "paru -S pi"
 }
 ```
 
