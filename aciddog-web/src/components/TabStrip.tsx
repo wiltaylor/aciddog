@@ -1,5 +1,5 @@
 import { For, Show } from 'solid-js';
-import { FolderTree, Globe, Monitor, Plus, SquareTerminal, X } from 'lucide-solid';
+import { Globe, Monitor, Plus, SquareTerminal, X } from 'lucide-solid';
 
 import type { SessionStore } from '../state/session';
 import { dropTarget, paneDrag } from '../state/paneDrag';
@@ -105,14 +105,6 @@ export default function TabStrip(props: { session: SessionStore }) {
               <Globe size={14} strokeWidth={1.5} />
             </button>
           </Show>
-          <button
-            class="tab-add"
-            title="Add files pane"
-            aria-label="Add files pane"
-            onClick={() => void props.session.addPane('files')}
-          >
-            <FolderTree size={14} strokeWidth={1.5} />
-          </button>
         </div>
       </Show>
     </div>

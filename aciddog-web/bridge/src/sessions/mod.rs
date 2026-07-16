@@ -75,6 +75,9 @@ pub struct Workspace {
     /// Packages declared in workspace.wcl — desired state, converged by the
     /// bridge's package sync (boot reconcile + on-edit + manual).
     pub packages: Vec<crate::workspace_store::PackageDecl>,
+    /// Names of leader agent definitions (`leader = true` in workspace.wcl);
+    /// kept in the snapshot so the sidebar lists them without extra fetches.
+    pub leaders: Vec<String>,
     /// Last package-sync outcome (live state, not persisted).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pkg_sync: Option<PkgSyncStatus>,
@@ -328,8 +331,14 @@ impl Sessions {
             Ok(workspaces) if !workspaces.is_empty() => {
                 for ws in workspaces {
                     if let Err(e) =
-                        self.register_workspace(ws.id, ws.name, ws.root, ws.repos, ws.packages)
-                    {
+                        self.register_workspace(
+                        ws.id,
+                        ws.name,
+                        ws.root,
+                        ws.repos,
+                        ws.packages,
+                        crate::workspace_store::leader_names(&ws.agents),
+                    ) {
                         tracing::warn!("load workspace: {e}");
                     }
                 }
@@ -361,7 +370,14 @@ impl Sessions {
                 let requested = name.unwrap_or_else(|| "Workspace".into());
                 let ws = crate::workspace_store::create(base, &requested)
                     .map_err(|e| SessionError::Spawn(format!("create workspace: {e:#}")))?;
-                return self.register_workspace(ws.id, ws.name, ws.root, ws.repos, ws.packages);
+                return self.register_workspace(
+                    ws.id,
+                    ws.name,
+                    ws.root,
+                    ws.repos,
+                    ws.packages,
+                    crate::workspace_store::leader_names(&ws.agents),
+                );
             }
         }
         let root = match root {
@@ -378,6 +394,7 @@ impl Sessions {
             root,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -388,6 +405,7 @@ impl Sessions {
         root: PathBuf,
         repos: Vec<crate::workspace_store::RepoDef>,
         packages: Vec<crate::workspace_store::PackageDecl>,
+        leaders: Vec<String>,
     ) -> Result<String, SessionError> {
         let (ws_id, tab_id) = {
             let mut s = self.state.lock().unwrap();
@@ -406,6 +424,7 @@ impl Sessions {
                 root: root.display().to_string(),
                 repos,
                 packages,
+                leaders,
                 pkg_sync: None,
             });
             s.next_tab += 1;
@@ -596,6 +615,33 @@ impl Sessions {
             ws.packages = packages;
         }
         self.emit_state_changed("packages_changed");
+    }
+
+    /// Re-read the workspace's leader agent names from workspace.wcl into
+    /// the snapshot and notify clients. Called after agent-def mutations.
+    pub fn refresh_workspace_agents(&self, id: &str) {
+        let Some(root) = self.workspace_root(id) else {
+            return;
+        };
+        let leaders = if root.join("workspace.wcl").is_file() {
+            match crate::workspace_store::read(&root) {
+                Ok(ws) => crate::workspace_store::leader_names(&ws.agents),
+                Err(e) => {
+                    tracing::warn!(workspace = %id, "refresh agents: {e:#}");
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        {
+            let mut s = self.state.lock().unwrap();
+            let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
+                return;
+            };
+            ws.leaders = leaders;
+        }
+        self.emit_state_changed("agents_changed");
     }
 
     /// Record the workspace's last package-sync outcome (live state shown in

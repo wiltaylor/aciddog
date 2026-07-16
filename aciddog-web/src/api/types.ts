@@ -16,6 +16,8 @@ export interface Workspace {
   // Packages declared in workspace.wcl — desired state, converged by the
   // bridge's package sync.
   packages: PackageDecl[];
+  // Names of leader agent definitions (sidebar entries above Boards).
+  leaders: string[];
   // Last package-sync outcome (live state; how boot-sync failures surface).
   pkg_sync?: PkgSyncStatus | null;
 }
@@ -110,6 +112,11 @@ export interface AgentDef {
   pinned: boolean;
   // Task launches default to the task worktree; false starts in repo main.
   task_worktree?: boolean;
+  // Persistent task-daemon mailbox (mail-addressable, mail-woken); default
+  // true. False = unaddressable, never mail-woken.
+  mailbox?: boolean;
+  // Leader agents get a workspace sidebar entry that opens their instance.
+  leader?: boolean;
 }
 
 export interface ScriptDef {

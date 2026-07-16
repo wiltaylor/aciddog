@@ -166,6 +166,10 @@ pub(super) struct AgentDefSaveReq {
     pinned: bool,
     #[serde(default = "default_task_worktree")]
     task_worktree: bool,
+    #[serde(default = "default_task_worktree")]
+    mailbox: bool,
+    #[serde(default)]
+    leader: bool,
     /// Present when renaming: the definition being replaced.
     #[serde(default)]
     prev_name: Option<String>,
@@ -371,6 +375,8 @@ pub(super) async fn agent_def_save(
         disabled_tools,
         pinned: req.pinned,
         task_worktree: req.task_worktree,
+        mailbox: req.mailbox,
+        leader: req.leader,
     };
     let defs = tokio::task::spawn_blocking(move || {
         crate::workspace_store::upsert_agent(&root, def, prev_for_write.as_deref())?;
@@ -389,6 +395,7 @@ pub(super) async fn agent_def_save(
         tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
             "revoke memory capabilities on agent save failed; stale tokens may remain until expiry");
     }
+    state.sessions.refresh_workspace_agents(&workspace_id);
     state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
 }
@@ -422,7 +429,14 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
                 continue;
             }
         };
-        let names = defs.iter().map(|def| def.name.clone()).collect::<Vec<_>>();
+        // Only mailbox-enabled definitions are reconciled into task-daemon
+        // mailboxes; the daemon archives rows for names missing from the
+        // list, so toggling a def's mailbox off retires it (history kept).
+        let names = defs
+            .iter()
+            .filter(|def| def.mailbox)
+            .map(|def| def.name.clone())
+            .collect::<Vec<_>>();
         let mailboxes = match crate::taskman::call(
             &state.cfg.taskd_sock,
             "agent.definitions.reconcile",
@@ -463,6 +477,9 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
                 }
             }
 
+            if !def.mailbox {
+                continue;
+            }
             let Some(mailbox) = mailboxes.iter().find(|agent| {
                 agent["name"].as_str() == Some(&def.name)
                     && agent["mailbox_status"].as_str() == Some("active")
@@ -576,6 +593,7 @@ pub(super) async fn agent_def_delete(
         tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
             "revoke memory capabilities on agent delete failed; stale tokens may remain until expiry");
     }
+    state.sessions.refresh_workspace_agents(&workspace_id);
     state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
 }

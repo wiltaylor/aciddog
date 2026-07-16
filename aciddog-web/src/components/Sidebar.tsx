@@ -9,6 +9,7 @@ import {
   Settings as SettingsIcon,
   PanelsTopLeft,
   Bot,
+  Crown,
   GitBranch,
   SquareKanban,
   Inbox,
@@ -39,6 +40,7 @@ export default function Sidebar(props: {
   activeView?: WorkspaceView;
   activeRepo?: string | null;
   onView?: (view: WorkspaceView, repo?: string) => void;
+  onLeader?: (workspaceId: string, name: string) => void;
 }) {
   const state = props.session.state;
   const isMobile = useIsMobile();
@@ -166,6 +168,20 @@ export default function Sidebar(props: {
             </div>
             <Show when={state.activeWorkspaceId === w.id}>
               <div class="workspace-subnav">
+                {/* Leader agents: one entry each, opening their instance. */}
+                <For each={w.leaders}>
+                  {(name) => (
+                    <button
+                      onClick={() => {
+                        props.onLeader?.(w.id, name);
+                        props.onClose?.();
+                      }}
+                    >
+                      <Crown size={13} strokeWidth={1.5} />
+                      <span>{name}</span>
+                    </button>
+                  )}
+                </For>
                 <button
                   classList={{ 'is-active': props.activeView === 'board' }}
                   onClick={() => goView('board')}

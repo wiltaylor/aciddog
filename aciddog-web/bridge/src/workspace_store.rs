@@ -50,6 +50,15 @@ pub struct AgentDef {
     /// False is intended for merge/review agents that operate from main.
     #[serde(default = "default_true")]
     pub task_worktree: bool,
+    /// Give this definition a persistent task-daemon mailbox (mail can be
+    /// addressed to it; unread mail spawns a mail-worker instance). False =
+    /// the definition is unaddressable and never mail-woken.
+    #[serde(default = "default_true")]
+    pub mailbox: bool,
+    /// Surface this definition as a workspace sidebar entry (above Boards)
+    /// that opens/focuses its running instance.
+    #[serde(default)]
+    pub leader: bool,
 }
 
 pub const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 600;
@@ -129,6 +138,15 @@ pub struct PackageDecl {
 
 fn default_true() -> bool {
     true
+}
+
+/// Names of the leader agent definitions (the workspace sidebar entries).
+pub fn leader_names(agents: &[AgentDef]) -> Vec<String> {
+    agents
+        .iter()
+        .filter(|agent| agent.leader)
+        .map(|agent| agent.name.clone())
+        .collect()
 }
 
 impl PackageDecl {
@@ -412,6 +430,8 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
             },
             pinned: bool_field("pinned").unwrap_or(false),
             task_worktree: bool_field("task_worktree").unwrap_or(true),
+            mailbox: bool_field("mailbox").unwrap_or(true),
+            leader: bool_field("leader").unwrap_or(false),
         });
     }
     agents
@@ -662,6 +682,12 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         if !agent.task_worktree {
             content.push_str("  task_worktree = false\n");
+        }
+        if !agent.mailbox {
+            content.push_str("  mailbox = false\n");
+        }
+        if agent.leader {
+            content.push_str("  leader = true\n");
         }
         for grant in &agent.vaults {
             content.push_str(&format!(
@@ -987,6 +1013,8 @@ mod tests {
                 disabled_tools: vec!["WebSearch".into(), "Bash".into()],
                 pinned: true,
                 task_worktree: false,
+                mailbox: false,
+                leader: true,
             },
             AgentDef {
                 name: "plain".into(),
@@ -1000,6 +1028,8 @@ mod tests {
                 disabled_tools: Vec::new(),
                 pinned: false,
                 task_worktree: true,
+                mailbox: true,
+                leader: false,
             },
         ];
         ws.vaults = vec![VaultDef {
@@ -1011,8 +1041,14 @@ mod tests {
         assert!(source.contains("task_worktree = false"));
         assert_eq!(source.matches("pinned =").count(), 1);
         assert_eq!(source.matches("task_worktree =").count(), 1);
+        // Non-default mailbox/leader values round-trip; defaults stay silent.
+        assert_eq!(source.matches("mailbox =").count(), 1);
+        assert!(source.contains("mailbox = false"));
+        assert_eq!(source.matches("leader =").count(), 1);
+        assert!(source.contains("leader = true"));
         let loaded = read(&ws.root).unwrap();
         assert_eq!(loaded.agents, ws.agents);
+        assert_eq!(leader_names(&loaded.agents), vec!["testbot".to_string()]);
         assert_eq!(loaded.vaults, ws.vaults);
 
         // An indented multi-line prompt survives via the quoted fallback
@@ -1041,6 +1077,8 @@ mod tests {
             disabled_tools: Vec::new(),
             pinned: false,
             task_worktree: true,
+            mailbox: true,
+            leader: false,
         };
         upsert_agent(&ws.root, def.clone(), None).unwrap();
         // Update in place.

@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, Show } from 'solid-js';
-import { Bot, Pin, Plus, ScanSearch, Trash2 } from 'lucide-solid';
+import { Bot, Crown, Pin, Plus, ScanSearch, Trash2 } from 'lucide-solid';
 
 import { Badge, Button, Input } from '@forge/ui';
 import {
@@ -45,6 +45,8 @@ interface DefEditor {
   disabledTools: string[];
   pinned: boolean;
   taskWorktree: boolean;
+  mailbox: boolean;
+  leader: boolean;
 }
 
 const DEFAULT_SYSTEM_PROMPT_MODES: Record<string, SystemPromptMode[]> = Object.fromEntries(
@@ -168,6 +170,8 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
             disabledTools: def.disabled_tools ?? [],
             pinned: def.pinned,
             taskWorktree: def.task_worktree ?? true,
+            mailbox: def.mailbox ?? true,
+            leader: def.leader ?? false,
           }
         : {
             prevName: null,
@@ -182,6 +186,8 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
             disabledTools: [],
             pinned: false,
             taskWorktree: true,
+            mailbox: true,
+            leader: false,
           },
     );
 
@@ -204,6 +210,8 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
           disabled_tools: e.disabledTools,
           pinned: e.pinned,
           task_worktree: e.taskWorktree,
+          mailbox: e.mailbox,
+          leader: e.leader,
         },
         e.prevName ?? undefined,
       );
@@ -248,6 +256,14 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
               <Badge tone="success">
                 <Pin size={10} /> Always on
               </Badge>
+            </Show>
+            <Show when={def.leader}>
+              <Badge tone="info">
+                <Crown size={10} /> Leader
+              </Badge>
+            </Show>
+            <Show when={def.mailbox === false}>
+              <Badge tone="warning">no mailbox</Badge>
             </Show>
             <Show when={def.model}>
               <code>{def.model}</code>
@@ -624,6 +640,38 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
               <span>
                 <strong>Keep this agent running</strong>
                 <small>Start it with the workspace and reopen it whenever it exits.</small>
+              </span>
+            </label>
+            <label class="pinned-agent-control">
+              <input
+                type="checkbox"
+                checked={e().mailbox}
+                disabled={saving()}
+                onChange={(ev) => setEditor({ ...e(), mailbox: ev.currentTarget.checked })}
+              />
+              <span class="pinned-agent-switch" aria-hidden="true" />
+              <span>
+                <strong>Give this agent a mailbox</strong>
+                <small>
+                  Mail can be addressed to it, and unread mail wakes an instance to read it.
+                  Without one it cannot be a column auto-assignment target.
+                </small>
+              </span>
+            </label>
+            <label class="pinned-agent-control">
+              <input
+                type="checkbox"
+                checked={e().leader}
+                disabled={saving()}
+                onChange={(ev) => setEditor({ ...e(), leader: ev.currentTarget.checked })}
+              />
+              <span class="pinned-agent-switch" aria-hidden="true" />
+              <span>
+                <strong>Leader</strong>
+                <small>
+                  Show this agent in the workspace sidebar; clicking it opens its running
+                  instance.
+                </small>
               </span>
             </label>
             <div class="agent-def-editor-actions">

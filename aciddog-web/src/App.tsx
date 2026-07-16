@@ -16,7 +16,12 @@ import { createSignal } from 'solid-js';
 
 import { StatusDot } from '@forge/ui';
 import { AuthProvider, useAuth } from './auth/AuthProvider';
-import { sendImageToPane } from './api/client';
+import {
+  attachWorkspaceAgent,
+  sendImageToPane,
+  spawnWorkspaceAgent,
+  workspaceAgents,
+} from './api/client';
 import { createSessionStore, paneById, tabPanes } from './state/session';
 import { useIsMobile } from './state/mobile';
 import Login from './components/Login';
@@ -78,6 +83,25 @@ function Dashboard() {
   const selectView = (view: WorkspaceView, repo?: string) => {
     setActiveRepo(view === 'repo' ? (repo ?? null) : null);
     setWorkspaceView(view);
+  };
+  // A leader sidebar entry opens the agent's running instance: reuse the
+  // existing instance when one is up, else spawn one, then attach it as a
+  // terminal pane and focus it.
+  const openLeader = async (workspaceId: string, name: string) => {
+    try {
+      const current = await workspaceAgents(workspaceId);
+      let pid = current.sessions.find((s) => s.agent_name === name)?.pid;
+      if (pid === undefined) {
+        pid = (await spawnWorkspaceAgent(workspaceId, name)).pid;
+      }
+      const pane = await attachWorkspaceAgent(workspaceId, pid);
+      await session.refresh();
+      session.selectTab(pane.tab_id);
+      session.setActivePane(pane.id);
+      selectView('workspace');
+    } catch (e) {
+      window.alert(`Open ${name}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   };
   const openSettings = (page: SettingsPage) => {
     setSettingsPage(page);
@@ -287,6 +311,7 @@ function Dashboard() {
         activeView={workspaceView()}
         activeRepo={activeRepo()}
         onView={selectView}
+        onLeader={(workspaceId, name) => void openLeader(workspaceId, name)}
       />
       <Show when={isMobile() && drawerOpen()}>
         <div class="app-backdrop" onClick={() => setDrawerOpen(false)} />
