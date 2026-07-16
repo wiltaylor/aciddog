@@ -1,5 +1,13 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
-import { Bot, ChevronDown, ChevronRight, RefreshCw, Trash2 } from 'lucide-solid';
+import {
+  Bot,
+  ChevronDown,
+  ChevronRight,
+  CircleAlert,
+  RefreshCw,
+  Trash2,
+  Wrench,
+} from 'lucide-solid';
 
 import { chatLogAsset, chatLogDelete, chatLogRead, chatLogs } from '../api/client';
 import type { ChatLogManifest, ChatLogRecord } from '../api/types';
@@ -13,6 +21,9 @@ export default function WorkspaceChatLogs(props: {
   const [selected, setSelected] = createSignal<string | null>(props.initialLogId ?? null);
   const [records, setRecords] = createSignal<ChatLogRecord[]>([]);
   const [manifest, setManifest] = createSignal<ChatLogManifest | null>(null);
+  // 'chat' renders the session as a conversation; 'raw' is the full
+  // filterable event timeline with the raw JSON per record.
+  const [view, setView] = createSignal<'chat' | 'raw'>('chat');
   const [filter, setFilter] = createSignal('all');
   const [expanded, setExpanded] = createSignal<Record<number, boolean>>({});
   const [error, setError] = createSignal('');
@@ -44,6 +55,7 @@ export default function WorkspaceChatLogs(props: {
 
   createEffect(() => {
     selected();
+    setExpanded({});
     void refreshLog();
   });
   createEffect(() => {
@@ -82,6 +94,105 @@ export default function WorkspaceChatLogs(props: {
     const url = URL.createObjectURL(new Blob([bytes]));
     window.open(url, '_blank', 'noopener,noreferrer');
     window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  };
+
+  const toggleExpanded = (seq: number) => setExpanded((v) => ({ ...v, [seq]: !v[seq] }));
+
+  const assetButtons = (event: ChatLogRecord) => (
+    <Show when={event.assets?.length}>
+      <div class="chatlog-assets">
+        <For each={event.assets}>
+          {(asset) => (
+            <button onClick={() => void openAsset(asset.file)}>
+              {asset.source.split('/').pop() || asset.file}
+            </button>
+          )}
+        </For>
+      </div>
+    </Show>
+  );
+
+  // One conversation entry. Message kinds become speech bubbles; tools,
+  // errors and reasoning get their own boxed treatments; everything else
+  // is a quiet centered note.
+  const chatEntry = (event: ChatLogRecord) => {
+    const seq = event.seq ?? 0;
+    const kind = event.kind ?? 'message';
+    const content = event.content ?? '';
+    const time = event.at ? new Date(event.at).toLocaleTimeString() : '';
+    if (kind === 'message') {
+      const mine = event.role === 'user';
+      return (
+        <div class="chat-turn" classList={{ 'is-user': mine }}>
+          <div class="chat-bubble" classList={{ 'is-user': mine }}>
+            <header>
+              <span>{mine ? 'user' : event.role || manifest()?.agent || 'assistant'}</span>
+              <time>{time}</time>
+            </header>
+            <div class="chat-bubble-body">{content || '(empty message)'}</div>
+            {assetButtons(event)}
+          </div>
+        </div>
+      );
+    }
+    if (kind === 'error') {
+      return (
+        <div class="chat-box is-error">
+          <header>
+            <CircleAlert size={13} strokeWidth={1.5} />
+            <span>error</span>
+            <time>{time}</time>
+          </header>
+          <pre>{content || 'error'}</pre>
+          {assetButtons(event)}
+        </div>
+      );
+    }
+    if (kind === 'tool') {
+      const long = content.length > 400 || content.split('\n').length > 6;
+      return (
+        <div class="chat-box is-tool" classList={{ 'is-collapsed': long && !expanded()[seq] }}>
+          <header>
+            <Wrench size={13} strokeWidth={1.5} />
+            <span>tool</span>
+            <time>{time}</time>
+            <Show when={long}>
+              <button onClick={() => toggleExpanded(seq)}>
+                {expanded()[seq] ? 'collapse' : 'expand'}
+              </button>
+            </Show>
+          </header>
+          <pre>{content || 'tool call'}</pre>
+          {assetButtons(event)}
+        </div>
+      );
+    }
+    if (kind === 'reasoning') {
+      return (
+        <div class="chat-box is-reasoning">
+          <header>
+            <button onClick={() => toggleExpanded(seq)}>
+              <Show when={expanded()[seq]} fallback={<ChevronRight size={12} />}>
+                <ChevronDown size={12} />
+              </Show>
+              <span>reasoning</span>
+            </button>
+            <time>{time}</time>
+          </header>
+          <Show when={expanded()[seq]}>
+            <pre>{content || '(no reasoning text)'}</pre>
+          </Show>
+        </div>
+      );
+    }
+    return (
+      <div class="chat-note">
+        <span>
+          {kind}
+          {content ? ` · ${content}` : ''}
+        </span>
+      </div>
+    );
   };
 
   return (
@@ -154,60 +265,73 @@ export default function WorkspaceChatLogs(props: {
                 </button>
               </header>
               <div class="chatlog-filters">
-                <For each={['all', 'message', 'tool', 'reasoning', 'system', 'error']}>
-                  {(kind) => (
-                    <button
-                      classList={{ 'is-active': filter() === kind }}
-                      onClick={() => setFilter(kind)}
-                    >
-                      {kind}
-                    </button>
-                  )}
-                </For>
+                <button
+                  classList={{ 'is-active': view() === 'chat' }}
+                  onClick={() => setView('chat')}
+                >
+                  chat
+                </button>
+                <button classList={{ 'is-active': view() === 'raw' }} onClick={() => setView('raw')}>
+                  raw
+                </button>
+                <Show when={view() === 'raw'}>
+                  <span class="chatlog-filter-sep" aria-hidden="true" />
+                  <For each={['all', 'message', 'tool', 'reasoning', 'system', 'error']}>
+                    {(kind) => (
+                      <button
+                        classList={{ 'is-active': filter() === kind }}
+                        onClick={() => setFilter(kind)}
+                      >
+                        {kind}
+                      </button>
+                    )}
+                  </For>
+                </Show>
               </div>
               <Show when={error()}>
                 <div class="main-error">{error()}</div>
               </Show>
-              <div class="chatlog-timeline">
-                <For each={visible()}>
-                  {(event) => {
-                    const seq = event.seq ?? 0;
-                    return (
-                      <article class={`chatlog-event is-${event.kind ?? 'message'}`}>
-                        <button
-                          class="chatlog-event-toggle"
-                          onClick={() => setExpanded((v) => ({ ...v, [seq]: !v[seq] }))}
-                        >
-                          <Show when={expanded()[seq]} fallback={<ChevronRight size={13} />}>
-                            <ChevronDown size={13} />
-                          </Show>
-                        </button>
-                        <div class="chatlog-event-meta">
-                          <span>{event.role || event.kind}</span>
-                          <time>{event.at ? new Date(event.at).toLocaleTimeString() : ''}</time>
-                        </div>
-                        <div class="chatlog-event-body">
-                          {event.content || event.kind || 'event'}
-                          <Show when={event.assets?.length}>
-                            <div class="chatlog-assets">
-                              <For each={event.assets}>
-                                {(asset) => (
-                                  <button onClick={() => void openAsset(asset.file)}>
-                                    {asset.source.split('/').pop() || asset.file}
-                                  </button>
-                                )}
-                              </For>
+              <Show
+                when={view() === 'chat'}
+                fallback={
+                  <div class="chatlog-timeline">
+                    <For each={visible()}>
+                      {(event) => {
+                        const seq = event.seq ?? 0;
+                        return (
+                          <article class={`chatlog-event is-${event.kind ?? 'message'}`}>
+                            <button
+                              class="chatlog-event-toggle"
+                              onClick={() => toggleExpanded(seq)}
+                            >
+                              <Show when={expanded()[seq]} fallback={<ChevronRight size={13} />}>
+                                <ChevronDown size={13} />
+                              </Show>
+                            </button>
+                            <div class="chatlog-event-meta">
+                              <span>{event.role || event.kind}</span>
+                              <time>
+                                {event.at ? new Date(event.at).toLocaleTimeString() : ''}
+                              </time>
                             </div>
-                          </Show>
-                        </div>
-                        <Show when={expanded()[seq]}>
-                          <pre>{JSON.stringify(event.raw, null, 2)}</pre>
-                        </Show>
-                      </article>
-                    );
-                  }}
-                </For>
-              </div>
+                            <div class="chatlog-event-body">
+                              {event.content || event.kind || 'event'}
+                              {assetButtons(event)}
+                            </div>
+                            <Show when={expanded()[seq]}>
+                              <pre>{JSON.stringify(event.raw, null, 2)}</pre>
+                            </Show>
+                          </article>
+                        );
+                      }}
+                    </For>
+                  </div>
+                }
+              >
+                <div class="chat-thread">
+                  <For each={records()}>{chatEntry}</For>
+                </div>
+              </Show>
             </>
           )}
         </Show>

@@ -47,6 +47,33 @@ body {
 .chatlog-event.is-tool .chatlog-event-toggle { color: var(--accent); }
 .chatlog-event.is-error .chatlog-event-toggle { color: var(--danger); }
 .chatlog-worklog-link { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; padding: 2px 6px; border: 1px solid var(--border); border-radius: 3px; color: var(--accent); background: transparent; font-size: 10px; cursor: pointer; }
+
+/* ----- chat view (the default chat-log rendering) ----------------------- */
+.chatlog-filter-sep { width: 1px; align-self: stretch; margin: 0 4px; background: var(--border); }
+.chat-thread { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 16px 24px 48px; }
+.chat-turn { display: flex; }
+.chat-turn.is-user { justify-content: flex-end; }
+.chat-bubble { max-width: min(72ch, 88%); padding: 8px 12px 10px; border: 1px solid var(--border); border-radius: 8px 8px 8px 2px; background: var(--bg-1); }
+.chat-bubble.is-user { border-radius: 8px 8px 2px 8px; border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, var(--bg-1)); }
+.chat-bubble header { display: flex; align-items: baseline; gap: 10px; margin-bottom: 4px; color: var(--fg-3); font: 10px var(--font-mono); text-transform: uppercase; }
+.chat-bubble header time { margin-left: auto; font-size: 9px; text-transform: none; }
+.chat-bubble-body { color: var(--fg-1); font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-box { max-width: min(88ch, 96%); border: 1px solid var(--border); border-radius: 4px; background: var(--bg-1); }
+.chat-box header { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-bottom: 1px solid var(--border-subtle, var(--border)); color: var(--fg-2); font: 10px var(--font-mono); text-transform: uppercase; }
+.chat-box header time { margin-left: auto; color: var(--fg-3); font-size: 9px; text-transform: none; }
+.chat-box header button { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border: 0; border-radius: 3px; color: var(--fg-2); background: transparent; font: 10px var(--font-mono); text-transform: uppercase; cursor: pointer; }
+.chat-box header button:hover { color: var(--fg-1); background: var(--bg-2); }
+.chat-box pre { margin: 0; padding: 8px 10px; overflow-x: auto; color: var(--fg-2); background: transparent; font: 11px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-box .chatlog-assets { padding: 0 10px 8px; margin-top: 0; }
+.chat-box.is-tool header { color: var(--accent); border-left: 2px solid var(--accent); }
+.chat-box.is-tool.is-collapsed pre { max-height: 96px; overflow: hidden; mask-image: linear-gradient(to bottom, black 55%, transparent); }
+.chat-box.is-error { border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); background: color-mix(in srgb, var(--danger) 7%, var(--bg-1)); }
+.chat-box.is-error header { color: var(--danger); border-bottom-color: color-mix(in srgb, var(--danger) 30%, var(--border)); }
+.chat-box.is-error pre { color: var(--fg-1); }
+.chat-box.is-reasoning { border-style: dashed; background: transparent; }
+.chat-box.is-reasoning header { border-bottom: 0; }
+.chat-box.is-reasoning pre { color: var(--fg-3); font-style: italic; border-top: 1px dashed var(--border); }
+.chat-note { align-self: center; color: var(--fg-3); font: 10px var(--font-mono); text-transform: uppercase; }
 @media (max-width: 720px) { .chatlogs-page { grid-template-columns: 1fr; overflow-y: auto; } .chatlogs-index { max-height: 34vh; border-right: 0; border-bottom: 1px solid var(--border); } .chatlogs-detail { min-height: 60vh; } .chatlog-event { grid-template-columns: 18px 74px minmax(0, 1fr); } }
 #root {
   height: 100vh;
