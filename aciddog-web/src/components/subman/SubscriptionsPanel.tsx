@@ -14,6 +14,7 @@ import {
 } from '../../api/client';
 import {
   HARNESSES_FOR_PROVIDER,
+  HOME_HARNESS,
   SUBMAN_PROVIDERS,
   SUBMAN_LOGIN_PROVIDERS,
   SUBMAN_DISCOVER_PROVIDERS,
@@ -221,6 +222,7 @@ export default function SubscriptionsPanel(props: {
                               <HarnessToggles
                                 busy={busy() !== null}
                                 supported={HARNESSES_FOR_PROVIDER[provider]}
+                                home={HOME_HARNESS[provider]}
                                 enabled={accountHarnesses(a)}
                                 onChange={(harnesses) =>
                                   void run(
@@ -369,16 +371,17 @@ function UsageBars(props: { report?: SubmanUsageReport }) {
 
 // Toggle chips for the harnesses a subscription is enabled for — "add the
 // same subscription to multiple harnesses". The provider's home harness
-// (first in the supported list) owns the credential snapshot and is locked
-// on; the rest toggle freely. Enabled harnesses share the account's
-// credentials with live token sync between running sessions.
+// owns the credential snapshot and is locked on; the rest toggle freely
+// (zai has no home harness — nothing is locked). Enabled harnesses share
+// the account's credentials with live token sync between running sessions.
 function HarnessToggles(props: {
   busy: boolean;
   supported: string[];
+  home: string | undefined;
   enabled: string[];
   onChange: (harnesses: string[]) => void;
 }) {
-  const home = () => props.supported[0];
+  const home = () => props.home;
   const toggle = (harness: string) => {
     const next = props.enabled.includes(harness)
       ? props.enabled.filter((h) => h !== harness)

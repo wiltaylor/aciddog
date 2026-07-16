@@ -23,14 +23,18 @@ const account = (over: Partial<SubmanAccount>): SubmanAccount => ({
 });
 
 describe('capability maps', () => {
-  it('derives the reverse map with home harnesses first', () => {
+  it('derives the reverse map and home harnesses consistently', () => {
     for (const provider of SUBMAN_PROVIDERS) {
-      expect(HOME_HARNESS[provider]).toBe(HARNESSES_FOR_PROVIDER[provider][0]);
+      const home = HOME_HARNESS[provider];
+      // A home harness (when the provider has one) is always supported;
+      // zai has none — pi/omp consume its API key from the snapshot.
+      if (home) expect(HARNESSES_FOR_PROVIDER[provider]).toContain(home);
       for (const harness of HARNESSES_FOR_PROVIDER[provider]) {
         expect(PROVIDERS_FOR_HARNESS[harness]).toContain(provider);
       }
     }
-    expect(PROVIDERS_FOR_HARNESS.pi).toEqual(expect.arrayContaining(['claude', 'openai']));
+    expect(HOME_HARNESS.zai).toBeUndefined();
+    expect(PROVIDERS_FOR_HARNESS.pi).toEqual(expect.arrayContaining(['claude', 'openai', 'zai']));
     expect(PROVIDERS_FOR_HARNESS.opencode).toBeUndefined();
   });
 

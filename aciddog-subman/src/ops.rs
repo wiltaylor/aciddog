@@ -140,9 +140,10 @@ pub fn harnesses(
     provider: ProviderId,
     name: &str,
     set: &[String],
+    clear: bool,
     json: bool,
 ) -> Result<()> {
-    if set.is_empty() {
+    if set.is_empty() && !clear {
         let meta = store::load_meta(dirs, provider, name)?;
         let harnesses = store::effective_harnesses(&meta);
         if json {
@@ -159,6 +160,24 @@ pub fn harnesses(
         }
         return Ok(());
     }
+    if clear {
+        let _lock = store::lock(dirs)?;
+        let mut meta = store::load_meta(dirs, provider, name)?;
+        meta.harnesses = Vec::new();
+        store::save_meta(dirs, &meta)?;
+        let effective = store::effective_harnesses(&meta);
+        println!(
+            "{} {} harnesses: {}",
+            provider,
+            name,
+            if effective.is_empty() {
+                "(none)".to_string()
+            } else {
+                effective.join(", ")
+            }
+        );
+        return Ok(());
+    }
 
     let supported = provider.harnesses();
     if supported.is_empty() {
@@ -172,8 +191,12 @@ pub fn harnesses(
             );
         }
     }
-    let home = provider.home_harness().expect("non-empty harness list");
-    let mut list: Vec<String> = vec![home.to_string()];
+    // The home harness (when the provider has one) owns the snapshot and is
+    // always kept; zai has none, so its list is exactly what was set.
+    let mut list: Vec<String> = provider
+        .home_harness()
+        .map(|h| vec![h.to_string()])
+        .unwrap_or_default();
     for h in set {
         if !list.iter().any(|x| x == h) {
             list.push(h.clone());

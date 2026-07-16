@@ -273,10 +273,9 @@ fn materialize_home_native(dirs: &Dirs, id: ProviderId, name: &str, root: &Path)
     Ok(())
 }
 
-/// The snapshot's provider token, required for building pi/omp subtrees.
+/// The snapshot's provider credential, required for building pi/omp subtrees.
 fn snapshot_token(dirs: &Dirs, id: ProviderId, name: &str) -> Result<crate::harness::Token> {
-    let home = id.home_harness().expect("providers with subtrees have a home harness");
-    crate::harness::read_token(id, home, &store::files_dir(dirs, id, name))?.ok_or_else(|| {
+    crate::harness::read_snapshot(id, &store::files_dir(dirs, id, name))?.ok_or_else(|| {
         anyhow::anyhow!(
             "account '{name}' has no stored {id} credentials; re-login with \
              'aciddog-subman login {id} --name {name}'"
@@ -516,10 +515,11 @@ pub fn collect(dirs: &Dirs, id: ProviderId, name: &str, harness: Option<&str>, d
                 );
                 return Ok(());
             };
-            let home = id.home_harness().expect("pi/omp providers have a home harness");
-            crate::harness::write_token(id, home, &store::files_dir(dirs, id, name), &token)?;
+            crate::harness::write_snapshot(id, &store::files_dir(dirs, id, name), &token)?;
             let state = store::load_state(dirs)?;
-            if store::active_name(&state, id) == Some(name) {
+            if store::active_name(&state, id) == Some(name)
+                && let Some(home) = id.home_harness()
+            {
                 crate::harness::write_token(id, home, &dirs.home, &token)?;
             }
             meta.last_used_at = store::now_iso();

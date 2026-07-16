@@ -130,13 +130,16 @@ pub enum Command {
         discover: bool,
     },
     /// Show or set the harnesses an account is enabled for (no flags =
-    /// show; the provider's home harness is always included)
+    /// show; the provider's home harness, when it has one, is always kept)
     Harnesses {
         provider: String,
         name: String,
         /// Replace the enabled-harness list (repeatable)
         #[arg(long)]
         set: Vec<String>,
+        /// Reset to the default (home harness only; zai: none)
+        #[arg(long, conflicts_with = "set")]
+        clear: bool,
     },
     /// Delete an account's stored snapshot
     Remove { provider: String, name: String },

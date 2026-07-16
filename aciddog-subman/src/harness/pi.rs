@@ -27,10 +27,20 @@ pub fn read(id: ProviderId, root: &Path) -> Result<Option<Token>> {
     let Some(v) = super::read_json(&auth_path(root))? else {
         return Ok(None);
     };
-    Ok(entry_token(&v[key]))
+    Ok(entry_token(&v[key], super::expects_api_key(id)))
 }
 
-pub(super) fn entry_token(entry: &Value) -> Option<Token> {
+pub(super) fn entry_token(entry: &Value, want_api_key: bool) -> Option<Token> {
+    if want_api_key {
+        if entry["type"].as_str() != Some("api_key") {
+            return None;
+        }
+        return Some(Token {
+            access: entry["key"].as_str()?.to_string(),
+            api_key: true,
+            ..Token::default()
+        });
+    }
     if entry["type"].as_str().is_some_and(|t| t != "oauth") {
         return None;
     }
@@ -40,6 +50,7 @@ pub(super) fn entry_token(entry: &Value) -> Option<Token> {
         refresh: refresh.to_string(),
         expires_ms: entry["expires"].as_i64(),
         account_id: entry["accountId"].as_str().map(str::to_string),
+        api_key: false,
     })
 }
 
@@ -55,18 +66,31 @@ pub fn write(id: ProviderId, root: &Path, tok: &Token) -> Result<bool> {
         v[key] = json!({});
     }
     let entry = v[key].as_object_mut().unwrap();
-    let unchanged = entry.get("access").and_then(Value::as_str) == Some(&tok.access)
-        && entry.get("refresh").and_then(Value::as_str) == Some(&tok.refresh)
-        && entry.get("expires").and_then(Value::as_i64) == tok.expires_ms;
-    if unchanged {
-        return Ok(false);
-    }
-    entry.insert("type".into(), json!("oauth"));
-    entry.insert("access".into(), json!(tok.access));
-    entry.insert("refresh".into(), json!(tok.refresh));
-    entry.insert("expires".into(), json!(tok.expires_ms.unwrap_or(0)));
-    if let Some(account) = &tok.account_id {
-        entry.insert("accountId".into(), json!(account));
+    if tok.api_key {
+        if entry.get("type").and_then(Value::as_str) == Some("api_key")
+            && entry.get("key").and_then(Value::as_str) == Some(&tok.access)
+        {
+            return Ok(false);
+        }
+        entry.insert("type".into(), json!("api_key"));
+        entry.insert("key".into(), json!(tok.access));
+        entry.remove("access");
+        entry.remove("refresh");
+        entry.remove("expires");
+    } else {
+        let unchanged = entry.get("access").and_then(Value::as_str) == Some(&tok.access)
+            && entry.get("refresh").and_then(Value::as_str) == Some(&tok.refresh)
+            && entry.get("expires").and_then(Value::as_i64) == tok.expires_ms;
+        if unchanged {
+            return Ok(false);
+        }
+        entry.insert("type".into(), json!("oauth"));
+        entry.insert("access".into(), json!(tok.access));
+        entry.insert("refresh".into(), json!(tok.refresh));
+        entry.insert("expires".into(), json!(tok.expires_ms.unwrap_or(0)));
+        if let Some(account) = &tok.account_id {
+            entry.insert("accountId".into(), json!(account));
+        }
     }
     store::write_private(&path, &serde_json::to_vec_pretty(&v)?)?;
     Ok(true)
@@ -112,6 +136,7 @@ mod tests {
             refresh: "r2".into(),
             expires_ms: Some(2000),
             account_id: Some("acc".into()),
+            api_key: false,
         };
         assert!(write(ProviderId::Claude, tmp.path(), &newer).unwrap());
         let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -130,6 +155,7 @@ mod tests {
             refresh: "r".into(),
             expires_ms: Some(1),
             account_id: None,
+            api_key: false,
         };
         assert!(write(ProviderId::Claude, tmp.path(), &tok).unwrap());
         let got = read(ProviderId::Claude, tmp.path()).unwrap().unwrap();

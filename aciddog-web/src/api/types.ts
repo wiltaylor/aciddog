@@ -316,14 +316,14 @@ export const SUBMAN_LOGIN_PROVIDERS: SubmanProvider[] = ['claude', 'copilot', 'o
 // isolation, so its discovery only works on the active account.
 export const SUBMAN_DISCOVER_PROVIDERS: SubmanProvider[] = ['claude', 'openai', 'copilot'];
 
-// provider → harnesses that can run its subscriptions, home harness first
-// (mirrors the bridge's HARNESSES_FOR_PROVIDER / subman's capability map).
-// Empty = no harness (zai is API-key only).
+// provider → harnesses that can run its subscriptions (mirrors the bridge's
+// HARNESSES_FOR_PROVIDER / subman's capability map). zai has no CLI of its
+// own, but pi/omp can consume its API key.
 export const HARNESSES_FOR_PROVIDER: Record<SubmanProvider, string[]> = {
   claude: ['claude', 'pi', 'omp'],
   copilot: ['copilot', 'pi', 'omp'],
   openai: ['codex', 'pi', 'omp'],
-  zai: [],
+  zai: ['pi', 'omp'],
 };
 
 // Derived reverse map: the providers whose subscriptions a harness can run.
@@ -337,11 +337,13 @@ export const PROVIDERS_FOR_HARNESS: Record<string, SubmanProvider[]> = (() => {
   return out;
 })();
 
-// The harness whose native credentials a provider's snapshot stores.
+// The harness whose native credentials a provider's snapshot stores (always
+// kept enabled). zai has none: its API key lives only in the snapshot, so
+// no harness is locked on and none are enabled by default.
 export const HOME_HARNESS: Record<SubmanProvider, string | undefined> = {
-  claude: HARNESSES_FOR_PROVIDER.claude[0],
-  copilot: HARNESSES_FOR_PROVIDER.copilot[0],
-  openai: HARNESSES_FOR_PROVIDER.openai[0],
+  claude: 'claude',
+  copilot: 'copilot',
+  openai: 'codex',
   zai: undefined,
 };
 

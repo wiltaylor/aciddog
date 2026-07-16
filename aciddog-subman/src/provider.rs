@@ -40,22 +40,28 @@ impl ProviderId {
     }
 
     /// The harness CLIs that can run under this provider's subscriptions.
-    /// First entry is the HOME harness — the one whose native credential
-    /// files the provider snapshot stores and whose CLI drives login/import.
-    /// pi and omp are pi-mono-lineage CLIs with their own multi-provider
-    /// credential stores; adapters in `crate::harness` translate tokens.
+    /// For OAuth providers the first entry is the HOME harness — the one
+    /// whose native credential files the provider snapshot stores and whose
+    /// CLI drives login/import. pi and omp are pi-mono-lineage CLIs with
+    /// their own multi-provider credential stores; adapters in
+    /// `crate::harness` translate tokens. zai has no home harness at all
+    /// (its API key lives only in the snapshot) but pi/omp can consume it.
     pub fn harnesses(&self) -> &'static [&'static str] {
         match self {
             ProviderId::Claude => &["claude", "pi", "omp"],
             ProviderId::Copilot => &["copilot", "pi", "omp"],
             ProviderId::Openai => &["codex", "pi", "omp"],
-            ProviderId::Zai => &[],
+            ProviderId::Zai => &["pi", "omp"],
         }
     }
 
     /// The harness CLI whose credentials this provider owns natively.
+    /// None = the snapshot itself is the source of truth (zai's API key).
     pub fn home_harness(&self) -> Option<&'static str> {
-        self.harnesses().first().copied()
+        match self {
+            ProviderId::Zai => None,
+            _ => self.harnesses().first().copied(),
+        }
     }
 }
 

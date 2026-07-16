@@ -163,11 +163,12 @@ fn run(cli: Cli) -> Result<i32> {
             provider,
             name,
             set,
+            clear,
         } => {
-            if !set.is_empty() {
+            if !set.is_empty() || clear {
                 no_json(cli.json)?;
             }
-            ops::harnesses(&dirs, parse_provider(&provider)?, &name, &set, cli.json)?;
+            ops::harnesses(&dirs, parse_provider(&provider)?, &name, &set, clear, cli.json)?;
         }
         Command::Remove { provider, name } => {
             no_json(cli.json)?;

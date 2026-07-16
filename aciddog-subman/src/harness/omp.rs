@@ -38,28 +38,40 @@ pub fn read(id: ProviderId, root: &Path) -> Result<Option<Token>> {
         return Ok(None);
     }
     let conn = open(&path)?;
+    let want_api_key = super::expects_api_key(id);
     let mut stmt = conn.prepare(
-        "SELECT data FROM auth_credentials WHERE provider = ?1 AND credential_type = 'oauth'",
+        "SELECT data FROM auth_credentials WHERE provider = ?1 AND credential_type = ?2",
     )?;
     let rows: Vec<String> = stmt
-        .query_map([key], |row| row.get(0))?
+        .query_map(
+            rusqlite::params![key, if want_api_key { "api_key" } else { "oauth" }],
+            |row| row.get(0),
+        )?
         .collect::<rusqlite::Result<_>>()?;
     // omp allows multiple credentials per provider; ours (managed
     // workspaces) have exactly one. Elsewhere, take the freshest.
     Ok(rows
         .iter()
-        .filter_map(|data| row_token(data))
+        .filter_map(|data| row_token(want_api_key, data))
         .max_by_key(|t| t.expires_ms.unwrap_or(0)))
 }
 
-fn row_token(data: &str) -> Option<Token> {
+fn row_token(api_key: bool, data: &str) -> Option<Token> {
     let v: Value = serde_json::from_str(data).ok()?;
+    if api_key {
+        return Some(Token {
+            access: v["key"].as_str()?.to_string(),
+            api_key: true,
+            ..Token::default()
+        });
+    }
     let (access, refresh) = (v["access"].as_str()?, v["refresh"].as_str()?);
     Some(Token {
         access: access.to_string(),
         refresh: refresh.to_string(),
         expires_ms: v["expires"].as_i64(),
         account_id: v["accountId"].as_str().map(str::to_string),
+        api_key: false,
     })
 }
 
@@ -78,14 +90,16 @@ pub fn write(id: ProviderId, root: &Path, tok: &Token) -> Result<bool> {
     }
     let mut conn = open(&path)?;
     let txn = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let now = chrono::Utc::now().timestamp_millis();
+    // omp's schema stamps these in epoch seconds.
+    let now = chrono::Utc::now().timestamp();
+    let kind = if tok.api_key { "api_key" } else { "oauth" };
 
     let existing: Option<(i64, String)> = txn
         .query_row(
             "SELECT id, data FROM auth_credentials \
-             WHERE provider = ?1 AND credential_type = 'oauth' \
+             WHERE provider = ?1 AND credential_type = ?2 \
              ORDER BY updated_at DESC LIMIT 1",
-            [key],
+            rusqlite::params![key, kind],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -93,17 +107,25 @@ pub fn write(id: ProviderId, root: &Path, tok: &Token) -> Result<bool> {
     let changed = match existing {
         Some((row_id, data)) => {
             let mut v: Value = serde_json::from_str(&data).unwrap_or_else(|_| json!({}));
-            let unchanged = v["access"].as_str() == Some(&tok.access)
-                && v["refresh"].as_str() == Some(&tok.refresh)
-                && v["expires"].as_i64() == tok.expires_ms;
+            let unchanged = if tok.api_key {
+                v["key"].as_str() == Some(&tok.access)
+            } else {
+                v["access"].as_str() == Some(&tok.access)
+                    && v["refresh"].as_str() == Some(&tok.refresh)
+                    && v["expires"].as_i64() == tok.expires_ms
+            };
             if unchanged {
                 false
             } else {
-                v["access"] = json!(tok.access);
-                v["refresh"] = json!(tok.refresh);
-                v["expires"] = json!(tok.expires_ms.unwrap_or(0));
-                if let Some(account) = &tok.account_id {
-                    v["accountId"] = json!(account);
+                if tok.api_key {
+                    v["key"] = json!(tok.access);
+                } else {
+                    v["access"] = json!(tok.access);
+                    v["refresh"] = json!(tok.refresh);
+                    v["expires"] = json!(tok.expires_ms.unwrap_or(0));
+                    if let Some(account) = &tok.account_id {
+                        v["accountId"] = json!(account);
+                    }
                 }
                 txn.execute(
                     "UPDATE auth_credentials SET data = ?1, updated_at = ?2 WHERE id = ?3",
@@ -113,20 +135,25 @@ pub fn write(id: ProviderId, root: &Path, tok: &Token) -> Result<bool> {
             }
         }
         None => {
-            let mut v = json!({
-                "access": tok.access,
-                "refresh": tok.refresh,
-                "expires": tok.expires_ms.unwrap_or(0),
-            });
-            if let Some(account) = &tok.account_id {
-                v["accountId"] = json!(account);
-            }
+            let v = if tok.api_key {
+                json!({ "key": tok.access })
+            } else {
+                let mut v = json!({
+                    "access": tok.access,
+                    "refresh": tok.refresh,
+                    "expires": tok.expires_ms.unwrap_or(0),
+                });
+                if let Some(account) = &tok.account_id {
+                    v["accountId"] = json!(account);
+                }
+                v
+            };
             let identity = tok.account_id.as_ref().map(|a| format!("account:{a}"));
             txn.execute(
                 "INSERT INTO auth_credentials \
                  (provider, credential_type, data, identity_key, created_at, updated_at) \
-                 VALUES (?1, 'oauth', ?2, ?3, ?4, ?4)",
-                rusqlite::params![key, serde_json::to_string(&v)?, identity, now],
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                rusqlite::params![key, kind, serde_json::to_string(&v)?, identity, now],
             )?;
             true
         }
@@ -241,6 +268,7 @@ mod tests {
             refresh: "r1".into(),
             expires_ms: Some(1000),
             account_id: Some("acc".into()),
+            api_key: false,
         };
         assert!(write(ProviderId::Claude, tmp.path(), &tok).unwrap(), "insert");
         assert!(!write(ProviderId::Claude, tmp.path(), &tok).unwrap(), "no-op");
@@ -279,6 +307,7 @@ mod tests {
             refresh: "r2".into(),
             expires_ms: Some(2),
             account_id: None,
+            api_key: false,
         };
         assert!(write(ProviderId::Claude, tmp.path(), &tok).unwrap());
         let conn = open(&db_path(tmp.path())).unwrap();
@@ -304,6 +333,7 @@ mod tests {
             refresh: "r".into(),
             expires_ms: None,
             account_id: None,
+            api_key: false,
         };
         let err = write(ProviderId::Claude, tmp.path(), &tok).unwrap_err();
         assert!(err.to_string().contains("run omp once"), "{err}");
@@ -318,6 +348,7 @@ mod tests {
             refresh: "r".into(),
             expires_ms: Some(1),
             account_id: None,
+            api_key: false,
         };
         write(ProviderId::Claude, tmp.path(), &tok).unwrap();
         write(ProviderId::Openai, tmp.path(), &tok).unwrap();

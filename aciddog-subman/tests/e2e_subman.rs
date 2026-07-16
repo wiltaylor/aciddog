@@ -1267,3 +1267,69 @@ fn switch_fan_out_respects_ownership() {
     .unwrap();
     assert!(state["harness_entries"].is_null() || state["harness_entries"]["pi"].is_null());
 }
+
+#[test]
+fn zai_key_rides_into_pi_and_omp() {
+    let tmp = TempDir::new().unwrap();
+    // Store the API key (stdin-piped, like the bridge does).
+    cmd(&tmp)
+        .args(["login", "zai", "--name", "glm", "--api-key", "-"])
+        .write_stdin("zai-secret-key\n")
+        .assert()
+        .success();
+
+    // No home harness: nothing enabled by default, nothing forced on set.
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["harnesses", "zai", "glm", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["harnesses"], serde_json::json!([]));
+    cmd(&tmp)
+        .args(["harnesses", "zai", "glm", "--set", "claude"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("does not support"));
+    cmd(&tmp)
+        .args(["harnesses", "zai", "glm", "--set", "pi"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("zai glm harnesses: pi"));
+
+    // Materializing the pi subtree writes an api_key entry.
+    let ws = tmp.path().join("ws");
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["materialize", "zai", "glm", "--harness", "pi", "--json", "--dir"])
+            .arg(&ws)
+            .assert()
+            .success(),
+    );
+    let pi_agent = std::path::PathBuf::from(v["env"]["PI_CODING_AGENT_DIR"].as_str().unwrap());
+    let auth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(pi_agent.join("auth.json")).unwrap())
+            .unwrap();
+    assert_eq!(auth["zai"]["type"], "api_key");
+    assert_eq!(auth["zai"]["key"], "zai-secret-key");
+
+    // Switch fans the key into the global pi store (with ownership) —
+    // there is no home-native credential file to swap for zai.
+    std::fs::create_dir_all(pi_auth(&tmp).parent().unwrap()).unwrap();
+    cmd(&tmp).args(["switch", "zai", "glm"]).assert().success();
+    let auth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(pi_auth(&tmp)).unwrap()).unwrap();
+    assert_eq!(auth["zai"]["key"], "zai-secret-key");
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("data/state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["harness_entries"]["pi"]["zai"], "glm");
+
+    // --clear returns the account to no harnesses at all.
+    cmd(&tmp)
+        .args(["harnesses", "zai", "glm", "--clear"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("(none)"));
+}

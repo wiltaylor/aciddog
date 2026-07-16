@@ -20,8 +20,9 @@ use serde_json::{Value, json};
 use crate::provider::ProviderId;
 use crate::store;
 
-/// A provider OAuth token in provider-canonical form.
-#[derive(Debug, Clone, PartialEq)]
+/// A provider credential in provider-canonical form: an OAuth token pair,
+/// or a plain API key (zai) carried in `access` with `api_key` set.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Token {
     pub access: String,
     pub refresh: String,
@@ -29,6 +30,8 @@ pub struct Token {
     /// gho token does not expire; codex derives it from the JWT).
     pub expires_ms: Option<i64>,
     pub account_id: Option<String>,
+    /// `access` is a plain API key, stored as pi/omp `api_key` entries.
+    pub api_key: bool,
 }
 
 /// One harness subtree inside a shared credential workspace: a mini-$HOME
@@ -70,13 +73,67 @@ pub fn subtree(id: ProviderId, harness: &str) -> Option<Subtree> {
     }
 }
 
+/// Whether the provider's canonical credential is a plain API key. The
+/// adapters only read/write entries of the matching kind: a user's own
+/// anthropic API key in pi, say, is NOT the claude subscription's OAuth
+/// token and must never be synced as one.
+pub(crate) fn expects_api_key(id: ProviderId) -> bool {
+    matches!(id, ProviderId::Zai)
+}
+
 /// The provider id pi/omp key their credential entries by.
 pub fn pi_provider_key(id: ProviderId) -> Option<&'static str> {
     match id {
         ProviderId::Claude => Some("anthropic"),
         ProviderId::Openai => Some("openai-codex"),
         ProviderId::Copilot => Some("github-copilot"),
-        ProviderId::Zai => None,
+        ProviderId::Zai => Some("zai"),
+    }
+}
+
+/// Read the provider's credential from an account snapshot (`files/` dir):
+/// the home harness's native files, or — for zai, which has no home harness
+/// — the raw `apikey` file the login flow stores.
+pub fn read_snapshot(id: ProviderId, files: &Path) -> Result<Option<Token>> {
+    match id.home_harness() {
+        Some(home) => read_token(id, home, files),
+        None => {
+            let path = files.join("apikey");
+            let key = match std::fs::read_to_string(&path) {
+                Ok(k) => k.trim().to_string(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(e).with_context(|| format!("failed to read {}", path.display()));
+                }
+            };
+            if key.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(Token {
+                access: key,
+                api_key: true,
+                ..Token::default()
+            }))
+        }
+    }
+}
+
+/// Write the provider's credential back into an account snapshot. Returns
+/// false when unchanged.
+pub fn write_snapshot(id: ProviderId, files: &Path, tok: &Token) -> Result<bool> {
+    match id.home_harness() {
+        Some(home) => write_token(id, home, files, tok),
+        None => {
+            let path = files.join("apikey");
+            if std::fs::read_to_string(&path)
+                .map(|k| k.trim() == tok.access)
+                .unwrap_or(false)
+            {
+                return Ok(false);
+            }
+            store::write_private(&path, tok.access.as_bytes())?;
+            Ok(true)
+        }
     }
 }
 
@@ -120,6 +177,7 @@ fn read_home(id: ProviderId, root: &Path) -> Result<Option<Token>> {
                 refresh: refresh.to_string(),
                 expires_ms: o["expiresAt"].as_i64(),
                 account_id: None,
+                api_key: false,
             }))
         }
         ProviderId::Openai => {
@@ -137,6 +195,7 @@ fn read_home(id: ProviderId, root: &Path) -> Result<Option<Token>> {
                 expires_ms: jwt_expires_ms(access)
                     .or_else(|| iso_to_ms(v["last_refresh"].as_str())),
                 account_id: t["account_id"].as_str().map(str::to_string),
+                api_key: false,
             }))
         }
         // The gho_ GitHub OAuth token, from the snapshot/home config.json
@@ -159,6 +218,7 @@ fn read_home(id: ProviderId, root: &Path) -> Result<Option<Token>> {
                 refresh: token.to_string(),
                 expires_ms: None,
                 account_id: None,
+                api_key: false,
             }))
         }
         ProviderId::Zai => Ok(None),
@@ -291,7 +351,8 @@ mod tests {
         assert!(subtree(ProviderId::Claude, "codex").is_none());
         assert!(subtree(ProviderId::Copilot, "copilot").is_none()); // no env var
         assert!(subtree(ProviderId::Copilot, "omp").is_some());
-        assert!(subtree(ProviderId::Zai, "pi").is_none());
+        assert!(subtree(ProviderId::Zai, "pi").is_some()); // API key rides along
+        assert!(subtree(ProviderId::Zai, "claude").is_none());
     }
 
     #[test]
@@ -317,6 +378,7 @@ mod tests {
             refresh: "r2".into(),
             expires_ms: Some(2000),
             account_id: None,
+            api_key: false,
         };
         assert!(write_home(ProviderId::Claude, tmp.path(), &newer).unwrap());
         let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -350,6 +412,7 @@ mod tests {
             refresh: "new-refresh".into(),
             expires_ms: None,
             account_id: Some("acc-1".into()),
+            api_key: false,
         };
         assert!(write_home(ProviderId::Openai, tmp.path(), &newer).unwrap());
         let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

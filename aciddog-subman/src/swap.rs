@@ -115,18 +115,17 @@ pub fn sync_back(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
 
     // Global pi/omp entries subman wrote for this account refresh
     // independently of the home-native files; a fresher token there wins
-    // the snapshot. (Missing meta = mid-import: no owned entries yet.)
-    let Some(home) = id.home_harness() else {
-        return Ok(());
-    };
+    // the snapshot. (Missing meta = mid-import: no owned entries yet.
+    // API-key providers have nothing to sync back — keys don't rotate.)
+    let home = id.home_harness();
     let Ok(meta) = store::load_meta(dirs, id, name) else {
         return Ok(());
     };
     let state = store::load_state(dirs)?;
-    let snapshot = crate::harness::read_token(id, home, &files).ok().flatten();
+    let snapshot = crate::harness::read_snapshot(id, &files).ok().flatten();
     let mut best = snapshot.clone();
     for h in store::effective_harnesses(&meta) {
-        if h == home || crate::harness::subtree(id, &h).is_none() {
+        if Some(h.as_str()) == home || crate::harness::subtree(id, &h).is_none() {
             continue;
         }
         let owned = state
@@ -148,7 +147,7 @@ pub fn sync_back(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
     if let Some(best) = best
         && snapshot.as_ref() != Some(&best)
     {
-        crate::harness::write_token(id, home, &files, &best)?;
+        crate::harness::write_snapshot(id, &files, &best)?;
     }
     Ok(())
 }
@@ -158,16 +157,14 @@ pub fn sync_back(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
 /// own logins) are never overwritten — warn and skip; ownership is recorded
 /// in `state.harness_entries`.
 fn fan_out(dirs: &Dirs, id: ProviderId, name: &str, state: &mut store::State) -> Result<()> {
-    let Some(home) = id.home_harness() else {
-        return Ok(());
-    };
+    let home = id.home_harness();
     let meta = store::load_meta(dirs, id, name)?;
-    let token = crate::harness::read_token(id, home, &store::files_dir(dirs, id, name))?;
+    let token = crate::harness::read_snapshot(id, &store::files_dir(dirs, id, name))?;
     let Some(token) = token else {
         return Ok(());
     };
     for h in store::effective_harnesses(&meta) {
-        if h == home {
+        if Some(h.as_str()) == home {
             continue;
         }
         let Some(spec) = crate::harness::subtree(id, &h) else {

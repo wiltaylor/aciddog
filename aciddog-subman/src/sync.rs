@@ -55,12 +55,12 @@ pub fn sync(
         return Ok(());
     }
     let meta = store::load_meta(dirs, id, name)?;
-    let home = id
-        .home_harness()
-        .with_context(|| format!("{id} has no harness CLIs"))?;
+    anyhow::ensure!(!id.harnesses().is_empty(), "{id} has no harness CLIs");
+    // None = the snapshot itself is the source of truth (zai's API key).
+    let home = id.home_harness();
 
     // Candidates: every enabled harness whose subtree exists, plus the
-    // snapshot (keyed as the home harness against the files/ dir).
+    // snapshot.
     let files = store::files_dir(dirs, id, name);
     let mut candidates: Vec<(String, std::path::PathBuf, Option<Token>)> = Vec::new();
     for h in store::effective_harnesses(&meta) {
@@ -77,7 +77,7 @@ pub fn sync(
         });
         candidates.push((h, root, token));
     }
-    let snapshot = harness::read_token(id, home, &files).unwrap_or_else(|e| {
+    let snapshot = harness::read_snapshot(id, &files).unwrap_or_else(|e| {
         eprintln!("aciddog-subman: warning: unreadable snapshot for {id}/{name}: {e:#}");
         None
     });
@@ -91,7 +91,7 @@ pub fn sync(
         // source preference breaks ties.
         let pref = match h {
             Some(x) if from == Some(x) => 2,
-            Some(x) if x == home => 1,
+            Some(x) if Some(x) == home => 1,
             _ => 0,
         };
         t.expires_ms.unwrap_or(0) * 4 + pref
@@ -124,7 +124,7 @@ pub fn sync(
             Err(e) => eprintln!("aciddog-subman: warning: failed to sync {h} subtree: {e:#}"),
         }
     }
-    match harness::write_token(id, home, &files, &freshest) {
+    match harness::write_snapshot(id, &files, &freshest) {
         Ok(true) => wrote += 1,
         Ok(false) => {}
         Err(e) => eprintln!("aciddog-subman: warning: failed to sync the snapshot: {e:#}"),
@@ -134,13 +134,17 @@ pub fn sync(
     // so a later `switch` sync-back can't resurrect a stale token.
     let state = store::load_state(dirs)?;
     if store::active_name(&state, id) == Some(name) {
-        match harness::write_token(id, home, &dirs.home, &freshest) {
-            Ok(true) => wrote += 1,
-            Ok(false) => {}
-            Err(e) => eprintln!("aciddog-subman: warning: failed to sync live {home} creds: {e:#}"),
+        if let Some(home) = home {
+            match harness::write_token(id, home, &dirs.home, &freshest) {
+                Ok(true) => wrote += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("aciddog-subman: warning: failed to sync live {home} creds: {e:#}")
+                }
+            }
         }
         for h in store::effective_harnesses(&meta) {
-            if h == home || harness::subtree(id, &h).is_none() {
+            if Some(h.as_str()) == home || harness::subtree(id, &h).is_none() {
                 continue;
             }
             let owned = state

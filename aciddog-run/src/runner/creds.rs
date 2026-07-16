@@ -44,7 +44,7 @@ pub fn isolated_providers(harness: &str) -> &'static [&'static str] {
     match harness {
         "claude" => &["claude"],
         "codex" => &["openai"],
-        "pi" | "omp" => &["claude", "openai"],
+        "pi" | "omp" => &["claude", "openai", "zai"],
         _ => &[],
     }
 }

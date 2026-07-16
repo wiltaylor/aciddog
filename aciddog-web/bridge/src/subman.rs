@@ -44,15 +44,28 @@ pub const DISCOVER_PROVIDERS: &[&str] = &["claude", "openai", "copilot"];
 
 pub type SubmanLock = Arc<tokio::sync::Mutex<()>>;
 
-/// provider → harnesses that can run its subscriptions, home harness first.
-/// Mirrors aciddog-subman's `provider::harnesses()` capability map — keep
-/// the two in sync.
+/// provider → harnesses that can run its subscriptions. Mirrors
+/// aciddog-subman's `provider::harnesses()` capability map — keep the two
+/// in sync.
 pub const HARNESSES_FOR_PROVIDER: &[(&str, &[&str])] = &[
     ("claude", &["claude", "pi", "omp"]),
     ("copilot", &["copilot", "pi", "omp"]),
     ("openai", &["codex", "pi", "omp"]),
-    ("zai", &[]),
+    ("zai", &["pi", "omp"]),
 ];
+
+/// The harness whose native credential files a provider's snapshot stores
+/// (drives login/import and is always kept enabled). None = the snapshot
+/// itself is the source of truth (zai's API key). Mirrors subman's
+/// `provider::home_harness()`.
+pub fn home_harness_for(provider: &str) -> Option<&'static str> {
+    match provider {
+        "claude" => Some("claude"),
+        "copilot" => Some("copilot"),
+        "openai" => Some("codex"),
+        _ => None,
+    }
+}
 
 pub fn harnesses_for_provider(provider: &str) -> &'static [&'static str] {
     HARNESSES_FOR_PROVIDER
@@ -78,7 +91,7 @@ pub fn providers_for_harness(harness: &str) -> Vec<&'static str> {
 pub fn sub_provider(harness: &str) -> Option<&'static str> {
     HARNESSES_FOR_PROVIDER
         .iter()
-        .find(|(_, hs)| hs.first() == Some(&harness))
+        .find(|(p, _)| home_harness_for(p) == Some(harness))
         .map(|(p, _)| *p)
 }
 
@@ -139,8 +152,7 @@ pub fn row_harnesses(provider: &str, row: &Value) -> Vec<String> {
             .filter_map(|h| h.as_str().map(str::to_string))
             .collect();
     }
-    harnesses_for_provider(provider)
-        .first()
+    home_harness_for(provider)
         .map(|h| vec![h.to_string()])
         .unwrap_or_default()
 }
@@ -395,11 +407,17 @@ pub async fn harnesses_handler(
             harnesses.push(h);
         }
     }
-    let home = supported[0];
-    if !harnesses.contains(&home) {
-        harnesses.insert(0, home);
+    if let Some(home) = home_harness_for(&body.provider) {
+        if !harnesses.contains(&home) {
+            harnesses.insert(0, home);
+        }
     }
     let mut args = vec!["harnesses", &body.provider, &body.name];
+    if harnesses.is_empty() {
+        // Empty --set means "show" to the CLI; zai (no forced home harness)
+        // can genuinely reach zero enabled harnesses.
+        args.push("--clear");
+    }
     for h in &harnesses {
         args.push("--set");
         args.push(h);
