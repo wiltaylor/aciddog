@@ -257,6 +257,11 @@ pub struct Task {
     /// by this timestamp (ties by id). `None` = active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_at: Option<String>,
+    /// Harness-native session id per agent definition that worked this
+    /// task — spawns of the same definition resume that session instead of
+    /// starting cold when the card comes back.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agent_sessions: std::collections::BTreeMap<String, String>,
     pub created_at: String,
     pub updated_at: String,
 }

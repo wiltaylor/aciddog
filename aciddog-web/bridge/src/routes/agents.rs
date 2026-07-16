@@ -998,10 +998,22 @@ pub(crate) async fn spawn_agent_definition(
     for tool in &def.disabled_tools {
         cmd.args(["--disable-tool", tool]);
     }
+    // A ticket the definition worked before resumes its previous harness
+    // session (the transcript already has the context); the prompt then
+    // points at the activity log instead of re-introducing the ticket.
+    let resume = match ticket {
+        Some(task) => ticket_resume_session(state, task, &def.name).await,
+        None => None,
+    };
+    if let Some(session) = &resume {
+        cmd.args(["--resume-session", session]);
+    }
     let base_prompt = memory_prompt(def.prompt.as_deref(), &def.vaults);
-    let prompt = ticket
-        .map(|task| ticket_prompt(base_prompt.as_deref(), task))
-        .or(base_prompt);
+    let prompt = match (ticket, &resume) {
+        (Some(task), Some(_)) => Some(ticket_resume_prompt(task)),
+        (Some(task), None) => Some(ticket_prompt(base_prompt.as_deref(), task)),
+        (None, _) => base_prompt,
+    };
     if let Some(prompt) = &prompt {
         cmd.args(["--prompt", prompt]);
     }
@@ -1057,6 +1069,33 @@ fn ticket_prompt(base: Option<&str>, task: &str) -> String {
         Some(base) => format!("{}\n\n{}", base.trim_end(), instruction),
         None => instruction,
     }
+}
+
+/// Prompt for a resumed session: the agent already has the ticket context
+/// in its transcript — point it at what changed since it last worked.
+fn ticket_resume_prompt(task: &str) -> String {
+    format!(
+        "Ticket {task} has come back to you (you worked on it earlier in this same session). Run `aciddog-task task show {task}` now and read the activity log for what happened since your last turn — review feedback, worklog entries, mail, and the column it re-entered — then continue the work. Record progress with `aciddog-task task log {task} \"<summary>\"` and hand the card on with `aciddog-task task move {task} <column-id>` when your stage is complete."
+    )
+}
+
+/// The harness-native session id this definition should resume for a
+/// ticket, if the task recorded one from a previous run.
+async fn ticket_resume_session(
+    state: &AppState,
+    task: &str,
+    definition: &str,
+) -> Option<String> {
+    let response = crate::taskman::call(
+        &state.cfg.taskd_sock,
+        "task.get",
+        json!({"id": task, "with_children": false}),
+    )
+    .await
+    .ok()?;
+    response["task"]["agent_sessions"][definition]
+        .as_str()
+        .map(str::to_string)
 }
 
 #[derive(Deserialize)]

@@ -577,6 +577,13 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let task = shared.mutate(|s| s.worklog_append(&id, &author, &text))?;
             Ok(json!({"task": task}))
         }
+        "task.session.set" => {
+            let id = p_str_req(&params, "id")?;
+            let definition = p_str_req(&params, "definition")?;
+            let session_id = p_str_req(&params, "session_id")?;
+            let task = shared.mutate(|s| s.set_agent_session(&id, &definition, &session_id))?;
+            Ok(json!({"task": task}))
+        }
         "task.worklog.attach_chat" => {
             let id = p_str_req(&params, "id")?;
             let text = p_str_req(&params, "text")?;

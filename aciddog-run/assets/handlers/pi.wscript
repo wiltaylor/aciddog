@@ -73,6 +73,9 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
     if ctx.prompt != "" {
         args.push(ctx.prompt)
     }
+    if ctx.resume_session != "" {
+        harness::warn("session resume is not supported for this harness; starting fresh")
+    }
     Ok(Plan {
         args: args,
         env: [],

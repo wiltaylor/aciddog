@@ -44,6 +44,10 @@ pub enum Command {
         /// (recorded in the registry and session.info)
         #[arg(long)]
         agent_name: Option<String>,
+        /// Resume this harness-native session id instead of starting fresh
+        /// (claude only for now; other handlers warn and start fresh)
+        #[arg(long)]
+        resume_session: Option<String>,
         /// Model to run; the harness handler maps it to the harness's flag
         #[arg(long, allow_hyphen_values = true)]
         model: Option<String>,

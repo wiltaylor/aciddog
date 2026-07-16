@@ -245,6 +245,10 @@ pub struct Bridge {
     pub exited_rx: watch::Receiver<Option<i32>>,
     pub pty_writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pub signals_tx: mpsc::Sender<StateSignal>,
+    /// The harness's own session id, once a hook payload reveals it (see
+    /// SessionShared::native_session). Recorded on the assigned task so a
+    /// later spawn of the same definition can resume the session.
+    pub native_session: Arc<Mutex<Option<String>>>,
 }
 
 struct DaemonConn {
@@ -286,7 +290,28 @@ pub async fn run(mut bridge: Bridge) {
         let mut lines = conn.lines;
         let mut tick = tokio::time::interval(POLL_TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut session_reported = false;
         loop {
+            // Attach the harness's own session id to the assigned task once
+            // a hook payload reveals it — the resume key for hand-backs.
+            if !session_reported
+                && let (Some(task), Some(definition)) =
+                    (&bridge.activation.task, &bridge.meta.definition)
+            {
+                let native = bridge.native_session.lock().unwrap().clone();
+                if let Some(session_id) = native {
+                    match call_once(
+                        &socket,
+                        "task.session.set",
+                        json!({"id": task, "definition": definition, "session_id": session_id}),
+                    )
+                    .await
+                    {
+                        Ok(_) => session_reported = true,
+                        Err(e) => tracing::debug!("task.session.set failed: {e:#}"),
+                    }
+                }
+            }
             let mut wake = false;
             tokio::select! {
                 line = lines.next_line() => match line {

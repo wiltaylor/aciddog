@@ -37,6 +37,10 @@ pub struct LaunchCtx<'a> {
     /// handlers scope model resolution to it — bare model ids would
     /// otherwise resolve credential-blind across every provider.
     pub subscription_provider: &'a str,
+    /// Harness-native session id to resume instead of starting fresh
+    /// (task hand-backs); "" = fresh session. Handlers map it to their
+    /// harness's resume flag or warn when unsupported.
+    pub resume_session: &'a str,
 }
 
 #[derive(Debug)]

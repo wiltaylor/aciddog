@@ -14,6 +14,7 @@ struct Launch {
     task_session: bool,
     disabled_tools: List[string],
     subscription_provider: string,
+    resume_session: string,
 }
 
 struct EnvVar {

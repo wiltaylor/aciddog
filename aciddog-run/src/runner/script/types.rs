@@ -35,6 +35,8 @@ pub struct Launch {
     /// "openai-codex", …); "" = none. pi/omp handlers qualify `--model` and
     /// scope `--models` with it.
     pub subscription_provider: String,
+    /// Harness-native session id to resume; "" = fresh session.
+    pub resume_session: String,
 }
 
 impl From<&LaunchCtx<'_>> for Launch {
@@ -51,6 +53,7 @@ impl From<&LaunchCtx<'_>> for Launch {
             task_session: ctx.task_session,
             disabled_tools: ctx.disabled_tools.to_vec(),
             subscription_provider: ctx.subscription_provider.to_string(),
+            resume_session: ctx.resume_session.to_string(),
         }
     }
 }

@@ -123,6 +123,15 @@ pub async fn dispatch(
                 .and_then(Value::as_str)
                 .ok_or_else(|| RpcError::invalid_params("hook.event needs 'event'"))?;
             let payload = params.get("payload").cloned().unwrap_or(Value::Null);
+            // Claude hook payloads carry the harness's own session id;
+            // remember the first one (taskbridge attaches it to the task).
+            if let Some(id) = payload.get("session_id").and_then(Value::as_str)
+                && !id.is_empty()
+                && let Ok(mut slot) = shared.native_session.lock()
+                && slot.is_none()
+            {
+                *slot = Some(id.to_string());
+            }
             if let Some(signal) = shared.adapter.map_hook_event(event, &payload) {
                 shared
                     .signals_tx

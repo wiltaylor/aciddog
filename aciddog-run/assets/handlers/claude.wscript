@@ -98,6 +98,18 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
         }
     }
 
+    // `run --resume-session`: resume a previous claude session (task
+    // hand-backs pick up where the last instance left off). User resume
+    // flags win.
+    if ctx.resume_session != "" {
+        if has_flag(args, ["--resume", "-r", "--continue", "-c"]) {
+            harness::warn("user resume flag wins; --resume-session skipped")
+        } else {
+            args.push("--resume")
+            args.push(ctx.resume_session)
+        }
+    }
+
     // Per-session system instructions. An explicit harness flag wins over
     // the Aciddog definition/default to avoid ambiguous double overrides.
     if ctx.system_prompt != "" {

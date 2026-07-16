@@ -56,6 +56,10 @@ pub struct SessionShared {
     pub exited_rx: watch::Receiver<Option<i32>>,
     /// Maps raw hook.event calls into state signals.
     pub adapter: Arc<dyn super::state::adapter::HarnessAdapter>,
+    /// The harness's own session id, captured from the first hook payload
+    /// that carries one (claude hooks include `session_id`). taskbridge
+    /// records it on the assigned task so a later spawn can resume it.
+    pub native_session: Arc<std::sync::Mutex<Option<String>>>,
     /// Raw PTY output for attached terminals.
     pub output_tx: broadcast::Sender<OutputChunk>,
     /// Attached client sizes and PTY resize policy.

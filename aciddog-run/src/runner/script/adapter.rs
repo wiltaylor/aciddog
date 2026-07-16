@@ -157,6 +157,7 @@ mod tests {
             task_session: false,
             disabled_tools: &[],
             subscription_provider: "",
+            resume_session: "",
         }
     }
 
@@ -184,6 +185,7 @@ mod tests {
             task_session: false,
             disabled_tools: &[],
             subscription_provider: "",
+            resume_session: "",
         };
         HarnessAdapter::prepare_launch(adapter, &ctx).unwrap()
     }
@@ -214,6 +216,7 @@ mod tests {
             task_session: false,
             disabled_tools: &[],
             subscription_provider: "",
+            resume_session: "",
         };
         HarnessAdapter::prepare_launch(adapter, &ctx).unwrap()
     }
@@ -803,6 +806,7 @@ mod tests {
             task_session: false,
             disabled_tools: &[],
             subscription_provider: provider,
+            resume_session: "",
         };
         HarnessAdapter::prepare_launch(adapter, &ctx).unwrap()
     }
@@ -839,6 +843,44 @@ mod tests {
             let p = plan_sub(&embedded(name), tmp.path(), &[], "m1", "");
             let i = p.args.iter().position(|a| a == "--model").unwrap();
             assert_eq!(p.args[i + 1], "m1", "{name}");
+        }
+    }
+
+    /// Plan with a resume-session id set (task hand-backs).
+    fn plan_resume(adapter: &ScriptAdapter, home: &Path, args: &[String], id: &str) -> LaunchPlan {
+        let ctx = LaunchCtx {
+            socket_path: Path::new("/tmp/aciddog-run-test.sock"),
+            cache_dir: home,
+            home,
+            user_args: args,
+            model: "",
+            prompt: "",
+            system_prompt: "",
+            system_prompt_mode: crate::system_prompt::SystemPromptMode::Append,
+            task_session: false,
+            disabled_tools: &[],
+            subscription_provider: "",
+            resume_session: id,
+        };
+        HarnessAdapter::prepare_launch(adapter, &ctx).unwrap()
+    }
+
+    #[test]
+    fn claude_resumes_a_previous_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = plan_resume(&embedded("claude"), tmp.path(), &[], "sess-uuid-1");
+        let i = p.args.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(p.args[i + 1], "sess-uuid-1");
+
+        // User resume flags win.
+        let user = vec!["--continue".to_string()];
+        let p = plan_resume(&embedded("claude"), tmp.path(), &user, "sess-uuid-1");
+        assert!(!p.args.iter().any(|a| a == "--resume"));
+
+        // Harnesses without resume support start fresh (warn only).
+        for name in ["codex", "copilot", "pi", "omp"] {
+            let p = plan_resume(&embedded(name), tmp.path(), &[], "sess-uuid-1");
+            assert!(!p.args.iter().any(|a| a.contains("resume")), "{name}");
         }
     }
 }

@@ -60,6 +60,8 @@ pub struct RunParams<'a> {
     /// Subman account for a shared per-account credential workspace
     /// (claude/codex; main.rs handles Copilot's global switch).
     pub subscription: Option<&'a str>,
+    /// Harness-native session id to resume (task hand-backs).
+    pub resume_session: Option<&'a str>,
     /// Print ready JSON on stdout and exit instead of attaching.
     pub detach: bool,
 }
@@ -156,6 +158,7 @@ fn run_host(
         system_prompt_mode,
         disabled_tools,
         subscription,
+        resume_session,
         ..
     } = *params;
     let overrides = config.runner.harness.get(harness);
@@ -249,6 +252,7 @@ fn run_host(
         task_session: task_activation.is_some(),
         disabled_tools,
         subscription_provider: &subscription_provider,
+        resume_session: resume_session.unwrap_or(""),
     };
     let plan = if hooks_wanted {
         adapter.prepare_launch(&launch_ctx)?
@@ -370,6 +374,7 @@ fn run_host(
         Arc::clone(&master),
         Arc::clone(&emu),
     ));
+    let native_session = Arc::new(std::sync::Mutex::new(None));
     let shared = session::SessionShared {
         emu: Arc::clone(&emu),
         pty_writer: Arc::clone(&pty_writer),
@@ -381,6 +386,7 @@ fn run_host(
         adapter: Arc::clone(&adapter),
         output_tx: output_tx.clone(),
         attachments: Arc::clone(&attachments),
+        native_session: Arc::clone(&native_session),
     };
 
     // Hand the handler script live session IO and start its automation
@@ -500,6 +506,7 @@ fn run_host(
                 exited_rx: exited_rx.clone(),
                 pty_writer: Arc::clone(&pty_writer),
                 signals_tx: signals_tx.clone(),
+                native_session: Arc::clone(&native_session),
             }));
         }
 
