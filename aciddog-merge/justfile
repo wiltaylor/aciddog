@@ -1,0 +1,34 @@
+# Library crate: no binaries to run or install — quality gates only.
+
+[default, private]
+main:
+	@just --list
+
+# Type-check without producing binaries
+[group('build')]
+crate-check:
+	cargo check -p aciddog-merge --all-targets
+
+# Run the unit tests (json/toml/yaml merge, three-way guard)
+[group('test')]
+test:
+	cargo test -p aciddog-merge
+
+# Format all Rust sources
+[group('quality')]
+crate-fmt:
+	cargo fmt -p aciddog-merge
+
+# Verify formatting without modifying files (CI)
+[group('quality')]
+crate-fmt-check:
+	cargo fmt -p aciddog-merge --check
+
+# Lint with clippy, denying warnings
+[group('quality')]
+crate-lint:
+	cargo clippy -p aciddog-merge --all-targets -- -D warnings
+
+# Full quality gate: format check, lint, tests
+[group('quality')]
+check: crate-fmt-check crate-lint test

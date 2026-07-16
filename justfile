@@ -2,33 +2,33 @@
 # recipes are reachable as `just <project> <recipe>`
 # (e.g. `just aciddog-run test`, `just aciddog-pkg check`, `just aciddog-web check`).
 
+# Agent harness runner (PTY + JSON-RPC socket API)
 mod aciddog-run
+# Core-package and harness manager
 mod aciddog-pkg
+# AI subscription account manager
 mod aciddog-subman
+# Kanban task daemon
 mod aciddog-task
+# Graph-memory daemon
 mod aciddog-memory
+# Shared settings-merge library
+mod aciddog-merge
+# Shared dirs/WCL helper library
+mod aciddog-common
+# Browser workspace (SolidJS frontend + Rust bridge)
 mod aciddog-web
 
-[private]
-default:
+[default, private]
+main:
 	@just --list
 
 # --- workspace-wide aggregates -------------------------------------------
 
 # Run every project's full check gate
-check:
-	just aciddog-run check
-	just aciddog-pkg check
-	just aciddog-subman check
-	just aciddog-task check
-	just aciddog-memory check
-	just aciddog-web check
+[group('quality')]
+check: aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-web::check
 
 # Run every project's tests
-test:
-	just aciddog-run test
-	just aciddog-pkg test
-	just aciddog-subman test
-	just aciddog-task test
-	just aciddog-memory test
-	just aciddog-web test
+[group('test')]
+test: aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-web::test
