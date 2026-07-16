@@ -2514,6 +2514,30 @@ body.pane-dragging .pane-frame-head {
   font-size: 13px;
   color: var(--fg-0);
 }
+.task-card-identity {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+  font: 9px/1.2 var(--font-mono);
+  letter-spacing: .045em;
+}
+.task-card-id {
+  color: var(--accent);
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.task-card-worktree {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  gap: 3px;
+  color: var(--fg-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .task-card-parent {
   display: flex;
   align-items: center;
@@ -2577,6 +2601,31 @@ body.pane-dragging .pane-frame-head {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
+}
+.task-worktree-assignment {
+  display: grid;
+  grid-template-columns: 16px auto minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 7px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--accent);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--accent) 4%, var(--bg-0));
+  color: var(--fg-2);
+  font-size: 10px;
+}
+.task-worktree-assignment code {
+  min-width: 0;
+  color: var(--fg-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-worktree-assignment small {
+  grid-column: 2 / -1;
+  color: var(--fg-3);
+  font-size: 9px;
 }
 .task-tag-picker button {
   appearance: none;

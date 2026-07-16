@@ -106,6 +106,9 @@ export default function TaskDetail(props: {
   const repos = createMemo(
     () => props.session.state.workspaces.find((w) => w.id === state.workspace)?.repos ?? [],
   );
+  const assignedWorktree = createMemo(() =>
+    repository() ? (task()?.worktree ?? task()?.id ?? '') : '',
+  );
   const toggleTag = (id: string) => {
     setTags((current) =>
       current.includes(id) ? current.filter((tag) => tag !== id) : [...current, id],
@@ -353,6 +356,16 @@ export default function TaskDetail(props: {
               <For each={repos()}>{(repo) => <option value={repo.name}>{repo.name}</option>}</For>
             </select>
           </label>
+          <Show when={assignedWorktree()}>
+            <div class="task-worktree-assignment">
+              <GitBranch size={13} strokeWidth={1.5} />
+              <span>Assigned worktree</span>
+              <code>
+                {repository()}/.tree/{assignedWorktree()}
+              </code>
+              <small>Created on first pickup if it does not exist.</small>
+            </div>
+          </Show>
           <div class="task-tag-picker">
             <For each={state.tags}>
               {(tag) => (

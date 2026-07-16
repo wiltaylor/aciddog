@@ -846,6 +846,7 @@ interface DefEditor {
   vaults: VaultGrant[];
   disabledTools: string[];
   pinned: boolean;
+  taskWorktree: boolean;
 }
 
 const DEFAULT_SYSTEM_PROMPT_MODES: Record<string, SystemPromptMode[]> = Object.fromEntries(
@@ -953,6 +954,7 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
             vaults: def.vaults ?? [],
             disabledTools: def.disabled_tools ?? [],
             pinned: def.pinned,
+            taskWorktree: def.task_worktree ?? true,
           }
         : {
             prevName: null,
@@ -966,6 +968,7 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
             vaults: [],
             disabledTools: [],
             pinned: false,
+            taskWorktree: true,
           },
     );
 
@@ -987,6 +990,7 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
           vaults: e.vaults,
           disabled_tools: e.disabledTools,
           pinned: e.pinned,
+          task_worktree: e.taskWorktree,
         },
         e.prevName ?? undefined,
       );
@@ -1049,6 +1053,9 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
                 system · {def.system_prompt_mode ?? 'append'}
               </Badge>
             </Show>
+            <Badge tone={def.task_worktree === false ? 'warning' : 'neutral'}>
+              {def.task_worktree === false ? 'main checkout' : 'task worktree'}
+            </Badge>
             <span class="ws-settings-def-actions">
               <Button size="sm" variant="ghost" onClick={() => openEditor(def)}>
                 Edit
@@ -1368,6 +1375,21 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
                 </For>
               </Show>
             </fieldset>
+            <label class="pinned-agent-control">
+              <input
+                type="checkbox"
+                checked={e().taskWorktree}
+                disabled={saving()}
+                onChange={(ev) => setEditor({ ...e(), taskWorktree: ev.currentTarget.checked })}
+              />
+              <span class="pinned-agent-switch" aria-hidden="true" />
+              <span>
+                <strong>Open task assignments in their worktree</strong>
+                <small>
+                  Clear this for merge agents that should start in the repository's main checkout.
+                </small>
+              </span>
+            </label>
             <label class="pinned-agent-control">
               <input
                 type="checkbox"

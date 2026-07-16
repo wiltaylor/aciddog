@@ -32,6 +32,13 @@ fn migrate(mut state: State) -> State {
     if state.version == 3 {
         state.version = 4;
     }
+    // `worktree` was added compatibly in v4. Existing repository cards use
+    // their already-stable task id, matching newly created cards.
+    for task in &mut state.tasks {
+        if task.repository.is_some() && task.worktree.is_none() {
+            task.worktree = Some(task.id.clone());
+        }
+    }
     state
 }
 
@@ -1309,8 +1316,10 @@ impl Store {
         let column = column.id;
         self.validate_task_metadata(board, repository.as_deref(), &tags)?;
         let now = now_iso();
+        let id = gen_id("t");
+        let worktree = repository.as_ref().map(|_| id.clone());
         let task = Task {
-            id: gen_id("t"),
+            id,
             board: board.to_string(),
             parent,
             title: title.to_string(),
@@ -1318,6 +1327,7 @@ impl Store {
             column,
             assignee: None,
             repository,
+            worktree,
             tags,
             worklog: Vec::new(),
             blocked: None,
@@ -1395,6 +1405,7 @@ impl Store {
         }
         if let Some(repo) = repository {
             t.repository = repo;
+            t.worktree = t.repository.as_ref().map(|_| t.id.clone());
         }
         if let Some(tags) = tags {
             t.tags = tags;
@@ -1443,6 +1454,7 @@ impl Store {
                     .is_some_and(|r| !allowed.iter().any(|a| a == r))
             {
                 task.repository = None;
+                task.worktree = None;
                 task.updated_at = now_iso();
                 changed.push(task.id.clone());
             }
@@ -1748,6 +1760,7 @@ impl Store {
             t.column = first_column.clone();
             t.assignee = None;
             t.repository = None;
+            t.worktree = None;
             t.tags = mapped_tags;
             t.queued_at = queues.then(|| now.clone());
             t.updated_at = now.clone();
@@ -2898,11 +2911,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(task.repository.as_deref(), Some("aciddog"));
+        assert_eq!(task.worktree.as_deref(), Some(task.id.as_str()));
         assert_eq!(task.tags, vec![tag.id.clone()]);
         s.delete_tag(&tag.id).unwrap();
         assert!(s.task(&task.id).unwrap().tags.is_empty());
         assert_eq!(s.reconcile_repositories("ws1", &[]).unwrap(), 1);
         assert_eq!(s.task(&task.id).unwrap().repository, None);
+        assert_eq!(s.task(&task.id).unwrap().worktree, None);
+
+        let plain = s
+            .create_task("ws1", "plain", String::new(), None, None)
+            .unwrap();
+        let assigned = s
+            .update_task(&plain.id, None, None, Some(Some("aciddog".into())), None)
+            .unwrap();
+        assert_eq!(assigned.worktree.as_deref(), Some(plain.id.as_str()));
     }
 
     #[test]
@@ -2930,6 +2953,7 @@ mod tests {
             .unwrap();
         let moved = s.reassign_task(&task.id, "ws2", ACTOR_USER).unwrap();
         assert_eq!(moved.repository, None);
+        assert_eq!(moved.worktree, None);
         assert_eq!(moved.tags, vec![target.id]);
     }
 
@@ -3295,7 +3319,18 @@ mod tests {
                 "default_columns": [{"name": "Todo", "status": "todo"}],
                 "columns": [{"id": "c-1", "board": "ws1", "name": "Todo", "order": 0, "status": "todo"}],
                 "agents": [],
-                "tasks": [],
+                "tasks": [{
+                    "id": "t-a1b2c3d4e5f6",
+                    "board": "ws1",
+                    "title": "legacy repository task",
+                    "description": "",
+                    "column": "c-1",
+                    "repository": "aciddog",
+                    "tags": [],
+                    "worklog": [],
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }],
                 "messages": [],
             }))
             .unwrap(),
@@ -3309,6 +3344,10 @@ mod tests {
         assert_eq!(boards[0].workspace, "ws1");
         assert_eq!(boards[0].name, DEFAULT_BOARD_NAME);
         assert_eq!(s.columns("ws1")[0].agent, None);
+        assert_eq!(
+            s.task("t-a1b2c3d4e5f6").unwrap().worktree.as_deref(),
+            Some("t-a1b2c3d4e5f6")
+        );
     }
 
     #[test]

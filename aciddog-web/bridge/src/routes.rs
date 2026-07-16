@@ -618,9 +618,15 @@ struct AgentDefSaveReq {
     disabled_tools: Vec<String>,
     #[serde(default)]
     pinned: bool,
+    #[serde(default = "default_task_worktree")]
+    task_worktree: bool,
     /// Present when renaming: the definition being replaced.
     #[serde(default)]
     prev_name: Option<String>,
+}
+
+fn default_task_worktree() -> bool {
+    true
 }
 
 async fn agent_def_save(
@@ -771,6 +777,7 @@ async fn agent_def_save(
         vaults: req.vaults,
         disabled_tools,
         pinned: req.pinned,
+        task_worktree: req.task_worktree,
     };
     let defs = tokio::task::spawn_blocking(move || {
         crate::workspace_store::upsert_agent(&root, def, prev_for_write.as_deref())?;

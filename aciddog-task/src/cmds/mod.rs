@@ -830,6 +830,9 @@ fn render_task(result: &Value) {
     if let Some(repo) = t["repository"].as_str() {
         println!("repository: {repo}");
     }
+    if let Some(worktree) = t["worktree"].as_str() {
+        println!("worktree: {worktree}");
+    }
     if let Some(tags) = t["tags"].as_array().filter(|tags| !tags.is_empty()) {
         println!(
             "tags: {}",

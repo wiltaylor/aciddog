@@ -237,6 +237,14 @@ function TaskCard(props: {
           <CornerDownRight size={12} strokeWidth={1.5} /> {props.parentTitle}
         </div>
       </Show>
+      <div class="task-card-identity">
+        <span class="task-card-id">{props.task.id}</span>
+        <Show when={props.task.worktree}>
+          <span class="task-card-worktree" title="Assigned worktree">
+            <GitBranch size={10} /> {props.task.worktree}
+          </span>
+        </Show>
+      </div>
       <div class="task-card-title">{props.task.title}</div>
       <Show when={props.task.blocked || props.task.queued_at || openQuestions() > 0}>
         <div class="task-card-labels">

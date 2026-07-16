@@ -471,7 +471,7 @@ async fn run_script_on_task(state: &AppState, task_id: &str, script_name: &str, 
         state,
         &root,
         task["repository"].as_str(),
-        task_id,
+        task["worktree"].as_str().unwrap_or(task_id),
     )
     .await
     {
@@ -841,6 +841,18 @@ async fn assign_definition(state: &AppState, id: &str, definition: &str) -> Resu
         .into_iter()
         .find(|def| def.name == definition)
         .ok_or_else(|| ApiError::not_found(format!("agent definition {definition}")))?;
+    let root = state
+        .sessions
+        .workspace_root(workspace)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {workspace}")))?;
+    let root = std::fs::canonicalize(root)
+        .map_err(|e| ApiError::internal(format!("canonicalize workspace root: {e}")))?;
+    let repository = task["repository"].as_str();
+    let worktree = task["worktree"].as_str().unwrap_or(id);
+    // Repository cards reserve a worktree as soon as the repo is assigned,
+    // but the checkout itself is intentionally lazy. Every pickup ensures it
+    // exists, including main-checkout merge agents and pinned agents.
+    let task_cwd = crate::gitrepo::resolve_ticket_dir(state, &root, repository, worktree).await?;
     if def.pinned {
         let names = crate::routes::agent_defs(state, workspace)?
             .into_iter()
@@ -885,14 +897,11 @@ async fn assign_definition(state: &AppState, id: &str, definition: &str) -> Resu
         .await?;
         return Ok(());
     }
-    let root = state
-        .sessions
-        .workspace_root(workspace)
-        .ok_or_else(|| ApiError::not_found(format!("workspace {workspace}")))?;
-    let root = std::fs::canonicalize(root)
-        .map_err(|e| ApiError::internal(format!("canonicalize workspace root: {e}")))?;
-    let cwd =
-        crate::gitrepo::resolve_ticket_dir(state, &root, task["repository"].as_str(), id).await?;
+    let cwd = if repository.is_some() && !def.task_worktree {
+        crate::gitrepo::resolve_spawn_dir(state, workspace, &root, repository, None, None).await?
+    } else {
+        task_cwd
+    };
     crate::routes::spawn_agent_definition(
         state,
         workspace,

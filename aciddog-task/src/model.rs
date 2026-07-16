@@ -238,6 +238,10 @@ pub struct Task {
     /// against names supplied by the web bridge.
     #[serde(default)]
     pub repository: Option<String>,
+    /// Stable worktree/branch name reserved for this task when it targets a
+    /// repository. The bridge creates the checkout lazily when work starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
     /// Stable ids of tags belonging to this task's board.
     #[serde(default)]
     pub tags: Vec<String>,

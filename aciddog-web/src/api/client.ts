@@ -172,6 +172,7 @@ export const saveAgentDef = (workspaceId: string, def: AgentDef, prevName?: stri
     vaults: def.vaults,
     disabled_tools: def.disabled_tools ?? [],
     pinned: def.pinned,
+    task_worktree: def.task_worktree ?? true,
     ...(prevName ? { prev_name: prevName } : {}),
   }).then((r) => r.defs);
 

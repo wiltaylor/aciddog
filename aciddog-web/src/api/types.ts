@@ -108,6 +108,8 @@ export interface AgentDef {
   // Harness tool ids disabled for instances (from the harness's catalog).
   disabled_tools?: string[];
   pinned: boolean;
+  // Task launches default to the task worktree; false starts in repo main.
+  task_worktree?: boolean;
 }
 
 export interface ScriptDef {
@@ -520,6 +522,8 @@ export interface TaskItem {
   column: string;
   assignee?: string | null;
   repository?: string | null;
+  // Stable task-owned branch/worktree name; checkout creation is lazy.
+  worktree?: string | null;
   tags: string[];
   worklog: TaskWorklogEntry[];
   // Set while the card awaits human attention.

@@ -65,6 +65,7 @@ describe('session API', () => {
       prompt: 'Review this ticket.',
       system_prompt: 'You are a careful reviewer.',
       system_prompt_mode: 'replace',
+      task_worktree: false,
       vaults: [],
       pinned: false,
     });
@@ -75,6 +76,7 @@ describe('session API', () => {
       prompt: 'Review this ticket.',
       system_prompt: 'You are a careful reviewer.',
       system_prompt_mode: 'replace',
+      task_worktree: false,
     });
     expect(JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body))).toEqual({
       harness: 'codex',

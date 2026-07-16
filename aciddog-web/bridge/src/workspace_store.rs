@@ -12,6 +12,7 @@ use crate::sessions::HARNESSES;
 ///   harness = "claude"
 ///   model = "claude-sonnet-5"
 ///   prompt = "You are testbot."
+///   task_worktree = false
 ///   pinned = true
 /// }
 /// ```
@@ -45,6 +46,10 @@ pub struct AgentDef {
     /// Keep one workspace-scoped instance running continuously.
     #[serde(default)]
     pub pinned: bool,
+    /// Launch task-owned instances inside the task's assigned worktree.
+    /// False is intended for merge/review agents that operate from main.
+    #[serde(default = "default_true")]
+    pub task_worktree: bool,
 }
 
 pub const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 600;
@@ -406,6 +411,7 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
                 tools
             },
             pinned: bool_field("pinned").unwrap_or(false),
+            task_worktree: bool_field("task_worktree").unwrap_or(true),
         });
     }
     agents
@@ -653,6 +659,9 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         if agent.pinned {
             content.push_str("  pinned = true\n");
+        }
+        if !agent.task_worktree {
+            content.push_str("  task_worktree = false\n");
         }
         for grant in &agent.vaults {
             content.push_str(&format!(
@@ -977,6 +986,7 @@ mod tests {
                 }],
                 disabled_tools: vec!["WebSearch".into(), "Bash".into()],
                 pinned: true,
+                task_worktree: false,
             },
             AgentDef {
                 name: "plain".into(),
@@ -989,6 +999,7 @@ mod tests {
                 vaults: Vec::new(),
                 disabled_tools: Vec::new(),
                 pinned: false,
+                task_worktree: true,
             },
         ];
         ws.vaults = vec![VaultDef {
@@ -997,7 +1008,9 @@ mod tests {
         write(&ws).unwrap();
         let source = std::fs::read_to_string(ws.root.join("workspace.wcl")).unwrap();
         assert!(source.contains("pinned = true"));
+        assert!(source.contains("task_worktree = false"));
         assert_eq!(source.matches("pinned =").count(), 1);
+        assert_eq!(source.matches("task_worktree =").count(), 1);
         let loaded = read(&ws.root).unwrap();
         assert_eq!(loaded.agents, ws.agents);
         assert_eq!(loaded.vaults, ws.vaults);
@@ -1027,6 +1040,7 @@ mod tests {
             vaults: Vec::new(),
             disabled_tools: Vec::new(),
             pinned: false,
+            task_worktree: true,
         };
         upsert_agent(&ws.root, def.clone(), None).unwrap();
         // Update in place.

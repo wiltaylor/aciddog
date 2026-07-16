@@ -274,7 +274,11 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   reuses FileBrowser's exported `TreeDir`/`CodeView`/`GitList`/`DiffView`;
   Settings → Accounts → Git credentials (`gitcred/GitCredentialsPanel.tsx`);
   WorkspaceAgents' spawn picker targets root/main/worktree/new-worktree and
-  instance rows carry a cwd-derived location chip.
+  instance rows carry a cwd-derived location chip. Repository task cards
+  reserve `worktree = <task id>` in daemon state; pickup lazily creates/reuses
+  `<repo>/.tree/<worktree>`. Agent definitions default `task_worktree = true`;
+  merge/review definitions can set it false to ensure the task worktree exists
+  but launch from the repo's main checkout instead.
 - **Subscriptions** (Settings → Accounts): AI subscription accounts, backed by
   `aciddog-subman` (`bridge/src/subman.rs` → `/api/subman/*`; same
   shell-out/validator/lock pattern as pkg.rs, `HERDR_WEB_SUBMAN_BIN`
@@ -313,8 +317,10 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   must move/queue/block the card, and otherwise append output then block it.
   The **WIP limit**
   (`Column.max_tasks`) queues overflow entries instead of rejecting:
-  `Task.queued_at` set, no dispatch, dequeued FIFO when a slot frees. Tasks
-  also carry `blocked` (+reason) and `questions` (agent-asked, answered in
+  `Task.queued_at` set, no dispatch, dequeued FIFO when a slot frees. Cards
+  expose their stable short `t-<12 hex>` task id and optional repository
+  worktree assignment. Tasks also carry `blocked` (+reason) and `questions`
+  (agent-asked, answered in
   `QuestionsModal.tsx` via `POST /api/task/questions/answer`; asking
   auto-blocks, answering the last question unblocks + system-mails the
   assigned agent; `POST /api/task/unblock` clears reason-only blocks).
