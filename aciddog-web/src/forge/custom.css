@@ -794,52 +794,6 @@ body.pane-dragging .pane-frame-head {
 .harness-prompt-editor textarea:focus { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
 .harness-prompt-editor-actions { display: flex; justify-content: flex-end; gap: 7px; }
 
-/* ----- agent launch dropdown (tab strip) ------------------------------- */
-.agent-launch {
-  position: relative;
-  display: inline-flex;
-}
-.agent-menu {
-  /* Rendered via a Portal (the tabstrip clips overflow); top/left inline. */
-  position: fixed;
-  z-index: 80;
-  min-width: 160px;
-  display: flex;
-  flex-direction: column;
-  padding: 4px;
-  background: var(--bg-1);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--r-md);
-}
-.agent-menu button {
-  appearance: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  background: transparent;
-  border: 0;
-  border-radius: var(--r-sm);
-  cursor: pointer;
-  padding: 6px 10px;
-  font-size: 13px;
-  color: var(--fg-0);
-  text-align: left;
-}
-.agent-menu button:hover {
-  background: var(--bg-2);
-}
-.agent-menu-version {
-  font-family: var(--mono, monospace);
-  font-size: 11px;
-  color: var(--fg-2);
-}
-.agent-menu-note {
-  padding: 6px 10px;
-  font-size: 12px;
-  color: var(--fg-2);
-}
-
 /* agent state badge in a pane header */
 .pane-frame-agent-state {
   display: inline-flex;

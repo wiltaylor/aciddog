@@ -109,9 +109,9 @@ env prefix is a legacy naming choice).
   - `App.tsx` keeps one hidden/shown `<PaneGrid>` view-layer per tab of the
     active workspace (WS/VNC/iframe survive tab switches; switching workspaces
     unmounts). `TabStrip.tsx` = server tabs + add-tab + add-pane-of-kind
-    buttons (desktop/web gated on `/api/health` features) + the **Launch
-    agent** dropdown (Bot icon; lazily fetches `/api/pkg/harnesses`, filters
-    `detected`, opens a terminal pane with `agent: <harness>`).
+    buttons (desktop/web gated on `/api/health` features). Agents launch
+    through workspace agent definitions (WorkspaceAgents / task pickup),
+    not from the tab strip.
   - **Agent badges**: `session.ts` keeps `agentStates` (pane id → state), fed
     by `agent_state` events and seeded from the snapshot's
     `pane.agent_state`; `agentBadge()` maps states to `@forge/ui` Badge tones
