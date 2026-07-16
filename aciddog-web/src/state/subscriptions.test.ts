@@ -8,7 +8,12 @@ import {
   SUBMAN_PROVIDERS,
   accountHarnesses,
 } from '../api/types';
-import { accountsUsableBy, findAccount, qualifySubscription } from './subscriptions';
+import {
+  accountsNeedingEnable,
+  accountsUsableBy,
+  findAccount,
+  qualifySubscription,
+} from './subscriptions';
 
 const account = (over: Partial<SubmanAccount>): SubmanAccount => ({
   provider: 'claude',
@@ -60,6 +65,14 @@ describe('accountsUsableBy', () => {
     ]);
     expect(accountsUsableBy('copilot', accounts)).toEqual([]);
     expect(accountsUsableBy('unknown', accounts)).toEqual([]);
+  });
+
+  it('lists supported-but-unenabled accounts for the picker hint', () => {
+    const zai = account({ provider: 'zai', name: 'glm' }); // no harnesses enabled
+    expect(accountsNeedingEnable('omp', [...accounts, zai]).map((a) => `${a.provider}/${a.name}`))
+      .toEqual(['claude/work', 'claude/personal', 'openai/work', 'zai/glm']);
+    expect(accountsNeedingEnable('claude', accounts)).toEqual([]);
+    expect(accountsUsableBy('omp', [zai])).toEqual([]);
   });
 
   it('finds accounts by bare or qualified ref', () => {

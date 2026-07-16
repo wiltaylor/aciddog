@@ -21,6 +21,7 @@ import type {
 } from '../../api/types';
 import { PROVIDERS_FOR_HARNESS, TASK_HARNESSES } from '../../api/types';
 import {
+  accountsNeedingEnable,
   accountsUsableBy,
   findAccount,
   qualifySubscription,
@@ -350,6 +351,16 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
                     <option value="">(active account)</option>
                     <For each={accountsFor(e().harness)}>
                       {(a) => <option value={subscriptionKey(a)}>{subscriptionKey(a)}</option>}
+                    </For>
+                    {/* Accounts that could serve this harness but don't
+                        have it enabled: visible-but-disabled, so the
+                        Settings toggle step is discoverable. */}
+                    <For each={accountsNeedingEnable(e().harness, accounts())}>
+                      {(a) => (
+                        <option value={subscriptionKey(a)} disabled>
+                          {subscriptionKey(a)} (enable {e().harness} in Settings → Subscriptions)
+                        </option>
+                      )}
                     </For>
                     {/* A referenced account that no longer exists stays
                         selectable so the def can be inspected and fixed. */}

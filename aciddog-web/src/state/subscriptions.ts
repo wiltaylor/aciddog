@@ -17,6 +17,16 @@ export function accountsUsableBy(harness: string, accounts: SubmanAccount[]): Su
 
 export const subscriptionKey = (a: SubmanAccount) => `${a.provider}/${a.name}`;
 
+// Accounts whose provider supports the harness but which don't have it
+// enabled yet — shown disabled in pickers so the "toggle it in Settings →
+// Subscriptions" step is discoverable instead of the account just missing.
+export function accountsNeedingEnable(harness: string, accounts: SubmanAccount[]): SubmanAccount[] {
+  const providers = PROVIDERS_FOR_HARNESS[harness] ?? [];
+  return accounts.filter(
+    (a) => (providers as string[]).includes(a.provider) && !accountHarnesses(a).includes(harness),
+  );
+}
+
 // The account a (bare or qualified) ref points at for a harness.
 export function findAccount(
   ref: string,

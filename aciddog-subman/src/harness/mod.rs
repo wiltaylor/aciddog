@@ -271,9 +271,11 @@ fn write_home(id: ProviderId, root: &Path, tok: &Token) -> Result<bool> {
         }
         // Copilot's own files carry more than the token (login state,
         // keyring interplay) — they are swapped whole by swap.rs, never
-        // synthesized field-by-field.
-        ProviderId::Copilot | ProviderId::Zai => {
-            anyhow::bail!("{id} home credentials are swapped as whole files, not written by token")
+        // synthesized field-by-field. Its gho_ token doesn't rotate, so a
+        // sync writing "back" here has nothing to record: quiet no-op.
+        ProviderId::Copilot => Ok(false),
+        ProviderId::Zai => {
+            anyhow::bail!("zai stores no home credentials; write the snapshot apikey instead")
         }
     }
 }
