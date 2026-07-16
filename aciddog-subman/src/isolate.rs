@@ -110,11 +110,21 @@ pub fn materialize(
     meta.last_used_at = store::now_iso();
     store::save_meta(dirs, &meta)?;
 
-    let env_value = root.join(env_dir_rel).display().to_string();
+    let mut env = serde_json::Map::new();
+    env.insert(
+        env_var.to_string(),
+        serde_json::json!(root.join(env_dir_rel).display().to_string()),
+    );
+    // A subscription-launched omp session is pre-credentialed; its
+    // first-run wizard (provider selection etc.) must never gate it —
+    // fresh installs would otherwise open into setup instead of a session.
+    if harness == Some("omp") {
+        env.insert("OMP_SKIP_SETUP".to_string(), serde_json::json!("1"));
+    }
     if json {
         let mut out = serde_json::json!({
             "dir": dir.display().to_string(),
-            "env": { env_var: env_value },
+            "env": env,
             "provider": id.name(),
             "name": name,
         });
@@ -123,7 +133,9 @@ pub fn materialize(
         }
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
-        println!("{env_var}={env_value}");
+        for (key, value) in &env {
+            println!("{key}={}", value.as_str().unwrap_or_default());
+        }
     }
     Ok(())
 }

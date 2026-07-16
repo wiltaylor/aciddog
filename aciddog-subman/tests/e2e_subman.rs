@@ -1176,6 +1176,8 @@ fn materialize_omp_copies_db_and_requires_it() {
     );
     let omp_agent = std::path::PathBuf::from(v["env"]["PI_CODING_AGENT_DIR"].as_str().unwrap());
     assert_eq!(omp_agent, ws.join("omp/.omp/agent"));
+    // Pre-credentialed sessions must never open into omp's setup wizard.
+    assert_eq!(v["env"]["OMP_SKIP_SETUP"], "1");
 
     // The workspace db is a private copy: zai row travels, the global
     // anthropic login was scrubbed and replaced by the account's token.
