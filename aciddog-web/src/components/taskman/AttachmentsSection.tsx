@@ -3,10 +3,10 @@
 // through /api/task/attachment/*; the daemon enforces the 10 MiB cap, names
 // and duplicates — the size guard here just fails fast before encoding.
 
-import { createSignal, For } from 'solid-js';
-import { Download, Paperclip, RefreshCw, Trash2 } from 'lucide-solid';
+import { createSignal, For, Show } from 'solid-js';
+import { Download, FileText, Paperclip, RefreshCw, Trash2, X } from 'lucide-solid';
 
-import { Button } from '@forge/ui';
+import { Button, Input } from '@forge/ui';
 import {
   fileToBase64,
   taskAttachmentAdd,
@@ -14,9 +14,9 @@ import {
   taskAttachmentUpdate,
 } from '../../api/client';
 import type { TaskAttachment, TaskItem } from '../../api/types';
-import { FileTypeIcon } from '../FileBrowser';
+import { CodeEdit, FileTypeIcon } from '../FileBrowser';
 import type { AttachmentCache } from './attachments';
-import { formatSize } from './attachments';
+import { formatSize, textToBase64 } from './attachments';
 import type { Notify } from './notify';
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -29,10 +29,19 @@ interface Props {
   onOpen: (att: TaskAttachment) => void;
 }
 
+// A missing markdown extension is added on save so the viewer/editor treats
+// the new file as markdown.
+function withMarkdownExt(name: string): string {
+  return /\.(md|markdown|mdx)$/i.test(name) ? name : `${name}.md`;
+}
+
 export default function AttachmentsSection(props: Props) {
   let picker: HTMLInputElement | undefined;
   const [replaceTarget, setReplaceTarget] = createSignal<TaskAttachment | null>(null);
   const [busy, setBusy] = createSignal(false);
+  const [creating, setCreating] = createSignal(false);
+  const [newName, setNewName] = createSignal('notes.md');
+  const [newText, setNewText] = createSignal('');
 
   const attachments = () => props.task.attachments ?? [];
 
@@ -101,6 +110,26 @@ export default function AttachmentsSection(props: Props) {
     props.cache.invalidate(att.id);
   };
 
+  const openCreate = () => {
+    setNewName('notes.md');
+    setNewText('');
+    setCreating(true);
+  };
+
+  const saveNew = async () => {
+    const name = withMarkdownExt(newName().trim() || 'notes.md');
+    const text = newText();
+    if (!text.trim()) {
+      props.notify('danger', 'Markdown content is empty');
+      return;
+    }
+    const result = await props.run(
+      () => taskAttachmentAdd(props.task.id, name, 'text/markdown', textToBase64(text)),
+      `Created ${name}`,
+    );
+    if (result !== undefined) setCreating(false);
+  };
+
   return (
     <div class="task-detail-section">
       <div class="eyebrow">Attachments</div>
@@ -147,6 +176,9 @@ export default function AttachmentsSection(props: Props) {
         >
           {busy() ? 'Uploading…' : 'Add file'}
         </Button>
+        <Button variant="ghost" size="sm" icon={FileText} onClick={openCreate}>
+          Add markdown
+        </Button>
       </div>
       <input
         type="file"
@@ -158,6 +190,48 @@ export default function AttachmentsSection(props: Props) {
           e.currentTarget.value = '';
         }}
       />
+
+      <Show when={creating()}>
+        <div class="taskman-modal-backdrop" onClick={() => setCreating(false)}>
+          <div class="taskman-modal attachment-viewer-modal" onClick={(e) => e.stopPropagation()}>
+            <div class="attachment-viewer-head">
+              <div class="attachment-create-name">
+                <Input
+                  placeholder="notes.md"
+                  value={newName()}
+                  onInput={(e: InputEvent) =>
+                    setNewName((e.currentTarget as HTMLInputElement).value)
+                  }
+                />
+              </div>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={!newText().trim()}
+                onClick={() => void saveNew()}
+              >
+                Save
+              </Button>
+              <button
+                class="main-error-x"
+                title="Close"
+                aria-label="Close"
+                onClick={() => setCreating(false)}
+              >
+                <X size={16} strokeWidth={1.5} />
+              </button>
+            </div>
+            <div class="attachment-viewer-body attachment-create-editor">
+              <CodeEdit
+                content=""
+                filename={withMarkdownExt(newName().trim() || 'notes.md')}
+                onChange={setNewText}
+                onSave={() => void saveNew()}
+              />
+            </div>
+          </div>
+        </div>
+      </Show>
     </div>
   );
 }

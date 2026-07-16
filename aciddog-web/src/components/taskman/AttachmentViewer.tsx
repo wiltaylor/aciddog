@@ -13,7 +13,7 @@ import type { TaskAttachment } from '../../api/types';
 import { taskman } from '../../state/taskman';
 import { CodeEdit, CodeView } from '../FileBrowser';
 import type { AttachmentCache } from './attachments';
-import { attachmentKind, formatSize } from './attachments';
+import { attachmentKind, formatSize, textToBase64 } from './attachments';
 import MarkdownView from './MarkdownView';
 import type { Notify } from './notify';
 
@@ -64,7 +64,7 @@ export default function AttachmentViewer(props: Props) {
   const save = async () => {
     const att = props.attachment;
     const result = await taskman.mutate(() =>
-      taskAttachmentUpdate(props.taskId, att.id, { data_base64: btoa(toBinary(draft)) }),
+      taskAttachmentUpdate(props.taskId, att.id, { data_base64: textToBase64(draft) }),
     );
     if (result !== undefined) {
       props.cache.invalidate(att.id);
@@ -201,12 +201,4 @@ export default function AttachmentViewer(props: Props) {
       </div>
     </div>
   );
-}
-
-// UTF-8 → binary string for btoa (which is Latin-1 only).
-function toBinary(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let out = '';
-  for (const b of bytes) out += String.fromCharCode(b);
-  return out;
 }

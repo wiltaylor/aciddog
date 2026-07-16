@@ -3082,6 +3082,13 @@ body.pane-dragging .pane-frame-head {
   color: var(--fg-2);
   font-size: 12px;
 }
+.attachment-create-name {
+  flex: 1;
+  min-width: 0;
+}
+.attachment-create-editor .code-view {
+  min-height: 40vh;
+}
 
 /* Rendered markdown (attachment preview). */
 .markdown-body {

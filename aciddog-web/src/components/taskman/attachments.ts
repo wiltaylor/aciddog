@@ -37,6 +37,14 @@ export function base64ToBlob(data: string, mime: string): Blob {
   return new Blob([bytes], { type: mime || 'application/octet-stream' });
 }
 
+// UTF-8 text → pure base64 (btoa alone is Latin-1 only).
+export function textToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+
 interface CacheEntry {
   key: string; // id + updated_at
   blob: Blob;
