@@ -194,6 +194,17 @@ pub fn release_task_blocking(agent_id: &str, task_id: &str) {
     );
 }
 
+/// Drop a stale recorded session id: a resumed session that died almost
+/// immediately most likely hit a deleted native session ("session not
+/// found") — clearing the mapping lets the next spawn start fresh instead
+/// of failing forever.
+pub fn clear_task_session_blocking(task_id: &str, definition: &str) {
+    let _ = blocking_notify(
+        "task.session.set",
+        json!({"id": task_id, "definition": definition, "session_id": ""}),
+    );
+}
+
 pub fn attach_chat_log_blocking(task_id: &str, log_id: &str) {
     let _ = blocking_notify(
         "task.worklog.attach_chat",

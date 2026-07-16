@@ -18,6 +18,11 @@ pub struct Start<'a> {
     pub agent: Option<&'a str>,
     pub task: Option<&'a str>,
     pub pid: u32,
+    /// Filled with the harness's own session id when the capture identifies
+    /// this session's native transcript. Only used for harnesses whose
+    /// transcript filename IS the session id and which have no richer
+    /// channel (copilot); hooks/extensions cover the rest.
+    pub native_session: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 pub struct Capture {
@@ -47,6 +52,7 @@ impl Capture {
             task: start.task.map(str::to_owned),
             pid: start.pid,
             started_ms,
+            native_session: start.native_session,
         };
         let (tx, rx) = mpsc::channel();
         let handle = thread::spawn(move || run_capture(bundle, metadata, rx));
@@ -78,6 +84,7 @@ struct Metadata {
     task: Option<String>,
     pid: u32,
     started_ms: u128,
+    native_session: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 fn run_capture(bundle: PathBuf, meta: Metadata, rx: mpsc::Receiver<i32>) {
@@ -146,6 +153,16 @@ fn ingest(
     for path in native_candidates(meta) {
         if !source_belongs(&path, meta) {
             continue;
+        }
+        // Copilot has no hook/extension channel to announce its session id,
+        // but its transcript filename IS the id (`session-state/<uuid>.jsonl`)
+        // and this loop just proved the file belongs to this session.
+        if meta.harness == "copilot"
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && let Ok(mut slot) = meta.native_session.lock()
+            && slot.is_none()
+        {
+            *slot = Some(stem.to_string());
         }
         let offset = offsets.entry(path.clone()).or_default();
         let Ok(mut file) = File::open(&path) else {

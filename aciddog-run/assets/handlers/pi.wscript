@@ -68,13 +68,21 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
             args.push(excluded)
         }
     }
+    // `run --resume-session`: pi's --session-id targets an exact project
+    // session id, creating it fresh when the file is gone — resume-or-
+    // create, which is what a task hand-back wants. User session flags win.
+    if ctx.resume_session != "" {
+        if has_flag(args, ["--session", "--session-id", "--continue", "-c", "--resume", "-r"]) {
+            harness::warn("user session flag wins; --resume-session skipped")
+        } else {
+            args.push("--session-id")
+            args.push(ctx.resume_session)
+        }
+    }
     // `run --prompt`: pi starts interactive with trailing positional
     // messages; keep the prompt last.
     if ctx.prompt != "" {
         args.push(ctx.prompt)
-    }
-    if ctx.resume_session != "" {
-        harness::warn("session resume is not supported for this harness; starting fresh")
     }
     Ok(Plan {
         args: args,

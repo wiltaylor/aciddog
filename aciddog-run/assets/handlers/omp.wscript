@@ -92,13 +92,20 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
             args.push(join_comma(keep))
         }
     }
+    // `run --resume-session`: omp resumes by id (full ids beat the prefix
+    // matching). User session flags win.
+    if ctx.resume_session != "" {
+        if has_flag(args, ["--resume", "-r", "--continue", "-c", "--session-dir", "--no-session"]) {
+            harness::warn("user session flag wins; --resume-session skipped")
+        } else {
+            args.push("--resume")
+            args.push(ctx.resume_session)
+        }
+    }
     // `run --prompt`: omp starts interactive with trailing positional
     // messages; keep the prompt last.
     if ctx.prompt != "" {
         args.push(ctx.prompt)
-    }
-    if ctx.resume_session != "" {
-        harness::warn("session resume is not supported for this harness; starting fresh")
     }
     Ok(Plan {
         args: args,

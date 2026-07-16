@@ -45,7 +45,8 @@ pub enum Command {
         #[arg(long)]
         agent_name: Option<String>,
         /// Resume this harness-native session id instead of starting fresh
-        /// (claude only for now; other handlers warn and start fresh)
+        /// (claude --resume, codex resume, copilot/pi --session-id,
+        /// omp --resume; user-passed session flags win)
         #[arg(long)]
         resume_session: Option<String>,
         /// Model to run; the harness handler maps it to the harness's flag

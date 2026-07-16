@@ -92,8 +92,22 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
     if ctx.prompt != "" {
         args.push(ctx.prompt)
     }
+    // `run --resume-session`: `codex resume <uuid>` accepts the same
+    // options/prompt as the main TUI, so the subcommand + id go in front
+    // and everything else stays. User resume args win.
     if ctx.resume_session != "" {
-        harness::warn("session resume is not supported for this harness; starting fresh")
+        let user_resume = has_flag(args, ["--last"])
+        for a in ctx.user_args {
+            if a == "resume" {
+                user_resume = true
+            }
+        }
+        if user_resume {
+            harness::warn("user resume args win; --resume-session skipped")
+        } else {
+            args.insert(0, "resume")
+            args.insert(1, ctx.resume_session)
+        }
     }
     Ok(Plan {
         args: args,

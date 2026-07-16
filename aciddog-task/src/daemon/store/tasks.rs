@@ -712,14 +712,16 @@ impl Store {
 
     /// Record the harness-native session id an agent definition used on
     /// this task, so a later spawn of the same definition can resume it.
+    /// An empty session_id clears the mapping (a resumed spawn that failed
+    /// on a stale id retires it this way).
     pub fn set_agent_session(
         &mut self,
         id: &str,
         definition: &str,
         session_id: &str,
     ) -> Result<Task> {
-        if definition.trim().is_empty() || session_id.trim().is_empty() {
-            return Err(invalid("definition and session_id must not be empty"));
+        if definition.trim().is_empty() {
+            return Err(invalid("definition must not be empty"));
         }
         let t = self
             .state
@@ -727,11 +729,18 @@ impl Store {
             .iter_mut()
             .find(|t| t.id == id)
             .ok_or_else(|| not_found(format!("no task '{id}'")))?;
-        if t.agent_sessions.get(definition).map(String::as_str) == Some(session_id) {
+        let changed = if session_id.trim().is_empty() {
+            t.agent_sessions.remove(definition).is_some()
+        } else if t.agent_sessions.get(definition).map(String::as_str) == Some(session_id) {
+            false
+        } else {
+            t.agent_sessions
+                .insert(definition.to_string(), session_id.to_string());
+            true
+        };
+        if !changed {
             return Ok(t.clone());
         }
-        t.agent_sessions
-            .insert(definition.to_string(), session_id.to_string());
         t.updated_at = now_iso();
         let task = t.clone();
         self.emit("task.updated", json!({"task": task}));

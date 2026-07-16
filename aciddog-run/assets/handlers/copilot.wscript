@@ -43,14 +43,21 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
             }
         }
     }
+    // `run --resume-session`: copilot resumes an existing session by exact
+    // id with --session-id. User session flags win.
+    if ctx.resume_session != "" {
+        if has_flag(args, ["--session-id", "--resume", "-r", "--continue"]) {
+            harness::warn("user session flag wins; --resume-session skipped")
+        } else {
+            args.push("--session-id")
+            args.push(ctx.resume_session)
+        }
+    }
     // `run --prompt`: -i/--interactive starts interactive mode and runs the
     // prompt (-p/--prompt would exit after completion instead).
     if ctx.prompt != "" {
         args.push("--interactive")
         args.push(ctx.prompt)
-    }
-    if ctx.resume_session != "" {
-        harness::warn("session resume is not supported for this harness; starting fresh")
     }
     Ok(Plan {
         args: args,

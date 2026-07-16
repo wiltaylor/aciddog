@@ -866,21 +866,63 @@ mod tests {
     }
 
     #[test]
-    fn claude_resumes_a_previous_session() {
+    fn every_harness_resumes_a_previous_session() {
         let tmp = tempfile::tempdir().unwrap();
+
+        // claude: --resume <uuid>.
         let p = plan_resume(&embedded("claude"), tmp.path(), &[], "sess-uuid-1");
         let i = p.args.iter().position(|a| a == "--resume").unwrap();
         assert_eq!(p.args[i + 1], "sess-uuid-1");
 
-        // User resume flags win.
-        let user = vec!["--continue".to_string()];
-        let p = plan_resume(&embedded("claude"), tmp.path(), &user, "sess-uuid-1");
-        assert!(!p.args.iter().any(|a| a == "--resume"));
+        // codex: the `resume <uuid>` subcommand goes in front; the injected
+        // bypass flag and everything else stay behind it.
+        let p = plan_resume(&embedded("codex"), tmp.path(), &[], "sess-uuid-1");
+        assert_eq!(p.args[0], "resume");
+        assert_eq!(p.args[1], "sess-uuid-1");
+        assert!(
+            p.args
+                .iter()
+                .any(|a| a == "--dangerously-bypass-approvals-and-sandbox")
+        );
 
-        // Harnesses without resume support start fresh (warn only).
-        for name in ["codex", "copilot", "pi", "omp"] {
-            let p = plan_resume(&embedded(name), tmp.path(), &[], "sess-uuid-1");
-            assert!(!p.args.iter().any(|a| a.contains("resume")), "{name}");
+        // copilot: --session-id <id> resumes by exact id.
+        let p = plan_resume(&embedded("copilot"), tmp.path(), &[], "sess-uuid-1");
+        let i = p.args.iter().position(|a| a == "--session-id").unwrap();
+        assert_eq!(p.args[i + 1], "sess-uuid-1");
+
+        // pi: --session-id <id> resumes the exact project session (or
+        // recreates it when the file is gone — resume-or-create).
+        let p = plan_resume(&embedded("pi"), tmp.path(), &[], "sess-uuid-1");
+        let i = p.args.iter().position(|a| a == "--session-id").unwrap();
+        assert_eq!(p.args[i + 1], "sess-uuid-1");
+
+        // omp: --resume <id>.
+        let p = plan_resume(&embedded("omp"), tmp.path(), &[], "sess-uuid-1");
+        let i = p.args.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(p.args[i + 1], "sess-uuid-1");
+    }
+
+    #[test]
+    fn user_session_flags_beat_resume_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, user_flag) in [
+            ("claude", "--continue"),
+            ("copilot", "--continue"),
+            ("pi", "--continue"),
+            ("omp", "--continue"),
+        ] {
+            let user = vec![user_flag.to_string()];
+            let p = plan_resume(&embedded(name), tmp.path(), &user, "sess-uuid-1");
+            assert!(
+                !p.args.iter().any(|a| a == "sess-uuid-1"),
+                "{name}: {:?}",
+                p.args
+            );
+        }
+        // codex: an explicit `resume` positional or --last wins.
+        for user_args in [vec!["resume".to_string()], vec!["--last".to_string()]] {
+            let p = plan_resume(&embedded("codex"), tmp.path(), &user_args, "sess-uuid-1");
+            assert!(!p.args.iter().any(|a| a == "sess-uuid-1"), "{:?}", p.args);
         }
     }
 }

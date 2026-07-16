@@ -291,12 +291,17 @@ fn run_host(
         anyhow::bail!("task-owned agent could not register and claim its ticket");
     }
 
+    // The harness's own session id, filled by whichever channel reveals it
+    // first: hook payloads (claude/codex), the pi/omp extension, or the
+    // chatlog capture matching copilot's transcript file.
+    let native_session = Arc::new(std::sync::Mutex::new(None));
     let chat_log = chatlog::Capture::start(chatlog::Start {
         harness,
         cwd: &session_cwd,
         agent: agent_name,
         task: task_activation.as_ref().and_then(|a| a.task.as_deref()),
         pid,
+        native_session: Arc::clone(&native_session),
     });
     if let (Some(capture), Some(task)) = (
         chat_log.as_ref(),
@@ -319,6 +324,7 @@ fn run_host(
         }
     }
 
+    let harness_started = std::time::Instant::now();
     let pty_session = match pty::spawn(&bin, &plan.args, pty::size(rows, cols), &envs) {
         Ok(session) => session,
         Err(error) => {
@@ -374,7 +380,6 @@ fn run_host(
         Arc::clone(&master),
         Arc::clone(&emu),
     ));
-    let native_session = Arc::new(std::sync::Mutex::new(None));
     let shared = session::SessionShared {
         emu: Arc::clone(&emu),
         pty_writer: Arc::clone(&pty_writer),
@@ -551,6 +556,21 @@ fn run_host(
         if handle.is_finished() {
             let _ = handle.join();
         }
+    }
+    // A resumed session that failed almost immediately most likely hit a
+    // stale native session id (deleted transcript, recreated worktree):
+    // retire the recorded id so the next spawn starts fresh instead of
+    // failing forever. A freshly captured id means the resume DID load.
+    if params.resume_session.is_some()
+        && status.exit_code() != 0
+        && harness_started.elapsed() < std::time::Duration::from_secs(10)
+        && native_session.lock().map(|slot| slot.is_none()).unwrap_or(false)
+        && let Some(act) = &task_activation
+        && let (Some(task), Some(definition)) = (&act.task, agent_name)
+    {
+        tracing::warn!(task = %task, definition = %definition,
+            "resumed session died on startup; clearing the stale session id");
+        taskbridge::clear_task_session_blocking(task, definition);
     }
     // Task-owned sessions conditionally release their ticket before their
     // registration goes offline; manual task agents only deregister.
