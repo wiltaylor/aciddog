@@ -306,6 +306,7 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let description = p_str(&params, "description").unwrap_or_default();
             let transitions = p_nullable_str_vec(&params, "transitions")?.flatten();
             let agent = p_str(&params, "agent");
+            let script = p_str(&params, "script");
             let max_tasks = p_u64(&params, "max_tasks").map(|m| m as u32);
             let col = shared.mutate(|s| {
                 s.create_column(
@@ -315,6 +316,7 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
                     description.clone(),
                     transitions.clone(),
                     agent.clone(),
+                    script.clone(),
                     max_tasks,
                 )
             })?;
@@ -323,10 +325,12 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
         "column.update" => {
             let id = p_str_req(&params, "id")?;
             let order = p_u64(&params, "order").map(|o| o as u32);
-            // `transitions: null` / `agent: null` / `max_tasks: null` clear;
+            // `transitions: null` / `agent: null` / `script: null` /
+            // `max_tasks: null` clear;
             // absent leaves alone.
             let transitions = p_nullable_str_vec(&params, "transitions")?;
             let agent = p_nullable_str(&params, "agent");
+            let script = p_nullable_str(&params, "script");
             let max_tasks = params
                 .get("max_tasks")
                 .map(|v| v.as_u64().map(|m| m as u32));
@@ -338,6 +342,7 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
                     transitions.clone(),
                     order,
                     agent.clone(),
+                    script.clone(),
                     max_tasks,
                 )
             })?;

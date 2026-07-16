@@ -6,6 +6,8 @@ use crate::config::HarnessOverrides;
 /// Screen-content classification rules for one harness. Matched against the
 /// bottom rows of the live screen, where prompts, spinners and dialogs live.
 pub struct RuleSet {
+    /// Occurrence-triggered errors matched against newly emitted PTY text.
+    pub output_errors: Vec<Regex>,
     pub blocked: Vec<Regex>,
     pub busy: Vec<Regex>,
     pub idle: Vec<Regex>,
@@ -91,6 +93,7 @@ pub fn ruleset_from(
             .collect()
     };
     let set = RuleSet {
+        output_errors: compile(&rules.errors),
         blocked: compile(&rules.blocked),
         busy: compile(&rules.busy),
         idle: compile(&rules.idle),
@@ -116,6 +119,7 @@ pub fn ruleset_from(
 /// Generic rules for harnesses without a handler script.
 pub fn fallback(overrides: Option<&HarnessOverrides>) -> RuleSet {
     let set = RuleSet {
+        output_errors: vec![],
         blocked: rx(&[r"Do you want", r"\[y/N\]", r"\(y/n\)", r"❯\s+1\."]),
         busy: rx(&[r"esc to interrupt"]),
         idle: rx(&[r"[$❯>›]\s*$"]),

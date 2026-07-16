@@ -4,7 +4,7 @@
 //! stream (`/api/events` + `/api/ws`) and the VNC widget are forge-server's.
 //! Everything here requires a valid forge JWT (via [`AuthUser`]) except health.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,6 +44,8 @@ pub struct AppState {
     pub taskd_available: tokio::sync::watch::Receiver<bool>,
     pub agent_supervisor: Arc<tokio::sync::Mutex<AgentSupervisorState>>,
     pub agent_supervisor_notify: Arc<tokio::sync::Notify>,
+    /// Task+column keys with a column script currently running.
+    pub script_runs: Arc<tokio::sync::Mutex<HashSet<String>>>,
 }
 
 #[derive(Default)]
@@ -89,6 +91,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/workspace/agent_def/save", post(agent_def_save))
         .route("/api/workspace/agent_def/delete", post(agent_def_delete))
+        .route("/api/workspace/script_def/save", post(script_def_save))
+        .route("/api/workspace/script_def/delete", post(script_def_delete))
         .route(
             "/api/workspace/package/add",
             post(crate::pkg_sync::package_add_handler),
@@ -171,6 +175,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pkg/promote", post(pkg::promote_handler))
         .route("/api/pkg/draft/repos", get(crate::pkgdraft::repos_handler))
         .route(
+            "/api/pkg/draft/github/owners",
+            get(crate::pkgdraft::github_owners_handler),
+        )
+        .route(
+            "/api/pkg/draft/repo",
+            post(crate::pkgdraft::repo_connect_handler),
+        )
+        .route(
             "/api/pkg/draft/ensure",
             post(crate::pkgdraft::ensure_handler),
         )
@@ -193,8 +205,48 @@ pub fn router(state: AppState) -> Router {
             post(crate::pkgdraft::package_new_handler),
         )
         .route(
+            "/api/pkg/draft/package",
+            post(crate::pkgdraft::package_save_handler),
+        )
+        .route(
+            "/api/pkg/draft/package/delete",
+            post(crate::pkgdraft::package_delete_handler),
+        )
+        .route(
             "/api/pkg/draft/item/add",
             post(crate::pkgdraft::item_add_handler),
+        )
+        .route(
+            "/api/pkg/draft/item",
+            get(crate::pkgdraft::item_get_handler),
+        )
+        .route(
+            "/api/pkg/draft/item",
+            post(crate::pkgdraft::item_save_handler),
+        )
+        .route(
+            "/api/pkg/draft/item/delete",
+            post(crate::pkgdraft::item_delete_handler),
+        )
+        .route(
+            "/api/pkg/draft/skill/tree",
+            get(crate::pkgdraft::skill_tree_handler),
+        )
+        .route(
+            "/api/pkg/draft/skill/file",
+            get(crate::pkgdraft::skill_file_get_handler),
+        )
+        .route(
+            "/api/pkg/draft/skill/file",
+            post(crate::pkgdraft::skill_file_save_handler),
+        )
+        .route(
+            "/api/pkg/draft/skill/folder",
+            post(crate::pkgdraft::skill_folder_create_handler),
+        )
+        .route(
+            "/api/pkg/draft/skill/delete",
+            post(crate::pkgdraft::skill_path_delete_handler),
         )
         .route("/api/pkg/draft/push", post(crate::pkgdraft::push_handler))
         .route("/api/pkg/available", get(pkg::available_handler))
@@ -506,14 +558,33 @@ pub(crate) fn agent_defs(
         .agents)
 }
 
+pub(crate) fn script_defs(
+    state: &AppState,
+    workspace_id: &str,
+) -> Result<Vec<crate::workspace_store::ScriptDef>, ApiError> {
+    let root = state
+        .sessions
+        .workspace_root(workspace_id)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {workspace_id}")))?;
+    if !root.join("workspace.wcl").is_file() {
+        return Ok(Vec::new());
+    }
+    Ok(crate::workspace_store::read(&root)
+        .map_err(|e| ApiError::internal(format!("read workspace.wcl: {e:#}")))?
+        .scripts)
+}
+
 async fn workspace_agents(
     _auth: AuthUser,
     State(state): State<AppState>,
     Query(query): Query<WorkspaceAgentsQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let defs = agent_defs(&state, &query.workspace_id)?;
+    let scripts = script_defs(&state, &query.workspace_id)?;
     let sessions = runner_sessions(&state, &query.workspace_id).await?;
-    Ok(Json(json!({"defs": defs, "sessions": sessions})))
+    Ok(Json(
+        json!({"defs": defs, "scripts": scripts, "sessions": sessions}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -976,6 +1047,87 @@ async fn agent_def_delete(
     let _ = crate::memory::revoke_agent(&state.cfg, &workspace_id, &agent_name).await;
     state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
+}
+
+#[derive(Deserialize)]
+struct ScriptDefSaveReq {
+    workspace_id: String,
+    name: String,
+    command: String,
+    #[serde(default = "default_script_timeout_secs")]
+    timeout_secs: u64,
+    #[serde(default)]
+    prev_name: Option<String>,
+}
+
+fn default_script_timeout_secs() -> u64 {
+    crate::workspace_store::DEFAULT_SCRIPT_TIMEOUT_SECS
+}
+
+async fn script_def_save(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<ScriptDefSaveReq>,
+) -> Result<Json<Value>, ApiError> {
+    if !crate::workspace_store::valid_slug(&req.name) {
+        return Err(ApiError::bad_request(
+            "script name must be a kebab-case slug (lowercase letters, digits, hyphens)",
+        ));
+    }
+    if req.command.trim().is_empty() || req.command.len() > 4096 {
+        return Err(ApiError::bad_request(
+            "script command must be 1-4096 characters",
+        ));
+    }
+    if !(1..=86_400).contains(&req.timeout_secs) {
+        return Err(ApiError::bad_request(
+            "script timeout_secs must be between 1 and 86400",
+        ));
+    }
+    let root = state
+        .sessions
+        .workspace_root(&req.workspace_id)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
+    let def = crate::workspace_store::ScriptDef {
+        name: req.name,
+        command: req.command.trim_end().to_string(),
+        timeout_secs: req.timeout_secs,
+    };
+    let prev_name = req.prev_name;
+    let scripts = tokio::task::spawn_blocking(move || {
+        crate::workspace_store::upsert_script(&root, def, prev_name.as_deref())?;
+        Ok::<_, anyhow::Error>(crate::workspace_store::read(&root)?.scripts)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("save script: {e}")))?
+    .map_err(|e| ApiError::bad_request(format!("save script: {e:#}")))?;
+    Ok(Json(json!({"scripts": scripts})))
+}
+
+#[derive(Deserialize)]
+struct ScriptDefDeleteReq {
+    workspace_id: String,
+    name: String,
+}
+
+async fn script_def_delete(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<ScriptDefDeleteReq>,
+) -> Result<Json<Value>, ApiError> {
+    let root = state
+        .sessions
+        .workspace_root(&req.workspace_id)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
+    let name = req.name;
+    let scripts = tokio::task::spawn_blocking(move || {
+        crate::workspace_store::delete_script(&root, &name)?;
+        Ok::<_, anyhow::Error>(crate::workspace_store::read(&root)?.scripts)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("delete script: {e}")))?
+    .map_err(|e| ApiError::bad_request(format!("delete script: {e:#}")))?;
+    Ok(Json(json!({"scripts": scripts})))
 }
 
 #[derive(Deserialize)]

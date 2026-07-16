@@ -1,5 +1,5 @@
-//! Per-session credential isolation. `materialize` builds a session-private
-//! config dir for an account — a symlink farm over the real config dir
+//! Credential-workspace isolation. `materialize` builds a private config dir
+//! for an account — a symlink farm over the real config dir
 //! (settings, plugins, sessions, …) plus real 0600 copies of the account's
 //! credential files — and prints the env var that points the harness at it.
 //! `collect` copies refreshed credentials back into the snapshot on session
@@ -7,8 +7,9 @@
 //! active one, so a later `switch` sync-back can't clobber newer tokens).
 //!
 //! The global active pointer is untouched: any number of sessions can run
-//! any mix of accounts concurrently. Same-account sessions each get their
-//! own dir; collects serialize on the store flock, last write wins.
+//! any mix of accounts concurrently. Callers may share one materialized
+//! workspace between same-account sessions so token refreshes are immediate;
+//! collects serialize on the store flock.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

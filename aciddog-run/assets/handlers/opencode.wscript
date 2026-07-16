@@ -72,6 +72,7 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
 
 fn rules() -> Rules {
     Rules {
+        errors: [],
         blocked: ["[Pp]ermission", "❯\\s+1\\.", "Yes.*No"],
         busy: ["esc.*interrupt", "working"],
         idle: ["^\\s*>\\s*$"],

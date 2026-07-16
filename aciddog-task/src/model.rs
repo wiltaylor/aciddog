@@ -102,6 +102,10 @@ pub struct Column {
     /// id, so same-named columns on other boards keep their own agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Workspace script-definition name run when a task enters this column.
+    /// Mutually exclusive with `agent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
     /// Optional WIP limit: a task entering the column (move, create,
     /// reassign) beyond this count waits in a queued state until a slot
     /// frees up. Tasks already present are never evicted by a lowered limit.
@@ -450,6 +454,7 @@ mod tests {
             description: "Actively being worked on.".into(),
             transitions: Some(vec!["c-2".into()]),
             agent: None,
+            script: None,
             max_tasks: None,
         };
         let v = serde_json::to_value(&col).unwrap();

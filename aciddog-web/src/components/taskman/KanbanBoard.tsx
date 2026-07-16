@@ -145,6 +145,11 @@ export default function KanbanBoard(props: {
                     @{col.agent}
                   </span>
                 </Show>
+                <Show when={col.script}>
+                  <span class="kanban-col-agent" title="Script run when tasks enter this column">
+                    ${col.script}
+                  </span>
+                </Show>
                 <span
                   class="kanban-col-count col-mono"
                   classList={{

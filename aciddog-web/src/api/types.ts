@@ -108,6 +108,12 @@ export interface AgentDef {
   pinned: boolean;
 }
 
+export interface ScriptDef {
+  name: string;
+  command: string;
+  timeout_secs?: number;
+}
+
 export interface VaultGrant {
   vault: string;
   access: 'read' | 'write';
@@ -122,6 +128,7 @@ export interface MemoryVault {
 
 export interface WorkspaceAgentsResponse {
   defs: AgentDef[];
+  scripts: ScriptDef[];
   sessions: RunnerSession[];
 }
 
@@ -383,6 +390,9 @@ export interface TaskColumn {
   // unbound column unassigns the card (board-scoped; same-named columns
   // elsewhere keep their own).
   agent?: string | null;
+  // Script-definition run when the task enters this column. Mutually
+  // exclusive with agent.
+  script?: string | null;
   // Optional WIP limit: a card entering a full column waits queued
   // (queued_at set) until a slot frees, then dequeues FIFO.
   max_tasks?: number | null;
@@ -630,6 +640,7 @@ export interface PkgDraftPackage {
   error?: string | null;
   version?: string | null;
   description?: string | null;
+  license?: string | null;
   skills: PkgDraftItem[];
   agents: PkgDraftItem[];
   commands: PkgDraftItem[];
@@ -637,6 +648,24 @@ export interface PkgDraftPackage {
   hooks: PkgDraftItem[];
   settings: PkgDraftItem[];
   depends: { pkg: string; version?: string | null }[];
+}
+
+export interface PkgDraftItemContent {
+  content: string;
+  filename: string;
+  event?: string | null;
+  scope?: string | null;
+}
+
+export interface PkgSkillEntry {
+  path: string;
+  kind: 'file' | 'folder';
+  size?: number | null;
+}
+
+export interface PkgGithubOwner {
+  login: string;
+  kind: 'user' | 'organization';
 }
 
 export interface PkgDraftTree {

@@ -43,6 +43,21 @@ pub struct AgentDef {
     pub pinned: bool,
 }
 
+pub const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 600;
+
+fn default_script_timeout() -> u64 {
+    DEFAULT_SCRIPT_TIMEOUT_SECS
+}
+
+/// A deterministic shell command bound to a task-board column.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScriptDef {
+    pub name: String,
+    pub command: String,
+    #[serde(default = "default_script_timeout")]
+    pub timeout_secs: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VaultGrant {
     /// `global/<name>` or `workspace/<name>`.
@@ -140,6 +155,7 @@ pub struct StoredWorkspace {
     pub name: String,
     pub root: PathBuf,
     pub agents: Vec<AgentDef>,
+    pub scripts: Vec<ScriptDef>,
     pub vaults: Vec<VaultDef>,
     pub repos: Vec<RepoDef>,
     pub packages: Vec<PackageDecl>,
@@ -208,10 +224,78 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
         name,
         root: root.to_path_buf(),
         agents: read_agents(&doc, &config),
+        scripts: read_scripts(&doc, &config),
         vaults: read_vaults(&doc, &config),
         repos: read_repos(&doc, &config),
         packages: read_packages(&doc, &config),
     })
+}
+
+fn as_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::U8(v) => Some(u64::from(*v)),
+        Value::U16(v) => Some(u64::from(*v)),
+        Value::U32(v) => Some(u64::from(*v)),
+        Value::U64(v) => Some(*v),
+        Value::Usize(v) => u64::try_from(*v).ok(),
+        Value::I8(v) => u64::try_from(*v).ok(),
+        Value::I16(v) => u64::try_from(*v).ok(),
+        Value::I32(v) => u64::try_from(*v).ok(),
+        Value::I64(v) => u64::try_from(*v).ok(),
+        Value::Isize(v) => u64::try_from(*v).ok(),
+        Value::I128(v) => u64::try_from(*v).ok(),
+        Value::U128(v) => u64::try_from(*v).ok(),
+        _ => None,
+    }
+}
+
+fn read_scripts(doc: &Document, config: &Path) -> Vec<ScriptDef> {
+    let mut scripts = Vec::new();
+    for block in doc.blocks().filter(|b| b.kind() == "script") {
+        let Some(name) = block
+            .labels()
+            .ok()
+            .and_then(|labels| labels.into_iter().next())
+            .as_ref()
+            .and_then(as_string)
+        else {
+            tracing::warn!(path = %config.display(), "skipping script block without a name label");
+            continue;
+        };
+        if !valid_slug(&name) || scripts.iter().any(|s: &ScriptDef| s.name == name) {
+            tracing::warn!(path = %config.display(), script = %name, "skipping invalid or duplicate script definition");
+            continue;
+        }
+        let command = block
+            .field("command")
+            .and_then(|field| field.value().ok())
+            .and_then(as_string)
+            .map(|value| value.trim_end_matches('\n').to_string());
+        let Some(command) = command.filter(|command| !command.trim().is_empty()) else {
+            tracing::warn!(path = %config.display(), script = %name, "skipping script: missing command");
+            continue;
+        };
+        let timeout_secs = match block.field("timeout") {
+            None => DEFAULT_SCRIPT_TIMEOUT_SECS,
+            Some(field) => {
+                let Some(timeout) = field.value().ok().and_then(as_u64) else {
+                    tracing::warn!(path = %config.display(), script = %name, "skipping script: timeout must be an integer");
+                    continue;
+                };
+                timeout
+            }
+        };
+        if !(1..=86_400).contains(&timeout_secs) {
+            tracing::warn!(path = %config.display(), script = %name, "skipping script: timeout must be 1-86400 seconds");
+            continue;
+        }
+        scripts.push(ScriptDef {
+            name,
+            command,
+            timeout_secs,
+        });
+    }
+    scripts
 }
 
 /// Parse the top-level `agent "<name>" { … }` blocks. An invalid block warns
@@ -459,6 +543,7 @@ pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
         name: display.to_string(),
         root,
         agents: Vec::new(),
+        scripts: Vec::new(),
         vaults: Vec::new(),
         repos: Vec::new(),
         packages: Vec::new(),
@@ -549,6 +634,17 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         content.push_str("}\n");
     }
+    for script in &ws.scripts {
+        content.push_str(&format!(
+            "\nscript \"{}\" {{\n  command = {}\n",
+            script.name,
+            quote(&script.command)
+        ));
+        if script.timeout_secs != DEFAULT_SCRIPT_TIMEOUT_SECS {
+            content.push_str(&format!("  timeout = {}\n", script.timeout_secs));
+        }
+        content.push_str("}\n");
+    }
     let path = ws.root.join("workspace.wcl");
     let tmp = ws.root.join(".workspace.wcl.tmp");
     std::fs::write(&tmp, content)?;
@@ -559,14 +655,15 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
 /// Rewrite only the identity, preserving the agent, repo and package
 /// definitions on disk (the in-memory `Workspace` doesn't carry the agents).
 pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
-    let (agents, vaults, repos, packages) = read(root)
-        .map(|ws| (ws.agents, ws.vaults, ws.repos, ws.packages))
+    let (agents, scripts, vaults, repos, packages) = read(root)
+        .map(|ws| (ws.agents, ws.scripts, ws.vaults, ws.repos, ws.packages))
         .unwrap_or_default();
     write(&StoredWorkspace {
         id: id.to_string(),
         name: name.to_string(),
         root: root.to_path_buf(),
         agents,
+        scripts,
         vaults,
         repos,
         packages,
@@ -637,6 +734,30 @@ pub fn delete_agent(root: &Path, name: &str) -> Result<()> {
     ws.agents.retain(|a| a.name != name);
     if ws.agents.len() == before {
         bail!("no agent named \"{name}\"");
+    }
+    write(&ws)
+}
+
+pub fn upsert_script(root: &Path, def: ScriptDef, prev_name: Option<&str>) -> Result<()> {
+    let mut ws = read(root)?;
+    let prev = prev_name.unwrap_or(&def.name);
+    if def.name != prev && ws.scripts.iter().any(|script| script.name == def.name) {
+        bail!("a script named \"{}\" already exists", def.name);
+    }
+    match ws.scripts.iter_mut().find(|script| script.name == prev) {
+        Some(slot) => *slot = def,
+        None if prev_name.is_some() => bail!("no script named \"{prev}\""),
+        None => ws.scripts.push(def),
+    }
+    write(&ws)
+}
+
+pub fn delete_script(root: &Path, name: &str) -> Result<()> {
+    let mut ws = read(root)?;
+    let before = ws.scripts.len();
+    ws.scripts.retain(|script| script.name != name);
+    if ws.scripts.len() == before {
+        bail!("no script named \"{name}\"");
     }
     write(&ws)
 }
@@ -903,6 +1024,53 @@ mod tests {
         delete_agent(&ws.root, "helper").unwrap();
         assert_eq!(read(&ws.root).unwrap().agents.len(), 1);
         assert!(delete_agent(&ws.root, "helper").is_err());
+    }
+
+    #[test]
+    fn script_definitions_round_trip_rename_and_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = create(temp.path(), "Scripts").unwrap();
+        ws.scripts = vec![ScriptDef {
+            name: "lint".into(),
+            command: "printf '%s\\n' \"quoted\"\ncargo clippy".into(),
+            timeout_secs: 90,
+        }];
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().scripts, ws.scripts);
+
+        let renamed = ScriptDef {
+            name: "check".into(),
+            command: "cargo test".into(),
+            timeout_secs: DEFAULT_SCRIPT_TIMEOUT_SECS,
+        };
+        upsert_script(&ws.root, renamed.clone(), Some("lint")).unwrap();
+        assert_eq!(read(&ws.root).unwrap().scripts, vec![renamed]);
+        write_identity(&ws.root, &ws.id, "Renamed").unwrap();
+        assert_eq!(read(&ws.root).unwrap().scripts.len(), 1);
+        delete_script(&ws.root, "check").unwrap();
+        assert!(read(&ws.root).unwrap().scripts.is_empty());
+        assert!(delete_script(&ws.root, "check").is_err());
+    }
+
+    #[test]
+    fn invalid_script_blocks_are_skipped() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Scripts").unwrap();
+        let path = ws.root.join("workspace.wcl");
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(
+            "\nscript \"good\" { command = \"true\" }\n\
+             script \"good\" { command = \"duplicate\" }\n\
+             script \"Bad Name\" { command = \"true\" }\n\
+             script \"missing\" {}\n\
+             script \"slow\" { command = \"true\" timeout = 0 }\n\
+             script \"typed-wrong\" { command = \"true\" timeout = \"fast\" }\n",
+        );
+        std::fs::write(path, source).unwrap();
+        let scripts = read(&ws.root).unwrap().scripts;
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0].name, "good");
+        assert_eq!(scripts[0].timeout_secs, DEFAULT_SCRIPT_TIMEOUT_SECS);
     }
 
     #[test]

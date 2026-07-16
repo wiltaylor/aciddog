@@ -1,19 +1,9 @@
 import { createSignal, onCleanup, Show } from 'solid-js';
-import {
-  ArrowLeft,
-  Blocks,
-  Brain,
-  GitBranch,
-  KeyRound,
-  Lock,
-  SquareKanban,
-  Wrench,
-} from 'lucide-solid';
+import { ArrowLeft, Blocks, Brain, KeyRound, Lock, SquareKanban, Wrench } from 'lucide-solid';
 
 import { Toast } from '@forge/ui';
 import type { createSessionStore } from '../state/session';
 import HarnessesPanel from './pkg/HarnessesPanel';
-import ReposPanel from './pkg/ReposPanel';
 import PackagesPanel from './pkg/PackagesPanel';
 import SubscriptionsPanel from './subman/SubscriptionsPanel';
 import GitCredentialsPanel from './gitcred/GitCredentialsPanel';
@@ -23,7 +13,7 @@ import MemoryVaultsPanel from './memory/MemoryVaultsPanel';
 type Session = ReturnType<typeof createSessionStore>;
 
 export type SettingsPage =
-  'packages' | 'harnesses' | 'repos' | 'subscriptions' | 'gitcreds' | 'taskdefaults' | 'memory';
+  'packages' | 'harnesses' | 'subscriptions' | 'gitcreds' | 'taskdefaults' | 'memory';
 
 // Full-screen Settings: left nav, content on the right. Backed by aciddog-pkg
 // and aciddog-subman through the bridge's /api/pkg/* and /api/subman/* routes.
@@ -59,8 +49,8 @@ export default function Settings(props: {
         <h1>Settings</h1>
       </div>
 
-      {/* The Packages page hosts the authoring tree+editor: give it the full
-          viewport width instead of the readable-column cap. */}
+      {/* The Packages page hosts the repository/package workshop: give it the
+          full viewport width instead of the readable-column cap. */}
       <div class="settings-layout" classList={{ 'is-wide': page() === 'packages' }}>
         <nav class="settings-nav">
           <div class="eyebrow">Packages</div>
@@ -72,9 +62,6 @@ export default function Settings(props: {
             onClick={() => setPage('harnesses')}
           >
             <Wrench size={14} strokeWidth={1.5} /> Harnesses
-          </a>
-          <a classList={{ 'is-active': page() === 'repos' }} onClick={() => setPage('repos')}>
-            <GitBranch size={14} strokeWidth={1.5} /> Repositories
           </a>
           <div class="eyebrow">Accounts</div>
           <a
@@ -105,9 +92,6 @@ export default function Settings(props: {
           </Show>
           <Show when={page() === 'harnesses'}>
             <HarnessesPanel notify={notify} />
-          </Show>
-          <Show when={page() === 'repos'}>
-            <ReposPanel notify={notify} />
           </Show>
           <Show when={page() === 'subscriptions'}>
             <SubscriptionsPanel session={props.session} notify={notify} onClose={props.onClose} />

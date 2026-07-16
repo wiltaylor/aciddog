@@ -63,9 +63,8 @@ pub enum Command {
         #[arg(long, conflicts_with = "name")]
         all: bool,
     },
-    /// Materialize an account's credentials into a session-private config
-    /// dir for per-session isolation (claude/openai only); prints the env
-    /// var pointing the harness at it
+    /// Materialize an account's credentials into a private config workspace
+    /// (claude/openai only); prints the environment variable pointing at it
     Materialize {
         provider: String,
         name: String,

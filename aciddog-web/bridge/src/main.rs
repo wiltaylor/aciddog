@@ -57,6 +57,7 @@ async fn main() -> Result<()> {
     tracing::info!(addr = %cfg.addr, shell = %cfg.shell, "starting bridge");
     tracing::info!(
         aciddog_run = %cfg.aciddog_run_bin,
+        aciddog_task = %cfg.aciddog_task_bin,
         aciddog_pkg = %cfg.pkg_bin.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "(PATH lookup)".into()),
         "helper binaries"
     );
@@ -106,8 +107,8 @@ async fn main() -> Result<()> {
 
     // Task manager: follow the aciddog-task daemon and re-publish its change
     // events on the bus (`task_changed`); availability feeds /api/task/info.
-    // Column-agent auto-assignments detected in the event stream travel over
-    // `dispatch` to a worker spawned below (it needs the full AppState).
+    // Column automation detected in the event stream travels over `dispatch`
+    // to a worker spawned below (it needs the full AppState).
     let (taskd_tx, taskd_available) = tokio::sync::watch::channel(false);
     let agent_supervisor_notify = Arc::new(tokio::sync::Notify::new());
     let (dispatch_tx, mut dispatch_rx) =
@@ -130,15 +131,27 @@ async fn main() -> Result<()> {
         taskd_available,
         agent_supervisor: Arc::new(tokio::sync::Mutex::new(Default::default())),
         agent_supervisor_notify,
+        script_runs: Arc::new(tokio::sync::Mutex::new(Default::default())),
     };
 
-    // Column-agent auto-dispatch: an unassigned ticket entering a column with
-    // an agent binding gets that definition launched onto it.
+    // Column automation: agent dispatch remains serialized; scripts spawn
+    // independently so a long compile never stalls subsequent entries.
     {
         let state = state.clone();
         tokio::spawn(async move {
-            while let Some((task, definition)) = dispatch_rx.recv().await {
-                taskman::auto_dispatch(&state, &task, &definition).await;
+            while let Some(request) = dispatch_rx.recv().await {
+                match request {
+                    taskman::DispatchRequest::Agent { task, definition } => {
+                        taskman::auto_dispatch(&state, &task, &definition).await;
+                    }
+                    taskman::DispatchRequest::Script {
+                        task,
+                        script,
+                        column,
+                    } => {
+                        taskman::start_script_dispatch(&state, task, script, column).await;
+                    }
+                }
             }
         });
     }

@@ -1,7 +1,8 @@
 //! Package authoring drafts: one bridge-managed writable checkout per
 //! configured package repo (under `cfg.pkg_drafts_dir`), independent of any
-//! workspace. The UI edits files here, scaffolds packages/items through the
-//! aciddog-pkg authoring CLI, and "push" publishes the checkout (lint +
+//! workspace. The UI works through typed repository/package/item operations;
+//! this module resolves those onto backing files and targeted manifest edits,
+//! scaffolds through the aciddog-pkg authoring CLI, and "push" publishes the checkout (lint +
 //! version bump + tag + push via `package publish`) then fans the update out
 //! to every deployed target.
 //!
@@ -26,6 +27,7 @@ use axum::extract::{Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use wcl_lang::{Document, Value as WclValue};
 
 use crate::auth::AuthUser;
 use crate::error::ApiError;
@@ -117,7 +119,7 @@ async fn repo_url(state: &AppState, repo: &str) -> Result<String, PkgError> {
         })
         .ok_or_else(|| {
             PkgError::InvalidInput(format!(
-                "no package repo named '{repo}' — see Settings → Repositories"
+                "no package repo named '{repo}' — add it from Packages → Build packages"
             ))
         })
 }
@@ -301,6 +303,668 @@ fn resolve_draft_rel(draft: &Path, rel: &str) -> Result<PathBuf, PkgError> {
         )));
     }
     Ok(draft.join(p))
+}
+
+fn wcl_label(block: &wcl_lang::Block<'_>) -> Option<String> {
+    block
+        .labels()
+        .ok()?
+        .into_iter()
+        .next()
+        .and_then(|v| wcl_value_string(&v))
+}
+
+fn wcl_value_string(value: &WclValue) -> Option<String> {
+    match value {
+        WclValue::Utf8(s) | WclValue::Ascii(s) | WclValue::Identifier(s) | WclValue::Symbol(s) => {
+            Some(s.clone())
+        }
+        _ => None,
+    }
+}
+
+fn wcl_string(value: &str) -> String {
+    // WCL accepts JSON string literal escaping. Keeping this in one helper
+    // also prevents form values from ever becoming WCL syntax.
+    serde_json::to_string(value).expect("strings always serialize")
+}
+
+fn open_wcl(source: &str, path: &Path) -> Result<Document, PkgError> {
+    Document::open(source, &path.display().to_string())
+        .map_err(|e| PkgError::InvalidInput(format!("{} is not valid WCL: {e:?}", path.display())))
+}
+
+fn replace_span(source: &str, span: wcl_lang::ast::Span, replacement: &str) -> String {
+    let mut out = String::with_capacity(source.len() + replacement.len());
+    out.push_str(&source[..span.start]);
+    out.push_str(replacement);
+    out.push_str(&source[span.end..]);
+    out
+}
+
+fn deindent_values(body: &str) -> String {
+    let mut lines: Vec<&str> = body.lines().collect();
+    while lines.first().is_some_and(|line| line.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    let indent = lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    lines
+        .iter()
+        .map(|line| {
+            if line.trim().is_empty() {
+                ""
+            } else {
+                &line[indent.min(line.len())..]
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn indent_values(body: &str) -> String {
+    body.trim_matches('\n')
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                String::new()
+            } else {
+                format!("      {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn settings_values(
+    source: &str,
+    path: &Path,
+    harness: &str,
+    scope: &str,
+) -> Result<String, PkgError> {
+    let doc = open_wcl(source, path)?;
+    let package = doc
+        .block("package")
+        .ok_or_else(|| PkgError::InvalidInput("package.wcl has no package block".into()))?;
+    for block in package.blocks().filter(|b| b.kind() == "settings") {
+        let block_scope = block
+            .field("scope")
+            .and_then(|f| f.value().ok())
+            .and_then(wcl_value_string)
+            .unwrap_or_else(|| "any".into());
+        if wcl_label(&block).as_deref() != Some(harness) || block_scope != scope {
+            continue;
+        }
+        let values = block
+            .blocks()
+            .find(|b| b.kind() == "values")
+            .ok_or_else(|| PkgError::InvalidInput("settings block has no values block".into()))?;
+        let span = values.span();
+        let text = &source[span.start..span.end];
+        let start = text.find('{').ok_or_else(|| {
+            PkgError::InvalidInput("settings values block has no opening brace".into())
+        })?;
+        let end = text.rfind('}').ok_or_else(|| {
+            PkgError::InvalidInput("settings values block has no closing brace".into())
+        })?;
+        return Ok(deindent_values(&text[start + 1..end]));
+    }
+    Err(PkgError::InvalidInput(format!(
+        "no {harness} settings for scope {scope}"
+    )))
+}
+
+fn replace_settings(
+    source: &str,
+    path: &Path,
+    harness: &str,
+    scope: &str,
+    values: &str,
+) -> Result<String, PkgError> {
+    let doc = open_wcl(source, path)?;
+    let package = doc
+        .block("package")
+        .ok_or_else(|| PkgError::InvalidInput("package.wcl has no package block".into()))?;
+    for block in package.blocks().filter(|b| b.kind() == "settings") {
+        let block_scope = block
+            .field("scope")
+            .and_then(|f| f.value().ok())
+            .and_then(wcl_value_string)
+            .unwrap_or_else(|| "any".into());
+        if wcl_label(&block).as_deref() != Some(harness) || block_scope != scope {
+            continue;
+        }
+        let body = indent_values(values);
+        let body_line = if body.is_empty() {
+            String::new()
+        } else {
+            format!("{body}\n")
+        };
+        let replacement = format!(
+            "settings {} {{\n    scope = {}\n    values {{\n{}    }}\n  }}",
+            wcl_string(harness),
+            wcl_string(scope),
+            body_line
+        );
+        return Ok(replace_span(source, block.span(), &replacement));
+    }
+    Err(PkgError::InvalidInput(format!(
+        "no {harness} settings for scope {scope}"
+    )))
+}
+
+fn remove_child_block(
+    source: &str,
+    path: &Path,
+    top_kind: &str,
+    child_kind: &str,
+    label: &str,
+    scope: Option<&str>,
+) -> Result<String, PkgError> {
+    let doc = open_wcl(source, path)?;
+    let top = doc
+        .block(top_kind)
+        .ok_or_else(|| PkgError::InvalidInput(format!("missing {top_kind} block")))?;
+    for block in top.blocks().filter(|b| b.kind() == child_kind) {
+        if wcl_label(&block).as_deref() != Some(label) {
+            continue;
+        }
+        if let Some(wanted) = scope {
+            let actual = block
+                .field("scope")
+                .and_then(|f| f.value().ok())
+                .and_then(wcl_value_string)
+                .unwrap_or_else(|| "any".into());
+            if actual != wanted {
+                continue;
+            }
+        }
+        return Ok(replace_span(source, block.span(), ""));
+    }
+    Err(PkgError::InvalidInput(format!(
+        "no {child_kind} named '{label}'"
+    )))
+}
+
+fn replace_hook_event(
+    source: &str,
+    path: &Path,
+    name: &str,
+    event: &str,
+) -> Result<String, PkgError> {
+    let doc = open_wcl(source, path)?;
+    let package = doc
+        .block("package")
+        .ok_or_else(|| PkgError::InvalidInput("package.wcl has no package block".into()))?;
+    let hook = package
+        .blocks()
+        .find(|b| b.kind() == "hook" && wcl_label(b).as_deref() == Some(name))
+        .ok_or_else(|| PkgError::InvalidInput(format!("no hook '{name}'")))?;
+    if let Some(field) = hook.field("event") {
+        return Ok(replace_span(
+            source,
+            field.span(),
+            &format!("event = {}", wcl_string(event)),
+        ));
+    }
+    let insert = hook.span().end.saturating_sub(1);
+    Ok(replace_span(
+        source,
+        wcl_lang::ast::Span::new(insert, insert),
+        &format!("\n    event = {}\n  ", wcl_string(event)),
+    ))
+}
+
+async fn inspect_tree(state: &AppState, repo: &str) -> Result<Value, PkgError> {
+    let dir = draft_dir(&state.cfg, repo);
+    let out = pkg::run_pkg(
+        &state.cfg,
+        &["repo", "inspect", &dir.display().to_string(), "--json"],
+        None,
+        FAST_TIMEOUT,
+    )
+    .await?;
+    pkg::json_result(out)
+}
+
+fn package_row<'a>(tree: &'a Value, package: &str) -> Result<&'a Value, PkgError> {
+    tree["packages"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["name"].as_str() == Some(package))
+        })
+        .ok_or_else(|| PkgError::InvalidInput(format!("no package '{package}'")))
+}
+
+fn package_dir_from_tree(draft: &Path, tree: &Value, package: &str) -> Result<PathBuf, PkgError> {
+    let rel = package_row(tree, package)?["path"]
+        .as_str()
+        .ok_or_else(|| PkgError::InvalidInput(format!("package '{package}' has no path")))?;
+    resolve_draft_rel(draft, rel.trim_start_matches("./"))
+}
+
+fn item_row<'a>(
+    package: &'a Value,
+    kind: &str,
+    name: &str,
+    scope: Option<&str>,
+) -> Result<&'a Value, PkgError> {
+    let key = match kind {
+        "skill" => "skills",
+        "agent" => "agents",
+        "command" => "commands",
+        "hook" => "hooks",
+        "settings" => "settings",
+        _ => {
+            return Err(PkgError::InvalidInput(format!(
+                "unknown item kind '{kind}'"
+            )))
+        }
+    };
+    package[key]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter().find(|row| {
+                let row_name = if kind == "settings" {
+                    row["harness"].as_str()
+                } else {
+                    row["name"].as_str()
+                };
+                row_name == Some(name)
+                    && (kind != "settings" || row["scope"].as_str() == scope.or(Some("any")))
+            })
+        })
+        .ok_or_else(|| PkgError::InvalidInput(format!("no {kind} '{name}'")))
+}
+
+fn item_rel_file(kind: &str, row: &Value) -> Option<String> {
+    match kind {
+        "skill" => row["file"].as_str(),
+        "agent" | "command" => row["path"].as_str(),
+        "hook" => row["command"].as_str().filter(|p| p.starts_with("./")),
+        _ => None,
+    }
+    .map(|s| s.trim_start_matches("./").to_string())
+}
+
+async fn lint_package(state: &AppState, dir: &Path) -> Result<(), PkgError> {
+    let out = pkg::run_pkg(
+        &state.cfg,
+        &["package", "lint", &dir.display().to_string()],
+        None,
+        FAST_TIMEOUT,
+    )
+    .await?;
+    pkg::text_result(out).map(|_| ())
+}
+
+fn candidate_credential_env(
+    state: &AppState,
+    url: &str,
+    credential: Option<&str>,
+) -> Result<Vec<(String, String)>, PkgError> {
+    let Some(credential) = credential.filter(|s| !s.trim().is_empty()) else {
+        return Ok(pkg::repo_cred_env(&state.cfg));
+    };
+    pkg::validate_name(credential)?;
+    crate::gitcred::load(&state.cfg.gitcred_dir, credential)
+        .map_err(|e| PkgError::InvalidInput(format!("credential: {e:?}")))?;
+    let mut pairs: Vec<(String, String)> = crate::pkgcred::assignments(&state.cfg.gitcred_dir)
+        .into_iter()
+        .map(|a| (a.url, a.credential))
+        .collect();
+    pairs.push((url.to_string(), credential.to_string()));
+    Ok(crate::pkgcred::git_env(&state.cfg.gitcred_dir, &pairs))
+}
+
+async fn github_json(request: reqwest::RequestBuilder) -> Result<serde_json::Value, PkgError> {
+    let response = request
+        .send()
+        .await
+        .map_err(|e| PkgError::InvalidInput(format!("GitHub request failed: {e}")))?;
+    let status = response.status();
+    let value: Value = response.json().await.map_err(|e| {
+        PkgError::InvalidInput(format!("GitHub returned an unreadable response: {e}"))
+    })?;
+    if !status.is_success() {
+        let message = value["message"].as_str().unwrap_or("request rejected");
+        return Err(PkgError::InvalidInput(format!(
+            "GitHub {}: {message}",
+            status.as_u16()
+        )));
+    }
+    Ok(value)
+}
+
+fn github_client(token: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("application/vnd.github+json"),
+    );
+    headers.insert(
+        reqwest::header::HeaderName::from_static("x-github-api-version"),
+        reqwest::header::HeaderValue::from_static("2022-11-28"),
+    );
+    // Header construction cannot fail for a token already accepted by the
+    // credential store. bearer_auth adds it per request without logging it.
+    let _ = token;
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .user_agent("aciddog-web")
+        .build()
+        .expect("static GitHub client configuration")
+}
+
+#[derive(Deserialize)]
+pub struct GithubOwnersQ {
+    credential: String,
+}
+
+/// GET /api/pkg/draft/github/owners — user + organisations available to a
+/// stored GitHub token. Secret material never leaves the bridge.
+pub async fn github_owners_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<GithubOwnersQ>,
+) -> Result<Json<Value>, ApiError> {
+    pkg::validate_name(&q.credential)?;
+    let cred = crate::gitcred::load(&state.cfg.gitcred_dir, &q.credential)
+        .map_err(|e| PkgError::InvalidInput(format!("credential: {e:?}")))?;
+    if cred.kind != crate::gitcred::CredKind::GithubToken {
+        return Err(PkgError::InvalidInput(
+            "GitHub repository creation requires a GitHub token credential".into(),
+        )
+        .into());
+    }
+    let token = cred
+        .secret()
+        .map_err(|e| PkgError::InvalidInput(format!("credential: {e:?}")))?;
+    let client = github_client(&token);
+    let user = github_json(
+        client
+            .get("https://api.github.com/user")
+            .bearer_auth(&token),
+    )
+    .await?;
+    let login = user["login"]
+        .as_str()
+        .ok_or_else(|| PkgError::InvalidInput("GitHub user response has no login".into()))?;
+    let orgs = github_json(
+        client
+            .get("https://api.github.com/user/orgs?per_page=100")
+            .bearer_auth(&token),
+    )
+    .await?;
+    let mut owners = vec![json!({ "login": login, "kind": "user" })];
+    if let Some(rows) = orgs.as_array() {
+        owners.extend(rows.iter().filter_map(|row| {
+            row["login"]
+                .as_str()
+                .map(|login| json!({ "login": login, "kind": "organization" }))
+        }));
+    }
+    Ok(Json(json!({ "owners": owners })))
+}
+
+#[derive(Deserialize)]
+pub struct RepoConnectReq {
+    /// connect | github
+    mode: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    private: Option<bool>,
+    #[serde(default)]
+    credential: Option<String>,
+}
+
+async fn prepare_and_register_repo(
+    state: &AppState,
+    name: &str,
+    description: &str,
+    url: &str,
+    credential: Option<&str>,
+) -> Result<Value, PkgError> {
+    let url = pkg::parse_repo_url(url, &state.cfg.fs_root)?;
+    let dir = draft_dir(&state.cfg, name);
+    if dir.exists() {
+        return Err(PkgError::InvalidInput(format!(
+            "a local authoring checkout already exists for '{name}'"
+        )));
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| PkgError::CliFailed {
+            status: None,
+            stderr: format!("create {}: {e}", parent.display()),
+        })?;
+    }
+    let env = candidate_credential_env(state, &url, credential)?;
+    let clone = draft_git(
+        None,
+        &["clone", "--", &url, &dir.display().to_string()],
+        &env,
+        pkg::slow(&state.cfg),
+    )
+    .await?;
+    if let Err(e) = git_text(clone) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+
+    let mut initialized = false;
+    if !dir.join("repo.wcl").is_file() {
+        let head = draft_git(
+            Some(&dir),
+            &["rev-parse", "--verify", "HEAD"],
+            &[],
+            FAST_TIMEOUT,
+        )
+        .await?;
+        if head.status.success() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(PkgError::InvalidInput(
+                "the repository is not empty and does not contain a valid repo.wcl; it was not modified"
+                    .into(),
+            ));
+        }
+        let description_line = if description.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n  description = {}", wcl_string(description.trim()))
+        };
+        std::fs::write(
+            dir.join("repo.wcl"),
+            format!("repo {} {{{description_line}\n}}\n", wcl_string(name)),
+        )
+        .map_err(|e| PkgError::CliFailed {
+            status: None,
+            stderr: format!("write repo.wcl: {e}"),
+        })?;
+        let sym = draft_git(
+            Some(&dir),
+            &["symbolic-ref", "HEAD", "refs/heads/main"],
+            &[],
+            FAST_TIMEOUT,
+        )
+        .await?;
+        git_text(sym)?;
+        git_text(draft_git(Some(&dir), &["add", "repo.wcl"], &[], FAST_TIMEOUT).await?)?;
+        git_text(
+            draft_git(
+                Some(&dir),
+                &[
+                    "-c",
+                    "user.name=Aciddog",
+                    "-c",
+                    "user.email=aciddog@localhost",
+                    "commit",
+                    "-m",
+                    "Initialize Aciddog package repository",
+                ],
+                &[],
+                FAST_TIMEOUT,
+            )
+            .await?,
+        )?;
+        let push = draft_git(
+            Some(&dir),
+            &["push", "-u", "origin", "HEAD:main"],
+            &env,
+            pkg::slow(&state.cfg),
+        )
+        .await?;
+        if let Err(e) = git_text(push) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        initialized = true;
+    }
+
+    // Validate before adding it to the global catalog.
+    let inspected = pkg::run_pkg(
+        &state.cfg,
+        &["repo", "inspect", &dir.display().to_string(), "--json"],
+        None,
+        FAST_TIMEOUT,
+    )
+    .await
+    .and_then(pkg::json_result);
+    if let Err(e) = inspected {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    let mut args = vec!["repo", "add", url.as_str(), "--name", name];
+    let add = pkg::run_pkg_env(&state.cfg, &args, None, pkg::slow(&state.cfg), &env)
+        .await
+        .and_then(pkg::text_result);
+    args.clear();
+    if let Err(e) = add {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    if let Some(credential) = credential.filter(|s| !s.trim().is_empty()) {
+        crate::pkgcred::assign(&state.cfg.gitcred_dir, name, &url, credential)?;
+    }
+    Ok(json!({ "name": name, "url": url, "initialized": initialized }))
+}
+
+/// POST /api/pkg/draft/repo — connect a Git remote, initialize an empty one,
+/// or create the remote on GitHub first.
+pub async fn repo_connect_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<RepoConnectReq>,
+) -> Result<Json<Value>, ApiError> {
+    pkg::validate_name(&req.name)?;
+    if req.description.len() > 500 {
+        return Err(
+            PkgError::InvalidInput("description must be at most 500 characters".into()).into(),
+        );
+    }
+    let credential = req.credential.as_deref().filter(|s| !s.trim().is_empty());
+    let _pkg = state.pkg_lock.lock().await;
+    let (url, web_url) = match req.mode.as_str() {
+        "connect" => (
+            req.url
+                .as_deref()
+                .ok_or_else(|| PkgError::InvalidInput("repository URL is required".into()))?
+                .to_string(),
+            None,
+        ),
+        "github" => {
+            let credential = credential
+                .ok_or_else(|| PkgError::InvalidInput("select a GitHub token credential".into()))?;
+            let owner = req
+                .owner
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| PkgError::InvalidInput("GitHub owner is required".into()))?;
+            if !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                return Err(PkgError::InvalidInput("invalid GitHub owner".into()).into());
+            }
+            let cred = crate::gitcred::load(&state.cfg.gitcred_dir, credential)
+                .map_err(|e| PkgError::InvalidInput(format!("credential: {e:?}")))?;
+            if cred.kind != crate::gitcred::CredKind::GithubToken {
+                return Err(PkgError::InvalidInput(
+                    "GitHub repository creation requires a GitHub token credential".into(),
+                )
+                .into());
+            }
+            let token = cred
+                .secret()
+                .map_err(|e| PkgError::InvalidInput(format!("credential: {e:?}")))?;
+            let client = github_client(&token);
+            let user = github_json(
+                client
+                    .get("https://api.github.com/user")
+                    .bearer_auth(&token),
+            )
+            .await?;
+            let login = user["login"].as_str().unwrap_or_default();
+            let endpoint = if owner.eq_ignore_ascii_case(login) {
+                "https://api.github.com/user/repos".to_string()
+            } else {
+                format!("https://api.github.com/orgs/{owner}/repos")
+            };
+            let created = github_json(client.post(endpoint).bearer_auth(&token).json(&json!({
+                "name": req.name,
+                "description": req.description,
+                "private": req.private.unwrap_or(true),
+                "auto_init": false,
+            })))
+            .await?;
+            let clone_url = created["clone_url"]
+                .as_str()
+                .ok_or_else(|| PkgError::InvalidInput("GitHub response has no clone URL".into()))?
+                .to_string();
+            let web_url = created["html_url"].as_str().map(str::to_owned);
+            (clone_url, web_url)
+        }
+        _ => {
+            return Err(
+                PkgError::InvalidInput(format!("unknown repository mode '{}'", req.mode)).into(),
+            )
+        }
+    };
+
+    match prepare_and_register_repo(
+        &state,
+        &req.name,
+        &req.description,
+        &url,
+        credential,
+    )
+    .await
+    {
+        Ok(mut value) => {
+            value["web_url"] = json!(web_url);
+            Ok(Json(value))
+        }
+        Err(e) if req.mode == "github" => Err(PkgError::InvalidInput(format!(
+            "GitHub repository was created{} but Aciddog could not initialize it: {}. Connect the repository to retry.",
+            web_url
+                .as_deref()
+                .map(|u| format!(" at {u}"))
+                .unwrap_or_default(),
+            err_text(&e)
+        ))
+        .into()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /* -------------------------------- handlers ------------------------------- */
@@ -666,6 +1330,767 @@ pub async fn item_add_handler(
     Ok(Json(json!({ "output": pkg::text_result(out)? })))
 }
 
+#[derive(Deserialize)]
+pub struct ItemQ {
+    repo: String,
+    package: String,
+    kind: String,
+    name: String,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+/// GET /api/pkg/draft/item — resolve a declared item to the exact file the
+/// harness receives. Settings are the deliberate exception: only the source
+/// inside `values {}` is returned, never package.wcl itself.
+pub async fn item_get_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<ItemQ>,
+) -> Result<Json<Value>, ApiError> {
+    pkg::validate_name(&q.repo)?;
+    pkg::validate_name(&q.package)?;
+    pkg::validate_name(&q.name)?;
+    if !ITEM_KINDS.contains(&q.kind.as_str()) {
+        return Err(PkgError::InvalidInput(format!("unknown item kind '{}'", q.kind)).into());
+    }
+    let draft = draft_dir(&state.cfg, &q.repo);
+    let tree = inspect_tree(&state, &q.repo).await?;
+    let package = package_row(&tree, &q.package)?;
+    let row = item_row(package, &q.kind, &q.name, q.scope.as_deref())?;
+    if q.kind == "settings" {
+        let package_dir = package_dir_from_tree(&draft, &tree, &q.package)?;
+        let manifest = package_dir.join("package.wcl");
+        let source = std::fs::read_to_string(&manifest).map_err(|e| PkgError::CliFailed {
+            status: None,
+            stderr: format!("read {}: {e}", manifest.display()),
+        })?;
+        let scope = q.scope.as_deref().unwrap_or("any");
+        let content = settings_values(&source, &manifest, &q.name, scope)?;
+        return Ok(Json(json!({
+            "content": content, "filename": format!("{}-settings.wcl", q.name),
+            "event": null, "scope": scope,
+        })));
+    }
+    let rel = item_rel_file(&q.kind, row).ok_or_else(|| {
+        PkgError::InvalidInput(format!(
+            "{} '{}' has no editable backing file",
+            q.kind, q.name
+        ))
+    })?;
+    let package_dir = package_dir_from_tree(&draft, &tree, &q.package)?;
+    let abs = resolve_draft_rel(&package_dir, &rel)?;
+    let content = std::fs::read_to_string(&abs).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("read {}: {e}", abs.display()),
+    })?;
+    Ok(Json(json!({
+        "content": content,
+        "filename": abs.file_name().and_then(|n| n.to_str()).unwrap_or(&q.name),
+        "event": row["event"],
+        "scope": null,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ItemSaveReq {
+    repo: String,
+    package: String,
+    kind: String,
+    name: String,
+    content: String,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+}
+
+/// POST /api/pkg/draft/item — save an exact Markdown/shell file or a
+/// values-only settings WCL fragment. Manifest WCL is never accepted from
+/// the browser.
+pub async fn item_save_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<ItemSaveReq>,
+) -> Result<Json<Value>, ApiError> {
+    pkg::validate_name(&req.repo)?;
+    pkg::validate_name(&req.package)?;
+    pkg::validate_name(&req.name)?;
+    if req.content.len() > 2 * 1024 * 1024 {
+        return Err(PkgError::InvalidInput("item content exceeds 2 MiB".into()).into());
+    }
+    if !ITEM_KINDS.contains(&req.kind.as_str()) {
+        return Err(PkgError::InvalidInput(format!("unknown item kind '{}'", req.kind)).into());
+    }
+    let draft = draft_dir(&state.cfg, &req.repo);
+    let lock = state.git_locks.repo(&draft);
+    let _lock = lock.lock().await;
+    let tree = inspect_tree(&state, &req.repo).await?;
+    let package = package_row(&tree, &req.package)?;
+    let row = item_row(package, &req.kind, &req.name, req.scope.as_deref())?;
+    let package_dir = package_dir_from_tree(&draft, &tree, &req.package)?;
+
+    if req.kind == "settings" {
+        let scope = req.scope.as_deref().unwrap_or("any");
+        if !SETTINGS_SCOPES.contains(&scope) {
+            return Err(PkgError::InvalidInput(format!("unknown settings scope '{scope}'")).into());
+        }
+        let manifest = package_dir.join("package.wcl");
+        let previous = std::fs::read_to_string(&manifest).map_err(|e| PkgError::CliFailed {
+            status: None,
+            stderr: format!("read {}: {e}", manifest.display()),
+        })?;
+        let next = replace_settings(&previous, &manifest, &req.name, scope, &req.content)?;
+        std::fs::write(&manifest, next).map_err(|e| PkgError::CliFailed {
+            status: None,
+            stderr: format!("write {}: {e}", manifest.display()),
+        })?;
+        if let Err(e) = lint_package(&state, &package_dir).await {
+            let _ = std::fs::write(&manifest, previous);
+            return Err(PkgError::InvalidInput(format!(
+                "settings are not valid WCL: {}",
+                err_text(&e)
+            ))
+            .into());
+        }
+    } else {
+        let rel = item_rel_file(&req.kind, row).ok_or_else(|| {
+            PkgError::InvalidInput(format!(
+                "{} '{}' has no editable backing file",
+                req.kind, req.name
+            ))
+        })?;
+        let abs = resolve_draft_rel(&package_dir, &rel)?;
+        let previous_content = std::fs::read(&abs).map_err(|e| PkgError::CliFailed {
+            status: None,
+            stderr: format!("read {}: {e}", abs.display()),
+        })?;
+        std::fs::write(&abs, req.content).map_err(|e| PkgError::CliFailed {
+            status: None,
+            stderr: format!("write {}: {e}", abs.display()),
+        })?;
+        if req.kind == "hook" {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(0o755)).map_err(
+                |e| PkgError::CliFailed {
+                    status: None,
+                    stderr: format!("chmod {}: {e}", abs.display()),
+                },
+            )?;
+        }
+        if req.kind == "hook" {
+            let event = req
+                .event
+                .as_deref()
+                .unwrap_or_else(|| row["event"].as_str().unwrap_or("stop"));
+            if !HOOK_EVENTS.contains(&event) {
+                let _ = std::fs::write(&abs, &previous_content);
+                return Err(PkgError::InvalidInput(format!("unknown hook event '{event}'")).into());
+            }
+            let manifest = package_dir.join("package.wcl");
+            let previous_manifest =
+                std::fs::read_to_string(&manifest).map_err(|e| PkgError::CliFailed {
+                    status: None,
+                    stderr: format!("read {}: {e}", manifest.display()),
+                })?;
+            let next = match replace_hook_event(&previous_manifest, &manifest, &req.name, event) {
+                Ok(next) => next,
+                Err(e) => {
+                    let _ = std::fs::write(&abs, &previous_content);
+                    return Err(e.into());
+                }
+            };
+            std::fs::write(&manifest, next).map_err(|e| PkgError::CliFailed {
+                status: None,
+                stderr: format!("write {}: {e}", manifest.display()),
+            })?;
+            if let Err(e) = lint_package(&state, &package_dir).await {
+                let _ = std::fs::write(&manifest, previous_manifest);
+                let _ = std::fs::write(&abs, &previous_content);
+                return Err(
+                    PkgError::InvalidInput(format!("hook is invalid: {}", err_text(&e))).into(),
+                );
+            }
+        }
+    }
+    Ok(Json(json!({ "saved": true })))
+}
+
+#[derive(Deserialize)]
+pub struct ItemDeleteReq {
+    repo: String,
+    package: String,
+    kind: String,
+    name: String,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+/// POST /api/pkg/draft/item/delete — remove both the declaration and its
+/// backing file. A failed manifest reload restores both.
+pub async fn item_delete_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<ItemDeleteReq>,
+) -> Result<Json<Value>, ApiError> {
+    pkg::validate_name(&req.repo)?;
+    pkg::validate_name(&req.package)?;
+    pkg::validate_name(&req.name)?;
+    if !ITEM_KINDS.contains(&req.kind.as_str()) {
+        return Err(PkgError::InvalidInput(format!("unknown item kind '{}'", req.kind)).into());
+    }
+    let draft = draft_dir(&state.cfg, &req.repo);
+    let lock = state.git_locks.repo(&draft);
+    let _lock = lock.lock().await;
+    let tree = inspect_tree(&state, &req.repo).await?;
+    let package = package_row(&tree, &req.package)?;
+    let row = item_row(package, &req.kind, &req.name, req.scope.as_deref())?;
+    let package_dir = package_dir_from_tree(&draft, &tree, &req.package)?;
+    let manifest = package_dir.join("package.wcl");
+    let previous = std::fs::read_to_string(&manifest).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("read {}: {e}", manifest.display()),
+    })?;
+    let block_kind = req.kind.as_str();
+    let next = remove_child_block(
+        &previous,
+        &manifest,
+        "package",
+        block_kind,
+        &req.name,
+        (req.kind == "settings").then(|| req.scope.as_deref().unwrap_or("any")),
+    )?;
+
+    let mut backup: Option<(PathBuf, PathBuf)> = None;
+    if let Some(rel) = item_rel_file(&req.kind, row) {
+        let abs = if req.kind == "skill" {
+            // A skill is installed as a directory; remove the whole declared
+            // directory, not only its primary SKILL.md.
+            abs_skill_dir(&package_dir, row)?
+        } else {
+            resolve_draft_rel(&package_dir, &rel)?
+        };
+        if abs.exists() {
+            let tmp = package_dir.join(format!(".aciddog-delete-{}-{}", req.kind, req.name));
+            if tmp.exists() {
+                let _ = if tmp.is_dir() {
+                    std::fs::remove_dir_all(&tmp)
+                } else {
+                    std::fs::remove_file(&tmp)
+                };
+            }
+            std::fs::rename(&abs, &tmp).map_err(|e| PkgError::CliFailed {
+                status: None,
+                stderr: format!("stage delete {}: {e}", abs.display()),
+            })?;
+            backup = Some((tmp, abs));
+        }
+    }
+    std::fs::write(&manifest, next).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("write {}: {e}", manifest.display()),
+    })?;
+    if let Err(e) = lint_package(&state, &package_dir).await {
+        let _ = std::fs::write(&manifest, previous);
+        if let Some((tmp, abs)) = &backup {
+            let _ = std::fs::rename(tmp, abs);
+        }
+        return Err(PkgError::InvalidInput(format!(
+            "removing the item would break the package: {}",
+            err_text(&e)
+        ))
+        .into());
+    }
+    if let Some((tmp, _)) = backup {
+        if tmp.is_dir() {
+            let _ = std::fs::remove_dir_all(tmp);
+        } else {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+    Ok(Json(json!({ "deleted": true })))
+}
+
+fn abs_skill_dir(package_dir: &Path, row: &Value) -> Result<PathBuf, PkgError> {
+    let rel = row["path"]
+        .as_str()
+        .ok_or_else(|| PkgError::InvalidInput("skill has no declared path".into()))?;
+    resolve_draft_rel(package_dir, rel.trim_start_matches("./"))
+}
+
+#[derive(Deserialize)]
+pub struct SkillQ {
+    repo: String,
+    package: String,
+    name: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SkillFileReq {
+    repo: String,
+    package: String,
+    name: String,
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+pub struct SkillPathReq {
+    repo: String,
+    package: String,
+    name: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct SkillEntry {
+    path: String,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+}
+
+async fn skill_dir_from_request(
+    state: &AppState,
+    repo: &str,
+    package: &str,
+    name: &str,
+) -> Result<PathBuf, PkgError> {
+    pkg::validate_name(repo)?;
+    pkg::validate_name(package)?;
+    pkg::validate_name(name)?;
+    let draft = draft_dir(&state.cfg, repo);
+    let tree = inspect_tree(state, repo).await?;
+    let package_row = package_row(&tree, package)?;
+    let skill = item_row(package_row, "skill", name, None)?;
+    let package_dir = package_dir_from_tree(&draft, &tree, package)?;
+    let dir = abs_skill_dir(&package_dir, skill)?;
+    ensure_path_has_no_symlinks(&draft, &dir, false)?;
+    let metadata = std::fs::symlink_metadata(&dir).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("read skill directory {}: {e}", dir.display()),
+    })?;
+    if !metadata.is_dir() {
+        return Err(PkgError::InvalidInput(format!(
+            "skill '{}' path is not a directory",
+            name
+        )));
+    }
+    Ok(dir)
+}
+
+/// Check every existing component below `root` without following symlinks.
+/// `allow_missing` is used by create operations after the parent chain has
+/// been checked under the per-repository mutation lock.
+fn ensure_path_has_no_symlinks(
+    root: &Path,
+    target: &Path,
+    allow_missing: bool,
+) -> Result<(), PkgError> {
+    let rel = target
+        .strip_prefix(root)
+        .map_err(|_| PkgError::InvalidInput("path escapes the skill directory".into()))?;
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        let std::path::Component::Normal(segment) = component else {
+            return Err(PkgError::InvalidInput("invalid skill path".into()));
+        };
+        current.push(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(PkgError::InvalidInput(format!(
+                    "symbolic links are not editable in skills ({})",
+                    current.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing => break,
+            Err(e) => {
+                return Err(PkgError::CliFailed {
+                    status: None,
+                    stderr: format!("inspect {}: {e}", current.display()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_skill_rel(
+    skill_dir: &Path,
+    rel: &str,
+    allow_missing: bool,
+) -> Result<PathBuf, PkgError> {
+    let target = resolve_draft_rel(skill_dir, rel)?;
+    ensure_path_has_no_symlinks(skill_dir, &target, allow_missing)?;
+    Ok(target)
+}
+
+fn collect_skill_entries(
+    skill_dir: &Path,
+    dir: &Path,
+    entries: &mut Vec<SkillEntry>,
+) -> Result<(), PkgError> {
+    if entries.len() > 2_000 {
+        return Err(PkgError::InvalidInput(
+            "skill contains more than 2,000 files and folders".into(),
+        ));
+    }
+    let rows = std::fs::read_dir(dir).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("list {}: {e}", dir.display()),
+    })?;
+    for row in rows {
+        if entries.len() >= 2_000 {
+            return Err(PkgError::InvalidInput(
+                "skill contains more than 2,000 files and folders".into(),
+            ));
+        }
+        let row = row.map_err(|e| PkgError::CliFailed {
+            status: None,
+            stderr: format!("list {}: {e}", dir.display()),
+        })?;
+        let path = row.path();
+        let metadata = std::fs::symlink_metadata(&path).map_err(|e| PkgError::CliFailed {
+            status: None,
+            stderr: format!("inspect {}: {e}", path.display()),
+        })?;
+        // A package may contain a symlink committed outside this editor. Do
+        // not expose or follow it through the browser API.
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(skill_dir)
+            .expect("walk remains inside skill directory")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if metadata.is_dir() {
+            entries.push(SkillEntry {
+                path: rel,
+                kind: "folder",
+                size: None,
+            });
+            collect_skill_entries(skill_dir, &path, entries)?;
+        } else if metadata.is_file() {
+            entries.push(SkillEntry {
+                path: rel,
+                kind: "file",
+                size: Some(metadata.len()),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// GET /api/pkg/draft/skill/tree — list the files installed with one skill.
+pub async fn skill_tree_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<SkillQ>,
+) -> Result<Json<Value>, ApiError> {
+    let dir = skill_dir_from_request(&state, &q.repo, &q.package, &q.name).await?;
+    let mut entries = Vec::new();
+    collect_skill_entries(&dir, &dir, &mut entries)?;
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Json(json!({ "entries": entries })))
+}
+
+/// GET /api/pkg/draft/skill/file — read a text file relative to the declared
+/// skill directory. The directory path itself is never accepted from the UI.
+pub async fn skill_file_get_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<SkillQ>,
+) -> Result<Json<Value>, ApiError> {
+    let rel = q
+        .path
+        .as_deref()
+        .ok_or_else(|| PkgError::InvalidInput("skill file path is required".into()))?;
+    let dir = skill_dir_from_request(&state, &q.repo, &q.package, &q.name).await?;
+    let path = resolve_skill_rel(&dir, rel, false)?;
+    let metadata = std::fs::symlink_metadata(&path).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("read {}: {e}", path.display()),
+    })?;
+    if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 {
+        return Err(PkgError::InvalidInput(
+            "skill file must be a text file no larger than 2 MiB".into(),
+        )
+        .into());
+    }
+    let content = std::fs::read_to_string(&path)
+        .map_err(|_| PkgError::InvalidInput(format!("'{rel}' is not a UTF-8 text file")))?;
+    Ok(Json(json!({ "content": content, "filename": rel })))
+}
+
+/// POST /api/pkg/draft/skill/file — create or update one text file.
+pub async fn skill_file_save_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<SkillFileReq>,
+) -> Result<Json<Value>, ApiError> {
+    if req.content.len() > 2 * 1024 * 1024 {
+        return Err(PkgError::InvalidInput("skill file exceeds 2 MiB".into()).into());
+    }
+    let draft = draft_dir(&state.cfg, &req.repo);
+    let lock = state.git_locks.repo(&draft);
+    let _lock = lock.lock().await;
+    let dir = skill_dir_from_request(&state, &req.repo, &req.package, &req.name).await?;
+    let path = resolve_skill_rel(&dir, &req.path, true)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| PkgError::InvalidInput("skill file needs a parent folder".into()))?;
+    ensure_path_has_no_symlinks(&dir, parent, false)?;
+    if !parent.is_dir() {
+        return Err(
+            PkgError::InvalidInput(format!("create the folder for '{}' first", req.path)).into(),
+        );
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(PkgError::InvalidInput(format!(
+                "'{}' is not an editable text file",
+                req.path
+            ))
+            .into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(PkgError::CliFailed {
+                status: None,
+                stderr: format!("inspect {}: {e}", path.display()),
+            }
+            .into());
+        }
+    }
+    std::fs::write(&path, req.content).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("write {}: {e}", path.display()),
+    })?;
+    if is_script_path(&path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| {
+            PkgError::CliFailed {
+                status: None,
+                stderr: format!("chmod {}: {e}", path.display()),
+            }
+        })?;
+    }
+    Ok(Json(json!({ "saved": true })))
+}
+
+fn is_script_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("sh" | "bash" | "py" | "pl" | "rb")
+    )
+}
+
+/// POST /api/pkg/draft/skill/folder — create one or more nested folders.
+pub async fn skill_folder_create_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<SkillPathReq>,
+) -> Result<Json<Value>, ApiError> {
+    let draft = draft_dir(&state.cfg, &req.repo);
+    let lock = state.git_locks.repo(&draft);
+    let _lock = lock.lock().await;
+    let dir = skill_dir_from_request(&state, &req.repo, &req.package, &req.name).await?;
+    let path = resolve_skill_rel(&dir, &req.path, true)?;
+    std::fs::create_dir_all(&path).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("create folder {}: {e}", path.display()),
+    })?;
+    Ok(Json(json!({ "created": true })))
+}
+
+/// POST /api/pkg/draft/skill/delete — remove a supporting file or folder.
+/// SKILL.md remains the protected entry point for the declared skill.
+pub async fn skill_path_delete_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<SkillPathReq>,
+) -> Result<Json<Value>, ApiError> {
+    if req.path == "SKILL.md" {
+        return Err(PkgError::InvalidInput("SKILL.md cannot be deleted".into()).into());
+    }
+    let draft = draft_dir(&state.cfg, &req.repo);
+    let lock = state.git_locks.repo(&draft);
+    let _lock = lock.lock().await;
+    let dir = skill_dir_from_request(&state, &req.repo, &req.package, &req.name).await?;
+    let path = resolve_skill_rel(&dir, &req.path, false)?;
+    let metadata = std::fs::symlink_metadata(&path).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("inspect {}: {e}", path.display()),
+    })?;
+    if metadata.is_dir() {
+        std::fs::remove_dir_all(&path)
+    } else {
+        std::fs::remove_file(&path)
+    }
+    .map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("delete {}: {e}", path.display()),
+    })?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+#[derive(Deserialize)]
+pub struct PackageMetaReq {
+    repo: String,
+    package: String,
+    description: String,
+    #[serde(default)]
+    license: Option<String>,
+}
+
+fn replace_package_metadata(
+    source: &str,
+    path: &Path,
+    description: &str,
+    license: Option<&str>,
+) -> Result<String, PkgError> {
+    let doc = open_wcl(source, path)?;
+    let package = doc
+        .block("package")
+        .ok_or_else(|| PkgError::InvalidInput("package.wcl has no package block".into()))?;
+    let description_span = package
+        .field("description")
+        .ok_or_else(|| PkgError::InvalidInput("package has no description field".into()))?
+        .span();
+    let mut edits = vec![(
+        description_span,
+        format!("description = {}", wcl_string(description)),
+    )];
+    if let Some(field) = package.field("license") {
+        edits.push((
+            field.span(),
+            match license.filter(|s| !s.trim().is_empty()) {
+                Some(value) => format!("license = {}", wcl_string(value.trim())),
+                None => String::new(),
+            },
+        ));
+    } else if let Some(value) = license.filter(|s| !s.trim().is_empty()) {
+        let span = package.span();
+        let insert = span.end.saturating_sub(1);
+        edits.push((
+            wcl_lang::ast::Span::new(insert, insert),
+            format!("\n  license = {}\n", wcl_string(value.trim())),
+        ));
+    }
+    edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+    let mut out = source.to_string();
+    for (span, replacement) in edits {
+        out = replace_span(&out, span, &replacement);
+    }
+    Ok(out)
+}
+
+/// POST /api/pkg/draft/package — update form-owned package metadata.
+pub async fn package_save_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<PackageMetaReq>,
+) -> Result<Json<Value>, ApiError> {
+    pkg::validate_name(&req.repo)?;
+    pkg::validate_name(&req.package)?;
+    if req.description.trim().is_empty() || req.description.len() > 500 {
+        return Err(PkgError::InvalidInput("description must be 1-500 characters".into()).into());
+    }
+    let draft = draft_dir(&state.cfg, &req.repo);
+    let lock = state.git_locks.repo(&draft);
+    let _lock = lock.lock().await;
+    let tree = inspect_tree(&state, &req.repo).await?;
+    let package_dir = package_dir_from_tree(&draft, &tree, &req.package)?;
+    let manifest = package_dir.join("package.wcl");
+    let previous = std::fs::read_to_string(&manifest).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("read {}: {e}", manifest.display()),
+    })?;
+    let next = replace_package_metadata(
+        &previous,
+        &manifest,
+        req.description.trim(),
+        req.license.as_deref(),
+    )?;
+    std::fs::write(&manifest, next).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("write {}: {e}", manifest.display()),
+    })?;
+    if let Err(e) = lint_package(&state, &package_dir).await {
+        let _ = std::fs::write(&manifest, previous);
+        return Err(PkgError::InvalidInput(format!(
+            "package metadata is invalid: {}",
+            err_text(&e)
+        ))
+        .into());
+    }
+    Ok(Json(json!({ "saved": true })))
+}
+
+#[derive(Deserialize)]
+pub struct PackageDeleteReq {
+    repo: String,
+    package: String,
+}
+
+/// POST /api/pkg/draft/package/delete — remove the repo declaration and
+/// package directory as one rollback-safe operation.
+pub async fn package_delete_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<PackageDeleteReq>,
+) -> Result<Json<Value>, ApiError> {
+    pkg::validate_name(&req.repo)?;
+    pkg::validate_name(&req.package)?;
+    let draft = draft_dir(&state.cfg, &req.repo);
+    let lock = state.git_locks.repo(&draft);
+    let _lock = lock.lock().await;
+    let tree = inspect_tree(&state, &req.repo).await?;
+    let package_dir = package_dir_from_tree(&draft, &tree, &req.package)?;
+    let manifest = draft.join("repo.wcl");
+    let previous = std::fs::read_to_string(&manifest).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("read {}: {e}", manifest.display()),
+    })?;
+    let next = remove_child_block(&previous, &manifest, "repo", "package", &req.package, None)?;
+    let backup = draft.with_file_name(format!(".{}-{}-delete", req.repo, req.package));
+    if backup.exists() {
+        let _ = std::fs::remove_dir_all(&backup);
+    }
+    std::fs::rename(&package_dir, &backup).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("stage package delete: {e}"),
+    })?;
+    std::fs::write(&manifest, next).map_err(|e| PkgError::CliFailed {
+        status: None,
+        stderr: format!("write {}: {e}", manifest.display()),
+    })?;
+    let check = pkg::run_pkg(
+        &state.cfg,
+        &["repo", "inspect", &draft.display().to_string(), "--json"],
+        None,
+        FAST_TIMEOUT,
+    )
+    .await
+    .and_then(pkg::json_result);
+    if let Err(e) = check {
+        let _ = std::fs::write(&manifest, previous);
+        let _ = std::fs::rename(&backup, &package_dir);
+        return Err(PkgError::InvalidInput(format!(
+            "removing the package would break the repository: {}",
+            err_text(&e)
+        ))
+        .into());
+    }
+    let _ = std::fs::remove_dir_all(backup);
+    Ok(Json(json!({ "deleted": true })))
+}
+
 /* --------------------------------- push ---------------------------------- */
 
 #[derive(Deserialize)]
@@ -940,5 +2365,128 @@ mod tests {
         assert!(resolve_draft_rel(draft, ".git/config").is_err());
         assert!(resolve_draft_rel(draft, "a/.git/hooks").is_err());
         assert!(resolve_draft_rel(draft, &"x".repeat(2000)).is_err());
+    }
+
+    #[test]
+    fn skill_tree_lists_nested_files_without_following_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let skill = temp.path().join("skill");
+        std::fs::create_dir_all(skill.join("references")).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "# Skill\n").unwrap();
+        std::fs::write(skill.join("references/guide.md"), "# Guide\n").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(temp.path(), skill.join("outside-link")).unwrap();
+
+        let mut entries = Vec::new();
+        collect_skill_entries(&skill, &skill, &mut entries).unwrap();
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        let paths: Vec<_> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, vec!["SKILL.md", "references", "references/guide.md"]);
+
+        #[cfg(unix)]
+        assert!(resolve_skill_rel(&skill, "outside-link/secret", false).is_err());
+        assert!(resolve_skill_rel(&skill, "../outside", true).is_err());
+    }
+
+    #[test]
+    fn settings_editor_round_trips_only_values_body() {
+        let source = r#"package "demo" {
+  version = "0.1.0"
+  description = "demo"
+  // keep this comment
+  settings "codex" {
+    scope = "user"
+    values {
+      model = "gpt-5"
+      permissions {
+        allow = ["shell"]
+      }
+    }
+  }
+}
+"#;
+        let path = Path::new("package.wcl");
+        assert_eq!(
+            settings_values(source, path, "codex", "user").unwrap(),
+            "model = \"gpt-5\"\npermissions {\n  allow = [\"shell\"]\n}"
+        );
+        let next = replace_settings(
+            source,
+            path,
+            "codex",
+            "user",
+            "model = \"gpt-5.1\"\nreasoning = \"high\"",
+        )
+        .unwrap();
+        assert!(next.contains("// keep this comment"));
+        assert!(next.contains("model = \"gpt-5.1\""));
+        assert_eq!(
+            settings_values(&next, path, "codex", "user").unwrap(),
+            "model = \"gpt-5.1\"\nreasoning = \"high\""
+        );
+    }
+
+    #[test]
+    fn structured_block_removal_preserves_other_items() {
+        let source = r#"package "demo" {
+  version = "0.1.0"
+  description = "demo"
+  // precious
+  agent "reviewer" { path = "./agents/reviewer.md" }
+  skill "helper" { path = "./skills/helper" }
+}
+"#;
+        let next = remove_child_block(
+            source,
+            Path::new("package.wcl"),
+            "package",
+            "agent",
+            "reviewer",
+            None,
+        )
+        .unwrap();
+        assert!(!next.contains("agent \"reviewer\""));
+        assert!(next.contains("skill \"helper\""));
+        assert!(next.contains("// precious"));
+    }
+
+    #[test]
+    fn hook_event_edit_is_targeted() {
+        let source = r#"package "demo" {
+  version = "0.1.0"
+  description = "demo"
+  // keep
+  hook "notify" {
+    event = "stop"
+    command = "./hooks/notify.sh"
+  }
+}
+"#;
+        let next =
+            replace_hook_event(source, Path::new("package.wcl"), "notify", "notification").unwrap();
+        assert!(next.contains("event = \"notification\""));
+        assert!(next.contains("command = \"./hooks/notify.sh\""));
+        assert!(next.contains("// keep"));
+    }
+
+    #[test]
+    fn package_metadata_edit_keeps_items_and_escapes_text() {
+        let source = r#"package "demo" {
+  version = "0.1.0"
+  description = "old"
+  skill "helper" { path = "./skills/helper" }
+}
+"#;
+        let next = replace_package_metadata(
+            source,
+            Path::new("package.wcl"),
+            "new \"quoted\" description",
+            Some("MIT"),
+        )
+        .unwrap();
+        assert!(next.contains("description = \"new \\\"quoted\\\" description\""));
+        assert!(next.contains("license = \"MIT\""));
+        assert!(next.contains("skill \"helper\""));
     }
 }

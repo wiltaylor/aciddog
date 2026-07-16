@@ -613,6 +613,20 @@ mod tests {
     }
 
     #[test]
+    fn claude_declares_login_expiry_as_a_stream_error() {
+        let set = embedded("claude").ruleset(None);
+        assert_eq!(set.output_errors.len(), 1);
+        let mut detector = crate::runner::state::output_errors::OutputErrorDetector::new(
+            set.output_errors.clone(),
+        );
+        assert!(
+            detector
+                .push("Login expired · Please run /login".as_bytes())
+                .is_some()
+        );
+    }
+
+    #[test]
     fn claude_assistant_prose_does_not_read_as_blocked() {
         let set = embedded("claude").ruleset(None);
         // A headless 24-row session: the response tail sits right above the

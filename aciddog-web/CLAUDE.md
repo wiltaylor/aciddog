@@ -304,11 +304,14 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   (allowed destination column ids; null = the adjacent columns) enforced by
   the daemon for every move — the UI greys illegal drop targets during drag
   (`allowedTransitions`/`doneColumnId` helpers in `state/taskman.ts`). A card
-  entering a column **takes on its agent binding** (`Column.agent`: the daemon
-  clears the assignee on entry and stamps `column_agent` on `task.moved`/
-  `task.created`/`task.dequeued` events; the bridge's dispatch worker
-  launches+assigns — `assign_definition` in taskman.rs, channel wired in
-  main.rs; unbound column = card becomes unassigned). The **WIP limit**
+  entering a column launches its mutually-exclusive **agent or script
+  binding** (`Column.agent` / `Column.script`): the daemon clears the assignee
+  and stamps `column_agent` / `column_script` on `task.moved`/`task.created`/
+  `task.dequeued`; the bridge dispatch worker launches agents or runs workspace
+  `script "name" { command timeout? }` definitions via `/bin/sh -c` in the
+  ticket worktree. Scripts receive `ACIDDOG_TASK_WORKSPACE`/`TASK`/`SOCKET`,
+  must move/queue/block the card, and otherwise append output then block it.
+  The **WIP limit**
   (`Column.max_tasks`) queues overflow entries instead of rejecting:
   `Task.queued_at` set, no dispatch, dequeued FIFO when a slot frees. Tasks
   also carry `blocked` (+reason) and `questions` (agent-asked, answered in

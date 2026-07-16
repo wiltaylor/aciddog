@@ -92,8 +92,8 @@ pub fn find_package<'r>(repos: &'r [KnownRepo], name: &str) -> Result<(String, P
 
     match found.len() {
         0 => bail!(
-            "package '{pkg_name}' not found in any configured repo (try `aicore repo refresh` \
-             or `aicore search {pkg_name}`)"
+            "package '{pkg_name}' not found in any configured repo (try `aciddog-pkg repo refresh` \
+             or `aciddog-pkg search {pkg_name}`)"
         ),
         1 => Ok(found.into_iter().next().unwrap()),
         _ => bail!("package '{pkg_name}' exists in multiple repos — qualify as <repo>/{pkg_name}"),
@@ -229,5 +229,5 @@ pub fn require_locked<'l>(lock: &'l LockFile, name: &str) -> Result<&'l LockEntr
     lock.packages
         .iter()
         .find(|p| p.name == name)
-        .ok_or_else(|| anyhow!("package '{name}' is not installed (see `aicore list`)"))
+        .ok_or_else(|| anyhow!("package '{name}' is not installed (see `aciddog-pkg list`)"))
 }

@@ -132,6 +132,10 @@ impl Signal {
 /// timings mean "use the built-in default".
 #[derive(Script, Clone, Debug, Default)]
 pub struct Rules {
+    /// Error messages matched against newly emitted terminal text. Unlike
+    /// visible-screen rules these are occurrence-triggered, so scrollback
+    /// and restored terminal buffers cannot replay an old error.
+    pub errors: Vec<String>,
     pub blocked: Vec<String>,
     pub busy: Vec<String>,
     pub idle: Vec<String>,

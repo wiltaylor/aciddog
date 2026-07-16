@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn missing_prepare_launch_is_rejected() {
-        let source = "fn rules() -> Rules { Rules { blocked: [], busy: [], idle: [], scan_rows: 0, idle_after_ms: 0, debounce_ms: 0 } }";
+        let source = "fn rules() -> Rules { Rules { errors: [], blocked: [], busy: [], idle: [], scan_rows: 0, idle_after_ms: 0, debounce_ms: 0 } }";
         let Err(err) = ScriptAdapter::compile("empty", source) else {
             panic!("handler without prepare_launch must be rejected");
         };

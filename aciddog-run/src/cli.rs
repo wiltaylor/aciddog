@@ -26,9 +26,9 @@ pub enum Command {
     Run {
         /// Harness to run: claude | codex | copilot | opencode | pi | omp
         harness: String,
-        /// Run under this aciddog-subman account. claude/codex: isolated
-        /// per-session credentials (concurrent sessions can use different
-        /// accounts); copilot: switches the global active account first
+        /// Run under this aciddog-subman account. Claude/Codex: isolated
+        /// per-account credentials shared by sessions on the same account;
+        /// Copilot: switches the global active account first
         #[arg(long)]
         subscription: Option<String>,
         /// Register this session as an agent in aciddog-task under this name

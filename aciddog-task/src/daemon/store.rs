@@ -384,6 +384,7 @@ impl Store {
                 description: def.description.clone(),
                 transitions: None,
                 agent: None,
+                script: None,
                 max_tasks: None,
             });
         }
@@ -981,10 +982,17 @@ impl Store {
         description: String,
         transitions: Option<Vec<String>>,
         agent: Option<String>,
+        script: Option<String>,
         max_tasks: Option<u32>,
     ) -> Result<Column> {
         if let Some(a) = &agent {
             validate_name(a).map_err(invalid)?;
+        }
+        if let Some(s) = &script {
+            validate_name(s).map_err(invalid)?;
+        }
+        if agent.is_some() && script.is_some() {
+            return Err(invalid("a column binds an agent or a script, not both"));
         }
         if max_tasks == Some(0) {
             return Err(invalid("max_tasks must be at least 1 (omit for no limit)"));
@@ -1042,6 +1050,7 @@ impl Store {
             description,
             transitions,
             agent,
+            script,
             max_tasks,
         };
         self.state.columns.push(col.clone());
@@ -1051,7 +1060,7 @@ impl Store {
 
     /// Update a column by id. `order` repositions it within its board
     /// (0-based index into the board's column sequence, clamped).
-    /// `transitions`, `agent` and `max_tasks` are set/clear options:
+    /// `transitions`, `agent`, `script` and `max_tasks` are set/clear options:
     /// `Some(None)` clears (transitions back to the adjacent default).
     #[allow(clippy::too_many_arguments)]
     pub fn update_column(
@@ -1062,10 +1071,14 @@ impl Store {
         transitions: Option<Option<Vec<String>>>,
         order: Option<u32>,
         agent: Option<Option<String>>,
+        script: Option<Option<String>>,
         max_tasks: Option<Option<u32>>,
     ) -> Result<Column> {
         if let Some(Some(a)) = &agent {
             validate_name(a).map_err(invalid)?;
+        }
+        if let Some(Some(s)) = &script {
+            validate_name(s).map_err(invalid)?;
         }
         if max_tasks == Some(Some(0)) {
             return Err(invalid("max_tasks must be at least 1 (omit for no limit)"));
@@ -1075,6 +1088,12 @@ impl Store {
             .ok_or_else(|| not_found(format!("no column '{id}'")))?
             .board
             .clone();
+        let current = self.column(id).expect("column resolved above");
+        let resulting_agent = agent.as_ref().map_or(&current.agent, |value| value);
+        let resulting_script = script.as_ref().map_or(&current.script, |value| value);
+        if resulting_agent.is_some() && resulting_script.is_some() {
+            return Err(invalid("a column binds an agent or a script, not both"));
+        }
         if let Some(n) = &name {
             if n.trim().is_empty() || n.len() > 64 {
                 return Err(invalid("column name must be 1-64 chars"));
@@ -1114,6 +1133,9 @@ impl Store {
             }
             if let Some(a) = agent {
                 c.agent = a;
+            }
+            if let Some(s) = script {
+                c.script = s;
             }
             if let Some(m) = max_tasks {
                 c.max_tasks = m;
@@ -1283,6 +1305,7 @@ impl Store {
         };
         let queues = self.entry_queues(&column);
         let column_agent = column.agent.clone();
+        let column_script = column.script.clone();
         let column = column.id;
         self.validate_task_metadata(board, repository.as_deref(), &tags)?;
         let now = now_iso();
@@ -1308,10 +1331,11 @@ impl Store {
         // bound column is "entering" it too. A card born into a full column
         // waits in the queue and dispatches when it gets a slot.
         let workspace = self.board_workspace(board);
-        let dispatch = if queues { None } else { column_agent };
+        let dispatch_agent = if queues { None } else { column_agent };
+        let dispatch_script = if queues { None } else { column_script };
         self.emit(
             "task.created",
-            json!({"task": task, "column_agent": dispatch, "workspace": workspace}),
+            json!({"task": task, "column_agent": dispatch_agent, "column_script": dispatch_script, "workspace": workspace}),
         );
         if queues {
             self.emit("task.queued", json!({"task": task}));
@@ -1482,15 +1506,15 @@ impl Store {
             let workspace = self.board_workspace(&task.board);
             self.emit(
                 "task.dequeued",
-                json!({"task": task, "column_agent": col.agent, "workspace": workspace}),
+                json!({"task": task, "column_agent": col.agent, "column_script": col.script, "workspace": workspace}),
             );
         }
     }
 
     /// Move a task to another column on its board. The destination must be an
     /// allowed transition of the current column (explicit list or adjacency).
-    /// The card takes on the destination column's agent binding: its assignee
-    /// is cleared and the event carries `column_agent` + the board's
+    /// The card takes on the destination column's automation binding: its
+    /// assignee is cleared and the event carries `column_agent`/`column_script` + the board's
     /// workspace so the web bridge can dispatch without extra lookups. A full
     /// destination (WIP limit) queues the card instead of dispatching it.
     pub fn move_task(&mut self, id: &str, to_key: &str) -> Result<Task> {
@@ -1529,7 +1553,7 @@ impl Store {
             .expect("task resolved above");
         t.column = to.id;
         // The destination column owns the assignee: the mover hands the card
-        // off, and the (possibly absent) column agent takes over on dispatch.
+        // off, and the (possibly absent) column automation takes over.
         let hand_off = t.assignee.take().is_some();
         t.queued_at = queues.then(|| now.clone());
         t.updated_at = now;
@@ -1538,10 +1562,11 @@ impl Store {
         if hand_off {
             self.emit("task.assigned", json!({"task": task}));
         }
-        let dispatch = if queues { None } else { to.agent };
+        let dispatch_agent = if queues { None } else { to.agent };
+        let dispatch_script = if queues { None } else { to.script };
         self.emit(
             "task.moved",
-            json!({"task": task, "column_agent": dispatch, "workspace": workspace}),
+            json!({"task": task, "column_agent": dispatch_agent, "column_script": dispatch_script, "workspace": workspace}),
         );
         if queues {
             self.emit("task.queued", json!({"task": task}));
@@ -1676,6 +1701,7 @@ impl Store {
             .map(|max| (max as usize).saturating_sub(self.active_count(&first.id)));
         let first_column = first.id;
         let first_agent = first.agent;
+        let first_script = first.script;
 
         let now = now_iso();
         let old_board = task.board.clone();
@@ -1742,7 +1768,7 @@ impl Store {
         }
         let moved = self.task(id).expect("task exists").clone();
         // The root "entered" the target's first column: emit the same
-        // dispatch-carrying event a move does, so column-agent automation
+        // dispatch-carrying event a move does, so column automation
         // applies to it (subtasks ride along without their own dispatch; a
         // queued root dispatches when it gets a slot).
         let column_agent = if moved.queued_at.is_none() {
@@ -1750,10 +1776,15 @@ impl Store {
         } else {
             None
         };
+        let column_script = if moved.queued_at.is_none() {
+            first_script
+        } else {
+            None
+        };
         let workspace = self.board_workspace(board);
         self.emit(
             "task.moved",
-            json!({"task": moved, "column_agent": column_agent, "workspace": workspace}),
+            json!({"task": moved, "column_agent": column_agent, "column_script": column_script, "workspace": workspace}),
         );
         // Departures may free WIP slots on the origin board.
         for col in old_columns {
@@ -2372,6 +2403,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(
@@ -2381,7 +2413,7 @@ mod tests {
         s.move_task(&t.id, &done).unwrap();
         assert_eq!(s.task(&t.id).unwrap().column, done);
         // Clearing the list restores adjacency.
-        s.update_column(&backlog, None, None, Some(None), None, None, None)
+        s.update_column(&backlog, None, None, Some(None), None, None, None, None)
             .unwrap();
         assert_eq!(s.column(&backlog).unwrap().transitions, None);
         // Transition validation: self and cross-board ids are refused.
@@ -2391,6 +2423,7 @@ mod tests {
                 None,
                 None,
                 Some(Some(vec![backlog.clone()])),
+                None,
                 None,
                 None,
                 None
@@ -2407,6 +2440,7 @@ mod tests {
                 Some(Some(vec![other])),
                 None,
                 None,
+                None,
                 None
             )
             .is_err()
@@ -2419,6 +2453,7 @@ mod tests {
             None,
             None,
             Some(Some(vec![ready.clone(), review.clone()])),
+            None,
             None,
             None,
             None,
@@ -2452,7 +2487,16 @@ mod tests {
         ));
         // Appending a column shifts done-ness to it.
         let shipped = s
-            .create_column("ws1", "Shipped", None, String::new(), None, None, None)
+            .create_column(
+                "ws1",
+                "Shipped",
+                None,
+                String::new(),
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(s.done_column("ws1").unwrap().id, shipped.id);
         assert_ne!(s.done_column("ws1").unwrap().id, done.id);
@@ -2666,6 +2710,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(col.order, 2); // after Ready
@@ -2684,16 +2729,34 @@ mod tests {
         // ws2 untouched.
         assert_eq!(s.columns("ws2").len(), 5);
         // Same name is fine on another board.
-        s.create_column("ws2", "Blocked", None, String::new(), None, None, None)
-            .unwrap();
+        s.create_column(
+            "ws2",
+            "Blocked",
+            None,
+            String::new(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         // Duplicate within the board is not.
         assert!(matches!(
-            s.create_column("ws1", "blocked", None, String::new(), None, None, None)
-                .unwrap_err(),
+            s.create_column(
+                "ws1",
+                "blocked",
+                None,
+                String::new(),
+                None,
+                None,
+                None,
+                None
+            )
+            .unwrap_err(),
             StoreError::Conflict(_)
         ));
         // Reorder: move Blocked to the front.
-        s.update_column(&col.id, None, None, None, Some(0), None, None)
+        s.update_column(&col.id, None, None, None, Some(0), None, None, None)
             .unwrap();
         let names: Vec<String> = s.columns("ws1").iter().map(|c| c.name.clone()).collect();
         assert_eq!(
@@ -2713,6 +2776,7 @@ mod tests {
                 &col.id,
                 None,
                 Some("Waiting on a human".into()),
+                None,
                 None,
                 None,
                 None,
@@ -2964,6 +3028,7 @@ mod tests {
                 None,
                 Some(Some("worker".into())),
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(col.agent.as_deref(), Some("worker"));
@@ -2992,7 +3057,7 @@ mod tests {
         assert_eq!(created.payload["column_agent"], "worker");
         // Clearing the binding.
         let col = s
-            .update_column(&col.id, None, None, None, None, Some(None), None)
+            .update_column(&col.id, None, None, None, None, Some(None), None, None)
             .unwrap();
         assert_eq!(col.agent, None);
         // Bad definition names are refused.
@@ -3004,10 +3069,108 @@ mod tests {
                 None,
                 None,
                 Some(Some("Not Kebab".into())),
+                None,
                 None
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn column_script_binding_rides_events_and_is_exclusive() {
+        let (_tmp, mut s) = store_ws1();
+        s.commit().unwrap();
+        let col_id = s.columns("ws1")[2].id.clone();
+        let col = s
+            .update_column(
+                &col_id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("lint".into())),
+                None,
+            )
+            .unwrap();
+        assert_eq!(col.script.as_deref(), Some("lint"));
+
+        let t = s
+            .create_task("ws1", "job", String::new(), None, Some("Ready"))
+            .unwrap();
+        s.commit().unwrap();
+        s.move_task(&t.id, &col.id).unwrap();
+        let events = s.commit().unwrap();
+        let moved = events.iter().find(|e| e.kind == "task.moved").unwrap();
+        assert_eq!(moved.payload["column_script"], "lint");
+        assert!(moved.payload["column_agent"].is_null());
+
+        let t2 = s
+            .create_task("ws1", "job2", String::new(), None, Some(&col.id))
+            .unwrap();
+        let events = s.commit().unwrap();
+        let created = events.iter().find(|e| e.kind == "task.created").unwrap();
+        assert_eq!(created.payload["task"]["id"], t2.id);
+        assert_eq!(created.payload["column_script"], "lint");
+
+        // Queued entries withhold automation until a WIP slot opens.
+        s.update_column(&col.id, None, None, None, None, None, None, Some(Some(1)))
+            .unwrap();
+        let t3 = s
+            .create_task("ws1", "job3", String::new(), None, Some(&col.id))
+            .unwrap();
+        let events = s.commit().unwrap();
+        let created = events.iter().find(|e| e.kind == "task.created").unwrap();
+        assert!(created.payload["column_script"].is_null());
+        s.move_task(&t.id, "Review").unwrap();
+        s.commit().unwrap();
+        s.move_task(&t2.id, "Review").unwrap();
+        let events = s.commit().unwrap();
+        let dequeued = events.iter().find(|e| e.kind == "task.dequeued").unwrap();
+        assert_eq!(dequeued.payload["task"]["id"], t3.id);
+        assert_eq!(dequeued.payload["column_script"], "lint");
+
+        assert!(
+            s.create_column(
+                "ws1",
+                "Gated",
+                None,
+                String::new(),
+                None,
+                Some("worker".into()),
+                Some("lint".into()),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            s.update_column(
+                &col.id,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("worker".into())),
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        let col = s
+            .update_column(
+                &col.id,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("worker".into())),
+                Some(None),
+                None,
+            )
+            .unwrap();
+        assert_eq!(col.agent.as_deref(), Some("worker"));
+        assert!(col.script.is_none());
     }
 
     #[test]
@@ -3053,6 +3216,7 @@ mod tests {
             None,
             None,
             Some(Some("worker".into())),
+            None,
             Some(Some(1)),
         )
         .unwrap();
@@ -3091,21 +3255,21 @@ mod tests {
         assert!(s.task(&b.id).unwrap().queued_at.is_none());
         assert!(s.task(&c.id).unwrap().queued_at.is_some(), "FIFO");
         // Raising (here: clearing) the limit drains the queue.
-        s.update_column(&doing, None, None, None, None, None, Some(None))
+        s.update_column(&doing, None, None, None, None, None, None, Some(None))
             .unwrap();
         let events = s.commit().unwrap();
         assert!(events.iter().any(|e| e.kind == "task.dequeued"));
         assert!(s.task(&c.id).unwrap().queued_at.is_none());
         // Zero is rejected.
         assert!(
-            s.update_column(&doing, None, None, None, None, None, Some(Some(0)))
+            s.update_column(&doing, None, None, None, None, None, None, Some(Some(0)))
                 .is_err()
         );
         // Reassign: the subtree lands in the target's first column, entries
         // beyond its free slots queued (root claims the slot first).
         let extra = s.create_board("ws1", "Small").unwrap();
         let first = s.columns(&extra.id)[0].id.clone();
-        s.update_column(&first, None, None, None, None, None, Some(Some(1)))
+        s.update_column(&first, None, None, None, None, None, None, Some(Some(1)))
             .unwrap();
         let root = s
             .create_task("ws1", "root", String::new(), None, None)

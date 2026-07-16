@@ -26,10 +26,13 @@ import type {
   Pane,
   PaneKind,
   PkgDraftItemKind,
+  PkgDraftItemContent,
   PkgDraftPushResult,
   PkgDraftRepo,
   PkgDraftStatus,
   PkgDraftTree,
+  PkgGithubOwner,
+  PkgSkillEntry,
   PkgRepo,
   PkgScope,
   PkgStatusEntry,
@@ -51,6 +54,7 @@ import type {
   TaskTag,
   TaskTagColor,
   WorkspaceAgentsResponse,
+  ScriptDef,
   WorkspaceRepo,
 } from './types';
 
@@ -199,6 +203,21 @@ export const deleteAgentDef = (workspaceId: string, name: string) =>
     workspace_id: workspaceId,
     name,
   }).then((r) => r.defs);
+
+export const saveScriptDef = (workspaceId: string, def: ScriptDef, prevName?: string) =>
+  post<{ scripts: ScriptDef[] }>('/api/workspace/script_def/save', {
+    workspace_id: workspaceId,
+    name: def.name,
+    command: def.command,
+    timeout_secs: def.timeout_secs ?? 600,
+    ...(prevName ? { prev_name: prevName } : {}),
+  }).then((r) => r.scripts);
+
+export const deleteScriptDef = (workspaceId: string, name: string) =>
+  post<{ scripts: ScriptDef[] }>('/api/workspace/script_def/delete', {
+    workspace_id: workspaceId,
+    name,
+  }).then((r) => r.scripts);
 
 // Where a headless agent instance runs: a repo's main checkout, an existing
 // worktree, or a new worktree created on the fly (branch off the default).
@@ -561,21 +580,24 @@ export const pkgDraftReset = (repo: string) =>
 
 export const pkgDraftTree = (repo: string) => apiGet<PkgDraftTree>('/api/pkg/draft/tree', { repo });
 
-export const pkgDraftFileRead = (repo: string, path: string) =>
-  apiGet<FsRead>('/api/pkg/draft/file', { repo, path });
-
-export const pkgDraftFileWrite = (repo: string, path: string, content: string) =>
-  post<{ path: string; lint?: { ok: boolean; error?: string } | null }>('/api/pkg/draft/file', {
-    repo,
-    path,
-    content,
-  });
-
-export const pkgDraftDelete = (repo: string, path: string) =>
-  post<{ deleted: boolean }>('/api/pkg/draft/delete', { repo, path });
-
 export const pkgDraftPackageNew = (repo: string, name: string) =>
   post<{ output: string }>('/api/pkg/draft/package/new', { repo, name });
+
+export const pkgDraftPackageSave = (
+  repo: string,
+  pkg: string,
+  description: string,
+  license?: string,
+) =>
+  post<{ saved: boolean }>('/api/pkg/draft/package', {
+    repo,
+    package: pkg,
+    description,
+    license: license ?? null,
+  });
+
+export const pkgDraftPackageDelete = (repo: string, pkg: string) =>
+  post<{ deleted: boolean }>('/api/pkg/draft/package/delete', { repo, package: pkg });
 
 export const pkgDraftItemAdd = (
   repo: string,
@@ -592,6 +614,120 @@ export const pkgDraftItemAdd = (
     ...(opts?.event ? { event: opts.event } : {}),
     ...(opts?.scope ? { scope: opts.scope } : {}),
   });
+
+export const pkgDraftItemRead = (
+  repo: string,
+  pkg: string,
+  kind: PkgDraftItemKind,
+  name: string,
+  scope?: string,
+) =>
+  apiGet<PkgDraftItemContent>('/api/pkg/draft/item', {
+    repo,
+    package: pkg,
+    kind,
+    name,
+    ...(scope ? { scope } : {}),
+  });
+
+export const pkgDraftItemSave = (
+  repo: string,
+  pkg: string,
+  kind: PkgDraftItemKind,
+  name: string,
+  content: string,
+  scope?: string,
+  event?: string,
+) =>
+  post<{ saved: boolean }>('/api/pkg/draft/item', {
+    repo,
+    package: pkg,
+    kind,
+    name,
+    content,
+    ...(scope ? { scope } : {}),
+    ...(event ? { event } : {}),
+  });
+
+export const pkgDraftItemDelete = (
+  repo: string,
+  pkg: string,
+  kind: PkgDraftItemKind,
+  name: string,
+  scope?: string,
+) =>
+  post<{ deleted: boolean }>('/api/pkg/draft/item/delete', {
+    repo,
+    package: pkg,
+    kind,
+    name,
+    ...(scope ? { scope } : {}),
+  });
+
+export const pkgDraftSkillTree = (repo: string, pkg: string, name: string) =>
+  apiGet<{ entries: PkgSkillEntry[] }>('/api/pkg/draft/skill/tree', {
+    repo,
+    package: pkg,
+    name,
+  }).then((result) => result.entries ?? []);
+
+export const pkgDraftSkillFileRead = (repo: string, pkg: string, name: string, path: string) =>
+  apiGet<PkgDraftItemContent>('/api/pkg/draft/skill/file', {
+    repo,
+    package: pkg,
+    name,
+    path,
+  });
+
+export const pkgDraftSkillFileSave = (
+  repo: string,
+  pkg: string,
+  name: string,
+  path: string,
+  content: string,
+) =>
+  post<{ saved: boolean }>('/api/pkg/draft/skill/file', {
+    repo,
+    package: pkg,
+    name,
+    path,
+    content,
+  });
+
+export const pkgDraftSkillFolderCreate = (repo: string, pkg: string, name: string, path: string) =>
+  post<{ created: boolean }>('/api/pkg/draft/skill/folder', {
+    repo,
+    package: pkg,
+    name,
+    path,
+  });
+
+export const pkgDraftSkillPathDelete = (repo: string, pkg: string, name: string, path: string) =>
+  post<{ deleted: boolean }>('/api/pkg/draft/skill/delete', {
+    repo,
+    package: pkg,
+    name,
+    path,
+  });
+
+export const pkgDraftGithubOwners = (credential: string) =>
+  apiGet<{ owners: PkgGithubOwner[] }>('/api/pkg/draft/github/owners', { credential }).then(
+    (r) => r.owners ?? [],
+  );
+
+export const pkgDraftRepoConnect = (body: {
+  mode: 'connect' | 'github';
+  name: string;
+  description?: string;
+  url?: string;
+  owner?: string;
+  private?: boolean;
+  credential?: string;
+}) =>
+  post<{ name: string; url: string; initialized: boolean; web_url?: string | null }>(
+    '/api/pkg/draft/repo',
+    body,
+  );
 
 export const pkgDraftPush = (repo: string, message: string, bump?: string) =>
   post<PkgDraftPushResult>('/api/pkg/draft/push', {
@@ -795,7 +931,13 @@ export const chatLogAsset = (workspaceId: string, id: string, name: string) =>
 export const taskColumnCreate = (
   board: string,
   name: string,
-  opts?: { after?: string; description?: string; agent?: string; max_tasks?: number },
+  opts?: {
+    after?: string;
+    description?: string;
+    agent?: string;
+    script?: string;
+    max_tasks?: number;
+  },
 ) => post<{ column: TaskColumn }>('/api/task/column/create', { board, name, ...opts });
 
 // `transitions: null` / `agent: null` / `max_tasks: null` clear; absent
@@ -808,6 +950,7 @@ export const taskColumnUpdate = (
     transitions?: string[] | null;
     order?: number;
     agent?: string | null;
+    script?: string | null;
     max_tasks?: number | null;
   },
 ) => post<{ column: TaskColumn }>('/api/task/column/update', { id, ...fields });

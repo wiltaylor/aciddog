@@ -331,6 +331,56 @@ fn screen_keys_and_heuristic_states() {
 }
 
 #[test]
+fn streamed_error_occurrences_do_not_replay_from_scrollback() {
+    let handler = r#"
+fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
+    Ok(Plan {
+        args: ctx.user_args,
+        env: [],
+        hooks: false,
+        waiting_subagents: false,
+        trust_blocked_from_hooks: false,
+    })
+}
+
+fn rules() -> Rules {
+    Rules {
+        errors: ["(?i)login\\s+expired\\s*-?\\s*please\\s+run\\s+/login"],
+        blocked: [],
+        busy: [],
+        idle: ["❯\\s*$"],
+        scan_rows: 0,
+        idle_after_ms: 1000,
+        debounce_ms: 50,
+    }
+}
+"#;
+    let session = start_session_ext(None, Some(handler));
+    let sock = &session.socket;
+    assert!(wait_for_state(sock, "idle", Duration::from_secs(5)));
+
+    send_line(sock, "say Login expired - Please run /login");
+    assert!(
+        wait_for_state(sock, "error", Duration::from_secs(5)),
+        "new output occurrence becomes an error"
+    );
+
+    // Input acknowledges the interactive error and the next prompt recovers
+    // idle. The original line still exists in terminal history, but history
+    // is not replayed through the occurrence detector.
+    send_line(sock, "prompt");
+    assert!(
+        wait_for_state(sock, "idle", Duration::from_secs(5)),
+        "stale terminal history must not restore the old error"
+    );
+
+    // A genuinely new occurrence must remain detectable.
+    send_line(sock, "say Login expired - Please run /login");
+    assert!(wait_for_state(sock, "error", Duration::from_secs(5)));
+    send_line(sock, "exit 0");
+}
+
+#[test]
 fn authoritative_report_beats_heuristics() {
     let session = start_session(None);
     let sock = &session.socket;
@@ -413,6 +463,7 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
 
 fn rules() -> Rules {
     Rules {
+        errors: [],
         blocked: ["Do you want"],
         busy: ["esc to interrupt"],
         idle: ["❯\\s*$"],
@@ -690,9 +741,8 @@ fn exit_code_propagates() {
 }
 
 /// `--subscription` on an isolation-capable harness (claude, bin-overridden
-/// to the fake) materializes credentials through the stubbed subman, injects
-/// the reported env into the harness child, collects back on teardown, and
-/// the startup sweep reclaims dirs whose owner pid is dead.
+/// to the fake) gives same-account sessions one shared credential workspace,
+/// collects on teardown, and reclaims legacy dirs whose owner pid is dead.
 #[test]
 fn subscription_isolation_materializes_and_collects() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -741,30 +791,36 @@ fn subscription_isolation_materializes_and_collects() {
         ("ACIDDOG_RUN_STATE_DIR", base.join("state")),
         ("ACIDDOG_RUN_SUBMAN_BIN", stub.clone()),
     ];
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
-    cmd.args([
-        "--config",
-        config_path.to_str().unwrap(),
-        "run",
-        "--detach",
-        "--subscription",
-        "alt",
-        "claude",
-    ])
-    .env("FAKE_SCRIPT", "sleep 30000")
-    .stdin(std::process::Stdio::null());
-    for (k, v) in &envs {
-        cmd.env(k, v);
-    }
-    let output = cmd.output().expect("run --detach");
-    assert!(
-        output.status.success(),
-        "detach failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let ready: Value = serde_json::from_slice(&output.stdout).expect("ready JSON");
-    let pid = ready["pid"].as_u64().expect("pid") as u32;
-    let socket = PathBuf::from(ready["socket"].as_str().expect("socket path"));
+    let start = || {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+        cmd.args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "run",
+            "--detach",
+            "--subscription",
+            "alt",
+            "claude",
+        ])
+        .env("FAKE_SCRIPT", "sleep 30000")
+        .stdin(std::process::Stdio::null());
+        for (key, value) in &envs {
+            cmd.env(key, value);
+        }
+        let output = cmd.output().expect("run --detach");
+        assert!(
+            output.status.success(),
+            "detach failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let ready: Value = serde_json::from_slice(&output.stdout).expect("ready JSON");
+        (
+            ready["pid"].as_u64().expect("pid") as u32,
+            PathBuf::from(ready["socket"].as_str().expect("socket path")),
+        )
+    };
+    let (pid_a, socket_a) = start();
+    let (pid_b, socket_b) = start();
 
     // Sweep reclaimed the stale dir (collect call recorded, dir gone).
     let log = std::fs::read_to_string(&calls).unwrap();
@@ -773,43 +829,80 @@ fn subscription_isolation_materializes_and_collects() {
         "sweep collect missing: {log}"
     );
     assert!(!stale.exists(), "stale creds dir survived the sweep");
-    assert!(
-        log.lines().any(|l| l.starts_with("materialize claude alt")),
-        "materialize missing: {log}"
+    assert_eq!(
+        log.lines()
+            .filter(|line| line.starts_with("materialize claude alt"))
+            .count(),
+        1,
+        "same-account sessions should materialize once: {log}"
     );
 
-    // The harness child sees the isolation env from the materialize JSON.
-    let info = rpc(&socket, "session.info", json!({}));
-    let child_pid = info["child_pid"].as_u64().expect("child pid") as u32;
-    let environ = std::fs::read(format!("/proc/{child_pid}/environ")).expect("child environ");
-    let cred_dir = base.join(format!("rt/creds/{pid}"));
+    // Both harness children point at the exact same account workspace.
+    let cred_dir = base.join("rt/creds/claude/alt");
     let want = format!("CLAUDE_CONFIG_DIR={}/.claude", cred_dir.display());
-    assert!(
-        environ.split(|b| *b == 0).any(|kv| kv == want.as_bytes()),
-        "harness env missing {want}"
-    );
-    assert!(cred_dir.join(".claude/.credentials.json").exists());
-
-    // Teardown collects the session's credentials and removes its dir.
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
-    cmd.args(["stop", "--session", &pid.to_string()]);
-    for (k, v) in &envs {
-        cmd.env(k, v);
-    }
-    assert!(cmd.output().unwrap().status.success());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let log = std::fs::read_to_string(&calls).unwrap();
-        let collected = log.lines().any(|l| l.starts_with("collect claude alt"));
-        if collected && !cred_dir.exists() {
-            break;
-        }
+    for socket in [&socket_a, &socket_b] {
+        let info = rpc(socket, "session.info", json!({}));
+        let child_pid = info["child_pid"].as_u64().expect("child pid") as u32;
+        let environ = std::fs::read(format!("/proc/{child_pid}/environ")).expect("child environ");
         assert!(
-            Instant::now() < deadline,
-            "collect never ran or dir survived: {log}"
+            environ
+                .split(|byte| *byte == 0)
+                .any(|kv| kv == want.as_bytes()),
+            "harness env missing {want}"
         );
-        std::thread::sleep(Duration::from_millis(50));
     }
+    assert!(cred_dir.join(".claude/.credentials.json").exists());
+    assert!(cred_dir.join(format!(".aciddog-leases/{pid_a}")).exists());
+    assert!(cred_dir.join(format!(".aciddog-leases/{pid_b}")).exists());
+
+    // A refresh written by either process is the same file its sibling sees.
+    std::fs::write(
+        cred_dir.join(".claude/.credentials.json"),
+        "refreshed-shared-token",
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(cred_dir.join(".claude/.credentials.json")).unwrap(),
+        "refreshed-shared-token"
+    );
+
+    let stop = |pid: u32, socket: &Path| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+        cmd.args(["stop", "--session", &pid.to_string()]);
+        for (key, value) in &envs {
+            cmd.env(key, value);
+        }
+        assert!(cmd.output().unwrap().status.success());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while socket.exists() {
+            assert!(Instant::now() < deadline, "session {pid} did not stop");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    // First exit collects but cannot remove the workspace while B is leased.
+    stop(pid_a, &socket_a);
+    assert!(
+        cred_dir.exists(),
+        "shared workspace removed while B was live"
+    );
+    assert!(!cred_dir.join(format!(".aciddog-leases/{pid_a}")).exists());
+    assert!(cred_dir.join(format!(".aciddog-leases/{pid_b}")).exists());
+
+    // Last exit collects the newest shared token and removes the workspace.
+    stop(pid_b, &socket_b);
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert!(
+        log.lines()
+            .filter(|line| line.starts_with("collect claude alt"))
+            .count()
+            >= 2,
+        "both exits should collect the shared credentials: {log}"
+    );
+    assert!(
+        !cred_dir.exists(),
+        "last lease did not remove shared workspace"
+    );
 }
 
 /// User-override scrape script for the fake harness's /model picker: wait

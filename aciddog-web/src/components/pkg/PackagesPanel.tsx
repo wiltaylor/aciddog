@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, Show } from 'solid-js';
-import { GitBranch, RefreshCw, Trash2, Upload, X } from 'lucide-solid';
+import { GitBranch, RefreshCw, Trash2, Upload } from 'lucide-solid';
 
 import { Badge, Button, Card } from '@forge/ui';
 import {
@@ -8,7 +8,6 @@ import {
   pkgInstalled,
   pkgRemove,
   pkgStatus,
-  pkgUndeploy,
   pkgUpdate,
   submanAccounts,
   wsPackageAdd,
@@ -27,6 +26,7 @@ import {
 } from '../../api/types';
 import type { SessionStore } from '../../state/session';
 import PackageAuthoring from './PackageAuthoring';
+import PackageInstallModal, { type PackageInstallChoice } from './PackageInstallModal';
 import PromoteModal from './PromoteModal';
 
 // Settings → Packages → Packages: install/deploy aciddog packages at Global
@@ -40,6 +40,7 @@ export default function PackagesPanel(props: {
   notify: (tone: 'success' | 'danger', text: string) => void;
 }) {
   const state = props.session.state;
+  const [view, setView] = createSignal<'installed' | 'build'>('installed');
 
   // --- target selection -----------------------------------------------------
   const [scope, setScope] = createSignal<'global' | 'workspace' | 'sub'>('global');
@@ -105,6 +106,7 @@ export default function PackagesPanel(props: {
   const [loadingInstalled, setLoadingInstalled] = createSignal(false);
   const [busy, setBusy] = createSignal<string | null>(null);
   const [promoting, setPromoting] = createSignal<PkgStatusEntry | null>(null);
+  const [installing, setInstalling] = createSignal<AvailablePackage | null>(null);
 
   async function loadInstalled() {
     if (!targetReady()) {
@@ -141,40 +143,69 @@ export default function PackagesPanel(props: {
       await fn();
       props.notify('success', ok);
       await loadInstalled();
+      return true;
     } catch (e) {
       props.notify('danger', e instanceof Error ? e.message : String(e));
+      return false;
     } finally {
       setBusy(null);
     }
   }
 
-  function installPkg(p: AvailablePackage) {
-    if (declarative()) {
-      const ws = workspace()!;
+  function installPkg(p: AvailablePackage, choice: PackageInstallChoice): Promise<boolean> {
+    if (choice.kind === 'workspace') {
+      const ws = state.workspaces.find((row) => row.id === choice.workspaceId);
+      if (!ws) {
+        props.notify('danger', 'The selected workspace no longer exists');
+        return Promise.resolve(false);
+      }
       return run(
         p.name,
         () =>
           wsPackageAdd(ws.id, {
             name: p.name,
             repo: p.repo,
-            ...(wsRepo() ? { into: wsRepo() } : {}),
+            ...(choice.into ? { into: choice.into } : {}),
           }),
         `Declared + installed ${p.name} in ${ws.name}`,
       );
     }
+    if (choice.kind === 'subscription') {
+      return run(
+        p.name,
+        () =>
+          pkgInstall(`${p.repo}/${p.name}`, {
+            scope: 'sub',
+            harness: choice.harness,
+            account: choice.account,
+          }),
+        `Installed ${p.name} for ${choice.harness}/${choice.account}`,
+      );
+    }
+    if (choice.kind === 'harness') {
+      return run(
+        p.name,
+        () => pkgInstall(`${p.repo}/${p.name}`, { scope: 'user' }, { harnesses: [choice.harness] }),
+        `Installed ${p.name} for ${choice.harness}`,
+      );
+    }
     return run(
       p.name,
-      () => pkgInstall(`${p.repo}/${p.name}`, target()),
-      `Installed ${p.name} (${scopeLabel()})`,
+      () => pkgInstall(`${p.repo}/${p.name}`, { scope: 'user' }),
+      `Installed ${p.name} globally`,
     );
   }
 
   function removePkg(p: InstalledPackage) {
     if (declarative() && declFor(p.name)) {
       const ws = workspace()!;
-      return run(p.name, () => wsPackageRemove(ws.id, p.name), `Removed ${p.name} from ${ws.name}`);
+      return run(
+        p.name,
+        () => wsPackageRemove(ws.id, p.name),
+        `Uninstalled ${p.name} from ${ws.name}`,
+      );
     }
-    return run(p.name, () => pkgRemove(p.name, target()), `Removed ${p.name}`);
+    return run(p.name, () => pkgRemove(p.name, target()), `Uninstalled ${p.name}`);
   }
 
   // Declared in workspace.wcl but not (yet) installed — sync pending/failed.
@@ -204,94 +235,124 @@ export default function PackagesPanel(props: {
         layout by aciddog-pkg. Settings precedence: Global &lt; Subscription &lt; Workspace.
       </p>
 
-      <div class="plug-target">
-        <label>
-          <input
-            type="radio"
-            name="pkg-scope"
-            checked={scope() === 'global'}
-            onInput={() => setScope('global')}
-          />
-          Global (your home directory)
-        </label>
-        <label>
-          <input
-            type="radio"
-            name="pkg-scope"
-            checked={scope() === 'workspace'}
-            onInput={() => setScope('workspace')}
-          />
-          Workspace
-        </label>
-        <label>
-          <input
-            type="radio"
-            name="pkg-scope"
-            checked={scope() === 'sub'}
-            onInput={() => setScope('sub')}
-          />
-          Subscription
-        </label>
-        <Show when={scope() === 'workspace'}>
-          <select value={wsId()} onInput={(e) => setWsId(e.currentTarget.value)}>
-            <For each={state.workspaces}>
-              {(w) => (
-                <option value={w.id} selected={w.id === (wsId() || state.activeWorkspaceId)}>
-                  {w.name} — {w.root}
-                </option>
-              )}
-            </For>
-          </select>
-          <select value={wsRepo()} onInput={(e) => setWsRepo(e.currentTarget.value)}>
-            <option value="">workspace root</option>
-            <For each={workspace()?.repos ?? []}>
-              {(r) => <option value={r.name}>repo: {r.name} (+ worktrees)</option>}
-            </For>
-          </select>
-          <input
-            class="plug-dir-input"
-            placeholder="Directory override (optional, e.g. a worktree)"
-            value={dirOverride()}
-            onInput={(e) => setDirOverride(e.currentTarget.value)}
-          />
-        </Show>
-        <Show when={scope() === 'sub'}>
-          <select value={subHarness()} onInput={(e) => setSubHarness(e.currentTarget.value)}>
-            <For each={[...PKG_SUB_HARNESSES]}>{(h) => <option value={h}>{h}</option>}</For>
-          </select>
-          <Show
-            when={subAccounts().length > 0}
-            fallback={
-              <span class="sub">
-                No {PKG_SUB_PROVIDER[subHarness()]} accounts — add one in Settings → Accounts.
-              </span>
-            }
-          >
-            <select value={subAccount()} onInput={(e) => setSubAccount(e.currentTarget.value)}>
-              <For each={subAccounts()}>{(a) => <option value={a.name}>{a.name}</option>}</For>
-            </select>
-          </Show>
-        </Show>
+      <div class="pkg-page-switch" role="tablist" aria-label="Package view">
+        <button
+          type="button"
+          classList={{ 'is-active': view() === 'installed' }}
+          onClick={() => setView('installed')}
+        >
+          Installed
+        </button>
+        <button
+          type="button"
+          classList={{ 'is-active': view() === 'build' }}
+          onClick={() => setView('build')}
+        >
+          Build packages
+        </button>
       </div>
 
-      <Card
-        title={`Installed — ${scopeLabel()}`}
-        padded={false}
-        action={
-          <span class="plug-actions">
-            <Show when={declarative()}>
-              <Show when={syncBadge()} keyed>
-                {(s) => (
-                  <span title={s.error ?? undefined}>
-                    <Badge
-                      tone={
-                        s.status === 'ok' ? 'success' : s.status === 'error' ? 'danger' : 'info'
-                      }
-                    >
-                      sync {s.status}
-                    </Badge>
-                  </span>
+      <div classList={{ 'pkg-view-hidden': view() !== 'installed' }}>
+        <div class="plug-target">
+          <label>
+            <input
+              type="radio"
+              name="pkg-scope"
+              checked={scope() === 'global'}
+              onInput={() => setScope('global')}
+            />
+            Global (your home directory)
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="pkg-scope"
+              checked={scope() === 'workspace'}
+              onInput={() => setScope('workspace')}
+            />
+            Workspace
+          </label>
+          <label>
+            <input
+              type="radio"
+              name="pkg-scope"
+              checked={scope() === 'sub'}
+              onInput={() => setScope('sub')}
+            />
+            Subscription
+          </label>
+          <Show when={scope() === 'workspace'}>
+            <select value={wsId()} onInput={(e) => setWsId(e.currentTarget.value)}>
+              <For each={state.workspaces}>
+                {(w) => (
+                  <option value={w.id} selected={w.id === (wsId() || state.activeWorkspaceId)}>
+                    {w.name} — {w.root}
+                  </option>
                 )}
+              </For>
+            </select>
+            <select value={wsRepo()} onInput={(e) => setWsRepo(e.currentTarget.value)}>
+              <option value="">workspace root</option>
+              <For each={workspace()?.repos ?? []}>
+                {(r) => <option value={r.name}>repo: {r.name} (+ worktrees)</option>}
+              </For>
+            </select>
+            <input
+              class="plug-dir-input"
+              placeholder="Directory override (optional, e.g. a worktree)"
+              value={dirOverride()}
+              onInput={(e) => setDirOverride(e.currentTarget.value)}
+            />
+          </Show>
+          <Show when={scope() === 'sub'}>
+            <select value={subHarness()} onInput={(e) => setSubHarness(e.currentTarget.value)}>
+              <For each={[...PKG_SUB_HARNESSES]}>{(h) => <option value={h}>{h}</option>}</For>
+            </select>
+            <Show
+              when={subAccounts().length > 0}
+              fallback={
+                <span class="sub">
+                  No {PKG_SUB_PROVIDER[subHarness()]} accounts — add one in Settings → Accounts.
+                </span>
+              }
+            >
+              <select value={subAccount()} onInput={(e) => setSubAccount(e.currentTarget.value)}>
+                <For each={subAccounts()}>{(a) => <option value={a.name}>{a.name}</option>}</For>
+              </select>
+            </Show>
+          </Show>
+        </div>
+
+        <Card
+          title={`Installed — ${scopeLabel()}`}
+          padded={false}
+          action={
+            <span class="plug-actions">
+              <Show when={declarative()}>
+                <Show when={syncBadge()} keyed>
+                  {(s) => (
+                    <span title={s.error ?? undefined}>
+                      <Badge
+                        tone={
+                          s.status === 'ok' ? 'success' : s.status === 'error' ? 'danger' : 'info'
+                        }
+                      >
+                        sync {s.status}
+                      </Badge>
+                    </span>
+                  )}
+                </Show>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={RefreshCw}
+                  disabled={busy() !== null}
+                  onClick={() =>
+                    void run('sync', () => wsPackagesSync(workspace()!.id), 'Packages synced')
+                  }
+                >
+                  Sync packages
+                </Button>
               </Show>
               <Button
                 variant="ghost"
@@ -299,99 +360,89 @@ export default function PackagesPanel(props: {
                 icon={RefreshCw}
                 disabled={busy() !== null}
                 onClick={() =>
-                  void run('sync', () => wsPackagesSync(workspace()!.id), 'Packages synced')
+                  void run('update-all', () => pkgUpdate(target()), 'Packages updated')
                 }
               >
-                Sync packages
+                Update all
               </Button>
-            </Show>
-            <Button
-              variant="ghost"
-              size="sm"
-              icon={RefreshCw}
-              disabled={busy() !== null}
-              onClick={() => void run('update-all', () => pkgUpdate(target()), 'Packages updated')}
-            >
-              Update all
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              icon={RefreshCw}
-              disabled={loadingInstalled()}
-              onClick={() => void loadInstalled()}
-            >
-              Refresh
-            </Button>
-          </span>
-        }
-      >
-        <Show when={!loadingInstalled()} fallback={<p class="sub plug-busy">Loading…</p>}>
-          <Show when={targetReady()} fallback={<p class="sub plug-busy">Pick an account.</p>}>
-            <Show
-              when={installed().length > 0 || declaredMissing().length > 0}
-              fallback={<p class="sub plug-busy">No packages installed at this scope.</p>}
-            >
-              <table class="ftable">
-                <thead>
-                  <tr>
-                    <th>Package</th>
-                    <th>Version</th>
-                    <th>Revision</th>
-                    <th>Deployed to</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  <For each={installed()}>
-                    {(p) => (
-                      <tr>
-                        <td>
-                          {p.name}{' '}
-                          <Show when={declFor(p.name)}>
-                            <Badge tone="accent">declared</Badge>
-                          </Show>
-                          <Show when={statuses()[p.name]?.state === 'modified'}>
-                            <span
-                              title={statuses()
-                                [p.name]!.changes.map((c) => `${c.kind} ${c.src ?? c.dest}`)
-                                .join('\n')}
-                            >
-                              <Badge tone="warning">
-                                modified · {statuses()[p.name]!.changes.length}
-                              </Badge>
-                            </span>
-                          </Show>
-                          <Show when={statuses()[p.name]?.state === 'stale_deploy'}>
-                            <Badge tone="neutral">redeploy needed</Badge>
-                          </Show>
-                        </td>
-                        <td class="col-mono">{p.version}</td>
-                        <td class="col-mono">{p.rev.slice(0, 12)}</td>
-                        <td>
-                          <Show
-                            when={p.deployed.length > 0}
-                            fallback={<Badge tone="neutral">not deployed</Badge>}
-                          >
-                            <For each={p.deployed}>{(h) => <Badge tone="success">{h}</Badge>}</For>
-                          </Show>
-                        </td>
-                        <td>
-                          <span class="plug-actions">
-                            <Show when={statuses()[p.name]?.state === 'modified'}>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                icon={GitBranch}
-                                disabled={busy() !== null}
-                                onClick={() => setPromoting(statuses()[p.name] ?? null)}
-                              >
-                                Push upstream
-                              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={RefreshCw}
+                disabled={loadingInstalled()}
+                onClick={() => void loadInstalled()}
+              >
+                Refresh
+              </Button>
+            </span>
+          }
+        >
+          <Show when={!loadingInstalled()} fallback={<p class="sub plug-busy">Loading…</p>}>
+            <Show when={targetReady()} fallback={<p class="sub plug-busy">Pick an account.</p>}>
+              <Show
+                when={installed().length > 0 || declaredMissing().length > 0}
+                fallback={<p class="sub plug-busy">No packages installed at this scope.</p>}
+              >
+                <table class="ftable">
+                  <thead>
+                    <tr>
+                      <th>Package</th>
+                      <th>Version</th>
+                      <th>Revision</th>
+                      <th>Deployed to</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <For each={installed()}>
+                      {(p) => (
+                        <tr>
+                          <td>
+                            {p.name}{' '}
+                            <Show when={declFor(p.name)}>
+                              <Badge tone="accent">declared</Badge>
                             </Show>
+                            <Show when={statuses()[p.name]?.state === 'modified'}>
+                              <span
+                                title={statuses()
+                                  [p.name]!.changes.map((c) => `${c.kind} ${c.src ?? c.dest}`)
+                                  .join('\n')}
+                              >
+                                <Badge tone="warning">
+                                  modified · {statuses()[p.name]!.changes.length}
+                                </Badge>
+                              </span>
+                            </Show>
+                            <Show when={statuses()[p.name]?.state === 'stale_deploy'}>
+                              <Badge tone="neutral">redeploy needed</Badge>
+                            </Show>
+                          </td>
+                          <td class="col-mono">{p.version}</td>
+                          <td class="col-mono">{p.rev.slice(0, 12)}</td>
+                          <td>
                             <Show
                               when={p.deployed.length > 0}
-                              fallback={
+                              fallback={<Badge tone="neutral">not deployed</Badge>}
+                            >
+                              <For each={p.deployed}>
+                                {(h) => <Badge tone="success">{h}</Badge>}
+                              </For>
+                            </Show>
+                          </td>
+                          <td>
+                            <span class="plug-actions">
+                              <Show when={statuses()[p.name]?.state === 'modified'}>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  icon={GitBranch}
+                                  disabled={busy() !== null}
+                                  onClick={() => setPromoting(statuses()[p.name] ?? null)}
+                                >
+                                  Push upstream
+                                </Button>
+                              </Show>
+                              <Show when={p.deployed.length === 0}>
                                 <Button
                                   size="sm"
                                   variant="ghost"
@@ -407,101 +458,85 @@ export default function PackagesPanel(props: {
                                 >
                                   Deploy
                                 </Button>
-                              }
-                            >
+                              </Show>
                               <Button
                                 size="sm"
                                 variant="ghost"
-                                icon={X}
+                                icon={RefreshCw}
                                 disabled={busy() !== null}
                                 onClick={() =>
                                   void run(
                                     p.name,
-                                    () => pkgUndeploy(target(), [p.name]),
-                                    `Undeployed ${p.name}`,
+                                    () => pkgUpdate(target(), [p.name]),
+                                    `Updated ${p.name}`,
                                   )
                                 }
                               >
-                                Undeploy
+                                Update
                               </Button>
-                            </Show>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              icon={RefreshCw}
-                              disabled={busy() !== null}
-                              onClick={() =>
-                                void run(
-                                  p.name,
-                                  () => pkgUpdate(target(), [p.name]),
-                                  `Updated ${p.name}`,
-                                )
-                              }
-                            >
-                              Update
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              icon={Trash2}
-                              disabled={busy() !== null}
-                              onClick={() => void removePkg(p)}
-                            >
-                              Remove
-                            </Button>
-                          </span>
-                        </td>
-                      </tr>
-                    )}
-                  </For>
-                  <For each={declaredMissing()}>
-                    {(d) => (
-                      <tr>
-                        <td>
-                          {d.name} <Badge tone="accent">declared</Badge>{' '}
-                          <Badge tone="neutral">not installed — sync pending</Badge>
-                        </td>
-                        <td class="col-mono">{d.version ?? '—'}</td>
-                        <td class="col-mono">—</td>
-                        <td />
-                        <td>
-                          <span class="plug-actions">
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              icon={Trash2}
-                              disabled={busy() !== null}
-                              onClick={() =>
-                                void run(
-                                  d.name,
-                                  () => wsPackageRemove(workspace()!.id, d.name),
-                                  `Removed ${d.name}`,
-                                )
-                              }
-                            >
-                              Remove
-                            </Button>
-                          </span>
-                        </td>
-                      </tr>
-                    )}
-                  </For>
-                </tbody>
-              </table>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={Trash2}
+                                disabled={busy() !== null}
+                                onClick={() => void removePkg(p)}
+                              >
+                                Uninstall
+                              </Button>
+                            </span>
+                          </td>
+                        </tr>
+                      )}
+                    </For>
+                    <For each={declaredMissing()}>
+                      {(d) => (
+                        <tr>
+                          <td>
+                            {d.name} <Badge tone="accent">declared</Badge>{' '}
+                            <Badge tone="neutral">not installed — sync pending</Badge>
+                          </td>
+                          <td class="col-mono">{d.version ?? '—'}</td>
+                          <td class="col-mono">—</td>
+                          <td />
+                          <td>
+                            <span class="plug-actions">
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={Trash2}
+                                disabled={busy() !== null}
+                                onClick={() =>
+                                  void run(
+                                    d.name,
+                                    () => wsPackageRemove(workspace()!.id, d.name),
+                                    `Removed ${d.name}`,
+                                  )
+                                }
+                              >
+                                Remove declaration
+                              </Button>
+                            </span>
+                          </td>
+                        </tr>
+                      )}
+                    </For>
+                  </tbody>
+                </table>
+              </Show>
             </Show>
           </Show>
-        </Show>
-      </Card>
+        </Card>
+      </div>
 
-      <PackageAuthoring
-        installed={installed}
-        busy={busy}
-        targetReady={targetReady}
-        declarative={declarative}
-        onInstall={(p) => void installPkg(p)}
-        onPushed={() => void loadInstalled()}
-        notify={props.notify}
-      />
+      <Show when={view() === 'build'}>
+        <PackageAuthoring
+          installed={installed}
+          busy={busy}
+          onInstall={setInstalling}
+          onPushed={() => void loadInstalled()}
+          notify={props.notify}
+        />
+      </Show>
 
       <Show when={promoting()} keyed>
         {(s) => (
@@ -511,6 +546,18 @@ export default function PackagesPanel(props: {
             onClose={() => setPromoting(null)}
             onPromoted={() => void loadInstalled()}
             notify={props.notify}
+          />
+        )}
+      </Show>
+
+      <Show when={installing()} keyed>
+        {(pkg) => (
+          <PackageInstallModal
+            pkg={pkg}
+            workspaces={state.workspaces}
+            activeWorkspaceId={state.activeWorkspaceId}
+            onClose={() => setInstalling(null)}
+            onInstall={(choice) => installPkg(pkg, choice)}
           />
         )}
       </Show>

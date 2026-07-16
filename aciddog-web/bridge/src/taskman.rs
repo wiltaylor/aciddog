@@ -105,17 +105,27 @@ pub async fn call(sock: &Path, method: &str, params: Value) -> Result<Value, Tas
         .map_err(|_| TaskdError::Timeout)?
 }
 
-/// A column-agent auto-assignment extracted from a daemon event: an
-/// unassigned task entered a column bound to this agent definition.
-pub type DispatchRequest = (String, String); // (task id, definition name)
+/// Column automation extracted from a daemon entry event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchRequest {
+    Agent {
+        task: String,
+        definition: String,
+    },
+    Script {
+        task: String,
+        script: String,
+        column: String,
+    },
+}
 
 /// Long-lived subscription: connect (forever, with capped backoff — the
 /// daemon may not be installed at all), subscribe, and re-publish every
 /// daemon event on the bus as `task_changed {kind, seq, board?}`.
 /// Connect/disconnect themselves publish `{kind: "daemon", available}` so
 /// open UIs flip their offline hint immediately. Events carrying a column
-/// agent binding for an unassigned task are forwarded on `dispatch` — the
-/// worker holding `AppState` performs the launch+assign.
+/// automation binding for an unassigned task are forwarded on `dispatch` —
+/// the worker holding `AppState` performs the agent launch or script run.
 pub async fn subscriber(
     sock: PathBuf,
     bus: EventBus,
@@ -193,10 +203,8 @@ fn notification_event(line: &str) -> Option<Value> {
     }))
 }
 
-/// A task actively entering a column with an agent binding wants that agent
-/// launched onto it (the daemon clears the assignee on entry and stamps
-/// `column_agent` on task.moved / task.created / task.dequeued events —
-/// queued entries carry no binding until they dequeue into a free WIP slot).
+/// A task actively entering an automation-bound column wants its agent or
+/// script launched. Queued entries carry no binding until they dequeue.
 fn dispatch_request(line: &str) -> Option<DispatchRequest> {
     let v: Value = serde_json::from_str(line).ok()?;
     let kind = v.pointer("/params/kind").and_then(Value::as_str)?;
@@ -204,12 +212,29 @@ fn dispatch_request(line: &str) -> Option<DispatchRequest> {
         return None;
     }
     let payload = v.pointer("/params/payload")?;
-    let definition = payload.get("column_agent").and_then(Value::as_str)?;
     if !payload.pointer("/task/assignee")?.is_null() {
         return None;
     }
+    if payload
+        .pointer("/task/blocked")
+        .is_some_and(|blocked| !blocked.is_null())
+    {
+        return None;
+    }
     let task_id = payload.pointer("/task/id").and_then(Value::as_str)?;
-    Some((task_id.to_string(), definition.to_string()))
+    if let Some(definition) = payload.get("column_agent").and_then(Value::as_str) {
+        return Some(DispatchRequest::Agent {
+            task: task_id.to_string(),
+            definition: definition.to_string(),
+        });
+    }
+    let script = payload.get("column_script").and_then(Value::as_str)?;
+    let column = payload.pointer("/task/column").and_then(Value::as_str)?;
+    Some(DispatchRequest::Script {
+        task: task_id.to_string(),
+        script: script.to_string(),
+        column: column.to_string(),
+    })
 }
 
 /// Auto-dispatch worker body: launch+assign the column's agent onto the task.
@@ -227,6 +252,337 @@ pub async fn auto_dispatch(state: &AppState, task_id: &str, definition: &str) {
             "column agent auto-assignment skipped"
         ),
     }
+}
+
+#[derive(Debug)]
+enum ScriptCompletion {
+    Exit(Option<i32>),
+    Timeout,
+    Error(String),
+}
+
+fn script_failure(
+    completion: &ScriptCompletion,
+    timeout_secs: u64,
+    task: &Value,
+    expected_column: &str,
+) -> Option<String> {
+    match completion {
+        ScriptCompletion::Exit(Some(0))
+            if task["column"].as_str() != Some(expected_column)
+                || !task["blocked"].is_null()
+                || !task["queued_at"].is_null() =>
+        {
+            None
+        }
+        ScriptCompletion::Exit(Some(0)) => {
+            Some("completed without moving or blocking the task".into())
+        }
+        ScriptCompletion::Exit(Some(code)) => Some(format!("failed (exit {code})")),
+        ScriptCompletion::Exit(None) => Some("failed (terminated by signal)".into()),
+        ScriptCompletion::Timeout => Some(format!("timed out after {timeout_secs}s")),
+        ScriptCompletion::Error(error) => Some(format!("could not start: {error}")),
+    }
+}
+
+fn script_task_is_current(task: &Value, expected_column: &str) -> bool {
+    task["column"].as_str() == Some(expected_column)
+        && task["assignee"].is_null()
+        && task["blocked"].is_null()
+        && task["queued_at"].is_null()
+}
+
+fn output_tail(stdout: &[u8], stderr: &[u8], max_chars: usize) -> String {
+    let mut combined = String::new();
+    if !stdout.is_empty() {
+        combined.push_str(&String::from_utf8_lossy(stdout));
+    }
+    if !stderr.is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&String::from_utf8_lossy(stderr));
+    }
+    let chars: Vec<char> = combined.chars().collect();
+    chars[chars.len().saturating_sub(max_chars)..]
+        .iter()
+        .collect()
+}
+
+async fn script_worklog(state: &AppState, task: &str, text: String) {
+    if let Err(error) = call(
+        &state.cfg.taskd_sock,
+        "task.worklog.append",
+        json!({"id": task, "author": "system", "text": text}),
+    )
+    .await
+    {
+        tracing::warn!(task, error = ?error, "could not append column script worklog");
+    }
+}
+
+async fn report_script_failure(
+    state: &AppState,
+    task: &str,
+    script: &str,
+    detail: &str,
+    output: &str,
+    already_blocked: bool,
+) {
+    let reason = format!("script '{script}' {detail} — see worklog");
+    let text = if output.trim().is_empty() {
+        reason.clone()
+    } else {
+        format!("{reason}\n\n{output}")
+    };
+    script_worklog(state, task, text).await;
+    if already_blocked {
+        return;
+    }
+    if let Err(error) = call(
+        &state.cfg.taskd_sock,
+        "task.block",
+        json!({"id": task, "author": "system", "reason": reason}),
+    )
+    .await
+    {
+        tracing::warn!(task, script, error = ?error, "could not block task after column script failure");
+    }
+}
+
+fn script_path(state: &AppState) -> String {
+    let current = std::env::var("PATH").unwrap_or_default();
+    let mut prepend = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        prepend.push(format!("{home}/.local/bin"));
+    }
+    if let Some(parent) = Path::new(&state.cfg.aciddog_task_bin)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        prepend.push(parent.display().to_string());
+    }
+    prepend.extend(
+        current
+            .split(':')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string),
+    );
+    let mut seen = std::collections::HashSet::new();
+    prepend.retain(|part| seen.insert(part.clone()));
+    prepend.join(":")
+}
+
+async fn run_script_on_task(state: &AppState, task_id: &str, script_name: &str, column_id: &str) {
+    let current = match call(
+        &state.cfg.taskd_sock,
+        "task.get",
+        json!({"id": task_id, "with_children": false}),
+    )
+    .await
+    {
+        Ok(current) => current,
+        Err(error) => {
+            tracing::warn!(task = task_id, script = script_name, error = ?error, "column script start check failed");
+            return;
+        }
+    };
+    let task = &current["task"];
+    if !script_task_is_current(task, column_id) {
+        tracing::info!(
+            task = task_id,
+            script = script_name,
+            "stale column script dispatch skipped"
+        );
+        return;
+    }
+    let workspace = current["workspace"]
+        .as_str()
+        .or_else(|| task["board"].as_str());
+    let Some(workspace) = workspace else {
+        report_script_failure(
+            state,
+            task_id,
+            script_name,
+            "failed because the task response has no workspace",
+            "",
+            false,
+        )
+        .await;
+        return;
+    };
+    let definition = match crate::routes::script_defs(state, workspace) {
+        Ok(defs) => defs
+            .into_iter()
+            .find(|definition| definition.name == script_name),
+        Err(error) => {
+            report_script_failure(
+                state,
+                task_id,
+                script_name,
+                &format!("could not load workspace.wcl: {error:?}"),
+                "",
+                false,
+            )
+            .await;
+            return;
+        }
+    };
+    let Some(definition) = definition else {
+        report_script_failure(
+            state,
+            task_id,
+            script_name,
+            "is not defined in workspace.wcl",
+            "",
+            false,
+        )
+        .await;
+        return;
+    };
+    let Some(root) = state.sessions.workspace_root(workspace) else {
+        report_script_failure(
+            state,
+            task_id,
+            script_name,
+            "has no workspace directory",
+            "",
+            false,
+        )
+        .await;
+        return;
+    };
+    let root = match std::fs::canonicalize(root) {
+        Ok(root) => root,
+        Err(error) => {
+            report_script_failure(
+                state,
+                task_id,
+                script_name,
+                &format!("could not resolve its workspace: {error}"),
+                "",
+                false,
+            )
+            .await;
+            return;
+        }
+    };
+    let cwd = match crate::gitrepo::resolve_ticket_dir(
+        state,
+        &root,
+        task["repository"].as_str(),
+        task_id,
+    )
+    .await
+    {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            report_script_failure(
+                state,
+                task_id,
+                script_name,
+                &format!("could not resolve its ticket directory: {error:?}"),
+                "",
+                false,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(&definition.command)
+        .current_dir(cwd)
+        .env("ACIDDOG_TASK_WORKSPACE", workspace)
+        .env("ACIDDOG_TASK_TASK", task_id)
+        .env("ACIDDOG_TASK_SOCKET", &state.cfg.taskd_sock)
+        .env("PATH", script_path(state))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let (completion, output) = match command.spawn() {
+        Ok(child) => match tokio::time::timeout(
+            Duration::from_secs(definition.timeout_secs),
+            child.wait_with_output(),
+        )
+        .await
+        {
+            Ok(Ok(output)) => (
+                ScriptCompletion::Exit(output.status.code()),
+                output_tail(&output.stdout, &output.stderr, 4000),
+            ),
+            Ok(Err(error)) => (ScriptCompletion::Error(error.to_string()), String::new()),
+            Err(_) => (ScriptCompletion::Timeout, String::new()),
+        },
+        Err(error) => (ScriptCompletion::Error(error.to_string()), String::new()),
+    };
+
+    let after = match call(
+        &state.cfg.taskd_sock,
+        "task.get",
+        json!({"id": task_id, "with_children": false}),
+    )
+    .await
+    {
+        Ok(after) => after,
+        Err(TaskdError::Rpc { message, .. }) if message.contains("no task") => {
+            tracing::info!(
+                task = task_id,
+                script = script_name,
+                "task disappeared while column script ran"
+            );
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(task = task_id, script = script_name, error = ?error, "column script result check failed");
+            return;
+        }
+    };
+    let after_task = &after["task"];
+    match script_failure(&completion, definition.timeout_secs, after_task, column_id) {
+        None => {
+            script_worklog(
+                state,
+                task_id,
+                format!("script '{script_name}' completed (exit 0)"),
+            )
+            .await;
+            tracing::info!(
+                task = task_id,
+                script = script_name,
+                "column script completed"
+            );
+        }
+        Some(detail) => {
+            report_script_failure(
+                state,
+                task_id,
+                script_name,
+                &detail,
+                &output,
+                !after_task["blocked"].is_null(),
+            )
+            .await;
+        }
+    }
+}
+
+/// Start a script dispatch if this task+column is not already in flight.
+pub async fn start_script_dispatch(state: &AppState, task: String, script: String, column: String) {
+    let key = format!("{task}:{column}");
+    if !state.script_runs.lock().await.insert(key.clone()) {
+        tracing::info!(task, script, "duplicate column script dispatch skipped");
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        run_script_on_task(&state, &task, &script, &column).await;
+        state.script_runs.lock().await.remove(&key);
+    });
 }
 
 /* ------------------------------- handlers ------------------------------- */
@@ -416,8 +772,7 @@ post_proxy!(tag_delete_handler, "tag.delete", &["id"]);
 post_proxy!(
     column_update_handler,
     "column.update",
-    // `transitions: null` / `agent: null` / `max_tasks: null` travel through
-    // to clear the column's transition list / agent binding / WIP limit.
+    // Nullable fields travel through to clear transition/automation/WIP state.
     &[
         "id",
         "name",
@@ -425,6 +780,7 @@ post_proxy!(
         "transitions",
         "order",
         "agent",
+        "script",
         "max_tasks"
     ]
 );
@@ -609,6 +965,7 @@ pub async fn column_create_handler(
             "description",
             "transitions",
             "agent",
+            "script",
             "max_tasks",
         ],
     );
@@ -701,33 +1058,77 @@ mod tests {
 
     #[test]
     fn dispatch_request_fires_only_for_unassigned_entry_into_bound_column() {
-        let line = |kind: &str, agent: &str, assignee: &str| {
+        let line = |kind: &str, agent: &str, script: &str, assignee: &str, blocked: &str| {
             format!(
-                r#"{{"jsonrpc":"2.0","method":"event","params":{{"seq":1,"kind":"{kind}","payload":{{"task":{{"id":"t-1","board":"b-1","assignee":{assignee}}},"column_agent":{agent},"workspace":"ws1"}}}}}}"#
+                r#"{{"jsonrpc":"2.0","method":"event","params":{{"seq":1,"kind":"{kind}","payload":{{"task":{{"id":"t-1","board":"b-1","column":"c-1","assignee":{assignee},"blocked":{blocked}}},"column_agent":{agent},"column_script":{script},"workspace":"ws1"}}}}}}"#
             )
         };
         assert_eq!(
-            dispatch_request(&line("task.moved", "\"worker\"", "null")),
-            Some(("t-1".into(), "worker".into()))
+            dispatch_request(&line("task.moved", "\"worker\"", "null", "null", "null")),
+            Some(DispatchRequest::Agent {
+                task: "t-1".into(),
+                definition: "worker".into(),
+            })
         );
         assert_eq!(
-            dispatch_request(&line("task.created", "\"worker\"", "null")),
-            Some(("t-1".into(), "worker".into()))
+            dispatch_request(&line("task.created", "null", "\"lint\"", "null", "null")),
+            Some(DispatchRequest::Script {
+                task: "t-1".into(),
+                script: "lint".into(),
+                column: "c-1".into(),
+            })
         );
         // A dequeued card entering a free WIP slot dispatches like a move.
         assert_eq!(
-            dispatch_request(&line("task.dequeued", "\"worker\"", "null")),
-            Some(("t-1".into(), "worker".into()))
+            dispatch_request(&line("task.dequeued", "\"worker\"", "null", "null", "null")),
+            Some(DispatchRequest::Agent {
+                task: "t-1".into(),
+                definition: "worker".into(),
+            })
         );
         // No binding, already assigned, or an unrelated kind → no dispatch.
-        assert_eq!(dispatch_request(&line("task.moved", "null", "null")), None);
         assert_eq!(
-            dispatch_request(&line("task.moved", "\"worker\"", "\"a-1\"")),
+            dispatch_request(&line("task.moved", "null", "null", "null", "null")),
             None
         );
         assert_eq!(
-            dispatch_request(&line("task.updated", "\"worker\"", "null")),
+            dispatch_request(&line("task.moved", "\"worker\"", "null", "\"a-1\"", "null")),
             None
+        );
+        assert_eq!(
+            dispatch_request(&line("task.updated", "\"worker\"", "null", "null", "null")),
+            None
+        );
+        assert_eq!(
+            dispatch_request(&line(
+                "task.moved",
+                "null",
+                "\"lint\"",
+                "null",
+                "{\"reason\":\"stop\"}"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn script_verdict_requires_a_successful_transition() {
+        let still = json!({"column": "c-1", "blocked": null, "queued_at": null});
+        assert_eq!(
+            script_failure(&ScriptCompletion::Exit(Some(0)), 60, &still, "c-1").as_deref(),
+            Some("completed without moving or blocking the task")
+        );
+        let moved = json!({"column": "c-2", "blocked": null, "queued_at": null});
+        assert!(script_failure(&ScriptCompletion::Exit(Some(0)), 60, &moved, "c-1").is_none());
+        let blocked = json!({"column": "c-1", "blocked": {"reason": "custom"}, "queued_at": null});
+        assert!(script_failure(&ScriptCompletion::Exit(Some(0)), 60, &blocked, "c-1").is_none());
+        assert_eq!(
+            script_failure(&ScriptCompletion::Exit(Some(2)), 60, &moved, "c-1").as_deref(),
+            Some("failed (exit 2)")
+        );
+        assert_eq!(
+            script_failure(&ScriptCompletion::Timeout, 60, &moved, "c-1").as_deref(),
+            Some("timed out after 60s")
         );
     }
 

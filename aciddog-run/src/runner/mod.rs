@@ -54,8 +54,8 @@ pub struct RunParams<'a> {
     /// Tool ids to disable; the harness handler maps each to its own
     /// disable mechanism (unknown ids are harmless).
     pub disabled_tools: &'a [String],
-    /// subman account for per-session credential isolation (claude/codex —
-    /// main.rs handles copilot's global switch before run_session).
+    /// Subman account for a shared per-account credential workspace
+    /// (claude/codex; main.rs handles Copilot's global switch).
     pub subscription: Option<&'a str>,
     /// Print ready JSON on stdout and exit instead of attaching.
     pub detach: bool,
@@ -302,6 +302,7 @@ fn run_host(
     let (exited_tx, exited_rx) = tokio::sync::watch::channel(None::<i32>);
     let (activity_tx, activity_rx) = tokio::sync::watch::channel(std::time::Instant::now());
     let (output_tx, _) = tokio::sync::broadcast::channel(1024);
+    let rules = adapter.ruleset(overrides);
 
     let started_at = chrono::Utc::now().to_rfc3339();
     let cwd = session_cwd;
@@ -376,12 +377,26 @@ fn run_host(
         let mut reader = pty_session.reader;
         let emu = Arc::clone(&emu);
         let output_tx = output_tx.clone();
+        let signals_tx = signals_tx.clone();
+        let mut output_errors =
+            state::output_errors::OutputErrorDetector::new(rules.output_errors.clone());
         std::thread::spawn(move || {
             let mut buf = [0u8; 16384];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if let Some(message) = output_errors.push(&buf[..n]) {
+                            let _ = signals_tx.blocking_send(state::StateSignal::Proposal {
+                                source: "output:error".into(),
+                                proposed: state::AgentState::Error,
+                                class: state::SignalClass::Strong,
+                                detail: Some(serde_json::json!({
+                                    "kind": "terminal_error",
+                                    "message": message,
+                                })),
+                            });
+                        }
                         let seq = emu.lock().unwrap().feed(&buf[..n]);
                         let _ = output_tx.send(terminal::OutputChunk {
                             seq,
@@ -422,7 +437,7 @@ fn run_host(
         }
         tokio::spawn(socket::serve(listener, shared.clone()));
         let engine_params = state::EngineParams {
-            rules: adapter.ruleset(overrides),
+            rules,
             trust_blocked_from_hooks: plan.trust_blocked_from_hooks,
         };
         tokio::spawn(state::engine_loop(

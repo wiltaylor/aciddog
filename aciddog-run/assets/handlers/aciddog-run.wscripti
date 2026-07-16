@@ -65,6 +65,7 @@ impl Value {
 }
 
 struct Rules {
+    errors: List[string],
     blocked: List[string],
     busy: List[string],
     idle: List[string],

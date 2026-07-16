@@ -4,6 +4,7 @@ import {
   ArrowRightLeft,
   ArrowUp,
   Bot,
+  FileCode2,
   GitBranch,
   Pin,
   Plus,
@@ -14,6 +15,7 @@ import {
 import { Badge, Button, Input } from '@forge/ui';
 import {
   deleteAgentDef,
+  deleteScriptDef,
   createMemoryVault,
   deleteMemoryVault,
   gitCreds,
@@ -23,6 +25,7 @@ import {
   repoAdd,
   repoRemove,
   saveAgentDef,
+  saveScriptDef,
   submanAccounts,
   taskBoard,
   taskBoardCreate,
@@ -42,6 +45,7 @@ import type {
   GitCredential,
   HarnessTool,
   MemoryVault,
+  ScriptDef,
   SubmanAccount,
   TaskColumn,
   TaskTagColor,
@@ -67,7 +71,7 @@ export default function WorkspaceSettings(props: { session: SessionStore }) {
         <div>
           <span class="eyebrow">workspace.wcl</span>
           <h1>Settings</h1>
-          <p>Name, board columns, repos and agent definitions for this workspace.</p>
+          <p>Name, board automation, repos and agent definitions for this workspace.</p>
         </div>
       </header>
 
@@ -86,6 +90,7 @@ export default function WorkspaceSettings(props: { session: SessionStore }) {
             />
             <WorkspaceVaultsSection workspaceId={w().id} notify={notify} />
             <AgentDefsSection workspaceId={w().id} notify={notify} />
+            <ScriptDefsSection workspaceId={w().id} notify={notify} />
           </>
         )}
       </Show>
@@ -309,7 +314,7 @@ function BoardsSection(props: { notify: Notify }) {
   );
 }
 
-// A board's columns: rename, description, transitions, agent binding, WIP
+// A board's columns: rename, description, transitions, automation binding, WIP
 // limit, reorder, add and delete. The board picker fetches the selected
 // board's snapshot locally so any board is editable regardless of which one
 // the Board page is showing.
@@ -318,6 +323,7 @@ function ColumnsSection(props: { notify: Notify }) {
   const [boardId, setBoardId] = createSignal<string | null>(null); // null = default board
   const [columnsRaw, setColumnsRaw] = createSignal<TaskColumn[]>([]);
   const [agentDefs, setAgentDefs] = createSignal<AgentDef[]>([]);
+  const [scriptDefs, setScriptDefs] = createSignal<ScriptDef[]>([]);
   const [newName, setNewName] = createSignal('');
   const [newDesc, setNewDesc] = createSignal('');
   // Column whose transition list is expanded for editing.
@@ -325,6 +331,20 @@ function ColumnsSection(props: { notify: Notify }) {
 
   const columns = createMemo(() => [...columnsRaw()].sort((a, b) => a.order - b.order));
   const editedBoard = () => boardId() ?? state.workspace ?? '';
+
+  const loadAutomations = (workspace = state.workspace) => {
+    if (!workspace) return Promise.resolve();
+    return workspaceAgents(workspace)
+      .then((response) => {
+        if (state.workspace !== workspace) return;
+        setAgentDefs(response.defs);
+        setScriptDefs(response.scripts ?? []);
+      })
+      .catch(() => {
+        setAgentDefs([]);
+        setScriptDefs([]);
+      });
+  };
 
   const load = async () => {
     const ws = state.workspace;
@@ -343,9 +363,7 @@ function ColumnsSection(props: { notify: Notify }) {
         setColumnsRaw([]);
         if (!ws) return;
         void load();
-        void workspaceAgents(ws)
-          .then((r) => setAgentDefs(r.defs))
-          .catch(() => setAgentDefs([]));
+        void loadAutomations(ws);
       },
     ),
   );
@@ -436,9 +454,9 @@ function ColumnsSection(props: { notify: Notify }) {
       </div>
       <p class="ws-settings-hint">
         The column a card sits in is its status; the <em>rightmost</em> column is the done column —
-        agents complete cards by moving them there along the allowed transitions (adjacent columns
-        unless customized). Cards entering a column take on its <em>agent</em> (or become
-        unassigned); <em>max</em> caps active cards — overflow entries wait queued.
+        automations complete cards by moving them there along the allowed transitions (adjacent
+        columns unless customized). Cards entering a column can launch one <em>agent or script</em>;
+        <em>max</em> caps active cards — overflow entries wait queued.
       </p>
       <Show when={state.available} fallback={<OfflineHint />}>
         <div class="column-rows">
@@ -465,17 +483,46 @@ function ColumnsSection(props: { notify: Notify }) {
                   />
                   <select
                     class="ws-add-input"
-                    title="Cards entering this column take on this agent (none = unassigned)"
-                    value={col.agent ?? ''}
-                    onInput={(e) =>
-                      void run(
-                        () => taskColumnUpdate(col.id, { agent: e.currentTarget.value || null }),
-                        'Column agent updated',
-                      )
+                    title="Automation launched when a card enters this column"
+                    onFocus={() => void loadAutomations()}
+                    value={
+                      col.agent ? `agent:${col.agent}` : col.script ? `script:${col.script}` : ''
                     }
+                    onInput={(e) => {
+                      const [kind, name = ''] = e.currentTarget.value.split(':', 2);
+                      void run(
+                        () =>
+                          taskColumnUpdate(col.id, {
+                            agent: kind === 'agent' ? name : null,
+                            script: kind === 'script' ? name : null,
+                          }),
+                        'Column automation updated',
+                      );
+                    }}
                   >
-                    <option value="">No agent</option>
-                    <For each={agentDefs()}>{(a) => <option value={a.name}>{a.name}</option>}</For>
+                    <option value="">No automation</option>
+                    <Show
+                      when={col.agent && !agentDefs().some((agent) => agent.name === col.agent)}
+                    >
+                      <option value={`agent:${col.agent}`}>@{col.agent} (missing)</option>
+                    </Show>
+                    <Show
+                      when={
+                        col.script && !scriptDefs().some((script) => script.name === col.script)
+                      }
+                    >
+                      <option value={`script:${col.script}`}>{col.script} (missing)</option>
+                    </Show>
+                    <optgroup label="Agents">
+                      <For each={agentDefs()}>
+                        {(agent) => <option value={`agent:${agent.name}`}>@{agent.name}</option>}
+                      </For>
+                    </optgroup>
+                    <optgroup label="Scripts">
+                      <For each={scriptDefs()}>
+                        {(script) => <option value={`script:${script.name}`}>{script.name}</option>}
+                      </For>
+                    </optgroup>
                   </select>
                   <input
                     class="ws-add-input column-max-input"
@@ -1252,6 +1299,196 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
                 disabled={saving() || !e().name.trim()}
               >
                 {e().prevName ? 'Save agent' : 'Create agent'}
+              </Button>
+            </div>
+          </form>
+        )}
+      </Show>
+    </div>
+  );
+}
+
+interface ScriptEditor {
+  prevName: string | null;
+  name: string;
+  command: string;
+  timeout: string;
+}
+
+function ScriptDefsSection(props: { workspaceId: string; notify: Notify }) {
+  const [scripts, setScripts] = createSignal<ScriptDef[]>([]);
+  const [editor, setEditor] = createSignal<ScriptEditor | null>(null);
+  const [saving, setSaving] = createSignal(false);
+
+  createEffect(() => {
+    const workspaceId = props.workspaceId;
+    setEditor(null);
+    void workspaceAgents(workspaceId)
+      .then((response) => setScripts(response.scripts ?? []))
+      .catch(() => setScripts([]));
+  });
+
+  const openEditor = (script?: ScriptDef) =>
+    setEditor(
+      script
+        ? {
+            prevName: script.name,
+            name: script.name,
+            command: script.command,
+            timeout: String(script.timeout_secs ?? 600),
+          }
+        : { prevName: null, name: '', command: '', timeout: '600' },
+    );
+
+  const save = async () => {
+    const value = editor();
+    if (!value) return;
+    const timeout = Number.parseInt(value.timeout, 10);
+    if (!Number.isFinite(timeout) || timeout < 1 || timeout > 86_400) {
+      props.notify('danger', 'Timeout must be between 1 and 86400 seconds');
+      return;
+    }
+    setSaving(true);
+    try {
+      const next = await saveScriptDef(
+        props.workspaceId,
+        {
+          name: value.name.trim(),
+          command: value.command,
+          timeout_secs: timeout,
+        },
+        value.prevName ?? undefined,
+      );
+      setScripts(next);
+      setEditor(null);
+      props.notify('success', value.prevName ? 'Script saved' : 'Script created');
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const remove = async (script: ScriptDef) => {
+    if (
+      !window.confirm(
+        `Delete script "${script.name}"? Columns still referencing it will block entering cards.`,
+      )
+    )
+      return;
+    try {
+      setScripts(await deleteScriptDef(props.workspaceId, script.name));
+      props.notify('success', `Deleted ${script.name}`);
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  return (
+    <div class="ws-settings-section script-def-section">
+      <div class="ws-settings-section-head">
+        <div>
+          <h2>Column scripts</h2>
+          <span class="eyebrow">deterministic gates</span>
+        </div>
+        <Button size="sm" variant="secondary" onClick={() => openEditor()}>
+          <Plus size={13} /> New script
+        </Button>
+      </div>
+      <p class="ws-settings-hint">
+        Scripts run through <code>/bin/sh</code> in the ticket worktree with{' '}
+        <code>ACIDDOG_TASK_TASK</code> set. A successful script must move the card with{' '}
+        <code>aciddog-task</code> or block it; otherwise the bridge blocks it and records the
+        output. Unblocking does not rerun a gate—move the card out and back in.
+      </p>
+      <div class="script-def-list">
+        <For each={scripts()}>
+          {(script) => (
+            <div class="script-def-row">
+              <span class="script-def-mark" aria-hidden="true">
+                <FileCode2 size={15} strokeWidth={1.5} />
+              </span>
+              <span class="script-def-identity">
+                <strong>{script.name}</strong>
+                <code title={script.command}>{script.command}</code>
+              </span>
+              <Badge tone="neutral">{script.timeout_secs ?? 600}s</Badge>
+              <span class="ws-settings-def-actions">
+                <Button size="sm" variant="ghost" onClick={() => openEditor(script)}>
+                  Edit
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => void remove(script)}>
+                  <Trash2 size={13} />
+                </Button>
+              </span>
+            </div>
+          )}
+        </For>
+      </div>
+      <Show when={editor()}>
+        {(value) => (
+          <form
+            class="agent-def-editor script-def-editor"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void save();
+            }}
+          >
+            <div class="script-def-editor-grid">
+              <Input
+                label="Name"
+                placeholder="lint"
+                value={value().name}
+                disabled={saving()}
+                onInput={(event: InputEvent & { currentTarget: HTMLInputElement }) =>
+                  setEditor({ ...value(), name: event.currentTarget.value })
+                }
+              />
+              <Input
+                label="Timeout (seconds)"
+                type="number"
+                min="1"
+                max="86400"
+                placeholder="600"
+                value={value().timeout}
+                disabled={saving()}
+                onInput={(event: InputEvent & { currentTarget: HTMLInputElement }) =>
+                  setEditor({ ...value(), timeout: event.currentTarget.value })
+                }
+              />
+            </div>
+            <label class="agent-def-field">
+              <span>Command</span>
+              <textarea
+                class="agent-def-prompt script-command-input"
+                rows={5}
+                maxlength={4096}
+                spellcheck={false}
+                placeholder={
+                  'cargo clippy && aciddog-task task move $ACIDDOG_TASK_TASK <next-column>'
+                }
+                value={value().command}
+                disabled={saving()}
+                onInput={(event) => setEditor({ ...value(), command: event.currentTarget.value })}
+              />
+            </label>
+            <div class="agent-def-editor-actions">
+              <Button
+                size="sm"
+                variant="ghost"
+                type="button"
+                disabled={saving()}
+                onClick={() => setEditor(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                type="submit"
+                disabled={saving() || !value().name.trim() || !value().command.trim()}
+              >
+                {value().prevName ? 'Save script' : 'Create script'}
               </Button>
             </div>
           </form>

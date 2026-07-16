@@ -1,5 +1,6 @@
 pub mod adapter;
 pub mod heuristics;
+pub mod output_errors;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -121,6 +122,10 @@ pub async fn engine_loop(
     let mut last_activity = Instant::now();
     let mut scan_at: Option<Instant> = None;
     let mut quiesced = false;
+    // Stream errors describe a condition that ordinary Claude hooks cannot
+    // resolve. In particular, Claude emits an idle/Stop signal after printing
+    // "Login expired", which must not hide the required /login action.
+    let mut output_error_active = false;
 
     let far_future = || Instant::now() + Duration::from_secs(3600);
 
@@ -137,6 +142,14 @@ pub async fn engine_loop(
                 let Some(sig) = sig else { break };
                 match sig {
                     StateSignal::Proposal { source, proposed, class, detail } => {
+                        let is_output_error = source == "output:error"
+                            && proposed == AgentState::Error;
+                        if is_output_error {
+                            output_error_active = true;
+                        } else if output_error_active {
+                            tracing::debug!(%source, ?proposed, "ignoring state while terminal error awaits user recovery");
+                            continue;
+                        }
                         match class {
                             SignalClass::Authoritative | SignalClass::Strong => {
                                 last_auth = Some((proposed, Instant::now()));
@@ -158,6 +171,9 @@ pub async fn engine_loop(
                     }
                     StateSignal::SubagentDelta { source, delta } => {
                         subagents = (subagents + delta).max(0);
+                        if output_error_active {
+                            continue;
+                        }
                         let base = last_auth
                             .map(|(s, _)| s)
                             .unwrap_or(state_tx.borrow().state);
@@ -167,7 +183,22 @@ pub async fn engine_loop(
                         }
                     }
                     StateSignal::Input => {
-                        if state_tx.borrow().state == AgentState::Blocked {
+                        let current = state_tx.borrow().clone();
+                        if output_error_active {
+                            output_error_active = false;
+                            last_auth = None;
+                            // The user is acting on the terminal error
+                            // (notably Claude's `/login`). Error occurrences
+                            // are watermarked, so historical text cannot
+                            // immediately put the session back in error.
+                            publish(
+                                &state_tx,
+                                &events_tx,
+                                AgentState::Working,
+                                "input:error-recovery",
+                                None,
+                            );
+                        } else if current.state == AgentState::Blocked {
                             // Optimistic: input while blocked usually answers
                             // the question. The next signal corrects us.
                             publish(&state_tx, &events_tx, AgentState::Working, "input", None);
@@ -304,6 +335,71 @@ pub fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn input_starts_recovery_from_an_output_error() {
+        let emu = Arc::new(Mutex::new(Emulator::new(24, 80, 0)));
+        let (state_tx, state_rx) = watch::channel(StateSnapshot::initial());
+        let (events_tx, _keep) = broadcast::channel(16);
+        let (signals_tx, signals_rx) = mpsc::channel(16);
+        let (_activity_tx, activity_rx) = watch::channel(std::time::Instant::now());
+
+        tokio::spawn(engine_loop(
+            EngineParams {
+                rules: heuristics::fallback(None),
+                trust_blocked_from_hooks: true,
+            },
+            emu,
+            signals_rx,
+            activity_rx,
+            state_tx,
+            events_tx,
+        ));
+
+        signals_tx
+            .send(StateSignal::Proposal {
+                source: "output:error".into(),
+                proposed: AgentState::Error,
+                class: SignalClass::Strong,
+                detail: Some(serde_json::json!({"kind": "terminal_error"})),
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(state_rx.borrow().state, AgentState::Error);
+
+        // Claude commonly follows the visible expiry message with an idle
+        // Stop hook. The login-required error must remain visible.
+        signals_tx
+            .send(StateSignal::Proposal {
+                source: "hook:claude:Stop".into(),
+                proposed: AgentState::Idle,
+                class: SignalClass::Authoritative,
+                detail: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(state_rx.borrow().state, AgentState::Error);
+
+        signals_tx.send(StateSignal::Input).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(state_rx.borrow().state, AgentState::Working);
+        assert_eq!(state_rx.borrow().source, "input:error-recovery");
+
+        // Once recovery has started, normal hook state can take ownership.
+        signals_tx
+            .send(StateSignal::Proposal {
+                source: "hook:claude:Stop".into(),
+                proposed: AgentState::Idle,
+                class: SignalClass::Authoritative,
+                detail: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(state_rx.borrow().state, AgentState::Idle);
+    }
 
     #[tokio::test]
     async fn heuristic_blocked_then_idle() {

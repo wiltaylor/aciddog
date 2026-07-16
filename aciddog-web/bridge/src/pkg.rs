@@ -116,7 +116,7 @@ fn validate_search_term(s: &str) -> Result<&str, PkgError> {
 /// Repo sources: an https URL (no userinfo — keeps credentials out of args
 /// and error output) or a local path confined to fs_root. ssh/scp-style
 /// sources are rejected (ambiguous grammar, git argument smuggling surface).
-fn parse_repo_url(s: &str, fs_root: &Path) -> Result<String, PkgError> {
+pub(crate) fn parse_repo_url(s: &str, fs_root: &Path) -> Result<String, PkgError> {
     let s = s.trim();
     if s.is_empty() || s.len() > MAX_SOURCE_LEN {
         return Err(PkgError::InvalidInput("empty or oversized repo url".into()));
@@ -708,7 +708,12 @@ pub async fn repo_remove_handler(
     Json(body): Json<RepoNameBody>,
 ) -> Result<Json<Value>, ApiError> {
     validate_name(&body.name)?;
-    let _lock = state.pkg_lock.lock().await;
+    // Keep the authoring checkout lifecycle aligned with the configured
+    // repository. Lock ordering matches pkgdraft: draft before pkg.
+    let draft = state.cfg.pkg_drafts_dir.join(&body.name);
+    let draft_lock = state.git_locks.repo(&draft);
+    let _draft_lock = draft_lock.lock().await;
+    let _pkg_lock = state.pkg_lock.lock().await;
     let out = run_pkg(
         &state.cfg,
         &["repo", "remove", &body.name],
@@ -718,6 +723,15 @@ pub async fn repo_remove_handler(
     .await?;
     let output = text_result(out)?;
     crate::pkgcred::unassign(&state.cfg.gitcred_dir, &body.name)?;
+    if draft.exists() {
+        std::fs::remove_dir_all(&draft).map_err(|e| PkgError::CliFailed {
+            status: None,
+            stderr: format!(
+                "removed repository, but could not remove draft {}: {e}",
+                draft.display()
+            ),
+        })?;
+    }
     Ok(Json(json!({ "output": output })))
 }
 

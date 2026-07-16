@@ -19,7 +19,12 @@ export default function DraftNewModal(props: {
   repo: string;
   pkg?: string;
   onClose: () => void;
-  onCreated: (created: { name: string; kind?: PkgDraftItemKind }) => void;
+  onCreated: (created: {
+    name: string;
+    kind?: PkgDraftItemKind;
+    scope?: string;
+    event?: string;
+  }) => void;
   notify: (tone: 'success' | 'danger', text: string) => void;
 }) {
   const [name, setName] = createSignal('');
@@ -46,7 +51,12 @@ export default function DraftNewModal(props: {
           scope: isSettings() ? scope() : undefined,
         });
         props.notify('success', `Added ${kind()} ${n}`);
-        props.onCreated({ name: n, kind: kind() });
+        props.onCreated({
+          name: n,
+          kind: kind(),
+          scope: isSettings() ? scope() : undefined,
+          event: kind() === 'hook' ? event() : undefined,
+        });
       } else {
         await pkgDraftPackageNew(props.repo, n);
         props.notify('success', `Created package ${n}`);

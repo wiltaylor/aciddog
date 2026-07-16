@@ -240,7 +240,7 @@ pub fn repo_list(dirs: &Dirs, json: bool) -> Result<()> {
         return Ok(());
     }
     if refs.repos.is_empty() {
-        println!("no repos configured (aicore repo add <git-url>)");
+        println!("no repos configured (aciddog-pkg repo add <git-url>)");
         return Ok(());
     }
     for r in refs.repos {

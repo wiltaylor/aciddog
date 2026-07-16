@@ -23,7 +23,7 @@ fn main() {
 
 /// Copilot's global-switch path: make `name` the active aciddog-subman
 /// account before launching (its CLI has no config-dir env var, so it can't
-/// get the per-session isolation claude/codex use in runner::creds).
+/// use the shared per-account workspaces claude/codex use in runner::creds).
 /// Shell-out keeps subman the sole owner of its store lock; switching to
 /// the already-active account is idempotent.
 fn select_subscription(harness: &str, name: &str) -> Result<()> {
@@ -60,8 +60,8 @@ fn run(cli: Cli) -> Result<i32> {
             disable_tool,
             args,
         } => {
-            // claude/codex subscriptions are isolated per-session inside the
-            // runner; copilot flips the global account; the rest reject.
+            // Claude/Codex subscriptions use isolated, shared per-account
+            // workspaces; Copilot flips the global account; the rest reject.
             if let Some(name) = &subscription
                 && runner::creds::isolated_provider(&harness).is_none()
             {
