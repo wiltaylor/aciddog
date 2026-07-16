@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js';
 import { ChevronRight, Folder, File as FileIcon, PanelLeft } from 'lucide-solid';
 import { EditorView, basicSetup } from 'codemirror';
 import { keymap } from '@codemirror/view';
@@ -155,13 +155,16 @@ export function TreeDir(props: {
     null,
   );
 
-  const load = async () => {
-    if (children() !== null) return;
+  const fetchChildren = async () => {
     try {
       setChildren((await fsList(props.path)).entries);
     } catch {
       setChildren([]);
     }
+  };
+  const load = async () => {
+    if (children() !== null) return;
+    await fetchChildren();
   };
   const toggle = async () => {
     const next = !open();
@@ -171,6 +174,19 @@ export function TreeDir(props: {
   onMount(() => {
     if (props.defaultOpen) void toggle();
   });
+  // A changed path means this row now shows a DIFFERENT directory (the repo
+  // browser switching checkouts reuses the component): drop the cached
+  // listing and reload when expanded.
+  createEffect(
+    on(
+      () => props.path,
+      (_path, prev) => {
+        if (prev === undefined) return;
+        setChildren(null);
+        if (open()) void fetchChildren();
+      },
+    ),
+  );
 
   return (
     <>

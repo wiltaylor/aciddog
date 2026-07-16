@@ -111,10 +111,14 @@ export default function RepoView(props: {
       setGit({ is_repo: false, root: null, files: [] });
     }
   };
-  // Refetch the change list whenever the checkout or diff base changes.
+  // Refetch the change list whenever the checkout or diff base changes, and
+  // drop the previous checkout's open file — its path belongs to another
+  // working tree.
   createEffect(() => {
     void dir();
     void diffBase();
+    setSelected(null);
+    setFile(null);
     setDiffPath(null);
     setDiff('');
     if (mode() === 'diff') void loadGit();
