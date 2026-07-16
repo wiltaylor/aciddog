@@ -142,7 +142,7 @@ fn dispatch(store: &mut Store, admin: &str, req: &Request) -> Result<Value> {
             | "session.revoke_agent"
             | "info"
     );
-    if (!agent && req.auth != admin) || req.auth.is_empty() {
+    if (!agent && !crate::store::ct_eq(&req.auth, admin)) || req.auth.is_empty() {
         bail!("unauthorized")
     }
     let token = req.auth.as_str();
@@ -252,4 +252,223 @@ fn dispatch(store: &mut Store, admin: &str, req: &Request) -> Result<Value> {
 }
 fn strp<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key].as_str().with_context(|| format!("missing {key}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embed::TestEmbedder;
+
+    const ADMIN: &str = "admin-token";
+
+    fn req(method: &str, params: Value, auth: &str) -> Request {
+        Request {
+            id: None,
+            method: method.into(),
+            params,
+            auth: auth.into(),
+        }
+    }
+
+    fn setup() -> (tempfile::TempDir, Dirs, Store, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = Dirs {
+            config: temp.path().join("c"),
+            data: temp.path().join("d"),
+            state: temp.path().join("s"),
+            runtime: temp.path().join("r"),
+        };
+        let mut store = Store::load(dirs.clone(), Box::new(TestEmbedder)).unwrap();
+        let vault = store
+            .create_vault("notes", VaultScope::Global, None, None)
+            .unwrap();
+        let cap = store
+            .issue(
+                "agent".into(),
+                "ws".into(),
+                vec![(vault.selector(), Access::Write)],
+                3600,
+            )
+            .unwrap();
+        (temp, dirs, store, cap.token)
+    }
+
+    #[test]
+    fn admin_methods_reject_capability_and_empty_auth() {
+        let (_t, _dirs, mut s, cap) = setup();
+        for method in [
+            "vault.list",
+            "vault.create",
+            "vault.remove",
+            "session.issue",
+            "session.revoke",
+            "session.revoke_agent",
+        ] {
+            for auth in [cap.as_str(), ""] {
+                let err = dispatch(&mut s, ADMIN, &req(method, json!({}), auth)).unwrap_err();
+                assert!(err.to_string().contains("unauthorized"), "{method}: {err}");
+            }
+        }
+        // Empty auth is refused on capability methods too.
+        let err = dispatch(
+            &mut s,
+            ADMIN,
+            &req("memory.list", json!({"vault":"notes"}), ""),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unauthorized"), "{err}");
+        // The admin token itself passes the gate.
+        assert!(dispatch(&mut s, ADMIN, &req("vault.list", json!({}), ADMIN)).is_ok());
+    }
+
+    #[test]
+    fn capability_works_on_granted_vault_only() {
+        let (_t, _dirs, mut s, cap) = setup();
+        dispatch(
+            &mut s,
+            ADMIN,
+            &req(
+                "vault.create",
+                json!({"name":"secret","scope":"global"}),
+                ADMIN,
+            ),
+        )
+        .unwrap();
+        let node = dispatch(
+            &mut s,
+            ADMIN,
+            &req(
+                "memory.add",
+                json!({"vault":"notes","name":"alpha","content":"first"}),
+                &cap,
+            ),
+        )
+        .unwrap();
+        assert_eq!(node["name"], "alpha");
+        let got = dispatch(
+            &mut s,
+            ADMIN,
+            &req("memory.get", json!({"vault":"notes","name":"alpha"}), &cap),
+        )
+        .unwrap();
+        assert_eq!(got["content"], "first");
+        let err = dispatch(
+            &mut s,
+            ADMIN,
+            &req(
+                "memory.add",
+                json!({"vault":"secret","name":"x","content":"y"}),
+                &cap,
+            ),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not accessible"), "{err}");
+    }
+
+    #[test]
+    fn read_only_grant_rejects_writes_but_allows_reads() {
+        let (_t, _dirs, mut s, writer) = setup();
+        for (name, content) in [("alpha", "first"), ("beta", "second")] {
+            dispatch(
+                &mut s,
+                ADMIN,
+                &req(
+                    "memory.add",
+                    json!({"vault":"notes","name":name,"content":content}),
+                    &writer,
+                ),
+            )
+            .unwrap();
+        }
+        dispatch(
+            &mut s,
+            ADMIN,
+            &req(
+                "link.add",
+                json!({"vault":"notes","source":"alpha","relation":"related-to","target":"beta"}),
+                &writer,
+            ),
+        )
+        .unwrap();
+        let reader = s
+            .issue(
+                "reader".into(),
+                "ws".into(),
+                vec![("notes".into(), Access::Read)],
+                3600,
+            )
+            .unwrap()
+            .token;
+        // Reads are fine…
+        let listed = dispatch(
+            &mut s,
+            ADMIN,
+            &req("memory.list", json!({"vault":"notes"}), &reader),
+        )
+        .unwrap();
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+        let links = dispatch(
+            &mut s,
+            ADMIN,
+            &req(
+                "link.list",
+                json!({"vault":"notes","node":"alpha"}),
+                &reader,
+            ),
+        )
+        .unwrap();
+        assert_eq!(links.as_array().unwrap().len(), 1);
+        assert!(
+            dispatch(
+                &mut s,
+                ADMIN,
+                &req("traverse", json!({"vault":"notes","name":"alpha"}), &reader),
+            )
+            .is_ok()
+        );
+        // …writes are not.
+        for (method, params) in [
+            (
+                "memory.add",
+                json!({"vault":"notes","name":"gamma","content":"x"}),
+            ),
+            (
+                "memory.edit",
+                json!({"vault":"notes","name":"alpha","content":"x"}),
+            ),
+            ("memory.remove", json!({"vault":"notes","name":"alpha"})),
+            (
+                "link.add",
+                json!({"vault":"notes","source":"alpha","relation":"r","target":"beta"}),
+            ),
+            (
+                "link.remove",
+                json!({"vault":"notes","source":"alpha","relation":"related-to","target":"beta"}),
+            ),
+        ] {
+            let err = dispatch(&mut s, ADMIN, &req(method, params, &reader)).unwrap_err();
+            assert!(err.to_string().contains("read-only"), "{method}: {err}");
+        }
+    }
+
+    #[test]
+    fn expired_capability_is_rejected() {
+        let (_t, dirs, s, cap) = setup();
+        drop(s);
+        // Backdate the capability on disk and reload — issue() clamps TTLs to
+        // at least a minute, so expiry can't be produced through the API.
+        let registry = dirs.registry();
+        let mut raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(&registry).unwrap()).unwrap();
+        raw["capabilities"][0]["expires_at"] = json!(chrono::Utc::now().timestamp() - 1);
+        std::fs::write(&registry, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let mut s = Store::load(dirs, Box::new(TestEmbedder)).unwrap();
+        let err = dispatch(
+            &mut s,
+            ADMIN,
+            &req("memory.list", json!({"vault":"notes"}), &cap),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("expired"), "{err}");
+    }
 }

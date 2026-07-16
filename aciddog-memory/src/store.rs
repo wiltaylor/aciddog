@@ -177,7 +177,7 @@ impl Store {
         self.registry
             .capabilities
             .iter()
-            .find(|c| c.token == token && c.expires_at > Utc::now().timestamp())
+            .find(|c| ct_eq(&c.token, token) && c.expires_at > Utc::now().timestamp())
             .context("invalid or expired memory capability")
     }
 
@@ -462,10 +462,38 @@ impl Store {
     }
 }
 
+/// Bump when the vault schema changes and add a migration arm in `migrate`.
+const SCHEMA_VERSION: i64 = 1;
+
 fn init_db(path: &Path) -> Result<()> {
     register_vec();
     let connection = Connection::open(path)?;
-    connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+    connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+    migrate(&connection, path)?;
+    Ok(())
+}
+fn open_db(path: &Path) -> Result<Connection> {
+    register_vec();
+    let c = Connection::open(path)?;
+    c.execute_batch("PRAGMA foreign_keys=ON")?;
+    migrate(&c, path)?;
+    Ok(c)
+}
+/// Versioned schema (PRAGMA user_version). v0 covers both a fresh file and a
+/// pre-versioning vault — the IF NOT EXISTS batch handles either; future
+/// versions add `if version < N { … }` arms between the batch and the stamp.
+fn migrate(c: &Connection, path: &Path) -> Result<()> {
+    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+    if version > SCHEMA_VERSION {
+        bail!(
+            "vault {} has schema v{version}, newer than this build (v{SCHEMA_VERSION}) — update aciddog-memory",
+            path.display()
+        );
+    }
+    c.execute_batch("
         CREATE TABLE IF NOT EXISTS nodes(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,content TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS links(source_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,target_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,relation TEXT NOT NULL,PRIMARY KEY(source_id,target_id,relation));
         CREATE VIRTUAL TABLE IF NOT EXISTS node_vectors USING vec0(embedding float[384] distance_metric=cosine);
@@ -473,13 +501,8 @@ fn init_db(path: &Path) -> Result<()> {
         CREATE TRIGGER IF NOT EXISTS nodes_ai AFTER INSERT ON nodes BEGIN INSERT INTO nodes_fts(rowid,name,content) VALUES(new.rowid,new.name,new.content); END;
         CREATE TRIGGER IF NOT EXISTS nodes_ad AFTER DELETE ON nodes BEGIN INSERT INTO nodes_fts(nodes_fts,rowid,name,content) VALUES('delete',old.rowid,old.name,old.content); END;
         CREATE TRIGGER IF NOT EXISTS nodes_au AFTER UPDATE ON nodes BEGIN INSERT INTO nodes_fts(nodes_fts,rowid,name,content) VALUES('delete',old.rowid,old.name,old.content); INSERT INTO nodes_fts(rowid,name,content) VALUES(new.rowid,new.name,new.content); END;")?;
+    c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
-}
-fn open_db(path: &Path) -> Result<Connection> {
-    register_vec();
-    let c = Connection::open(path)?;
-    c.execute_batch("PRAGMA foreign_keys=ON")?;
-    Ok(c)
 }
 fn node_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
     Ok(Node {
@@ -577,6 +600,12 @@ fn validate_name(v: &str) -> Result<()> {
         bail!("node name must be 1-200 characters on one line")
     }
     Ok(())
+}
+/// Constant-time equality for bearer tokens (local socket, but cheap to do
+/// right). Length differences short-circuit — token lengths aren't secret.
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 fn validate_relation(v: &str) -> Result<()> {
     if v.trim() != v
@@ -676,6 +705,33 @@ mod tests {
         );
         assert_eq!(s.revoke_agent("agent", "ws").unwrap(), 1);
         assert!(s.accessible(&token).is_err());
+    }
+
+    #[test]
+    fn schema_migration_stamps_old_vaults_and_refuses_newer() {
+        let (_t, s, token) = setup();
+        s.add_node(&token, "notes", "alpha", "first").unwrap();
+        let path = PathBuf::from(&s.vaults()[0].path);
+        // A pre-versioning vault: same tables, user_version never stamped.
+        open_db(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", 0)
+            .unwrap();
+        let c = open_db(&path).unwrap();
+        let version: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION, "migrated and stamped");
+        assert_eq!(get_node_db(&c, "alpha").unwrap().content, "first");
+        drop(c);
+        // A vault stamped by a future build refuses to open.
+        open_db(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        let err = open_db(&path).unwrap_err().to_string();
+        assert!(err.contains("newer than this build"), "{err}");
+        assert!(s.get_node(&token, "notes", "alpha").is_err());
     }
 
     #[test]
