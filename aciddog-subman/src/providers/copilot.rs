@@ -17,7 +17,7 @@ const USAGE_URL: &str = "https://api.github.com/copilot_internal/user";
 /// Parse `.copilot/config.json`, which is JSON prefixed with `//` comment
 /// lines ("This file is managed automatically."). The file is machine
 /// generated, so line-level comment stripping is safe.
-fn parse_config(root: &Path) -> Option<Value> {
+pub(crate) fn parse_config(root: &Path) -> Option<Value> {
     let path = root.join(".copilot/config.json");
     let text = std::fs::read_to_string(&path).ok()?;
     let json: String = text

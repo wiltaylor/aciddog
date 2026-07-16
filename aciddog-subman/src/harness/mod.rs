@@ -200,9 +200,10 @@ fn read_home(id: ProviderId, root: &Path) -> Result<Option<Token>> {
         }
         // The gho_ GitHub OAuth token, from the snapshot/home config.json
         // only (never ambient env vars or `gh auth token` — those belong to
-        // the machine, not the account).
+        // the machine, not the account). The file is JSON prefixed with //
+        // comment lines, so it needs copilot's comment-stripping parser.
         ProviderId::Copilot => {
-            let Some(v) = read_json(&root.join(".copilot/config.json"))? else {
+            let Some(v) = crate::providers::copilot::parse_config(root) else {
                 return Ok(None);
             };
             let Some(token) = v
@@ -387,6 +388,26 @@ mod tests {
         assert_eq!(v["claudeAiOauth"]["accessToken"], "a2");
         assert_eq!(v["claudeAiOauth"]["subscriptionType"], "max");
         assert_eq!(v["claudeAiOauth"]["scopes"][0], "user:inference");
+    }
+
+    #[test]
+    fn copilot_reads_the_comment_prefixed_config() {
+        let tmp = tmp_dirs();
+        let path = tmp.path().join(".copilot/config.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Copilot's config.json is JSON behind // comment lines.
+        std::fs::write(
+            &path,
+            "// User settings belong in settings.json.\n// This file is managed automatically.\n{\"firstLaunchAt\": \"2026-07-13\", \"copilotTokens\": {\"https://github.com:user\": \"gho_abc\"}}",
+        )
+        .unwrap();
+        let tok = read_home(ProviderId::Copilot, tmp.path()).unwrap().unwrap();
+        assert_eq!(tok.access, "gho_abc");
+        assert_eq!(tok.refresh, "gho_abc");
+        assert!(!tok.api_key);
+        // Writing "back" is a quiet no-op: the file is swapped whole and
+        // the gho token doesn't rotate.
+        assert!(!write_home(ProviderId::Copilot, tmp.path(), &tok).unwrap());
     }
 
     #[test]
