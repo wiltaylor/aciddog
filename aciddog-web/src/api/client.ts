@@ -20,6 +20,7 @@ import type {
   GitCredentialKind,
   GitStatus,
   HarnessStatus,
+  HarnessPromptDefault,
   HarnessTool,
   InstalledPackage,
   PackageInfo,
@@ -165,6 +166,8 @@ export const saveAgentDef = (workspaceId: string, def: AgentDef, prevName?: stri
     harness: def.harness,
     ...(def.model ? { model: def.model } : {}),
     ...(def.prompt ? { prompt: def.prompt } : {}),
+    ...(def.system_prompt ? { system_prompt: def.system_prompt } : {}),
+    ...(def.system_prompt ? { system_prompt_mode: def.system_prompt_mode ?? 'append' } : {}),
     ...(def.subscription ? { subscription: def.subscription } : {}),
     vaults: def.vaults,
     disabled_tools: def.disabled_tools ?? [],
@@ -450,6 +453,22 @@ export const pkgHarnesses = (refresh = false) =>
     '/api/pkg/harnesses',
     refresh ? { refresh: 'true' } : {},
   ).then((r) => r.harnesses ?? []);
+
+export const runnerHarnessDefaults = () =>
+  apiGet<{ defaults: HarnessPromptDefault[] }>('/api/runner/harness-defaults', {}).then(
+    (result) => result.defaults ?? [],
+  );
+
+export const saveRunnerHarnessDefault = (
+  harness: string,
+  prompt: string,
+  mode: HarnessPromptDefault['mode'],
+) =>
+  post<{ defaults: HarnessPromptDefault[] }>('/api/runner/harness-default', {
+    harness,
+    prompt,
+    mode,
+  }).then((result) => result.defaults ?? []);
 
 export const pkgHarnessInstall = (harness: string) =>
   post<{ output: string }>('/api/pkg/harness/install', { harness });

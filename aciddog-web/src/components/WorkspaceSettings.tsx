@@ -47,6 +47,7 @@ import type {
   MemoryVault,
   ScriptDef,
   SubmanAccount,
+  SystemPromptMode,
   TaskColumn,
   TaskTagColor,
   VaultGrant,
@@ -54,6 +55,7 @@ import type {
 import { PROVIDER_FOR_HARNESS, TASK_HARNESSES, TASK_TAG_COLORS } from '../api/types';
 import type { SessionStore } from '../state/session';
 import { taskman } from '../state/taskman';
+import WorkspacePackagesSection from './WorkspacePackagesSection';
 import { OfflineHint, ToastHost, createToast, type Notify } from './taskman/notify';
 
 // Per-workspace settings (sidebar cog): rename, the board's columns, repos
@@ -71,7 +73,7 @@ export default function WorkspaceSettings(props: { session: SessionStore }) {
         <div>
           <span class="eyebrow">workspace.wcl</span>
           <h1>Settings</h1>
-          <p>Name, board automation, repos and agent definitions for this workspace.</p>
+          <p>Name, board automation, repositories, packages and agent definitions.</p>
         </div>
       </header>
 
@@ -88,6 +90,7 @@ export default function WorkspaceSettings(props: { session: SessionStore }) {
               repos={w().repos}
               notify={notify}
             />
+            <WorkspacePackagesSection session={props.session} workspace={w()} notify={notify} />
             <WorkspaceVaultsSection workspaceId={w().id} notify={notify} />
             <AgentDefsSection workspaceId={w().id} notify={notify} />
             <ScriptDefsSection workspaceId={w().id} notify={notify} />
@@ -836,12 +839,21 @@ interface DefEditor {
   harness: string;
   model: string;
   prompt: string;
+  systemPrompt: string;
+  systemPromptMode: SystemPromptMode;
   // subman account name; '' = the globally active account.
   subscription: string;
   vaults: VaultGrant[];
   disabledTools: string[];
   pinned: boolean;
 }
+
+const DEFAULT_SYSTEM_PROMPT_MODES: Record<string, SystemPromptMode[]> = Object.fromEntries(
+  TASK_HARNESSES.map((harness) => [
+    harness,
+    harness === 'copilot' ? [] : (['append', 'replace'] satisfies SystemPromptMode[]),
+  ]),
+);
 
 // Agent-definition CRUD (spawning/attaching instances lives in the Agents
 // sub-page — this owns the definitions in workspace.wcl).
@@ -855,6 +867,9 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
   const [harnessTools, setHarnessTools] = createSignal<Record<string, HarnessTool[]>>({});
   // harness name → when its tool list was discovered (null = static table).
   const [harnessToolsAt, setHarnessToolsAt] = createSignal<Record<string, string | null>>({});
+  const [harnessPromptModes, setHarnessPromptModes] = createSignal<
+    Record<string, SystemPromptMode[]>
+  >(DEFAULT_SYSTEM_PROMPT_MODES);
   const [discovering, setDiscovering] = createSignal(false);
   // Subscription accounts for the picker; [] when subman is unavailable.
   const [accounts, setAccounts] = createSignal<SubmanAccount[]>([]);
@@ -878,6 +893,14 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
         setHarnessTools(Object.fromEntries(hs.map((h) => [h.harness, h.tools ?? []])));
         setHarnessToolsAt(
           Object.fromEntries(hs.map((h) => [h.harness, h.tools_discovered_at ?? null])),
+        );
+        setHarnessPromptModes(
+          Object.fromEntries(
+            hs.map((h) => [
+              h.harness,
+              h.system_prompt_modes ?? (h.harness === 'copilot' ? [] : ['append', 'replace']),
+            ]),
+          ),
         );
       })
       .catch(() => {});
@@ -924,6 +947,8 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
             harness: def.harness,
             model: def.model ?? '',
             prompt: def.prompt ?? '',
+            systemPrompt: def.system_prompt ?? '',
+            systemPromptMode: def.system_prompt_mode ?? 'append',
             subscription: def.subscription ?? '',
             vaults: def.vaults ?? [],
             disabledTools: def.disabled_tools ?? [],
@@ -935,6 +960,8 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
             harness: harnessOptions()[0] ?? 'claude',
             model: '',
             prompt: '',
+            systemPrompt: '',
+            systemPromptMode: 'append',
             subscription: '',
             vaults: [],
             disabledTools: [],
@@ -954,6 +981,8 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
           harness: e.harness,
           model: e.model.trim() || null,
           prompt: e.prompt || null,
+          system_prompt: e.systemPrompt || null,
+          system_prompt_mode: e.systemPrompt ? e.systemPromptMode : null,
           subscription: e.subscription || null,
           vaults: e.vaults,
           disabled_tools: e.disabledTools,
@@ -1015,6 +1044,11 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
             <Show when={def.disabled_tools?.length}>
               <Badge tone="warning">{def.disabled_tools!.length} tools off</Badge>
             </Show>
+            <Show when={def.system_prompt}>
+              <Badge tone={def.system_prompt_mode === 'replace' ? 'warning' : 'info'}>
+                system · {def.system_prompt_mode ?? 'append'}
+              </Badge>
+            </Show>
             <span class="ws-settings-def-actions">
               <Button size="sm" variant="ghost" onClick={() => openEditor(def)}>
                 Edit
@@ -1053,6 +1087,17 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
                   disabled={saving()}
                   onInput={(ev) => {
                     const harness = ev.currentTarget.value;
+                    const promptModes = harnessPromptModes()[harness] ?? [];
+                    if (
+                      e().systemPrompt &&
+                      promptModes.length === 0 &&
+                      !window.confirm(
+                        `${harness} does not support per-session system prompts. Clear this system prompt and switch harness?`,
+                      )
+                    ) {
+                      ev.currentTarget.value = e().harness;
+                      return;
+                    }
                     const valid = new Set((harnessTools()[harness] ?? []).map((t) => t.id));
                     setEditor({
                       ...e(),
@@ -1064,6 +1109,10 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
                       subscription: accountsFor(harness).some((a) => a.name === e().subscription)
                         ? e().subscription
                         : '',
+                      systemPrompt: promptModes.length ? e().systemPrompt : '',
+                      systemPromptMode: promptModes.includes(e().systemPromptMode)
+                        ? e().systemPromptMode
+                        : (promptModes[0] ?? 'append'),
                     });
                   }}
                 >
@@ -1127,7 +1176,7 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
               </Show>
             </div>
             <label class="agent-def-field">
-              <span>Initial prompt</span>
+              <span>Initial user prompt</span>
               <textarea
                 class="agent-def-prompt"
                 rows={5}
@@ -1137,6 +1186,56 @@ function AgentDefsSection(props: { workspaceId: string; notify: Notify }) {
                 onInput={(ev) => setEditor({ ...e(), prompt: ev.currentTarget.value })}
               />
             </label>
+            <Show
+              when={(harnessPromptModes()[e().harness] ?? []).length > 0}
+              fallback={
+                <div class="agent-system-prompt-unsupported">
+                  <strong>System prompt unavailable</strong>
+                  <span>{e().harness} has no safe native per-session system prompt override.</span>
+                </div>
+              }
+            >
+              <div class="agent-system-prompt-editor">
+                <div class="agent-system-prompt-head">
+                  <div>
+                    <span>System prompt</span>
+                    <small>Applied before the initial user prompt and memory context.</small>
+                  </div>
+                  <label>
+                    Mode
+                    <select
+                      class="agent-def-select"
+                      value={e().systemPromptMode}
+                      disabled={saving()}
+                      onInput={(ev) =>
+                        setEditor({
+                          ...e(),
+                          systemPromptMode: ev.currentTarget.value as SystemPromptMode,
+                        })
+                      }
+                    >
+                      <For each={harnessPromptModes()[e().harness] ?? []}>
+                        {(mode) => <option value={mode}>{mode}</option>}
+                      </For>
+                    </select>
+                  </label>
+                </div>
+                <textarea
+                  class="agent-def-prompt"
+                  rows={6}
+                  placeholder="Role, behavior and constraints for this agent (optional)"
+                  value={e().systemPrompt}
+                  disabled={saving()}
+                  onInput={(ev) => setEditor({ ...e(), systemPrompt: ev.currentTarget.value })}
+                />
+                <Show when={e().systemPromptMode === 'replace' && e().systemPrompt}>
+                  <p class="agent-system-prompt-warning">
+                    Replace removes the harness default and built-in system guidance. Tool behavior
+                    may change.
+                  </p>
+                </Show>
+              </div>
+            </Show>
             <fieldset class="agent-def-field">
               <legend>Memory vault access</legend>
               <For each={availableVaults()}>

@@ -59,6 +59,26 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
             args.push(ctx.model)
         }
     }
+    // Codex exposes additive developer instructions as a config value; full
+    // replacement uses model_instructions_file.
+    if ctx.system_prompt != "" {
+        if ctx.system_prompt_mode == "replace" {
+            if has_snippet(args, "model_instructions_file") {
+                harness::warn("user model_instructions_file wins; Aciddog system prompt skipped")
+            } else {
+                let file = harness::materialize_text(ctx.cache_dir, "codex-system-prompt", ctx.system_prompt)?
+                args.push("-c")
+                args.push("model_instructions_file=" + harness::toml_string(file))
+            }
+        } else {
+            if has_snippet(args, "developer_instructions") {
+                harness::warn("user developer_instructions wins; Aciddog system prompt skipped")
+            } else {
+                args.push("-c")
+                args.push("developer_instructions=" + harness::toml_string(ctx.system_prompt))
+            }
+        }
+    }
     // Tool disables: codex only exposes the web_search toggle; other ids
     // are ignored. User `--search` / explicit config overrides win.
     if has_item(ctx.disabled_tools, "web_search") {

@@ -98,6 +98,21 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
         }
     }
 
+    // Per-session system instructions. An explicit harness flag wins over
+    // the Aciddog definition/default to avoid ambiguous double overrides.
+    if ctx.system_prompt != "" {
+        if has_flag(args, ["--system-prompt", "--system-prompt-file", "--append-system-prompt", "--append-system-prompt-file"]) {
+            harness::warn("user system-prompt flag wins; Aciddog system prompt skipped")
+        } else {
+            if ctx.system_prompt_mode == "replace" {
+                args.push("--system-prompt")
+            } else {
+                args.push("--append-system-prompt")
+            }
+            args.push(ctx.system_prompt)
+        }
+    }
+
     // Tool removal: per-run disables (ctx.disabled_tools) plus
     // AskUserQuestion for task-driven sessions — those are headless, nobody
     // answers the selector, and the blocked state it causes can never be

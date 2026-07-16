@@ -22,6 +22,10 @@ pub struct LaunchCtx<'a> {
     /// Initial interactive prompt; empty = unset. Handlers map it to the
     /// harness's flag or trailing positional.
     pub prompt: &'a str,
+    /// Effective system prompt after composing harness defaults and
+    /// per-session overrides; empty = unset.
+    pub system_prompt: &'a str,
+    pub system_prompt_mode: crate::system_prompt::SystemPromptMode,
     /// Session is task-daemon driven (taskbridge activation resolved), so
     /// interactive-only tools that wait on a terminal user should be
     /// disabled — questions go through `aciddog-task task ask`.
@@ -79,9 +83,13 @@ impl HarnessAdapter for HeuristicsOnly {
     }
 
     fn prepare_launch(&self, ctx: &LaunchCtx) -> Result<LaunchPlan> {
-        if !ctx.model.is_empty() || !ctx.prompt.is_empty() || !ctx.disabled_tools.is_empty() {
+        if !ctx.model.is_empty()
+            || !ctx.prompt.is_empty()
+            || !ctx.system_prompt.is_empty()
+            || !ctx.disabled_tools.is_empty()
+        {
             tracing::warn!(
-                "--model/--prompt/--disable-tool ignored: no handler for this harness maps them"
+                "--model/--prompt/--system-prompt/--disable-tool ignored: no handler for this harness maps them"
             );
         }
         Ok(LaunchPlan {

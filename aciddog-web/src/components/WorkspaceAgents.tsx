@@ -298,6 +298,11 @@ export default function WorkspaceAgents(props: {
                       <Show when={def.model}>
                         <code>{def.model}</code>
                       </Show>
+                      <Show when={def.system_prompt}>
+                        <Badge tone={def.system_prompt_mode === 'replace' ? 'warning' : 'info'}>
+                          system · {def.system_prompt_mode ?? 'append'}
+                        </Badge>
+                      </Show>
                     </div>
                     <Show when={def.prompt}>
                       <p class="agent-def-prompt-preview">{def.prompt}</p>

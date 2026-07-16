@@ -26,6 +26,10 @@ pub struct AgentDef {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_mode: Option<crate::runner_defaults::SystemPromptMode>,
     /// aciddog-subman account instances run under (provider implied by the
     /// harness); None = the globally active account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -348,6 +352,21 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
             );
             continue;
         }
+        let system_prompt = field("system_prompt")
+            .map(|prompt| prompt.trim_end_matches('\n').to_string())
+            .filter(|prompt| !prompt.is_empty());
+        let system_prompt_mode = if system_prompt.is_some() {
+            match field("system_prompt_mode").as_deref().unwrap_or("append") {
+                "append" => Some(crate::runner_defaults::SystemPromptMode::Append),
+                "replace" => Some(crate::runner_defaults::SystemPromptMode::Replace),
+                _ => {
+                    tracing::warn!(path = %config.display(), agent = %name, "skipping agent: invalid system_prompt_mode");
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         agents.push(AgentDef {
             name: name.clone(),
             harness,
@@ -357,6 +376,8 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
             prompt: field("prompt")
                 .map(|p| p.trim_end_matches('\n').to_string())
                 .filter(|s| !s.is_empty()),
+            system_prompt,
+            system_prompt_mode,
             subscription: field("subscription").filter(|s| !s.is_empty()),
             vaults: block.blocks().filter(|b| b.kind() == "vault").filter_map(|grant| {
                 let selector = grant.labels().ok()?.into_iter().next().as_ref().and_then(as_string)?;
@@ -610,6 +631,14 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         if let Some(prompt) = &agent.prompt {
             content.push_str(&format!("  prompt = {}\n", prompt_literal(prompt)));
+        }
+        if let Some(prompt) = &agent.system_prompt {
+            let mode = agent.system_prompt_mode.unwrap_or_default();
+            content.push_str(&format!(
+                "  system_prompt_mode = {}\n",
+                quote(mode.as_str())
+            ));
+            content.push_str(&format!("  system_prompt = {}\n", prompt_literal(prompt)));
         }
         if !agent.disabled_tools.is_empty() {
             content.push_str(&format!(
@@ -939,6 +968,8 @@ mod tests {
                 harness: "claude".into(),
                 model: Some("claude-sonnet-5".into()),
                 prompt: Some("You are testbot.\nReply \"briefly\" — with ${care}.".into()),
+                system_prompt: Some("You are the senior reviewer.\nBe exact.".into()),
+                system_prompt_mode: Some(crate::runner_defaults::SystemPromptMode::Replace),
                 subscription: Some("work-account".into()),
                 vaults: vec![VaultGrant {
                     vault: "global/shared".into(),
@@ -952,6 +983,8 @@ mod tests {
                 harness: "codex".into(),
                 model: None,
                 prompt: Some("one line with \\backslash".into()),
+                system_prompt: None,
+                system_prompt_mode: None,
                 subscription: None,
                 vaults: Vec::new(),
                 disabled_tools: Vec::new(),
@@ -988,6 +1021,8 @@ mod tests {
             harness: "claude".into(),
             model: None,
             prompt: None,
+            system_prompt: None,
+            system_prompt_mode: None,
             subscription: None,
             vaults: Vec::new(),
             disabled_tools: Vec::new(),

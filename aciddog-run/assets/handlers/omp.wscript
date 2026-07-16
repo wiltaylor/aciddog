@@ -47,6 +47,18 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
             args.push(ctx.model)
         }
     }
+    if ctx.system_prompt != "" {
+        if has_flag(args, ["--system-prompt", "--append-system-prompt"]) {
+            harness::warn("user system-prompt flag wins; Aciddog system prompt skipped")
+        } else {
+            if ctx.system_prompt_mode == "replace" {
+                args.push("--system-prompt")
+            } else {
+                args.push("--append-system-prompt")
+            }
+            args.push(ctx.system_prompt)
+        }
+    }
     // Tool disables: omp has no exclude flag, only the --tools allowlist
     // (default: all) — emit the complement of the disabled set, and only
     // when something is actually disabled. Keep this list in sync with

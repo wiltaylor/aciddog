@@ -3,6 +3,7 @@ mod config;
 mod dirs;
 mod hookclient;
 mod runner;
+mod system_prompt;
 
 use anyhow::Result;
 use clap::Parser;
@@ -57,6 +58,8 @@ fn run(cli: Cli) -> Result<i32> {
             agent_name,
             model,
             prompt,
+            system_prompt,
+            system_prompt_mode,
             disable_tool,
             args,
         } => {
@@ -75,6 +78,8 @@ fn run(cli: Cli) -> Result<i32> {
                     agent_name: agent_name.as_deref(),
                     model: model.as_deref().unwrap_or(""),
                     prompt: prompt.as_deref().unwrap_or(""),
+                    system_prompt: system_prompt.as_deref().unwrap_or(""),
+                    system_prompt_mode,
                     disabled_tools: &disable_tool,
                     subscription: subscription.as_deref(),
                     detach,

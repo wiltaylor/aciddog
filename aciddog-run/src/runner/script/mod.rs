@@ -124,6 +124,8 @@ mod tests {
             user_args: vec!["--model".into(), "x".into()],
             model: String::new(),
             prompt: String::new(),
+            system_prompt: String::new(),
+            system_prompt_mode: "append".into(),
             task_session: false,
             disabled_tools: vec![],
         };

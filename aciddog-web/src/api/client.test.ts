@@ -13,6 +13,8 @@ import {
   pkgDraftSkillPathDelete,
   pkgDraftSkillTree,
   pkgInstall,
+  saveAgentDef,
+  saveRunnerHarnessDefault,
   setAuthToken,
   setUnauthorizedHandler,
   termSocketUrl,
@@ -50,6 +52,37 @@ describe('token storage', () => {
 });
 
 describe('session API', () => {
+  it('serializes agent and harness system prompts separately from the initial prompt', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ defs: [] }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ defaults: [] }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await saveAgentDef('ws1', {
+      name: 'reviewer',
+      harness: 'codex',
+      prompt: 'Review this ticket.',
+      system_prompt: 'You are a careful reviewer.',
+      system_prompt_mode: 'replace',
+      vaults: [],
+      pinned: false,
+    });
+    await saveRunnerHarnessDefault('codex', 'Prefer concise answers.', 'append');
+
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toMatchObject({
+      workspace_id: 'ws1',
+      prompt: 'Review this ticket.',
+      system_prompt: 'You are a careful reviewer.',
+      system_prompt_mode: 'replace',
+    });
+    expect(JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body))).toEqual({
+      harness: 'codex',
+      prompt: 'Prefer concise answers.',
+      mode: 'append',
+    });
+  });
+
   it('fetchState sends the bearer token', async () => {
     setAuthToken('tok123');
     const fetchMock = vi.fn(

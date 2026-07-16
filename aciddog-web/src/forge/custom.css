@@ -770,6 +770,29 @@ body.pane-dragging .pane-frame-head {
 .plug-busy {
   margin-top: 8px;
 }
+.harness-prompt-intro { display: flex; align-items: center; gap: 9px; padding: 10px 12px; color: var(--fg-2); border-bottom: 1px solid var(--border); font-size: 12px; }
+.harness-prompt-intro svg { flex: none; color: var(--accent); }
+.harness-prompt-summary { max-width: 440px; overflow: hidden; color: var(--fg-2); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.harness-prompt-editor {
+  display: grid;
+  gap: 10px;
+  margin: 10px;
+  padding: 13px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  border-radius: 7px;
+  background: repeating-linear-gradient(-45deg, transparent, transparent 14px, color-mix(in srgb, var(--accent) 2%, transparent) 14px, color-mix(in srgb, var(--accent) 2%, transparent) 28px), var(--bg-0);
+}
+.harness-prompt-editor-head { display: flex; align-items: end; justify-content: space-between; gap: 16px; }
+.harness-prompt-editor-head > div { display: grid; gap: 3px; }
+.harness-prompt-editor-head strong { color: var(--fg-0); font-size: 13px; }
+.harness-prompt-editor-head label { display: grid; gap: 4px; min-width: 130px; color: var(--fg-2); font-size: 10px; text-transform: uppercase; letter-spacing: .05em; }
+.harness-prompt-editor select,
+.harness-prompt-editor textarea { color: var(--fg-1); border: 1px solid var(--border); border-radius: 6px; background: color-mix(in srgb, var(--bg-0) 90%, black 4%); font: 12px var(--font-mono); }
+.harness-prompt-editor select { height: 31px; padding: 0 8px; }
+.harness-prompt-editor textarea { width: 100%; padding: 9px 10px; line-height: 1.5; resize: vertical; }
+.harness-prompt-editor select:focus,
+.harness-prompt-editor textarea:focus { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 1px; }
+.harness-prompt-editor-actions { display: flex; justify-content: flex-end; gap: 7px; }
 
 /* ----- agent launch dropdown (tab strip) ------------------------------- */
 .agent-launch {
@@ -2152,6 +2175,23 @@ body.pane-dragging .pane-frame-head {
 .agent-def-select { height: 32px; }
 .agent-def-prompt { padding: 8px 9px; font: 12px var(--font-mono); line-height: 1.45; resize: vertical; }
 .agent-def-select:focus-visible, .agent-def-prompt:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.agent-system-prompt-editor {
+  display: grid;
+  gap: 9px;
+  padding: 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  border-radius: 7px;
+  background: linear-gradient(115deg, color-mix(in srgb, var(--accent) 6%, transparent), transparent 48%), var(--bg-0);
+}
+.agent-system-prompt-head { display: flex; align-items: end; justify-content: space-between; gap: 14px; }
+.agent-system-prompt-head > div { display: grid; gap: 3px; }
+.agent-system-prompt-head > div > span { color: var(--fg-1); font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .05em; }
+.agent-system-prompt-head small { color: var(--fg-3); font-size: 10px; }
+.agent-system-prompt-head label { display: grid; gap: 4px; min-width: 118px; color: var(--fg-2); font-size: 10px; text-transform: uppercase; letter-spacing: .05em; }
+.agent-system-prompt-warning,
+.harness-prompt-warning { margin: 0; padding: 7px 9px; color: var(--warning, #e3a83b); border-left: 2px solid currentColor; background: color-mix(in srgb, currentColor 7%, transparent); font-size: 11px; line-height: 1.4; }
+.agent-system-prompt-unsupported { display: grid; gap: 3px; padding: 9px 11px; color: var(--fg-3); border: 1px dashed var(--border); border-radius: 7px; font-size: 11px; }
+.agent-system-prompt-unsupported strong { color: var(--fg-2); }
 .memory-grant-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; }
 .memory-grant-row label { display: flex; align-items: center; gap: 8px; font: 12px var(--font-mono); }
 .memory-grant-row .agent-def-select { width: 150px; }
@@ -3006,6 +3046,265 @@ body.pane-dragging .pane-frame-head {
   margin-left: auto;
   display: flex;
   gap: 4px;
+}
+
+/* Workspace package matrix: compact, operational, and intentionally distinct
+   from the global package workshop. */
+.ws-packages-section {
+  position: relative;
+  overflow: hidden;
+  border-top-color: color-mix(in srgb, var(--accent) 58%, var(--border));
+  background:
+    linear-gradient(110deg, color-mix(in srgb, var(--accent) 5%, transparent), transparent 42%),
+    var(--bg-1);
+}
+.ws-packages-section::before {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2px;
+  background: linear-gradient(to bottom, var(--accent), transparent 72%);
+  content: '';
+  opacity: 0.75;
+}
+.ws-packages-section .ws-settings-section-head > div:first-child {
+  min-width: 0;
+}
+.ws-package-head-actions,
+.ws-package-add-title,
+.ws-package-catalog-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ws-package-head-actions {
+  flex: none;
+}
+.ws-package-sync-state {
+  display: inline-flex;
+}
+.ws-package-empty {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-height: 58px;
+  padding: 10px 12px;
+  color: var(--fg-2);
+  border: 1px dashed color-mix(in srgb, var(--border) 82%, var(--accent));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--bg-0) 78%, transparent);
+}
+.ws-package-empty > svg {
+  flex: none;
+  color: color-mix(in srgb, var(--accent) 72%, var(--fg-2));
+}
+.ws-package-empty div {
+  display: grid;
+  gap: 2px;
+}
+.ws-package-empty strong {
+  color: var(--fg-1);
+  font-size: 12px;
+}
+.ws-package-empty span {
+  font-size: 11px;
+}
+.ws-package-list {
+  display: grid;
+  gap: 6px;
+}
+.ws-package-row {
+  display: grid;
+  grid-template-columns: 34px minmax(150px, 0.7fr) minmax(310px, 1.3fr) auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 56px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--bg-0) 84%, var(--accent) 2%);
+  transition:
+    border-color 140ms ease,
+    background 140ms ease;
+}
+.ws-package-row:hover {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+  background: color-mix(in srgb, var(--bg-0) 79%, var(--accent) 4%);
+}
+.ws-package-mark {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-0));
+}
+.ws-package-identity {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+.ws-package-identity strong {
+  overflow: hidden;
+  color: var(--fg-0);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-package-identity span {
+  overflow: hidden;
+  color: var(--fg-3);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-package-destination {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+  min-width: 0;
+}
+.ws-package-destination-icon {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 29px;
+  flex: none;
+  color: var(--fg-2);
+}
+.ws-package-destination label,
+.ws-package-add-controls label {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  color: var(--fg-2);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.045em;
+  text-transform: uppercase;
+}
+.ws-package-destination label {
+  flex: 1;
+}
+.ws-package-destination select,
+.ws-package-add-controls select,
+.ws-package-search-input {
+  min-width: 0;
+  height: 30px;
+  color: var(--fg-1);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-0);
+  font: 11px var(--font-mono);
+}
+.ws-package-destination select,
+.ws-package-add-controls select {
+  width: 100%;
+  padding: 0 26px 0 8px;
+}
+.ws-package-destination select:focus,
+.ws-package-add-controls select:focus,
+.ws-package-search-input:focus-within {
+  outline: none;
+  border-color: color-mix(in srgb, var(--accent) 68%, var(--border));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.ws-package-add {
+  display: grid;
+  gap: 10px;
+  padding: 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+  border-radius: 7px;
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      transparent,
+      transparent 12px,
+      color-mix(in srgb, var(--accent) 1.7%, transparent) 12px,
+      color-mix(in srgb, var(--accent) 1.7%, transparent) 24px
+    ),
+    color-mix(in srgb, var(--bg-0) 91%, var(--accent) 2%);
+}
+.ws-package-add-title {
+  color: var(--fg-1);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.055em;
+  text-transform: uppercase;
+}
+.ws-package-add-title svg {
+  color: var(--accent);
+}
+.ws-package-add-controls {
+  display: grid;
+  grid-template-columns: minmax(170px, 0.85fr) minmax(190px, 1.15fr) minmax(170px, 0.8fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+.ws-package-search-input {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 8px;
+}
+.ws-package-search-input svg {
+  flex: none;
+  color: var(--fg-3);
+}
+.ws-package-search-input input {
+  width: 100%;
+  min-width: 0;
+  color: var(--fg-1);
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font: 11px var(--font-mono);
+}
+.ws-package-search-input input::placeholder {
+  color: var(--fg-3);
+}
+.ws-package-catalog-note,
+.ws-package-catalog-error {
+  min-height: 30px;
+  color: var(--fg-2);
+  font-size: 11px;
+}
+.ws-package-catalog-error {
+  color: var(--danger);
+}
+.ws-package-catalog-error span {
+  flex: 1;
+}
+
+@media (max-width: 980px) {
+  .ws-package-row {
+    grid-template-columns: 34px minmax(130px, 0.7fr) minmax(250px, 1.3fr) auto;
+  }
+  .ws-package-add-controls {
+    grid-template-columns: 1fr 1fr;
+  }
+  .ws-package-add-controls > button {
+    justify-self: start;
+  }
+}
+
+@media (max-width: 720px) {
+  .ws-packages-section .ws-settings-section-head,
+  .ws-package-head-actions {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .ws-package-row {
+    grid-template-columns: 34px 1fr auto;
+  }
+  .ws-package-destination {
+    grid-column: 2 / -1;
+  }
+  .ws-package-add-controls {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* Column scripts: compact command-gate rows with a terminal-like identity. */

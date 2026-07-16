@@ -156,6 +156,8 @@ mod tests {
             user_args: args,
             model: "",
             prompt: "",
+            system_prompt: "",
+            system_prompt_mode: crate::system_prompt::SystemPromptMode::Append,
             task_session: false,
             disabled_tools: &[],
         }
@@ -180,6 +182,37 @@ mod tests {
             user_args: args,
             model,
             prompt,
+            system_prompt: "",
+            system_prompt_mode: crate::system_prompt::SystemPromptMode::Append,
+            task_session: false,
+            disabled_tools: &[],
+        };
+        HarnessAdapter::prepare_launch(adapter, &ctx).unwrap()
+    }
+
+    fn plan_system(
+        adapter: &ScriptAdapter,
+        home: &Path,
+        mode: crate::system_prompt::SystemPromptMode,
+    ) -> LaunchPlan {
+        plan_system_args(adapter, home, mode, &[])
+    }
+
+    fn plan_system_args(
+        adapter: &ScriptAdapter,
+        home: &Path,
+        mode: crate::system_prompt::SystemPromptMode,
+        user_args: &[String],
+    ) -> LaunchPlan {
+        let ctx = LaunchCtx {
+            socket_path: Path::new("/tmp/aciddog-run-test.sock"),
+            cache_dir: home,
+            home,
+            user_args,
+            model: "",
+            prompt: "",
+            system_prompt: "Be exact.\nQuote evidence.",
+            system_prompt_mode: mode,
             task_session: false,
             disabled_tools: &[],
         };
@@ -227,6 +260,123 @@ mod tests {
             assert_eq!(p.args[i + 1], "m1", "{name}");
             assert_eq!(p.args.last().map(String::as_str), Some("go"), "{name}");
         }
+    }
+
+    #[test]
+    fn system_prompt_modes_map_per_harness() {
+        use crate::system_prompt::SystemPromptMode::{Append, Replace};
+
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["claude", "pi", "omp"] {
+            let append = plan_system(&embedded(name), tmp.path(), Append);
+            let index = append
+                .args
+                .iter()
+                .position(|arg| arg == "--append-system-prompt")
+                .unwrap();
+            assert_eq!(append.args[index + 1], "Be exact.\nQuote evidence.");
+            let replace = plan_system(&embedded(name), tmp.path(), Replace);
+            let index = replace
+                .args
+                .iter()
+                .position(|arg| arg == "--system-prompt")
+                .unwrap();
+            assert_eq!(replace.args[index + 1], "Be exact.\nQuote evidence.");
+        }
+
+        let append = plan_system(&embedded("codex"), tmp.path(), Append);
+        assert!(append.args.iter().any(|arg| {
+            arg.starts_with("developer_instructions=") && arg.contains("Quote evidence")
+        }));
+        let replace = plan_system(&embedded("codex"), tmp.path(), Replace);
+        let config = replace
+            .args
+            .iter()
+            .find(|arg| arg.starts_with("model_instructions_file="))
+            .unwrap();
+        let path = config
+            .split_once('=')
+            .unwrap()
+            .1
+            .trim_matches('"')
+            .to_string();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "Be exact.\nQuote evidence."
+        );
+
+        let append = plan_system(&embedded("opencode"), tmp.path(), Append);
+        let config: serde_json::Value = serde_json::from_str(
+            &append
+                .extra_env
+                .iter()
+                .find(|(name, _)| name == "OPENCODE_CONFIG_CONTENT")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        let file = config["instructions"][0].as_str().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            "Be exact.\nQuote evidence."
+        );
+        let replace = plan_system(&embedded("opencode"), tmp.path(), Replace);
+        assert!(
+            replace
+                .args
+                .windows(2)
+                .any(|pair| { pair == ["--agent".to_string(), "aciddog-run-system".to_string()] })
+        );
+        let config: serde_json::Value = serde_json::from_str(
+            &replace
+                .extra_env
+                .iter()
+                .find(|(name, _)| name == "OPENCODE_CONFIG_CONTENT")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(
+            config["agent"]["aciddog-run-system"]["prompt"],
+            "Be exact.\nQuote evidence."
+        );
+    }
+
+    #[test]
+    fn explicit_harness_system_prompt_arguments_win() {
+        use crate::system_prompt::SystemPromptMode::{Append, Replace};
+
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["claude", "pi", "omp"] {
+            let user = vec!["--system-prompt".into(), "user choice".into()];
+            let plan = plan_system_args(&embedded(name), tmp.path(), Append, &user);
+            assert_eq!(
+                plan.args
+                    .iter()
+                    .filter(|arg| *arg == "--system-prompt" || *arg == "--append-system-prompt")
+                    .count(),
+                1,
+                "{name}"
+            );
+        }
+        let user = vec!["-c".into(), "developer_instructions=\"user\"".into()];
+        let plan = plan_system_args(&embedded("codex"), tmp.path(), Append, &user);
+        assert_eq!(
+            plan.args
+                .iter()
+                .filter(|arg| arg.contains("developer_instructions"))
+                .count(),
+            1
+        );
+        let user = vec!["--agent".into(), "review".into()];
+        let plan = plan_system_args(&embedded("opencode"), tmp.path(), Replace, &user);
+        assert_eq!(plan.args.iter().filter(|arg| *arg == "--agent").count(), 1);
+        assert!(
+            !plan
+                .extra_env
+                .iter()
+                .any(|(name, _)| name == "OPENCODE_CONFIG_CONTENT")
+        );
     }
 
     #[test]

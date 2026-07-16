@@ -100,6 +100,8 @@ export interface AgentDef {
   harness: string;
   model?: string | null;
   prompt?: string | null;
+  system_prompt?: string | null;
+  system_prompt_mode?: SystemPromptMode | null;
   // subman account instances run under; null = the globally active one.
   subscription?: string | null;
   vaults: VaultGrant[];
@@ -244,6 +246,15 @@ export interface HarnessStatus {
   tools: HarnessTool[];
   // When the tool list was discovered from the live harness; null = static.
   tools_discovered_at?: string | null;
+  system_prompt_modes: SystemPromptMode[];
+}
+
+export type SystemPromptMode = 'append' | 'replace';
+
+export interface HarnessPromptDefault {
+  harness: string;
+  prompt: string;
+  mode: SystemPromptMode;
 }
 
 export interface HarnessTool {

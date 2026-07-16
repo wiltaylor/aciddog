@@ -46,6 +46,8 @@ pub struct AppState {
     pub agent_supervisor_notify: Arc<tokio::sync::Notify>,
     /// Task+column keys with a column script currently running.
     pub script_runs: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    /// Serializes UI-owned aciddog-run harness-default writes.
+    pub runner_config_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -91,6 +93,14 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/workspace/agent_def/save", post(agent_def_save))
         .route("/api/workspace/agent_def/delete", post(agent_def_delete))
+        .route(
+            "/api/runner/harness-defaults",
+            get(crate::runner_defaults::list_handler),
+        )
+        .route(
+            "/api/runner/harness-default",
+            post(crate::runner_defaults::save_handler),
+        )
         .route("/api/workspace/script_def/save", post(script_def_save))
         .route("/api/workspace/script_def/delete", post(script_def_delete))
         .route(
@@ -597,6 +607,10 @@ struct AgentDefSaveReq {
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
+    system_prompt: Option<String>,
+    #[serde(default)]
+    system_prompt_mode: Option<crate::runner_defaults::SystemPromptMode>,
+    #[serde(default)]
     subscription: Option<String>,
     #[serde(default)]
     vaults: Vec<crate::workspace_store::VaultGrant>,
@@ -720,6 +734,26 @@ async fn agent_def_save(
     let workspace_id = req.workspace_id.clone();
     let previous_name = req.prev_name.clone();
     let prev_for_write = previous_name.clone();
+    let system_prompt = req
+        .system_prompt
+        .as_deref()
+        .map(str::trim_end)
+        .filter(|prompt| !prompt.is_empty())
+        .map(str::to_owned);
+    if system_prompt.is_some()
+        && !matches!(
+            req.harness.as_str(),
+            "claude" | "codex" | "opencode" | "pi" | "omp"
+        )
+    {
+        return Err(ApiError::bad_request(format!(
+            "harness '{}' does not support per-session system prompts",
+            req.harness
+        )));
+    }
+    let system_prompt_mode = system_prompt
+        .as_ref()
+        .map(|_| req.system_prompt_mode.unwrap_or_default());
     let def = crate::workspace_store::AgentDef {
         name: req.name,
         harness: req.harness,
@@ -731,6 +765,8 @@ async fn agent_def_save(
             .prompt
             .map(|p| p.trim_end().to_string())
             .filter(|p| !p.is_empty()),
+        system_prompt,
+        system_prompt_mode,
         subscription,
         vaults: req.vaults,
         disabled_tools,
@@ -1289,6 +1325,14 @@ pub(crate) async fn spawn_agent_definition(
         .or(base_prompt);
     if let Some(prompt) = &prompt {
         cmd.args(["--prompt", prompt]);
+    }
+    if let Some(system_prompt) = &def.system_prompt {
+        cmd.args([
+            "--system-prompt-mode",
+            def.system_prompt_mode.unwrap_or_default().as_str(),
+            "--system-prompt",
+            system_prompt,
+        ]);
     }
     cmd.arg(&def.harness);
 

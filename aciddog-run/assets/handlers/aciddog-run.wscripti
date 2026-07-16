@@ -9,6 +9,8 @@ struct Launch {
     user_args: List[string],
     model: string,
     prompt: string,
+    system_prompt: string,
+    system_prompt_mode: string,
     task_session: bool,
     disabled_tools: List[string],
 }
@@ -143,6 +145,10 @@ mod harness {
     fn defaulted_args(a0: List[string], a1: List[string], a2: List[string]) -> List[string]
     /// Write an embedded extension asset into the cache; returns its path
     fn materialize_asset(a0: string, a1: string) -> Result[string, string]
+    /// Write private content-addressed text into the runner cache; returns its path
+    fn materialize_text(a0: string, a1: string, a2: string) -> Result[string, string]
+    /// Encode a string as a TOML basic-string literal
+    fn toml_string(a0: string) -> string
     fn log(a0: string)
     fn warn(a0: string)
 }

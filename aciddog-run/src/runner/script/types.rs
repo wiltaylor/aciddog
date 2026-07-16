@@ -22,6 +22,10 @@ pub struct Launch {
     pub model: String,
     /// Initial interactive prompt via `run --prompt`; "" = unset.
     pub prompt: String,
+    /// Effective system instructions and their relationship to the harness's
+    /// built-in prompt.
+    pub system_prompt: String,
+    pub system_prompt_mode: String,
     /// Task-daemon-driven session: handlers should disable tools that wait
     /// on a terminal user (questions go through `aciddog-task task ask`).
     pub task_session: bool,
@@ -38,6 +42,8 @@ impl From<&LaunchCtx<'_>> for Launch {
             user_args: ctx.user_args.to_vec(),
             model: ctx.model.to_string(),
             prompt: ctx.prompt.to_string(),
+            system_prompt: ctx.system_prompt.to_string(),
+            system_prompt_mode: ctx.system_prompt_mode.as_str().to_string(),
             task_session: ctx.task_session,
             disabled_tools: ctx.disabled_tools.to_vec(),
         }

@@ -99,6 +99,19 @@ pub fn harness_module() -> Module {
                 .map_err(|e| e.to_string())
         },
     );
+    m.doc_next("Write private content-addressed text into the runner cache; returns its path");
+    m.fn_(
+        "materialize_text",
+        |cache_dir: &str, label: &str, contents: &str| -> Result<String, String> {
+            crate::system_prompt::materialize_text(std::path::Path::new(cache_dir), label, contents)
+                .map(|path| path.display().to_string())
+                .map_err(|error| error.to_string())
+        },
+    );
+    m.doc_next("Encode a string as a TOML basic-string literal");
+    m.fn_("toml_string", |value: &str| {
+        crate::system_prompt::toml_string(value)
+    });
     m.fn_("log", |msg: &str| tracing::info!(target: "script", "{msg}"));
     m.fn_(
         "warn",

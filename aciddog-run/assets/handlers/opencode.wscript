@@ -42,6 +42,30 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
             args.push(ctx.model)
         }
     }
+    let cfg = #{}
+    let config_needed = false
+    if ctx.system_prompt != "" {
+        if ctx.system_prompt_mode == "replace" {
+            if has_flag(args, ["--agent"]) {
+                harness::warn("user --agent wins; Aciddog system prompt skipped")
+            } else {
+                cfg["agent"] = Value::Map(#{
+                    "aciddog-run-system": Value::Map(#{
+                        "description": Value::String("Aciddog per-session system prompt"),
+                        "mode": Value::String("primary"),
+                        "prompt": Value::String(ctx.system_prompt),
+                    }),
+                })
+                args.push("--agent")
+                args.push("aciddog-run-system")
+                config_needed = true
+            }
+        } else {
+            let file = harness::materialize_text(ctx.cache_dir, "opencode-system-prompt", ctx.system_prompt)?
+            cfg["instructions"] = Value::List([Value::String(file)])
+            config_needed = true
+        }
+    }
     // `run --prompt`: opencode's TUI takes an initial prompt via --prompt.
     if ctx.prompt != "" {
         args.push("--prompt")
@@ -58,8 +82,11 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
         for t in ctx.disabled_tools {
             tools[t] = Value::Bool(false)
         }
-        let cfg = Value::Map(#{ "tools": Value::Map(tools) })
-        env.push(EnvVar { name: "OPENCODE_CONFIG_CONTENT", value: json::to_string(cfg) })
+        cfg["tools"] = Value::Map(tools)
+        config_needed = true
+    }
+    if config_needed {
+        env.push(EnvVar { name: "OPENCODE_CONFIG_CONTENT", value: json::to_string(Value::Map(cfg)) })
     }
     Ok(Plan {
         args: args,

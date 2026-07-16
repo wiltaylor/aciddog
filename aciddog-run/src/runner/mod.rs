@@ -51,6 +51,9 @@ pub struct RunParams<'a> {
     pub model: &'a str,
     /// Initial interactive prompt for the handler to map; empty = unset.
     pub prompt: &'a str,
+    /// Per-session system instructions, composed with the harness default.
+    pub system_prompt: &'a str,
+    pub system_prompt_mode: crate::system_prompt::SystemPromptMode,
     /// Tool ids to disable; the harness handler maps each to its own
     /// disable mechanism (unknown ids are harmless).
     pub disabled_tools: &'a [String],
@@ -140,6 +143,8 @@ fn run_host(
         agent_name,
         model,
         prompt,
+        system_prompt,
+        system_prompt_mode,
         disabled_tools,
         subscription,
         ..
@@ -168,6 +173,14 @@ fn run_host(
     // optional automation).
     let adapter: Arc<dyn state::adapter::HarnessAdapter> =
         Arc::from(script::loader::adapter_for(harness, dirs)?);
+    let effective_system_prompt = crate::system_prompt::resolve(
+        config.runner.system_prompts.get(harness),
+        (!system_prompt.is_empty()).then_some(system_prompt),
+        system_prompt_mode,
+    );
+    if let Some(prompt) = &effective_system_prompt {
+        crate::system_prompt::validate_supported(harness, prompt.mode)?;
+    }
     let hooks_wanted = overrides.and_then(|h| h.hooks).unwrap_or(true);
     let launch_ctx = state::adapter::LaunchCtx {
         socket_path: &socket_path,
@@ -176,6 +189,14 @@ fn run_host(
         user_args: args,
         model,
         prompt,
+        system_prompt: effective_system_prompt
+            .as_ref()
+            .map(|prompt| prompt.text.as_str())
+            .unwrap_or(""),
+        system_prompt_mode: effective_system_prompt
+            .as_ref()
+            .map(|prompt| prompt.mode)
+            .unwrap_or(crate::system_prompt::SystemPromptMode::Append),
         task_session: task_activation.is_some(),
         disabled_tools,
     };

@@ -24,7 +24,7 @@ use crate::error::ApiError;
 use crate::pkg::{self, PkgError};
 use crate::routes::AppState;
 use crate::sessions::PkgSyncStatus;
-use crate::workspace_store::{self, PackageDecl};
+use crate::workspace_store::{self, PackageDecl, RepoDef};
 
 fn error_text(e: &PkgError) -> String {
     match e {
@@ -62,7 +62,7 @@ fn make_group(dir: PathBuf, label: String, decls: &[&PackageDecl]) -> SyncGroup 
 /// Group declarations by deploy root. Missing repo checkouts are skipped
 /// with a warning (declared but not yet cloned) — the next sync after the
 /// clone converges them.
-fn sync_groups(root: &Path, decls: &[PackageDecl]) -> Vec<SyncGroup> {
+fn sync_groups(root: &Path, repos: &[RepoDef], decls: &[PackageDecl]) -> Vec<SyncGroup> {
     let mut groups = Vec::new();
     let root_decls: Vec<&PackageDecl> = decls.iter().filter(|d| d.into.is_none()).collect();
     groups.push(make_group(
@@ -70,9 +70,17 @@ fn sync_groups(root: &Path, decls: &[PackageDecl]) -> Vec<SyncGroup> {
         "workspace root".into(),
         &root_decls,
     ));
-    let repos: std::collections::BTreeSet<&str> =
-        decls.iter().filter_map(|d| d.into.as_deref()).collect();
-    for repo in repos {
+    // Keep configured repositories in the convergence set even when their
+    // final package was just removed or moved to another target. Otherwise
+    // the old checkout (and its worktrees) would retain a stale deployment.
+    // Declaration targets are included too so a hand-edited/orphaned block
+    // can still be cleaned up after its repo definition disappears.
+    let repo_names: std::collections::BTreeSet<&str> = repos
+        .iter()
+        .map(|repo| repo.name.as_str())
+        .chain(decls.iter().filter_map(|decl| decl.into.as_deref()))
+        .collect();
+    for repo in repo_names {
         let repo_dir = root.join(repo);
         if !repo_dir.join(".git").exists() {
             tracing::warn!(repo = %repo, "package sync: repo is not cloned yet; skipping");
@@ -158,7 +166,7 @@ pub async fn sync_workspace(state: &AppState, workspace_id: &str) -> Result<Stri
     state
         .sessions
         .set_pkg_sync(workspace_id, PkgSyncStatus::now("syncing", None));
-    let groups = sync_groups(&root, &ws.packages);
+    let groups = sync_groups(&root, &ws.repos, &ws.packages);
     let result = run_groups(state, &groups).await;
     match &result {
         Ok(_) => state
@@ -355,4 +363,80 @@ pub async fn packages_sync_handler(
     require_ws_root(&state, &req.workspace_id)?;
     let output = sync_workspace(&state, &req.workspace_id).await?;
     Ok(Json(json!({ "output": output })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo(name: &str) -> RepoDef {
+        RepoDef {
+            name: name.into(),
+            url: format!("https://example.com/{name}.git"),
+            credential: None,
+        }
+    }
+
+    fn package(name: &str, into: Option<&str>, worktrees: bool) -> PackageDecl {
+        PackageDecl {
+            name: name.into(),
+            repo: Some("catalog".into()),
+            version: None,
+            into: into.map(str::to_owned),
+            worktrees,
+            git_exclude: true,
+        }
+    }
+
+    #[test]
+    fn configured_repos_remain_sync_groups_after_package_moves_to_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_dir = temp.path().join("app");
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        std::fs::create_dir_all(repo_dir.join(".tree/feature")).unwrap();
+
+        let groups = sync_groups(
+            temp.path(),
+            &[repo("app")],
+            &[package("base-settings", None, true)],
+        );
+
+        let root = groups
+            .iter()
+            .find(|group| group.label == "workspace root")
+            .unwrap();
+        assert_eq!(root.specs, ["catalog/base-settings"]);
+        let checkout = groups.iter().find(|group| group.label == "app").unwrap();
+        assert!(checkout.specs.is_empty());
+        let worktree = groups
+            .iter()
+            .find(|group| group.label == "app/.tree/feature")
+            .unwrap();
+        assert!(worktree.specs.is_empty());
+    }
+
+    #[test]
+    fn repo_packages_flow_to_worktrees_only_when_enabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_dir = temp.path().join("app");
+        std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+        std::fs::create_dir_all(repo_dir.join(".tree/feature")).unwrap();
+        let declarations = [
+            package("agent-tools", Some("app"), true),
+            package("checkout-only", Some("app"), false),
+        ];
+
+        let groups = sync_groups(temp.path(), &[repo("app")], &declarations);
+
+        let checkout = groups.iter().find(|group| group.label == "app").unwrap();
+        assert_eq!(
+            checkout.specs,
+            ["catalog/agent-tools", "catalog/checkout-only"]
+        );
+        let worktree = groups
+            .iter()
+            .find(|group| group.label == "app/.tree/feature")
+            .unwrap();
+        assert_eq!(worktree.specs, ["catalog/agent-tools"]);
+    }
 }

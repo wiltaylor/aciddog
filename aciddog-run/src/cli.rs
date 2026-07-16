@@ -49,6 +49,14 @@ pub enum Command {
         /// harness's flag or positional
         #[arg(long, allow_hyphen_values = true)]
         prompt: Option<String>,
+        /// System instructions for this session, composed with any harness
+        /// default according to --system-prompt-mode
+        #[arg(long, allow_hyphen_values = true)]
+        system_prompt: Option<String>,
+        /// Append to the effective default, or replace the built-in/default
+        /// system prompt entirely
+        #[arg(long, value_enum, default_value = "append")]
+        system_prompt_mode: crate::system_prompt::SystemPromptMode,
         /// Disable a harness tool (repeatable); ids from
         /// `aciddog-pkg harness tools`, mapped per harness by the handler
         #[arg(long = "disable-tool")]

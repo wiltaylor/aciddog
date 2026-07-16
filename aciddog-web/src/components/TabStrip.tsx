@@ -50,6 +50,7 @@ export default function TabStrip(props: { session: SessionStore }) {
               system_managed: false,
               version: null,
               tools: [],
+              system_prompt_modes: h === 'copilot' ? [] : ['append', 'replace'],
             })),
           ),
         )

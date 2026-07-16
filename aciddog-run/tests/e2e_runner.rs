@@ -685,10 +685,10 @@ fn detach_spawns_headless_and_stop_cleans_up() {
     }
 }
 
-/// `run --model/--prompt` cross the wscript boundary and land in the harness
-/// argv the way the handler maps them — including a newline in the prompt.
+/// Model, user prompt and system prompt cross the WScript boundary and land
+/// in the harness argv — including embedded newlines.
 #[test]
-fn model_and_prompt_reach_the_harness_argv() {
+fn model_and_prompts_reach_the_harness_argv() {
     let handler = r#"
 fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
     let args = ctx.user_args.clone()
@@ -698,6 +698,10 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
     }
     if ctx.prompt != "" {
         args.push(ctx.prompt)
+    }
+    if ctx.system_prompt != "" {
+        args.push("--system-" + ctx.system_prompt_mode)
+        args.push(ctx.system_prompt)
     }
     Ok(Plan {
         args: args,
@@ -711,13 +715,22 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
     let session = start_session_full(
         None,
         Some(handler),
-        &["--model", "m-test", "--prompt", "hi\nthere"],
+        &[
+            "--model",
+            "m-test",
+            "--prompt",
+            "hi\nthere",
+            "--system-prompt-mode",
+            "replace",
+            "--system-prompt",
+            "system\ntext",
+        ],
     );
     let sock = &session.socket;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let text = screen_text(sock);
-        if text.contains("ARGS: --model | m-test | hi\\nthere") {
+        if text.contains("ARGS: --model | m-test | hi\\nthere | --system-replace | system\\ntext") {
             break;
         }
         assert!(

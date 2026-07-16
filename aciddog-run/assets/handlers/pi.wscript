@@ -38,6 +38,18 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
             args.push(ctx.model)
         }
     }
+    if ctx.system_prompt != "" {
+        if has_flag(args, ["--system-prompt", "--append-system-prompt"]) {
+            harness::warn("user system-prompt flag wins; Aciddog system prompt skipped")
+        } else {
+            if ctx.system_prompt_mode == "replace" {
+                args.push("--system-prompt")
+            } else {
+                args.push("--append-system-prompt")
+            }
+            args.push(ctx.system_prompt)
+        }
+    }
     // Tool disables: pi's --exclude-tools takes a comma list and applies to
     // built-in, extension and custom tools. User tool flags win.
     let excluded = join_comma(ctx.disabled_tools)

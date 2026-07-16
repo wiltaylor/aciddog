@@ -1,9 +1,15 @@
 import { createSignal, For, onMount, Show } from 'solid-js';
-import { Download, RefreshCw, ScanSearch } from 'lucide-solid';
+import { Download, MessageSquareText, RefreshCw, ScanSearch, Trash2 } from 'lucide-solid';
 
 import { Badge, Button, Card } from '@forge/ui';
-import { pkgHarnesses, pkgHarnessInstall, pkgHarnessUpdate } from '../../api/client';
-import type { HarnessStatus } from '../../api/types';
+import {
+  pkgHarnesses,
+  pkgHarnessInstall,
+  pkgHarnessUpdate,
+  runnerHarnessDefaults,
+  saveRunnerHarnessDefault,
+} from '../../api/client';
+import type { HarnessPromptDefault, HarnessStatus, SystemPromptMode } from '../../api/types';
 
 // Settings → Packages → Harnesses: install/update the agent CLIs themselves
 // via aciddog-pkg. One op at a time (the bridge serializes them anyway).
@@ -13,15 +19,48 @@ export default function HarnessesPanel(props: {
   const [rows, setRows] = createSignal<HarnessStatus[]>([]);
   const [loading, setLoading] = createSignal(true);
   const [busy, setBusy] = createSignal<string | null>(null);
+  const [defaults, setDefaults] = createSignal<HarnessPromptDefault[]>([]);
+  const [editing, setEditing] = createSignal<HarnessPromptDefault | null>(null);
 
   async function load(refresh = false) {
     setLoading(true);
     try {
-      setRows(await pkgHarnesses(refresh));
+      const [harnesses, promptDefaults] = await Promise.all([
+        pkgHarnesses(refresh),
+        runnerHarnessDefaults(),
+      ]);
+      setRows(harnesses);
+      setDefaults(promptDefaults);
     } catch (e) {
       props.notify('danger', e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
+    }
+  }
+
+  const defaultFor = (harness: string) => defaults().find((value) => value.harness === harness);
+  const modesFor = (row: HarnessStatus): SystemPromptMode[] =>
+    row.system_prompt_modes ?? (row.harness === 'copilot' ? [] : ['append', 'replace']);
+
+  function editDefault(row: HarnessStatus) {
+    const current = defaultFor(row.harness);
+    setEditing({
+      harness: row.harness,
+      prompt: current?.prompt ?? '',
+      mode: current?.mode ?? 'append',
+    });
+  }
+
+  async function saveDefault(value: HarnessPromptDefault) {
+    setBusy(`prompt:${value.harness}`);
+    try {
+      setDefaults(await saveRunnerHarnessDefault(value.harness, value.prompt, value.mode));
+      setEditing(null);
+      props.notify('success', `Saved ${value.harness} system prompt default`);
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(null);
     }
   }
   onMount(() => void load());
@@ -156,6 +195,146 @@ export default function HarnessesPanel(props: {
               </For>
             </tbody>
           </table>
+        </Show>
+      </Card>
+      <Card title="System prompt defaults" padded={false}>
+        <div class="harness-prompt-intro">
+          <MessageSquareText size={16} />
+          <span>
+            Applied to every new session for that harness. Existing sessions keep their current
+            prompt.
+          </span>
+        </div>
+        <table class="ftable harness-prompt-table">
+          <thead>
+            <tr>
+              <th>Harness</th>
+              <th>Mode</th>
+              <th>Default</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            <For each={rows()}>
+              {(row) => {
+                const current = () => defaultFor(row.harness);
+                const supported = () => modesFor(row).length > 0;
+                return (
+                  <tr>
+                    <td>{row.harness}</td>
+                    <td>
+                      <Show when={supported()} fallback={<Badge tone="neutral">unsupported</Badge>}>
+                        <Badge tone={current()?.mode === 'replace' ? 'warning' : 'info'}>
+                          {current()?.mode ?? 'append'}
+                        </Badge>
+                      </Show>
+                    </td>
+                    <td class="harness-prompt-summary">
+                      {supported()
+                        ? (current()?.prompt ?? 'No default configured')
+                        : 'Copilot has no native per-session override'}
+                    </td>
+                    <td>
+                      <span class="plug-actions">
+                        <Show when={supported()}>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={busy() !== null}
+                            onClick={() => editDefault(row)}
+                          >
+                            Configure
+                          </Button>
+                          <Show when={current()}>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              icon={Trash2}
+                              disabled={busy() !== null}
+                              onClick={() =>
+                                void saveDefault({
+                                  harness: row.harness,
+                                  prompt: '',
+                                  mode: 'append',
+                                })
+                              }
+                            >
+                              Clear
+                            </Button>
+                          </Show>
+                        </Show>
+                      </span>
+                    </td>
+                  </tr>
+                );
+              }}
+            </For>
+          </tbody>
+        </table>
+        <Show when={editing()}>
+          {(value) => (
+            <form
+              class="harness-prompt-editor"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void saveDefault(value());
+              }}
+            >
+              <div class="harness-prompt-editor-head">
+                <div>
+                  <span class="eyebrow">{value().harness}</span>
+                  <strong>Default system prompt</strong>
+                </div>
+                <label>
+                  Mode
+                  <select
+                    value={value().mode}
+                    disabled={busy() !== null}
+                    onInput={(event) =>
+                      setEditing({
+                        ...value(),
+                        mode: event.currentTarget.value as SystemPromptMode,
+                      })
+                    }
+                  >
+                    <For each={modesFor(rows().find((row) => row.harness === value().harness)!)}>
+                      {(mode) => <option value={mode}>{mode}</option>}
+                    </For>
+                  </select>
+                </label>
+              </div>
+              <textarea
+                rows={7}
+                value={value().prompt}
+                disabled={busy() !== null}
+                placeholder="Instructions applied whenever this harness starts…"
+                onInput={(event) => setEditing({ ...value(), prompt: event.currentTarget.value })}
+              />
+              <Show when={value().mode === 'replace'}>
+                <p class="harness-prompt-warning">
+                  Replace removes the harness's built-in system guidance. Tool behavior may change.
+                </p>
+              </Show>
+              <div class="harness-prompt-editor-actions">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy() !== null}
+                  onClick={() => setEditing(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={busy() !== null || !value().prompt.trim()}
+                >
+                  {busy() === `prompt:${value().harness}` ? 'Saving…' : 'Save default'}
+                </Button>
+              </div>
+            </form>
+          )}
         </Show>
       </Card>
     </div>

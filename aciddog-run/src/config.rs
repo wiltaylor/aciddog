@@ -28,6 +28,7 @@ pub struct Config {
 pub struct RunnerConfig {
     pub scrollback: usize,
     pub harness: HashMap<String, HarnessOverrides>,
+    pub system_prompts: HashMap<String, crate::system_prompt::SystemPrompt>,
     pub task: TaskConfig,
 }
 
@@ -36,6 +37,7 @@ impl Default for RunnerConfig {
         RunnerConfig {
             scrollback: 10_000,
             harness: HashMap::new(),
+            system_prompts: HashMap::new(),
             task: TaskConfig::default(),
         }
     }
@@ -83,13 +85,16 @@ impl Config {
             Some(p) => p.to_path_buf(),
             None => dirs.config_file(),
         };
-        if !path.exists() {
-            return Ok(Config::default());
-        }
-        let doc = Document::from_file(&path)
-            .map_err(|e| anyhow::anyhow!("{e:?}"))
-            .with_context(|| format!("failed to parse config {}", path.display()))?;
-        Ok(Config::from_document(&doc))
+        let mut config = if path.exists() {
+            let doc = Document::from_file(&path)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))
+                .with_context(|| format!("failed to parse config {}", path.display()))?;
+            Config::from_document(&doc)
+        } else {
+            Config::default()
+        };
+        config.runner.system_prompts = crate::system_prompt::read_defaults(&dirs.config)?;
+        Ok(config)
     }
 
     fn from_document(doc: &Document) -> Config {
@@ -238,5 +243,25 @@ runner {
         assert_eq!(h.hooks, Some(false));
         assert_eq!(h.idle_after_ms, Some(1234));
         assert_eq!(h.blocked_patterns, vec!["Do you want".to_string()]);
+    }
+
+    #[test]
+    fn load_applies_harness_defaults_without_a_main_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = crate::dirs::Dirs {
+            home: temp.path().into(),
+            config: temp.path().join("config"),
+            runtime: temp.path().join("runtime"),
+            cache: temp.path().join("cache"),
+            state: temp.path().join("state"),
+        };
+        std::fs::create_dir_all(&dirs.config).unwrap();
+        std::fs::write(
+            crate::system_prompt::defaults_path(&dirs.config),
+            "harness \"codex\" { system_prompt = \"Be concise\" }\n",
+        )
+        .unwrap();
+        let config = Config::load(None, &dirs).unwrap();
+        assert_eq!(config.runner.system_prompts["codex"].text, "Be concise");
     }
 }

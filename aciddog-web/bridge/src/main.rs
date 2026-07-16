@@ -23,6 +23,7 @@ mod pkgcred;
 mod pkgdraft;
 mod preview;
 mod routes;
+mod runner_defaults;
 mod sessions;
 mod subman;
 mod taskman;
@@ -132,6 +133,7 @@ async fn main() -> Result<()> {
         agent_supervisor: Arc::new(tokio::sync::Mutex::new(Default::default())),
         agent_supervisor_notify,
         script_runs: Arc::new(tokio::sync::Mutex::new(Default::default())),
+        runner_config_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     // Column automation: agent dispatch remains serialized; scripts spawn

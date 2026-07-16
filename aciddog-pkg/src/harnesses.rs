@@ -251,6 +251,17 @@ pub struct HarnessStatus {
     /// When the tool list was discovered from the live harness; None =
     /// static fallback.
     pub tools_discovered_at: Option<String>,
+    /// Per-session system prompt modes supported by Aciddog's built-in
+    /// runner adapter. Copilot requires persistent custom-agent files and is
+    /// intentionally empty here.
+    pub system_prompt_modes: Vec<&'static str>,
+}
+
+fn system_prompt_modes(id: HarnessId) -> Vec<&'static str> {
+    match id {
+        HarnessId::Copilot => vec![],
+        _ => vec!["append", "replace"],
+    }
 }
 
 pub fn statuses(dirs: &crate::dirs::Dirs) -> Vec<HarnessStatus> {
@@ -267,6 +278,7 @@ pub fn statuses(dirs: &crate::dirs::Dirs) -> Vec<HarnessStatus> {
                 version: version_of(id.name()),
                 tools,
                 tools_discovered_at,
+                system_prompt_modes: system_prompt_modes(id),
             }
         })
         .collect()
@@ -446,5 +458,17 @@ mod tests {
     #[test]
     fn unknown_harness_rejected() {
         assert!(parse_harness("vim").is_err());
+    }
+
+    #[test]
+    fn system_prompt_modes_match_runner_support() {
+        for id in HarnessId::ALL {
+            let modes = system_prompt_modes(id);
+            if id == HarnessId::Copilot {
+                assert!(modes.is_empty());
+            } else {
+                assert_eq!(modes, ["append", "replace"]);
+            }
+        }
     }
 }
