@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+pub use aciddog_common::dirs::ensure_private_dir as private_dir;
+use aciddog_common::dirs::{env_path, xdg_dir as xdg};
 
 #[derive(Debug, Clone)]
 pub struct Dirs {
@@ -55,24 +58,4 @@ impl Dirs {
     pub fn log(&self) -> PathBuf {
         self.state.join("daemon.log")
     }
-}
-
-fn env_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-fn xdg(name: &str, home: &Path, fallback: &str) -> PathBuf {
-    std::env::var_os(name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(fallback))
-}
-
-pub fn private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
 }

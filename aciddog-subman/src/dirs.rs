@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+pub use aciddog_common::dirs::ensure_private_dir;
+use aciddog_common::dirs::{env_path, xdg_dir};
 
 /// Resolved directory layout for aciddog-subman. Every path honours an
 /// `ACIDDOG_SUBMAN_*` env override so tests can point the whole tool at a
@@ -69,33 +72,6 @@ impl Dirs {
                 _ => PathBuf::from(format!("/tmp/aciddog-run-{}", unsafe { libc::getuid() })),
             }
         })
-    }
-}
-
-fn env_path(var: &str) -> Option<PathBuf> {
-    std::env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-fn xdg_dir(var: &str, home: &Path, fallback: &str) -> PathBuf {
-    match std::env::var_os(var) {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => home.join(fallback),
-    }
-}
-
-/// Create a directory (and parents) with 0700 permissions.
-pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    match std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)
-    {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
     }
 }
 

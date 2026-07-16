@@ -1,0 +1,9 @@
+[package]
+name = "aciddog-common"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Directory-resolution and WCL value helpers shared by the aciddog crates"
+
+[dependencies]
+wcl_lang.workspace = true

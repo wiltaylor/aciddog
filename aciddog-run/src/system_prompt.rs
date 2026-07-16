@@ -4,11 +4,12 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use aciddog_common::wcl::value_as_string;
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use wcl_lang::{Document, Value};
+use wcl_lang::Document;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -83,16 +84,6 @@ pub fn read_defaults(config_dir: &Path) -> Result<HashMap<String, SystemPrompt>>
         prompts.insert(name, SystemPrompt { text, mode });
     }
     Ok(prompts)
-}
-
-fn value_as_string(value: &Value) -> Option<String> {
-    match value {
-        Value::Utf8(value)
-        | Value::Ascii(value)
-        | Value::Identifier(value)
-        | Value::Symbol(value) => Some(value.clone()),
-        _ => None,
-    }
 }
 
 /// Compose a harness default with a per-session override. Append preserves the

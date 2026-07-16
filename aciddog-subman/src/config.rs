@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use aciddog_common::wcl::value_as_string;
 use anyhow::{Context, Result};
-use wcl_lang::{Document, Value};
+use wcl_lang::Document;
 
 /// aciddog-subman configuration, loaded from WCL with compiled-in defaults.
 /// The file is entirely optional. Overrides exist because both the login
@@ -74,15 +75,6 @@ impl Config {
 
     pub fn overrides(&self, provider: &str) -> ProviderOverrides {
         self.provider.get(provider).cloned().unwrap_or_default()
-    }
-}
-
-fn value_as_string(v: &Value) -> Option<String> {
-    match v {
-        Value::Utf8(s) | Value::Ascii(s) | Value::Identifier(s) | Value::Symbol(s) => {
-            Some(s.clone())
-        }
-        _ => None,
     }
 }
 

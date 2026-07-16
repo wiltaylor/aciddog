@@ -30,9 +30,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "aciddog-common"
+version = "0.1.0"
+dependencies = [
+ "wcl_lang",
+]
+
+[[package]]
 name = "aciddog-memory"
 version = "0.1.0"
 dependencies = [
+ "aciddog-common",
  "anyhow",
  "assert_cmd",
  "chrono",
@@ -68,6 +76,7 @@ dependencies = [
 name = "aciddog-pkg"
 version = "0.1.0"
 dependencies = [
+ "aciddog-common",
  "aciddog-merge",
  "anyhow",
  "assert_cmd",
@@ -91,6 +100,7 @@ dependencies = [
 name = "aciddog-run"
 version = "0.1.0"
 dependencies = [
+ "aciddog-common",
  "alacritty_terminal",
  "anyhow",
  "base64 0.22.1",
@@ -116,6 +126,7 @@ dependencies = [
 name = "aciddog-subman"
 version = "0.1.0"
 dependencies = [
+ "aciddog-common",
  "aciddog-merge",
  "anyhow",
  "assert_cmd",
@@ -135,6 +146,7 @@ dependencies = [
 name = "aciddog-task"
 version = "0.1.0"
 dependencies = [
+ "aciddog-common",
  "anyhow",
  "assert_cmd",
  "chrono",

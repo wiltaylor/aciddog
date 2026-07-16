@@ -1,7 +1,8 @@
 use std::path::Path;
 
+use aciddog_common::wcl::value_as_u64;
 use anyhow::{Context, Result};
-use wcl_lang::{Document, Value};
+use wcl_lang::Document;
 
 /// aciddog-task configuration, loaded from WCL with compiled-in defaults.
 /// The file is entirely optional; every key is optional.
@@ -50,24 +51,6 @@ impl Config {
             cfg.prune_days = n as u32;
         }
         cfg
-    }
-}
-
-fn value_as_u64(v: &Value) -> Option<u64> {
-    match v {
-        Value::I8(n) => u64::try_from(*n).ok(),
-        Value::I16(n) => u64::try_from(*n).ok(),
-        Value::I32(n) => u64::try_from(*n).ok(),
-        Value::I64(n) => u64::try_from(*n).ok(),
-        Value::I128(n) => u64::try_from(*n).ok(),
-        Value::Isize(n) => u64::try_from(*n).ok(),
-        Value::U8(n) => Some(u64::from(*n)),
-        Value::U16(n) => Some(u64::from(*n)),
-        Value::U32(n) => Some(u64::from(*n)),
-        Value::U64(n) => Some(*n),
-        Value::U128(n) => u64::try_from(*n).ok(),
-        Value::Usize(n) => u64::try_from(*n).ok(),
-        _ => None,
     }
 }
 

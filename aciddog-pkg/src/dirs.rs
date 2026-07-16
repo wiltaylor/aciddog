@@ -1,4 +1,6 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+use aciddog_common::dirs::{env_path, xdg_dir};
 
 /// Resolved directory layout for aciddog-pkg. Every path honours an
 /// `ACIDDOG_PKG_*` env override so tests can point the whole tool at a temp
@@ -86,19 +88,6 @@ impl Dirs {
             .join("subs")
             .join(harness)
             .join(format!("{account}.json"))
-    }
-}
-
-fn env_path(var: &str) -> Option<PathBuf> {
-    std::env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-fn xdg_dir(var: &str, home: &Path, fallback: &str) -> PathBuf {
-    match std::env::var_os(var) {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => home.join(fallback),
     }
 }
 
