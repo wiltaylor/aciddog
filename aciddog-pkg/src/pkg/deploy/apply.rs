@@ -249,6 +249,8 @@ pub struct UndeployReport {
     pub files_removed: usize,
     pub settings_cleaned: usize,
     pub conflicts: Vec<String>,
+    /// Files that could not be inspected or removed (kept on disk).
+    pub warnings: Vec<String>,
 }
 
 /// Remove a package's deployment for the given harnesses (None = all).
@@ -278,18 +280,37 @@ pub fn undeploy(
                 continue;
             }
             match std::fs::read(&f.path) {
-                Err(_) => {}
+                // Already gone: nothing to remove, nothing to report.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => report
+                    .warnings
+                    .push(format!("could not read {}: {e}", f.path)),
                 Ok(bytes) if sha256_hex(&bytes) == f.sha256 || force => {
-                    std::fs::remove_file(&f.path).ok();
-                    prune_empty_dirs(Path::new(&f.path));
-                    report.files_removed += 1;
+                    match std::fs::remove_file(&f.path) {
+                        Ok(()) => {
+                            prune_empty_dirs(Path::new(&f.path));
+                            report.files_removed += 1;
+                        }
+                        Err(e) => report
+                            .warnings
+                            .push(format!("could not remove {}: {e}", f.path)),
+                    }
                 }
                 Ok(_) => report.conflicts.push(f.path.clone()),
             }
         }
 
         for s in &target.settings {
-            let current = std::fs::read_to_string(&s.file).ok();
+            let current = match std::fs::read_to_string(&s.file) {
+                Ok(c) => Some(c),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    report
+                        .warnings
+                        .push(format!("could not read {}: {e}", s.file));
+                    None
+                }
+            };
             let fmt = fmt_of(&s.file);
             if let Some(out) = merge::remove_settings(fmt, current.as_deref(), &s.written, force)? {
                 report

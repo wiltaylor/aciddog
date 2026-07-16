@@ -12,10 +12,8 @@ use super::{gitio, store};
 use crate::dirs::Dirs;
 
 /// A repo we know about, with its refreshed manifest.
-#[allow(dead_code)]
 pub struct KnownRepo {
     pub name: String,
-    pub url: String,
     pub cache: PathBuf,
     pub manifest: RepoManifest,
 }
@@ -37,7 +35,6 @@ pub fn load_known_repos(dirs: &Dirs, fetch: bool) -> Result<Vec<KnownRepo>> {
             .with_context(|| format!("repo '{}' has an invalid repo.wcl", r.name))?;
         out.push(KnownRepo {
             name: r.name,
-            url: r.url,
             cache,
             manifest,
         });
@@ -100,13 +97,12 @@ pub fn find_package<'r>(repos: &'r [KnownRepo], name: &str) -> Result<(String, P
     }
 }
 
-/// A fully resolved package: exact rev + store path + loaded manifest.
-#[allow(dead_code)]
+/// A fully resolved package: exact rev + loaded manifest (whose `root` is
+/// the materialized store path).
 pub struct Resolved {
     pub name: String,
     pub repo: String,
     pub rev: String,
-    pub store_path: PathBuf,
     pub manifest: PackageManifest,
 }
 
@@ -133,7 +129,12 @@ pub fn resolve(
         PackageSource::External { repo, decl } => {
             let cache = store::ensure_cloned(dirs, &decl.git)
                 .with_context(|| format!("external '{}' ({})", decl.name, decl.git))?;
-            gitio::fetch(&cache).ok();
+            if let Err(e) = gitio::fetch(&cache) {
+                eprintln!(
+                    "warning: fetch failed for external '{}' ({}); resolving against the cached clone: {e:#}",
+                    decl.name, decl.git
+                );
+            }
             let sub = decl
                 .path
                 .as_deref()
@@ -173,7 +174,6 @@ pub fn resolve(
         name: pkg_name,
         repo: repo_name,
         rev,
-        store_path,
         manifest,
     })
 }

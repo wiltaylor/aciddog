@@ -19,7 +19,6 @@ impl OnUnsupported {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct PackageManifest {
     /// Directory containing package.wcl.
     pub root: PathBuf,
@@ -38,7 +37,6 @@ pub struct PackageManifest {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct SkillDecl {
     pub name: String,
     pub path: String,
@@ -48,7 +46,6 @@ pub struct SkillDecl {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct AgentDecl {
     pub name: String,
     pub path: String,
@@ -58,7 +55,6 @@ pub struct AgentDecl {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct CommandDecl {
     pub name: String,
     pub path: String,
@@ -126,7 +122,6 @@ pub struct DependsDecl {
 
 /// repo.wcl at the root of a package repository.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct RepoManifest {
     pub name: String,
     pub description: Option<String>,

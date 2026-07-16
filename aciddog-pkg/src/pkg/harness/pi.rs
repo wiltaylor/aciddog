@@ -25,10 +25,6 @@ pub fn shared_skills_dir(t: &Targets) -> PathBuf {
 }
 
 impl PkgHarness for PiPkg {
-    fn id(&self) -> HarnessId {
-        HarnessId::Pi
-    }
-
     fn detect(&self, home: &Path) -> bool {
         home.join(".pi").is_dir() || binary_on_path("pi")
     }

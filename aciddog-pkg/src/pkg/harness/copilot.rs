@@ -7,10 +7,6 @@ use crate::pkg::deploy::actions::Action;
 pub struct CopilotPkg;
 
 impl PkgHarness for CopilotPkg {
-    fn id(&self) -> HarnessId {
-        HarnessId::Copilot
-    }
-
     fn detect(&self, home: &Path) -> bool {
         home.join(".copilot").is_dir() || binary_on_path("copilot")
     }

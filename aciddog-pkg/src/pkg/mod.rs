@@ -12,7 +12,7 @@ pub mod tools;
 pub mod vocab;
 pub mod wclout;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::cli::{Command, PackageCmd, ProfileCmd, RepoCmd, SubCmd};
 use crate::dirs::Dirs;
@@ -143,7 +143,8 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
             let scope = scope_or(scope.as_deref(), detect_scope());
             let ctx = make_ctx(dirs, scope, &harnesses, account.as_deref())?;
             let opts = promote::PromoteOpts {
-                bump: promote::Bump::parse(&bump).expect("clap value_parser"),
+                bump: promote::Bump::parse(&bump)
+                    .with_context(|| format!("unknown bump '{bump}'"))?,
                 message,
                 dry_run,
                 stale_ok,
@@ -208,7 +209,8 @@ pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
                     &dir,
                     &authoring::PublishOpts {
                         message,
-                        bump: promote::Bump::parse(&bump).expect("clap value_parser"),
+                        bump: promote::Bump::parse(&bump)
+                            .with_context(|| format!("unknown bump '{bump}'"))?,
                         dry_run,
                         json,
                     },

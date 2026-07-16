@@ -8,10 +8,6 @@ use crate::pkg::deploy::actions::{Action, Scope};
 pub struct OpencodePkg;
 
 impl PkgHarness for OpencodePkg {
-    fn id(&self) -> HarnessId {
-        HarnessId::Opencode
-    }
-
     fn detect(&self, home: &Path) -> bool {
         home.join(".config/opencode").is_dir() || binary_on_path("opencode")
     }

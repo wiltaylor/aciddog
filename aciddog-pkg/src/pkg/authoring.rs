@@ -492,7 +492,8 @@ pub fn package_publish(dir: &Path, opts: &PublishOpts) -> Result<()> {
         super::promote::bump_manifest_version(
             &pkg_dir.join("package.wcl"),
             old,
-            &semver::Version::parse(new).expect("computed above"),
+            &semver::Version::parse(new)
+                .with_context(|| format!("'{}' bumped to non-semver '{new}'", m.name))?,
         )?;
         load::load_package(pkg_dir)
             .with_context(|| format!("version bump broke '{}' (unexpected)", m.name))?;

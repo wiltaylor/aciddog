@@ -21,10 +21,6 @@ fn native_event(event: &str) -> Option<&'static str> {
 }
 
 impl PkgHarness for CodexPkg {
-    fn id(&self) -> HarnessId {
-        HarnessId::Codex
-    }
-
     fn detect(&self, home: &Path) -> bool {
         home.join(".codex").is_dir() || binary_on_path("codex")
     }

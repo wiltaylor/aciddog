@@ -11,10 +11,6 @@ use crate::pkg::deploy::actions::Action;
 pub struct OmpPkg;
 
 impl PkgHarness for OmpPkg {
-    fn id(&self) -> HarnessId {
-        HarnessId::Omp
-    }
-
     fn detect(&self, home: &Path) -> bool {
         home.join(".omp").is_dir() || binary_on_path("omp")
     }

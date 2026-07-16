@@ -130,7 +130,10 @@ pub fn promote(ctx: &Ctx, name: &str, opts: &PromoteOpts) -> Result<()> {
                 );
             }
             let cache = store::ensure_cloned(ctx.dirs, &decl.git)?;
-            gitio::fetch(&cache).ok();
+            // Promote commits and pushes; refusing on a failed fetch beats
+            // building the promotion on a stale base.
+            gitio::fetch(&cache)
+                .with_context(|| format!("failed to fetch external '{name}' ({})", decl.git))?;
             let sub = decl
                 .path
                 .as_deref()

@@ -88,6 +88,9 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    // Construction invariant: `new_sub` is the only way to get Scope::Sub and
+    // it always sets `sub`. Deliberately a panic, not a Result — the callers
+    // return PathBuf, and a silent fallback path would mask the broken Ctx.
     fn sub_names(&self) -> (&str, &str) {
         let sub = self.sub.as_ref().expect("sub scope without SubTarget");
         (sub.harness.name(), sub.account.as_str())
@@ -732,6 +735,9 @@ pub fn undeploy_cmd(
         for c in &report.conflicts {
             eprintln!("warning: kept user-modified {c} (use --force to remove)");
         }
+        for w in &report.warnings {
+            eprintln!("warning: {w}");
+        }
         println!(
             "undeployed {name}: {} files removed, {} settings cleaned",
             report.files_removed, report.settings_cleaned
@@ -1287,6 +1293,9 @@ pub fn profile_remove(dirs: &Dirs, name: &str) -> Result<()> {
         dep.via.retain(|v| v != &via);
         if dep.via.is_empty() {
             let report = undeploy_state(&u.pkg, None, &mut state, false)?;
+            for w in &report.warnings {
+                eprintln!("warning: {w}");
+            }
             println!(
                 "undeployed {} ({} files removed)",
                 u.pkg, report.files_removed

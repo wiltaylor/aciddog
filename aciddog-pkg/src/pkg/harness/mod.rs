@@ -133,9 +133,6 @@ impl From<anyhow::Error> for PlanError {
 }
 
 pub trait PkgHarness: Sync {
-    #[allow(dead_code)]
-    fn id(&self) -> HarnessId;
-
     /// Is this harness present on the machine (config dir or binary)?
     fn detect(&self, home: &Path) -> bool;
 

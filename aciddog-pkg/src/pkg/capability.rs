@@ -77,19 +77,6 @@ impl Capability {
         Capability::Settings,
     ];
 
-    #[allow(dead_code)]
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "skills" => Some(Capability::Skills),
-            "subagents" => Some(Capability::Subagents),
-            "commands" => Some(Capability::Commands),
-            "mcp" => Some(Capability::Mcp),
-            "hooks" => Some(Capability::Hooks),
-            "settings" => Some(Capability::Settings),
-            _ => None,
-        }
-    }
-
     pub fn name(&self) -> &'static str {
         match self {
             Capability::Skills => "skills",

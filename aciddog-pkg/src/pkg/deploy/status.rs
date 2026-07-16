@@ -155,7 +155,9 @@ pub fn package_status(ctx: &Ctx, names: &[String]) -> Result<Vec<PackageStatus>>
                     if state.file_owners(&dest) > 0 {
                         continue;
                     }
-                    let rel = f.strip_prefix(dir_dst).expect("walked under dir_dst");
+                    let rel = f.strip_prefix(dir_dst).with_context(|| {
+                        format!("{} escaped {}", f.display(), dir_dst.display())
+                    })?;
                     changes.push(FileChange {
                         dest,
                         src: Some(join_rel(dir_src, rel)),
