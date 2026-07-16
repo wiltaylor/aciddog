@@ -724,7 +724,12 @@ fn run_mail(cmd: MailCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
             });
         }
         MailCmd::Prune { older_than } => {
-            let result = client.call("mail.prune", json!({"older_than_days": older_than}))?;
+            // Omit the param when unset so the daemon's configured default applies.
+            let params = match older_than {
+                Some(days) => json!({"older_than_days": days}),
+                None => json!({}),
+            };
+            let result = client.call("mail.prune", params)?;
             done(json_out, &result, || {
                 println!("pruned {} message(s)", result["pruned"]);
             });

@@ -306,8 +306,8 @@ pub enum MailCmd {
     Ack { ids: Vec<String> },
     /// Delete old acknowledged messages
     Prune {
-        /// Age threshold in days
-        #[arg(long, default_value_t = 30)]
-        older_than: u32,
+        /// Age threshold in days (default: the daemon's `prune_days` config, 30)
+        #[arg(long)]
+        older_than: Option<u32>,
     },
 }

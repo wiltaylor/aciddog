@@ -21,6 +21,7 @@ pub struct Shared {
     pub store: Arc<StdMutex<Store>>,
     pub events: broadcast::Sender<Event>,
     pub dirs: Arc<Dirs>,
+    pub config: Arc<Config>,
     /// Agent ids with a live state monitor (dedup on re-register).
     pub monitors: Arc<StdMutex<HashSet<String>>>,
 }
@@ -32,28 +33,27 @@ impl Shared {
     }
 
     /// Run a mutation: on success persist and broadcast its events; on
-    /// failure discard pending events.
+    /// failure discard pending events. Events are sent while the store lock
+    /// is still held (`send` is sync — no await) so two racing mutations
+    /// can't publish out of `seq` order; subscribers only resync on gaps.
     pub fn mutate<T>(
         &self,
         f: impl FnOnce(&mut Store) -> std::result::Result<T, StoreError>,
     ) -> std::result::Result<T, StoreError> {
-        let (value, events) = {
-            let mut store = self.store.lock().unwrap();
-            match f(&mut store) {
-                Ok(v) => {
-                    let events = store.commit()?;
-                    (v, events)
+        let mut store = self.store.lock().unwrap();
+        match f(&mut store) {
+            Ok(v) => {
+                let events = store.commit()?;
+                for event in events {
+                    let _ = self.events.send(event);
                 }
-                Err(e) => {
-                    store.rollback_pending();
-                    return Err(e);
-                }
+                Ok(v)
             }
-        };
-        for event in events {
-            let _ = self.events.send(event);
+            Err(e) => {
+                store.rollback_pending();
+                Err(e)
+            }
         }
-        Ok(value)
     }
 }
 
@@ -98,7 +98,7 @@ fn init_logging(dirs: &Dirs) -> Result<()> {
 }
 
 /// Run the daemon in the foreground until SIGTERM/SIGINT.
-pub fn run(_config: Config, dirs: Dirs) -> Result<i32> {
+pub fn run(config: Config, dirs: Dirs) -> Result<i32> {
     let _lock = acquire_lock(&dirs)?;
     init_logging(&dirs)?;
 
@@ -108,6 +108,7 @@ pub fn run(_config: Config, dirs: Dirs) -> Result<i32> {
         store: Arc::new(StdMutex::new(store)),
         events: events_tx,
         dirs: Arc::new(dirs),
+        config: Arc::new(config),
         monitors: Arc::new(StdMutex::new(HashSet::new())),
     };
 

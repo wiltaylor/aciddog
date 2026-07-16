@@ -1,7 +1,10 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::store::{AnswerInput, StoreError};
+use super::store::{
+    AnswerInput, CreateColumnParams, CreateTaskParams, RegisterAgentForTaskParams,
+    RegisterAgentParams, StoreError, UpdateColumnParams,
+};
 use super::{Shared, monitor};
 use crate::model::{ACTOR_SYSTEM, ACTOR_USER, DefaultColumn, DefaultTag, QuestionKind, now_iso};
 
@@ -134,28 +137,28 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let name = p_str(&params, "name");
             let task = p_str(&params, "task");
             let agent = shared.mutate(|s| match task.as_deref() {
-                Some(task_id) => s.register_agent_for_task(
-                    id.as_deref(),
-                    name.as_deref(),
-                    p_str(&params, "workspace").ok_or_else(|| {
+                Some(task_id) => s.register_agent_for_task(RegisterAgentForTaskParams {
+                    id: id.as_deref(),
+                    name: name.as_deref(),
+                    workspace: p_str(&params, "workspace").ok_or_else(|| {
                         StoreError::Invalid("task-owned registration needs 'workspace'".into())
                     })?,
-                    p_str(&params, "harness"),
-                    p_str(&params, "cwd"),
-                    p_u64(&params, "run_pid").map(|p| p as u32),
-                    p_str(&params, "run_socket"),
+                    harness: p_str(&params, "harness"),
+                    cwd: p_str(&params, "cwd"),
+                    run_pid: p_u64(&params, "run_pid").map(|p| p as u32),
+                    run_socket: p_str(&params, "run_socket"),
                     task_id,
-                    p_str(&params, "definition"),
-                ),
-                None => s.register_agent(
-                    id.as_deref(),
-                    name.as_deref(),
-                    p_str(&params, "workspace"),
-                    p_str(&params, "harness"),
-                    p_str(&params, "cwd"),
-                    p_u64(&params, "run_pid").map(|p| p as u32),
-                    p_str(&params, "run_socket"),
-                ),
+                    definition: p_str(&params, "definition"),
+                }),
+                None => s.register_agent(RegisterAgentParams {
+                    id: id.as_deref(),
+                    name: name.as_deref(),
+                    workspace: p_str(&params, "workspace"),
+                    harness: p_str(&params, "harness"),
+                    cwd: p_str(&params, "cwd"),
+                    run_pid: p_u64(&params, "run_pid").map(|p| p as u32),
+                    run_socket: p_str(&params, "run_socket"),
+                }),
             })?;
             if let Some(socket) = agent.run_socket.clone() {
                 tokio::spawn(monitor::monitor_state(
@@ -309,16 +312,16 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let script = p_str(&params, "script");
             let max_tasks = p_u64(&params, "max_tasks").map(|m| m as u32);
             let col = shared.mutate(|s| {
-                s.create_column(
-                    &board,
-                    &name,
-                    after.as_deref(),
-                    description.clone(),
-                    transitions.clone(),
-                    agent.clone(),
-                    script.clone(),
+                s.create_column(CreateColumnParams {
+                    board: &board,
+                    name: &name,
+                    after: after.as_deref(),
+                    description: description.clone(),
+                    transitions: transitions.clone(),
+                    agent: agent.clone(),
+                    script: script.clone(),
                     max_tasks,
-                )
+                })
             })?;
             Ok(json!({"column": col}))
         }
@@ -337,13 +340,15 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let col = shared.mutate(|s| {
                 s.update_column(
                     &id,
-                    p_str(&params, "name"),
-                    p_str(&params, "description"),
-                    transitions.clone(),
-                    order,
-                    agent.clone(),
-                    script.clone(),
-                    max_tasks,
+                    UpdateColumnParams {
+                        name: p_str(&params, "name"),
+                        description: p_str(&params, "description"),
+                        transitions: transitions.clone(),
+                        order,
+                        agent: agent.clone(),
+                        script: script.clone(),
+                        max_tasks,
+                    },
                 )
             })?;
             Ok(json!({"column": col}))
@@ -395,15 +400,15 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let title = p_str_req(&params, "title")?;
             let column = p_str(&params, "column");
             let task = shared.mutate(|s| {
-                s.create_task_with_metadata(
-                    &board,
-                    &title,
-                    p_str(&params, "description").unwrap_or_default(),
-                    p_str(&params, "parent"),
-                    column.as_deref(),
-                    p_str(&params, "repository"),
-                    p_str_vec(&params, "tags").unwrap_or_default(),
-                )
+                s.create_task_with_metadata(CreateTaskParams {
+                    board: &board,
+                    title: &title,
+                    description: p_str(&params, "description").unwrap_or_default(),
+                    parent: p_str(&params, "parent"),
+                    column: column.as_deref(),
+                    repository: p_str(&params, "repository"),
+                    tags: p_str_vec(&params, "tags").unwrap_or_default(),
+                })
             })?;
             Ok(json!({"task": task}))
         }
@@ -606,7 +611,9 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             Ok(json!({"acked": acked}))
         }
         "mail.prune" => {
-            let days = p_u64(&params, "older_than_days").unwrap_or(30) as u32;
+            // Config's prune_days is the default; an explicit param wins.
+            let days =
+                p_u64(&params, "older_than_days").unwrap_or(shared.config.prune_days as u64) as u32;
             let pruned = shared.mutate(|s| s.prune_mail(days))?;
             Ok(json!({"pruned": pruned}))
         }
@@ -624,4 +631,136 @@ fn resolve_mailbox(shared: &Shared, key: &str) -> Result<String, RpcError> {
     shared
         .read(|s| s.resolve_agent(key).map(|a| a.id.clone()))
         .map_err(RpcError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::daemon::store::Store;
+    use crate::dirs::Dirs;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tokio::sync::broadcast;
+
+    /// An in-process `Shared` against a temp tree — no socket, no daemon.
+    fn shared_with(config: Config) -> (tempfile::TempDir, Shared) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::load_or_init(&tmp.path().join("state.json")).unwrap();
+        let (events, _) = broadcast::channel(64);
+        let dirs = Dirs {
+            config: tmp.path().join("config"),
+            data: tmp.path().join("data"),
+            state: tmp.path().join("state"),
+            runtime: tmp.path().join("run"),
+        };
+        let shared = Shared {
+            store: Arc::new(StdMutex::new(store)),
+            events,
+            dirs: Arc::new(dirs),
+            config: Arc::new(config),
+            monitors: Arc::new(StdMutex::new(HashSet::new())),
+        };
+        (tmp, shared)
+    }
+
+    fn shared() -> (tempfile::TempDir, Shared) {
+        shared_with(Config::default())
+    }
+
+    #[tokio::test]
+    async fn unknown_method_is_method_not_found() {
+        let (_tmp, sh) = shared();
+        let err = dispatch(&sh, "task.explode", json!({})).await.unwrap_err();
+        assert_eq!(err.code, -32601);
+        assert!(err.message.contains("task.explode"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn missing_or_malformed_params_are_invalid_params() {
+        let (_tmp, sh) = shared();
+        for (method, params, want) in [
+            ("task.create", json!({}), "missing 'board'"),
+            ("task.create", json!({"board": "ws1"}), "missing 'title'"),
+            ("mail.ack", json!({}), "missing 'ids'"),
+            (
+                "agent.definitions.reconcile",
+                json!({"workspace": "ws1"}),
+                "missing 'definitions'",
+            ),
+            ("defaults.set", json!({}), "missing 'columns'"),
+        ] {
+            let err = dispatch(&sh, method, params).await.unwrap_err();
+            assert_eq!(err.code, -32602, "{method}: {}", err.message);
+            assert!(err.message.contains(want), "{method}: {}", err.message);
+        }
+        // Wrong-type params are refused too.
+        let err = dispatch(&sh, "column.update", json!({"id": "c-x", "transitions": 5}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602, "{}", err.message);
+        assert!(err.message.contains("array of strings"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn board_and_task_dispatch_round_trip() {
+        let (_tmp, sh) = shared();
+        // board.list materializes the workspace's default board.
+        let boards = dispatch(&sh, "board.list", json!({"workspace": "ws1"}))
+            .await
+            .unwrap();
+        assert_eq!(boards["boards"][0]["id"], "ws1");
+        let extra = dispatch(
+            &sh,
+            "board.create",
+            json!({"workspace": "ws1", "name": "Extra"}),
+        )
+        .await
+        .unwrap();
+        assert!(extra["board"]["id"].as_str().unwrap().starts_with("b-"));
+        let task = dispatch(
+            &sh,
+            "task.create",
+            json!({"board": "ws1", "title": "wire the rpc tests"}),
+        )
+        .await
+        .unwrap();
+        let id = task["task"]["id"].as_str().unwrap().to_string();
+        let got = dispatch(&sh, "task.get", json!({"id": id})).await.unwrap();
+        assert_eq!(got["task"]["title"], "wire the rpc tests");
+        assert_eq!(got["workspace"], "ws1");
+        assert_eq!(got["children"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn mail_prune_defaults_to_config_prune_days() {
+        // prune_days: 0 makes the config default observable — any acked mail
+        // is older than "now minus 0 days".
+        let (_tmp, sh) = shared_with(Config { prune_days: 0 });
+        dispatch(
+            &sh,
+            "agent.register",
+            json!({"name": "dev", "workspace": "ws1"}),
+        )
+        .await
+        .unwrap();
+        let msg = dispatch(&sh, "mail.send", json!({"to": "dev", "body": "hi"}))
+            .await
+            .unwrap();
+        let id = msg["message"]["id"].clone();
+        // Unread mail is never pruned…
+        let pruned = dispatch(&sh, "mail.prune", json!({})).await.unwrap();
+        assert_eq!(pruned["pruned"], 0);
+        dispatch(&sh, "mail.ack", json!({"ids": [id]}))
+            .await
+            .unwrap();
+        // …an explicit param wins over the config…
+        let pruned = dispatch(&sh, "mail.prune", json!({"older_than_days": 1}))
+            .await
+            .unwrap();
+        assert_eq!(pruned["pruned"], 0);
+        // …and without one the config's prune_days applies.
+        let pruned = dispatch(&sh, "mail.prune", json!({})).await.unwrap();
+        assert_eq!(pruned["pruned"], 1);
+    }
 }
