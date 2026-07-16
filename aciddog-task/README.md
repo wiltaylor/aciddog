@@ -36,6 +36,13 @@ Inside an agent session the CLI knows who it is (`ACIDDOG_TASK_AGENT`):
 `mail inbox`, `mail send user "…"`, `task list --mine`, `task log <id> "…"`,
 `task done <id>`.
 
+Tasks carry file attachments (any type, 10 MiB cap): `task attach add <id>
+<path>`, `task attach list <id>`, `task attach get <id> <name>` (text prints
+to stdout, binary is written to the cwd; `--out <path>` / `--out -` override),
+`task attach rm <id> <name>`, and `task log <id> "…" --attach <path>` to link
+a file to a worklog entry. Blobs live in the daemon's data dir under
+`attachments/<task-id>/`.
+
 The aciddog-web bridge proxies the daemon at `/api/task/*` and shows the
 board, mailboxes and agents in the Tasks section.
 

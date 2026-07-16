@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::store::{
-    AnswerInput, CreateColumnParams, CreateTaskParams, RegisterAgentForTaskParams,
+    AnswerInput, CreateColumnParams, CreateTaskParams, NewAttachment, RegisterAgentForTaskParams,
     RegisterAgentParams, StoreError, UpdateColumnParams,
 };
 use super::{Shared, monitor};
@@ -75,6 +75,23 @@ fn p_str_req(params: &Value, key: &str) -> Result<String, RpcError> {
 
 fn p_bool(params: &Value, key: &str) -> Option<bool> {
     params.get(key).and_then(Value::as_bool)
+}
+
+/// A base64 payload param: absent → `Ok(None)`, present → decoded bytes.
+fn p_bytes_b64(params: &Value, key: &str) -> Result<Option<Vec<u8>>, RpcError> {
+    use base64::Engine;
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v.as_str().ok_or_else(|| {
+                RpcError::invalid_params(format!("'{key}' must be a base64 string"))
+            })?;
+            base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .map(Some)
+                .map_err(|e| RpcError::invalid_params(format!("'{key}' is not valid base64: {e}")))
+        }
+    }
 }
 
 fn p_u64(params: &Value, key: &str) -> Option<u64> {
@@ -574,8 +591,73 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let id = p_str_req(&params, "id")?;
             let text = p_str_req(&params, "text")?;
             let author = p_str(&params, "author").unwrap_or_else(|| ACTOR_USER.into());
-            let task = shared.mutate(|s| s.worklog_append(&id, &author, &text))?;
+            let task = match params.get("attachment") {
+                None | Some(Value::Null) => {
+                    shared.mutate(|s| s.worklog_append(&id, &author, &text))?
+                }
+                Some(att) => {
+                    let file_key = p_str(att, "file");
+                    let new_file = match p_bytes_b64(att, "data")? {
+                        Some(bytes) => Some(NewAttachment {
+                            name: p_str_req(att, "name")?,
+                            mime: p_str(att, "mime"),
+                            bytes,
+                        }),
+                        None => None,
+                    };
+                    shared.mutate(|s| {
+                        s.worklog_append_file(&id, &author, &text, file_key.as_deref(), new_file)
+                    })?
+                }
+            };
             Ok(json!({"task": task}))
+        }
+        "task.attachment.add" => {
+            let id = p_str_req(&params, "id")?;
+            let name = p_str_req(&params, "name")?;
+            let data = p_bytes_b64(&params, "data")?
+                .ok_or_else(|| RpcError::invalid_params("missing 'data'"))?;
+            let mime = p_str(&params, "mime");
+            let author = p_str(&params, "author").unwrap_or_else(|| ACTOR_USER.into());
+            let (task, attachment) =
+                shared.mutate(|s| s.attachment_add(&id, &name, mime, &data, &author))?;
+            Ok(json!({"task": task, "attachment": attachment}))
+        }
+        "task.attachment.list" => {
+            let id = p_str_req(&params, "id")?;
+            let attachments = shared.read(|s| {
+                s.task(&id)
+                    .map(|t| t.attachments.clone())
+                    .ok_or_else(|| StoreError::NotFound(format!("no task '{id}'")))
+            })?;
+            Ok(json!({"attachments": attachments}))
+        }
+        "task.attachment.get" => {
+            use base64::Engine;
+            let id = p_str_req(&params, "id")?;
+            let file = p_str_req(&params, "file")?;
+            let (attachment, bytes) = shared.read(|s| s.attachment_read(&id, &file))?;
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            Ok(json!({"attachment": attachment, "data": data}))
+        }
+        "task.attachment.update" => {
+            let id = p_str_req(&params, "id")?;
+            let file = p_str_req(&params, "file")?;
+            let name = p_str(&params, "name");
+            let mime = p_str(&params, "mime");
+            let data = p_bytes_b64(&params, "data")?;
+            let author = p_str(&params, "author").unwrap_or_else(|| ACTOR_USER.into());
+            let (task, attachment) = shared.mutate(|s| {
+                s.attachment_update(&id, &file, name.as_deref(), mime, data.as_deref(), &author)
+            })?;
+            Ok(json!({"task": task, "attachment": attachment}))
+        }
+        "task.attachment.remove" => {
+            let id = p_str_req(&params, "id")?;
+            let file = p_str_req(&params, "file")?;
+            let author = p_str(&params, "author").unwrap_or_else(|| ACTOR_USER.into());
+            let (task, removed) = shared.mutate(|s| s.attachment_remove(&id, &file, &author))?;
+            Ok(json!({"task": task, "removed": removed}))
         }
         "task.session.set" => {
             let id = p_str_req(&params, "id")?;
@@ -689,6 +771,31 @@ mod tests {
         for (method, params, want) in [
             ("task.create", json!({}), "missing 'board'"),
             ("task.create", json!({"board": "ws1"}), "missing 'title'"),
+            (
+                "task.attachment.add",
+                json!({"id": "t-x"}),
+                "missing 'name'",
+            ),
+            (
+                "task.attachment.add",
+                json!({"id": "t-x", "name": "a.txt"}),
+                "missing 'data'",
+            ),
+            (
+                "task.attachment.add",
+                json!({"id": "t-x", "name": "a.txt", "data": "not base64!!"}),
+                "not valid base64",
+            ),
+            (
+                "task.attachment.get",
+                json!({"id": "t-x"}),
+                "missing 'file'",
+            ),
+            (
+                "task.attachment.remove",
+                json!({"id": "t-x"}),
+                "missing 'file'",
+            ),
             ("mail.ack", json!({}), "missing 'ids'"),
             (
                 "agent.definitions.reconcile",
@@ -769,5 +876,94 @@ mod tests {
         // …and without one the config's prune_days applies.
         let pruned = dispatch(&sh, "mail.prune", json!({})).await.unwrap();
         assert_eq!(pruned["pruned"], 1);
+    }
+
+    #[tokio::test]
+    async fn attachment_dispatch_round_trip() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let (_tmp, sh) = shared();
+        dispatch(&sh, "board.list", json!({"workspace": "ws1"}))
+            .await
+            .unwrap();
+        let task = dispatch(&sh, "task.create", json!({"board": "ws1", "title": "att"}))
+            .await
+            .unwrap();
+        let id = task["task"]["id"].as_str().unwrap().to_string();
+
+        let added = dispatch(
+            &sh,
+            "task.attachment.add",
+            json!({"id": id, "name": "notes.md", "data": b64(b"# hi")}),
+        )
+        .await
+        .unwrap();
+        let fid = added["attachment"]["id"].as_str().unwrap().to_string();
+        assert_eq!(added["attachment"]["mime"], "text/markdown");
+        assert_eq!(added["task"]["attachments"][0]["name"], "notes.md");
+
+        let listed = dispatch(&sh, "task.attachment.list", json!({"id": id}))
+            .await
+            .unwrap();
+        assert_eq!(listed["attachments"][0]["id"], fid.as_str());
+
+        // Get by name; bytes round-trip.
+        let got = dispatch(
+            &sh,
+            "task.attachment.get",
+            json!({"id": id, "file": "notes.md"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got["data"], b64(b"# hi"));
+
+        let updated = dispatch(
+            &sh,
+            "task.attachment.update",
+            json!({"id": id, "file": fid, "name": "readme.md", "data": b64(b"# hello")}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated["attachment"]["name"], "readme.md");
+        assert_eq!(updated["attachment"]["size"], 7);
+
+        // Worklog append with a reference to the existing file…
+        let logged = dispatch(
+            &sh,
+            "task.worklog.append",
+            json!({"id": id, "text": "see file", "attachment": {"file": "readme.md"}}),
+        )
+        .await
+        .unwrap();
+        let entry = logged["task"]["worklog"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(entry["attachment"]["kind"], "file");
+        assert_eq!(entry["attachment"]["name"], "readme.md");
+        // …and with a new inline file.
+        let logged = dispatch(
+            &sh,
+            "task.worklog.append",
+            json!({"id": id, "text": "shot", "attachment": {"name": "s.png", "data": b64(&[1, 2])}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(logged["task"]["attachments"].as_array().unwrap().len(), 2);
+
+        let removed = dispatch(
+            &sh,
+            "task.attachment.remove",
+            json!({"id": id, "file": "readme.md"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed["removed"]["id"], fid.as_str());
+        let listed = dispatch(&sh, "task.attachment.list", json!({"id": id}))
+            .await
+            .unwrap();
+        assert_eq!(listed["attachments"].as_array().unwrap().len(), 1);
     }
 }

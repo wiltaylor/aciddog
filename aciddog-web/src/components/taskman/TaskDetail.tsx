@@ -1,10 +1,11 @@
-import { createEffect, createMemo, createSignal, For, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from 'solid-js';
 import {
   CornerDownRight,
   ExternalLink,
   GitBranch,
   MessageCircleQuestion,
   OctagonPause,
+  Paperclip,
   Trash2,
   X,
 } from 'lucide-solid';
@@ -32,6 +33,10 @@ import {
 } from '../../state/taskman';
 import { createResourceList } from '../../state/resourceList';
 import type { SessionStore } from '../../state/session';
+import type { TaskAttachment } from '../../api/types';
+import { createAttachmentCache } from './attachments';
+import AttachmentsSection from './AttachmentsSection';
+import AttachmentViewer from './AttachmentViewer';
 import type { Notify } from './notify';
 import QuestionsModal from './QuestionsModal';
 import TagChip from './TagChip';
@@ -66,6 +71,11 @@ export default function TaskDetail(props: {
   const [showQuestions, setShowQuestions] = createSignal(false);
   const [showBlockInput, setShowBlockInput] = createSignal(false);
   const [blockReason, setBlockReason] = createSignal('');
+  const [viewing, setViewing] = createSignal<TaskAttachment | null>(null);
+  // Fetched attachment payloads (blob URLs), one cache per drawer.
+  const attachmentCache = createAttachmentCache();
+  onCleanup(() => attachmentCache.dispose());
+  let cachedTaskId: string | undefined;
 
   // Reset the edit buffers whenever another task is opened.
   createEffect(() => {
@@ -80,6 +90,11 @@ export default function TaskDetail(props: {
       setMetadataDirty(false);
       setShowBlockInput(false);
       setBlockReason('');
+      if (t.id !== cachedTaskId) {
+        cachedTaskId = t.id;
+        setViewing(null);
+        attachmentCache.dispose();
+      }
     }
   });
   createEffect(() => {
@@ -451,6 +466,14 @@ export default function TaskDetail(props: {
           </Show>
         </div>
 
+        <AttachmentsSection
+          task={task()!}
+          cache={attachmentCache}
+          notify={props.notify}
+          run={run}
+          onOpen={setViewing}
+        />
+
         <div class="task-detail-section">
           <div class="eyebrow">Subtasks</div>
           <For each={children()}>
@@ -493,6 +516,20 @@ export default function TaskDetail(props: {
                     >
                       Review log <ExternalLink size={11} />
                     </button>
+                  </Show>
+                  <Show when={entry.attachment?.kind === 'file' ? entry.attachment : undefined}>
+                    {(att) => (
+                      <button
+                        class="chatlog-worklog-link"
+                        onClick={() => {
+                          const found = (task()!.attachments ?? []).find((a) => a.id === att().id);
+                          if (found) setViewing(found);
+                          else props.notify('danger', 'Attachment no longer exists');
+                        }}
+                      >
+                        <Paperclip size={11} /> {att().name}
+                      </button>
+                    )}
                   </Show>
                 </div>
               )}
@@ -550,6 +587,20 @@ export default function TaskDetail(props: {
             notify={props.notify}
             onClose={() => setShowQuestions(false)}
           />
+        </Show>
+
+        <Show when={viewing()} keyed>
+          {(att) => (
+            <AttachmentViewer
+              taskId={task()!.id}
+              attachment={att}
+              attachments={task()!.attachments ?? []}
+              cache={attachmentCache}
+              notify={props.notify}
+              onClose={() => setViewing(null)}
+              onOpen={setViewing}
+            />
+          )}
         </Show>
       </Show>
     </div>

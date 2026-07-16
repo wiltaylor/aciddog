@@ -921,7 +921,7 @@ async fn assign_definition(state: &AppState, id: &str, definition: &str) -> Resu
 
 fn pinned_ticket_notice(id: &str) -> String {
     format!(
-        "You have been assigned ticket {id}. Run `aciddog-task task show {id}` now to read the full ticket (it lists the columns the card can move to and what each stage means). Work only on this ticket and record useful progress with `aciddog-task task log {id} \"<summary>\"`. When your stage is complete, hand the card on with `aciddog-task task move {id} <column-id>` (the board's rightmost column completes it). If you are stuck and need a human, run `aciddog-task task block {id} --reason \"<why>\"` or ask questions with `aciddog-task task ask {id} \"<question>\"` — asking blocks the card until the user answers."
+        "You have been assigned ticket {id}. Run `aciddog-task task show {id}` now to read the full ticket (it lists the columns the card can move to and what each stage means). Work only on this ticket and record useful progress with `aciddog-task task log {id} \"<summary>\"`. When your stage is complete, hand the card on with `aciddog-task task move {id} <column-id>` (the board's rightmost column completes it). If you are stuck and need a human, run `aciddog-task task block {id} --reason \"<why>\"` or ask questions with `aciddog-task task ask {id} \"<question>\"` — asking blocks the card until the user answers. The ticket may carry file attachments: `aciddog-task task attach list {id}` shows them, `aciddog-task task attach get {id} <name>` fetches one, and `aciddog-task task attach add {id} <path>` (or `task log {id} \"<summary>\" --attach <path>`) shares files back."
     )
 }
 
@@ -1045,15 +1045,84 @@ pub async fn task_answer_handler(
 }
 
 /// Worklog entries and messages written from the web are always authored by
-/// the human — the browser never speaks for an agent.
+/// the human — the browser never speaks for an agent. An optional
+/// `attachment` object travels through (`{file}` referencing an existing
+/// attachment or `{name, mime?, data}` carrying a new one).
 pub async fn worklog_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut params = pick(&body, &["id", "text"]);
+    let mut params = pick(&body, &["id", "text", "attachment"]);
+    if let Some(att) = params.get_mut("attachment") {
+        if let Some(data) = att.get("data").and_then(Value::as_str) {
+            att["data"] = json!(strip_data_url(data));
+        }
+    }
     params["author"] = json!("user");
     proxy(&state, "task.worklog.append", params).await
+}
+
+/// Uploads may arrive as `data:*;base64,<payload>` from FileReader — the
+/// daemon wants pure base64 (same normalization as `agent_image`).
+fn strip_data_url(data: &str) -> &str {
+    match data.split_once(";base64,") {
+        Some((prefix, payload)) if prefix.starts_with("data:") => payload,
+        _ => data,
+    }
+}
+
+/// Attach a file to a task. Body: `{id, name, mime?, data_base64}`; the
+/// daemon owns validation (name charset, size cap, duplicate names).
+pub async fn attachment_add_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let mut params = pick(&body, &["id", "name", "mime"]);
+    let data = body
+        .get("data_base64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("missing data_base64"))?;
+    params["data"] = json!(strip_data_url(data));
+    params["author"] = json!("user");
+    proxy(&state, "task.attachment.add", params).await
+}
+
+/// Fetch an attachment's metadata and base64 payload. Body: `{id, file}`
+/// (`file` = attachment id or name). The frontend builds `blob:` URLs from
+/// the payload — bearer auth means raw `<img src>` GETs can't authenticate.
+pub async fn attachment_get_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    proxy(&state, "task.attachment.get", pick(&body, &["id", "file"])).await
+}
+
+/// Replace an attachment's bytes and/or rename it. Body:
+/// `{id, file, name?, mime?, data_base64?}` — the markdown editor's save path.
+pub async fn attachment_update_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let mut params = pick(&body, &["id", "file", "name", "mime"]);
+    if let Some(data) = body.get("data_base64").and_then(Value::as_str) {
+        params["data"] = json!(strip_data_url(data));
+    }
+    params["author"] = json!("user");
+    proxy(&state, "task.attachment.update", params).await
+}
+
+pub async fn attachment_remove_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let mut params = pick(&body, &["id", "file"]);
+    params["author"] = json!("user");
+    proxy(&state, "task.attachment.remove", params).await
 }
 
 pub async fn mail_send_handler(
@@ -1076,6 +1145,14 @@ mod tests {
         unsafe { std::env::set_var("HERDR_WEB_TASKD_SOCK", "/tmp/taskman-test.sock") };
         assert_eq!(socket_path(), PathBuf::from("/tmp/taskman-test.sock"));
         unsafe { std::env::remove_var("HERDR_WEB_TASKD_SOCK") };
+    }
+
+    #[test]
+    fn data_url_prefix_is_stripped() {
+        assert_eq!(strip_data_url("data:image/png;base64,AAAA"), "AAAA");
+        assert_eq!(strip_data_url("AAAA"), "AAAA");
+        // A payload that merely contains the marker is left alone.
+        assert_eq!(strip_data_url("x;base64,AAAA"), "x;base64,AAAA");
     }
 
     #[test]
@@ -1204,6 +1281,8 @@ mod tests {
         assert!(notice.contains("aciddog-task task move t-123"));
         assert!(notice.contains("aciddog-task task block t-123"));
         assert!(notice.contains("aciddog-task task ask t-123"));
+        assert!(notice.contains("aciddog-task task attach list t-123"));
+        assert!(notice.contains("aciddog-task task attach add t-123"));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod agents;
+mod attachments;
 mod boards;
 mod columns;
 mod mail;
@@ -24,6 +25,7 @@ use crate::model::{
 use migrate::{STATE_VERSION, migrate};
 
 pub use agents::{RegisterAgentForTaskParams, RegisterAgentParams};
+pub use attachments::{MAX_ATTACHMENT_BYTES, NewAttachment};
 pub use columns::{CreateColumnParams, UpdateColumnParams};
 pub use tasks::CreateTaskParams;
 

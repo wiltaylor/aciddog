@@ -235,7 +235,8 @@ export function TreeDir(props: {
 
 /** File-type icon: a colored devicon when we recognize the type, else the
  *  generic lucide file glyph. */
-function FileTypeIcon(props: { name: string }) {
+// Exported for reuse by the task attachments UI.
+export function FileTypeIcon(props: { name: string }) {
   const cls = () => deviconClass(props.name);
   return (
     <Show when={cls()} fallback={<FileIcon size={14} strokeWidth={1.5} />}>
@@ -293,8 +294,9 @@ export function CodeView(props: { content: string; filename: string }) {
 }
 
 /// Filename → lazily-loadable language, filename matching first then the
-/// curated extension fallback (shared by CodeView and CodeEdit).
-function matchLanguage(name: string): LanguageDescription | null {
+/// curated extension fallback (shared by CodeView/CodeEdit and the task
+/// attachment kind detection).
+export function matchLanguage(name: string): LanguageDescription | null {
   const fallback = fallbackLanguageName(name);
   return (
     LanguageDescription.matchFilename(languages, name) ??

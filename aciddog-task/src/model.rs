@@ -150,7 +150,31 @@ pub struct WorklogEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorklogAttachment {
-    ChatLog { id: String },
+    ChatLog {
+        id: String,
+    },
+    /// References an entry in the owning task's `attachments`; the blob is
+    /// stored once on the task. `name` is denormalised for display and is
+    /// kept in sync on rename.
+    File {
+        id: String,
+        name: String,
+    },
+}
+
+/// A file attached to a task. Blob bytes live on disk in the daemon's data
+/// dir (`attachments/<task-id>/<attachment-id>`); this is the metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: String,
+    /// Display/CLI name, unique per task (case-insensitive).
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    /// `"user"`, `"system"`, or an agent id.
+    pub author: String,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +271,10 @@ pub struct Task {
     pub tags: Vec<String>,
     #[serde(default)]
     pub worklog: Vec<WorklogEntry>,
+    /// Files attached to this task (worklog `File` attachments reference
+    /// these by id).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     /// Set while the card awaits human attention (manual remediation or
     /// unanswered questions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,7 +315,7 @@ pub fn now_iso() -> String {
 }
 
 /// `<prefix>-<12 hex chars>` from /dev/urandom: `t-` task, `a-` agent,
-/// `b-` board, `c-` column, `m-` message.
+/// `b-` board, `c-` column, `m-` message, `f-` attachment.
 pub fn gen_id(prefix: &str) -> String {
     use std::io::Read;
     let mut buf = [0u8; 6];
@@ -339,6 +367,55 @@ pub fn validate_board_id(id: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Attachment names are ordinary filenames: structural safety only (no path
+/// separators, no control characters, no leading `-` for option injection).
+pub fn validate_attachment_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| !c.is_control() && c != '/' && c != '\\');
+    if !ok {
+        return Err(format!(
+            "invalid attachment name '{name}' (1-128 chars, no path separators or control characters, no leading '-')"
+        ));
+    }
+    Ok(())
+}
+
+/// Best-effort MIME from the file extension; the uploader may override.
+pub fn guess_mime(name: &str) -> &'static str {
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("md") | Some("markdown") => "text/markdown",
+        Some("txt") | Some("log") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("html") | Some("htm") => "text/html",
+        Some("json") => "application/json",
+        Some("yaml") | Some("yml") => "application/yaml",
+        Some("toml") => "text/plain",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Whether the CLI can print this attachment straight to stdout.
+pub fn mime_is_text(mime: &str) -> bool {
+    mime.starts_with("text/")
+        || mime == "application/json"
+        || mime == "application/yaml"
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
 }
 
 /// Default-columns blueprint seeded into fresh daemon state. The rightmost
@@ -496,5 +573,52 @@ mod tests {
             Ok(QuestionKind::MultiSelect)
         );
         assert!(QuestionKind::parse("status").is_err());
+
+        let att = Attachment {
+            id: "f-1".into(),
+            name: "diagram.png".into(),
+            mime: "image/png".into(),
+            size: 1234,
+            author: ACTOR_USER.into(),
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        let v = serde_json::to_value(&att).unwrap();
+        assert_eq!(v["name"], "diagram.png");
+        assert_eq!(v["mime"], "image/png");
+        assert_eq!(v["size"], 1234);
+
+        let wa = WorklogAttachment::File {
+            id: "f-1".into(),
+            name: "diagram.png".into(),
+        };
+        let v = serde_json::to_value(&wa).unwrap();
+        assert_eq!(v["kind"], "file");
+        assert_eq!(v["id"], "f-1");
+        assert_eq!(v["name"], "diagram.png");
+    }
+
+    #[test]
+    fn attachment_name_validation() {
+        for ok in ["a.png", "Notes.md", "with space.txt", "no-ext", ".hidden"] {
+            assert!(validate_attachment_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "-x", "a/b", "a\\b", ".", "..", "a\nb", &"x".repeat(129)] {
+            assert!(validate_attachment_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn mime_helpers() {
+        assert_eq!(guess_mime("shot.PNG"), "image/png");
+        assert_eq!(guess_mime("notes.md"), "text/markdown");
+        assert_eq!(guess_mime("data.json"), "application/json");
+        assert_eq!(guess_mime("blob.bin"), "application/octet-stream");
+        assert_eq!(guess_mime("no-extension"), "application/octet-stream");
+        assert!(mime_is_text("text/plain"));
+        assert!(mime_is_text("application/json"));
+        assert!(mime_is_text("image/svg+xml"));
+        assert!(!mime_is_text("image/png"));
+        assert!(!mime_is_text("application/pdf"));
     }
 }

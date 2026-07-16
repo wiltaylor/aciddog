@@ -330,8 +330,7 @@ impl Sessions {
         match crate::workspace_store::discover(base) {
             Ok(workspaces) if !workspaces.is_empty() => {
                 for ws in workspaces {
-                    if let Err(e) =
-                        self.register_workspace(
+                    if let Err(e) = self.register_workspace(
                         ws.id,
                         ws.name,
                         ws.root,

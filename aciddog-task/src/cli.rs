@@ -279,7 +279,59 @@ pub enum TaskCmd {
         board: String,
     },
     /// Append a worklog entry
-    Log { id: String, text: String },
+    Log {
+        id: String,
+        text: String,
+        /// Attach a file to this entry (also adds it to the task's files)
+        #[arg(long)]
+        attach: Option<std::path::PathBuf>,
+        /// Attachment name; default: the file's name
+        #[arg(long, requires = "attach")]
+        attach_name: Option<String>,
+    },
+    /// Manage a task's file attachments
+    #[command(subcommand)]
+    Attach(AttachCmd),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AttachCmd {
+    /// Attach a file to a task
+    Add {
+        /// Task id
+        id: String,
+        /// File to attach
+        path: std::path::PathBuf,
+        /// Attachment name; default: the file's name
+        #[arg(long)]
+        name: Option<String>,
+        /// MIME type; default: guessed from the extension
+        #[arg(long)]
+        mime: Option<String>,
+    },
+    /// List a task's attachments
+    List {
+        /// Task id
+        id: String,
+    },
+    /// Fetch an attachment: text prints to stdout, binary is written to a
+    /// file in the current directory (its path is printed)
+    Get {
+        /// Task id
+        id: String,
+        /// Attachment name or id
+        file: String,
+        /// Write to this path instead (`-` = raw bytes to stdout)
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Remove an attachment from a task
+    Rm {
+        /// Task id
+        id: String,
+        /// Attachment name or id
+        file: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]

@@ -527,6 +527,96 @@ fn cli_end_to_end() {
 }
 
 #[test]
+fn attachments_cli_end_to_end() {
+    let d = Daemon::start();
+    d.rpc("board.get", json!({"board": "ws1"}));
+    let task = d.rpc("task.create", json!({"board": "ws1", "title": "files"}));
+    let task_id = task["task"]["id"].as_str().unwrap().to_string();
+
+    let src_dir = tempfile::TempDir::new().unwrap();
+    let png = src_dir.path().join("shot.png");
+    let png_bytes: Vec<u8> = (0..=255u8).cycle().take(1024).collect();
+    std::fs::write(&png, &png_bytes).unwrap();
+    let md = src_dir.path().join("notes.md");
+    std::fs::write(&md, "# findings\nsee shot.png").unwrap();
+
+    // attach add + list.
+    d.cli()
+        .args(["task", "attach", "add", &task_id, png.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("attached shot.png"));
+    d.cli()
+        .args(["task", "attach", "list", &task_id])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("shot.png"))
+        .stdout(predicates::str::contains("image/png"));
+
+    // Binary round-trips byte-for-byte through --out.
+    let out = src_dir.path().join("back.png");
+    d.cli()
+        .args([
+            "task",
+            "attach",
+            "get",
+            &task_id,
+            "shot.png",
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read(&out).unwrap(), png_bytes);
+
+    // Text attachments print straight to stdout.
+    d.cli()
+        .args(["task", "attach", "add", &task_id, md.to_str().unwrap()])
+        .assert()
+        .success();
+    d.cli()
+        .args(["task", "attach", "get", &task_id, "notes.md"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("# findings"));
+
+    // log --attach uploads and links in one step; task show mentions both.
+    let log_file = src_dir.path().join("build.log");
+    std::fs::write(&log_file, "it worked").unwrap();
+    d.cli()
+        .args([
+            "task",
+            "log",
+            &task_id,
+            "done, log attached",
+            "--attach",
+            log_file.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    d.cli()
+        .args(["task", "show", &task_id])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("attachments:"))
+        .stdout(predicates::str::contains("[file: build.log]"));
+
+    // attach rm removes the file; the blob dir disappears with the task.
+    d.cli()
+        .args(["task", "attach", "rm", &task_id, "notes.md"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("removed notes.md"));
+    let blob_dir = d.tmp.path().join("data").join("attachments").join(&task_id);
+    assert!(
+        blob_dir.exists(),
+        "blob dir present while attachments remain"
+    );
+    d.cli().args(["task", "rm", &task_id]).assert().success();
+    assert!(!blob_dir.exists(), "task delete cleans the blob dir");
+}
+
+#[test]
 fn cli_fails_fast_without_daemon() {
     let tmp = tempfile::TempDir::new().unwrap();
     let mut cmd = assert_cmd::Command::cargo_bin("aciddog-task").unwrap();

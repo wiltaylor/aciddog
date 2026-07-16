@@ -789,6 +789,13 @@ fn nudge_prompt(task: &Value, columns: &[Value]) -> String {
          [--option \"<choice>\"]...` — asking blocks the card until the user answers, and the \
          answers arrive in your mailbox.\n",
     ));
+    out.push_str(&format!(
+        "The card may carry file attachments (images, notes, logs): \
+         `aciddog-task task attach list {id}` shows them and \
+         `aciddog-task task attach get {id} <name>` prints a text file or saves a binary one. \
+         Share files of your own with `aciddog-task task attach add {id} <path>`, or attach \
+         one to a worklog entry: `aciddog-task task log {id} \"<summary>\" --attach <path>`.\n",
+    ));
     out.push_str(&format!("Continue working on task {id} now."));
     out
 }
@@ -883,6 +890,11 @@ mod tests {
         // …and so do the human-input escape hatches.
         assert!(n.contains("aciddog-task task block t-1"));
         assert!(n.contains("aciddog-task task ask t-1"));
+        // File attachments: read the card's files, share your own.
+        assert!(n.contains("aciddog-task task attach list t-1"));
+        assert!(n.contains("aciddog-task task attach get t-1"));
+        assert!(n.contains("aciddog-task task attach add t-1"));
+        assert!(n.contains("--attach"));
     }
 
     #[test]

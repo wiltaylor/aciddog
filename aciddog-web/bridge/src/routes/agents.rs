@@ -681,12 +681,9 @@ async fn run_script_mailbox(
         };
         match outcome {
             Ok(()) => {
-                if let Err(error) = crate::taskman::call(
-                    &state.cfg.taskd_sock,
-                    "mail.ack",
-                    json!({"ids": [id]}),
-                )
-                .await
+                if let Err(error) =
+                    crate::taskman::call(&state.cfg.taskd_sock, "mail.ack", json!({"ids": [id]}))
+                        .await
                 {
                     tracing::warn!(workspace = %workspace_id, script = %script.name, error = ?error, "ack script mail");
                     return false;
@@ -1054,7 +1051,9 @@ fn memory_prompt(
         .map(|grant| format!("- {} ({})", grant.vault, grant.access))
         .collect::<Vec<_>>()
         .join("\n");
-    let instruction = format!("Memory is available through the `aciddog-memory` CLI. Your accessible vaults are:\n{vaults}\nUse `aciddog-memory memory get <vault> <name>`, `aciddog-memory search <query>`, and `aciddog-memory traverse <vault> <name>`. Only these vaults are authorized; the daemon will reject all others.");
+    let instruction = format!(
+        "Memory is available through the `aciddog-memory` CLI. Your accessible vaults are:\n{vaults}\nUse `aciddog-memory memory get <vault> <name>`, `aciddog-memory search <query>`, and `aciddog-memory traverse <vault> <name>`. Only these vaults are authorized; the daemon will reject all others."
+    );
     Some(match base.filter(|p| !p.trim().is_empty()) {
         Some(base) => format!("{}\n\n{}", base.trim_end(), instruction),
         None => instruction,
@@ -1063,7 +1062,7 @@ fn memory_prompt(
 
 fn ticket_prompt(base: Option<&str>, task: &str) -> String {
     let instruction = format!(
-        "You are assigned ticket {task}. Run `aciddog-task task show {task}` now to read the full ticket (it lists the columns the card can move to and what each stage means). Work only on this ticket and record useful progress with `aciddog-task task log {task} \"<summary>\"`. When your stage is complete, hand the card on with `aciddog-task task move {task} <column-id>` (the board's rightmost column completes it). If you are stuck and need a human, run `aciddog-task task block {task} --reason \"<why>\"` or ask questions with `aciddog-task task ask {task} \"<question>\"` — asking blocks the card until the user answers."
+        "You are assigned ticket {task}. Run `aciddog-task task show {task}` now to read the full ticket (it lists the columns the card can move to and what each stage means). Work only on this ticket and record useful progress with `aciddog-task task log {task} \"<summary>\"`. When your stage is complete, hand the card on with `aciddog-task task move {task} <column-id>` (the board's rightmost column completes it). If you are stuck and need a human, run `aciddog-task task block {task} --reason \"<why>\"` or ask questions with `aciddog-task task ask {task} \"<question>\"` — asking blocks the card until the user answers. The ticket may carry file attachments: `aciddog-task task attach list {task}` shows them, `aciddog-task task attach get {task} <name>` fetches one, and `aciddog-task task attach add {task} <path>` (or `task log {task} \"<summary>\" --attach <path>`) shares files back."
     );
     match base.filter(|p| !p.trim().is_empty()) {
         Some(base) => format!("{}\n\n{}", base.trim_end(), instruction),
@@ -1075,17 +1074,13 @@ fn ticket_prompt(base: Option<&str>, task: &str) -> String {
 /// in its transcript — point it at what changed since it last worked.
 fn ticket_resume_prompt(task: &str) -> String {
     format!(
-        "Ticket {task} has come back to you (you worked on it earlier in this same session). Run `aciddog-task task show {task}` now and read the activity log for what happened since your last turn — review feedback, worklog entries, mail, and the column it re-entered — then continue the work. Record progress with `aciddog-task task log {task} \"<summary>\"` and hand the card on with `aciddog-task task move {task} <column-id>` when your stage is complete."
+        "Ticket {task} has come back to you (you worked on it earlier in this same session). Run `aciddog-task task show {task}` now and read the activity log for what happened since your last turn — review feedback, worklog entries, mail, new file attachments (`aciddog-task task attach list {task}`), and the column it re-entered — then continue the work. Record progress with `aciddog-task task log {task} \"<summary>\"` and hand the card on with `aciddog-task task move {task} <column-id>` when your stage is complete."
     )
 }
 
 /// The harness-native session id this definition should resume for a
 /// ticket, if the task recorded one from a previous run.
-async fn ticket_resume_session(
-    state: &AppState,
-    task: &str,
-    definition: &str,
-) -> Option<String> {
+async fn ticket_resume_session(state: &AppState, task: &str, definition: &str) -> Option<String> {
     let response = crate::taskman::call(
         &state.cfg.taskd_sock,
         "task.get",
@@ -1217,6 +1212,11 @@ mod tests {
         assert!(prompt.contains("aciddog-task task move t-abc123"));
         assert!(prompt.contains("aciddog-task task block t-abc123"));
         assert!(prompt.contains("aciddog-task task ask t-abc123"));
+        assert!(prompt.contains("aciddog-task task attach list t-abc123"));
+        assert!(prompt.contains("aciddog-task task attach add t-abc123"));
+
+        let resume = ticket_resume_prompt("t-abc123");
+        assert!(resume.contains("aciddog-task task attach list t-abc123"));
     }
 
     #[test]

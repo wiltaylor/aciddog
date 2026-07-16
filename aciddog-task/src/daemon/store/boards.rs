@@ -152,10 +152,20 @@ impl Store {
         if !self.board_exists(id) {
             return Err(not_found(format!("no board '{id}'")));
         }
+        let task_ids: Vec<String> = self
+            .state
+            .tasks
+            .iter()
+            .filter(|t| t.board == id)
+            .map(|t| t.id.clone())
+            .collect();
         self.state.boards.retain(|b| b.id != id);
         self.state.columns.retain(|c| c.board != id);
         self.state.tags.retain(|t| t.board != id);
         self.state.tasks.retain(|t| t.board != id);
+        for tid in task_ids {
+            self.remove_attachment_dir(&tid);
+        }
         self.emit("board.deleted", json!({"board": id}));
         Ok(())
     }

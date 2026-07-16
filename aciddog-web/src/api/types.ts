@@ -493,7 +493,22 @@ export interface TaskWorklogEntry {
   // 'user', 'system', or an agent id.
   author: string;
   text: string;
-  attachment?: { kind: 'chat_log'; id: string } | null;
+  attachment?: { kind: 'chat_log'; id: string } | { kind: 'file'; id: string; name: string } | null;
+}
+
+// A file attached to a task; worklog 'file' attachments reference these by
+// id. Bytes travel as base64 through /api/task/attachment/*.
+export interface TaskAttachment {
+  id: string;
+  // Unique per task (case-insensitive); markdown refs resolve against it.
+  name: string;
+  mime: string;
+  size: number;
+  // 'user', 'system', or an agent id.
+  author: string;
+  created_at: string;
+  // Bumps on replace/edit — cache key for fetched payloads.
+  updated_at: string;
 }
 
 export interface ChatLogManifest {
@@ -570,6 +585,7 @@ export interface TaskItem {
   worktree?: string | null;
   tags: string[];
   worklog: TaskWorklogEntry[];
+  attachments?: TaskAttachment[];
   // Set while the card awaits human attention.
   blocked?: TaskBlocked | null;
   questions?: TaskQuestion[];

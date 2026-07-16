@@ -346,7 +346,27 @@ pub fn router(state: AppState) -> Router {
             "/api/task/questions/answer",
             post(taskman::task_answer_handler),
         )
-        .route("/api/task/worklog", post(taskman::worklog_handler))
+        .route(
+            "/api/task/worklog",
+            // Worklog entries may carry an inline file attachment.
+            post(taskman::worklog_handler).layer(DefaultBodyLimit::max(IMAGE_BODY_LIMIT)),
+        )
+        .route(
+            "/api/task/attachment/add",
+            post(taskman::attachment_add_handler).layer(DefaultBodyLimit::max(IMAGE_BODY_LIMIT)),
+        )
+        .route(
+            "/api/task/attachment/get",
+            post(taskman::attachment_get_handler),
+        )
+        .route(
+            "/api/task/attachment/update",
+            post(taskman::attachment_update_handler).layer(DefaultBodyLimit::max(IMAGE_BODY_LIMIT)),
+        )
+        .route(
+            "/api/task/attachment/remove",
+            post(taskman::attachment_remove_handler),
+        )
         .route(
             "/api/task/column/create",
             post(taskman::column_create_handler),

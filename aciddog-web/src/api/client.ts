@@ -50,6 +50,7 @@ import type {
   TaskColumn,
   TaskDefaultColumn,
   TaskDefaultTag,
+  TaskAttachment,
   TaskItem,
   TaskMessage,
   TaskTag,
@@ -919,8 +920,52 @@ export const taskUnassign = (id: string) => post<{ task: TaskItem }>('/api/task/
 export const taskReassign = (id: string, target: { board?: string; workspace?: string }) =>
   post<{ task: TaskItem }>('/api/task/reassign', { id, ...target });
 
-export const taskWorklog = (id: string, text: string) =>
-  post<{ task: TaskItem }>('/api/task/worklog', { id, text });
+// An optional attachment rides on the entry: reference an existing task
+// attachment by id/name, or upload a new file inline.
+export const taskWorklog = (
+  id: string,
+  text: string,
+  attachment?: { file: string } | { name: string; mime?: string; data: string },
+) =>
+  post<{ task: TaskItem }>('/api/task/worklog', {
+    id,
+    text,
+    ...(attachment ? { attachment } : {}),
+  });
+
+// Task file attachments. Payloads are pure base64 (no data-URL prefix) both
+// directions; `file` addresses an attachment by id or name.
+export const taskAttachmentAdd = (id: string, name: string, mime: string, dataBase64: string) =>
+  post<{ task: TaskItem; attachment: TaskAttachment }>('/api/task/attachment/add', {
+    id,
+    name,
+    mime,
+    data_base64: dataBase64,
+  });
+
+export const taskAttachmentGet = (id: string, file: string) =>
+  post<{ attachment: TaskAttachment; data: string }>('/api/task/attachment/get', { id, file });
+
+export const taskAttachmentUpdate = (
+  id: string,
+  file: string,
+  fields: { name?: string; mime?: string; data_base64?: string },
+) =>
+  post<{ task: TaskItem; attachment: TaskAttachment }>('/api/task/attachment/update', {
+    id,
+    file,
+    ...fields,
+  });
+
+export const taskAttachmentRemove = (id: string, file: string) =>
+  post<{ task: TaskItem; removed: TaskAttachment }>('/api/task/attachment/remove', { id, file });
+
+// Read a picked File as pure base64 (the data-URL prefix stripped).
+export async function fileToBase64(file: Blob): Promise<string> {
+  const dataUrl = await blobToDataUrl(file);
+  const idx = dataUrl.indexOf(';base64,');
+  return idx >= 0 ? dataUrl.slice(idx + ';base64,'.length) : dataUrl;
+}
 
 // Block a card for manual attention. The bridge defaults a missing reason to
 // "Blocked by user". Blocked cards hold no WIP slot and are never dispatched.

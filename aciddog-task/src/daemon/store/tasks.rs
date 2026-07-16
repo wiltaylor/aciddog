@@ -131,6 +131,7 @@ impl Store {
             worktree,
             tags,
             worklog: Vec::new(),
+            attachments: Vec::new(),
             blocked: None,
             questions: Vec::new(),
             queued_at: queues.then(|| now.clone()),
@@ -679,6 +680,7 @@ impl Store {
         }
         let column = self.task(id).map(|t| t.column.clone());
         self.state.tasks.retain(|t| t.id != id);
+        self.remove_attachment_dir(id);
         self.emit("task.deleted", json!({"task_id": id}));
         // The deleted card may have held a WIP slot a queued card wants.
         if let Some(col) = column {

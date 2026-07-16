@@ -632,12 +632,145 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                 println!("reassigned {id} to board {board}");
             });
         }
-        TaskCmd::Log { id, text } => {
-            let result = client.call(
-                "task.worklog.append",
-                json!({"id": id, "text": text, "author": identity()}),
-            )?;
+        TaskCmd::Log {
+            id,
+            text,
+            attach,
+            attach_name,
+        } => {
+            let mut params = json!({"id": id, "text": text, "author": identity()});
+            if let Some(path) = attach {
+                let (name, data) = read_attachment_file(&path, attach_name)?;
+                params["attachment"] = json!({"name": name, "data": data});
+            }
+            let result = client.call("task.worklog.append", params)?;
             done(json_out, &result, || println!("logged"));
+        }
+        TaskCmd::Attach(cmd) => run_attach(client, json_out, cmd)?,
+    }
+    Ok(())
+}
+
+/// Read a file for upload: returns its attachment name and base64 payload.
+fn read_attachment_file(path: &std::path::Path, name: Option<String>) -> Result<(String, String)> {
+    use base64::Engine;
+    let name = match name {
+        Some(n) => n,
+        None => path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("cannot derive a name from {}", path.display()))?,
+    };
+    let bytes =
+        std::fs::read(path).map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+    if bytes.len() > crate::daemon::store::MAX_ATTACHMENT_BYTES {
+        anyhow::bail!(
+            "{} exceeds the {} MiB attachment limit",
+            path.display(),
+            crate::daemon::store::MAX_ATTACHMENT_BYTES / (1024 * 1024)
+        );
+    }
+    Ok((
+        name,
+        base64::engine::general_purpose::STANDARD.encode(bytes),
+    ))
+}
+
+fn run_attach(mut client: Client, json_out: bool, cmd: crate::cli::AttachCmd) -> Result<()> {
+    use crate::cli::AttachCmd;
+    use base64::Engine;
+    match cmd {
+        AttachCmd::Add {
+            id,
+            path,
+            name,
+            mime,
+        } => {
+            let (name, data) = read_attachment_file(&path, name)?;
+            let mut params = json!({"id": id, "name": name, "data": data, "author": identity()});
+            if let Some(mime) = mime {
+                params["mime"] = json!(mime);
+            }
+            let result = client.call("task.attachment.add", params)?;
+            done(json_out, &result, || {
+                let a = &result["attachment"];
+                println!(
+                    "attached {} ({}, {} bytes) to {id}",
+                    a["name"].as_str().unwrap_or("?"),
+                    a["id"].as_str().unwrap_or("?"),
+                    a["size"],
+                );
+            });
+        }
+        AttachCmd::List { id } => {
+            let result = client.call("task.attachment.list", json!({"id": id}))?;
+            done(json_out, &result, || {
+                let attachments = result["attachments"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if attachments.is_empty() {
+                    println!("no attachments");
+                    return;
+                }
+                println!(
+                    "{:<15} {:<32} {:>9} {:<24} UPDATED",
+                    "ID", "NAME", "SIZE", "MIME"
+                );
+                for a in attachments {
+                    println!(
+                        "{:<15} {:<32} {:>9} {:<24} {}",
+                        a["id"].as_str().unwrap_or("?"),
+                        a["name"].as_str().unwrap_or("?"),
+                        a["size"],
+                        a["mime"].as_str().unwrap_or("?"),
+                        a["updated_at"].as_str().unwrap_or("?"),
+                    );
+                }
+            });
+        }
+        AttachCmd::Get { id, file, out } => {
+            let result = client.call("task.attachment.get", json!({"id": id, "file": file}))?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(result["data"].as_str().unwrap_or_default())
+                .map_err(|e| anyhow::anyhow!("daemon returned invalid base64: {e}"))?;
+            let att = &result["attachment"];
+            let name = att["name"].as_str().unwrap_or("attachment");
+            let mime = att["mime"].as_str().unwrap_or("application/octet-stream");
+            match out {
+                Some(path) if path == std::path::Path::new("-") => {
+                    use std::io::Write;
+                    std::io::stdout().write_all(&bytes)?;
+                }
+                Some(path) => {
+                    std::fs::write(&path, &bytes)
+                        .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))?;
+                    println!("{}", path.display());
+                }
+                None if crate::model::mime_is_text(mime) => {
+                    print!("{}", String::from_utf8_lossy(&bytes));
+                }
+                None => {
+                    // Server-validated names carry no path separators.
+                    let path = std::env::current_dir()?.join(name);
+                    std::fs::write(&path, &bytes)
+                        .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))?;
+                    println!("{}", path.display());
+                }
+            }
+        }
+        AttachCmd::Rm { id, file } => {
+            let result = client.call(
+                "task.attachment.remove",
+                json!({"id": id, "file": file, "author": identity()}),
+            )?;
+            done(json_out, &result, || {
+                println!(
+                    "removed {} from {id}",
+                    result["removed"]["name"].as_str().unwrap_or(&file)
+                );
+            });
         }
     }
     Ok(())
@@ -886,11 +1019,31 @@ fn render_task(result: &Value) {
             );
         }
     }
+    if let Some(attachments) = t["attachments"].as_array().filter(|a| !a.is_empty()) {
+        println!("\nattachments:");
+        for a in attachments {
+            println!(
+                "  {} ({}, {} bytes, {})",
+                a["name"].as_str().unwrap_or("?"),
+                a["id"].as_str().unwrap_or("?"),
+                a["size"],
+                a["mime"].as_str().unwrap_or("?"),
+            );
+        }
+    }
     if let Some(log) = t["worklog"].as_array().filter(|l| !l.is_empty()) {
         println!("\nworklog:");
         for entry in log {
+            let attachment = match entry["attachment"]["kind"].as_str() {
+                Some("file") => format!(
+                    " [file: {}]",
+                    entry["attachment"]["name"].as_str().unwrap_or("?")
+                ),
+                Some("chat_log") => " [chat log]".to_string(),
+                _ => String::new(),
+            };
             println!(
-                "  [{}] {}: {}",
+                "  [{}] {}: {}{attachment}",
                 entry["at"].as_str().unwrap_or("?"),
                 entry["author"].as_str().unwrap_or("?"),
                 entry["text"].as_str().unwrap_or("")
