@@ -8,13 +8,16 @@ import {
   submanImport,
   submanLoginKey,
   submanRemove,
+  submanSetHarnesses,
   submanSetModels,
   submanSwitch,
 } from '../../api/client';
 import {
+  HARNESSES_FOR_PROVIDER,
   SUBMAN_PROVIDERS,
   SUBMAN_LOGIN_PROVIDERS,
   SUBMAN_DISCOVER_PROVIDERS,
+  accountHarnesses,
 } from '../../api/types';
 import type { SubmanAccount, SubmanProvider, SubmanUsageReport } from '../../api/types';
 import { loadUsage, usageLoading, usageReports } from '../../state/subman';
@@ -187,6 +190,9 @@ export default function SubscriptionsPanel(props: {
                     <tr>
                       <th>Account</th>
                       <th>Plan</th>
+                      <Show when={HARNESSES_FOR_PROVIDER[provider].length > 0}>
+                        <th>Harnesses</th>
+                      </Show>
                       <th>Models</th>
                       <th>Usage</th>
                       <th />
@@ -210,6 +216,22 @@ export default function SubscriptionsPanel(props: {
                             </Show>
                           </td>
                           <td>{a.plan ?? '—'}</td>
+                          <Show when={HARNESSES_FOR_PROVIDER[provider].length > 0}>
+                            <td>
+                              <HarnessToggles
+                                busy={busy() !== null}
+                                supported={HARNESSES_FOR_PROVIDER[provider]}
+                                enabled={accountHarnesses(a)}
+                                onChange={(harnesses) =>
+                                  void run(
+                                    `harnesses-${provider}-${a.name}`,
+                                    () => submanSetHarnesses(provider, a.name, harnesses),
+                                    `Updated ${provider}/${a.name} harnesses`,
+                                  )
+                                }
+                              />
+                            </td>
+                          </Show>
                           <td>
                             <ModelsEditor
                               busy={busy() !== null}
@@ -342,6 +364,55 @@ function UsageBars(props: { report?: SubmanUsageReport }) {
         </Show>
       )}
     </Show>
+  );
+}
+
+// Toggle chips for the harnesses a subscription is enabled for — "add the
+// same subscription to multiple harnesses". The provider's home harness
+// (first in the supported list) owns the credential snapshot and is locked
+// on; the rest toggle freely. Enabled harnesses share the account's
+// credentials with live token sync between running sessions.
+function HarnessToggles(props: {
+  busy: boolean;
+  supported: string[];
+  enabled: string[];
+  onChange: (harnesses: string[]) => void;
+}) {
+  const home = () => props.supported[0];
+  const toggle = (harness: string) => {
+    const next = props.enabled.includes(harness)
+      ? props.enabled.filter((h) => h !== harness)
+      : [...props.enabled, harness];
+    // Keep the supported-list order stable regardless of click order.
+    props.onChange(props.supported.filter((h) => next.includes(h)));
+  };
+  return (
+    <div class="sub-harnesses">
+      <For each={props.supported}>
+        {(harness) => {
+          const on = () => props.enabled.includes(harness);
+          const locked = () => harness === home();
+          return (
+            <button
+              type="button"
+              class="sub-harness-chip col-mono"
+              classList={{ 'is-on': on(), 'is-locked': locked() }}
+              disabled={props.busy || locked()}
+              title={
+                locked()
+                  ? `${harness} owns this provider's credentials and is always enabled`
+                  : on()
+                    ? `Disable this subscription for ${harness}`
+                    : `Let ${harness} run on this subscription (credentials stay in sync across harnesses)`
+              }
+              onClick={() => toggle(harness)}
+            >
+              {harness}
+            </button>
+          );
+        }}
+      </For>
+    </div>
   );
 }
 

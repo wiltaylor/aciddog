@@ -34,7 +34,7 @@ env prefix is a legacy naming choice).
     topic `state_changed` (plus `pane_exited`, `agent_state`, `ui.open_url`,
     `ui.open_desktop`), fanned out by forge over `/api/ws` and SSE. **Agent
     panes**: `pane/open` with `agent: <harness>` (allowlisted:
-    claude/codex/copilot/opencode/pi/omp) spawns `aciddog-run run <harness>`
+    claude/codex/copilot/pi/omp) spawns `aciddog-run run <harness>`
     instead of the shell, cwd = the workspace root.
   - `bridge/src/agentmon.rs` — per-agent-pane monitor task: poll-connects to
     aciddog-run's NDJSON JSON-RPC unix socket (`$XDG_RUNTIME_DIR/aciddog-run/
@@ -138,7 +138,7 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   installers to `/usr/local/bin`: `just`, `uv`, `starship`.
 - **AI harnesses:** `docker/install-harnesses.sh` (a supervisord one-shot, runs
   as overseer each start) runs `aciddog-pkg harness install <name>` for each
-  set `HARNESS_*` env var (claude/codex/copilot/opencode/pi/omp), installing
+  set `HARNESS_*` env var (claude/codex/copilot/pi/omp), installing
   into `$HOME/.local` (it writes `prefix=$HOME/.local` to `~/.npmrc` so
   UI-triggered installs land there too). `HARNESS_AUTO_UPDATE=1` also updates
   detected harnesses at boot; `HARNESS_EXTRA_NPM` is the npm escape hatch. Env
@@ -283,7 +283,14 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `aciddog-subman` (`bridge/src/subman.rs` → `/api/subman/*`; same
   shell-out/validator/lock pattern as pkg.rs, `HERDR_WEB_SUBMAN_BIN`
   override, own `subman_lock`). Providers claude/copilot/openai/zai;
-  switching swaps the harness's credential files in place. Interactive OAuth
+  switching swaps the harness's credential files in place. **Multi-harness:**
+  a subscription can be enabled for every harness that supports its
+  provider's OAuth (`HARNESSES_FOR_PROVIDER` in bridge subman.rs + types.ts,
+  mirroring subman's capability map; per-account toggle chips in the panel →
+  `POST /api/subman/harnesses`); agent-def subscription refs are
+  provider-qualified (`claude/work`, legacy bare names still accepted when
+  unambiguous) and running harnesses keep tokens in sync via aciddog-run's
+  file watcher + `subman sync` (freshest wins). Interactive OAuth
   logins open a terminal pane running `aciddog-subman login <provider>`
   (`OpenPane.subman_login`; the panel refetches when a `login: <provider>`
   pane exits); zai's API key goes over `POST /api/subman/login_key`, piped to

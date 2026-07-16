@@ -304,6 +304,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/subman/remove", post(subman::remove_handler))
         .route("/api/subman/login_key", post(subman::login_key_handler))
         .route("/api/subman/models", post(subman::models_handler))
+        .route("/api/subman/harnesses", post(subman::harnesses_handler))
         .route(
             "/api/subman/discover_models",
             post(subman::discover_models_handler),

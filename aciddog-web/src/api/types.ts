@@ -316,12 +316,33 @@ export const SUBMAN_LOGIN_PROVIDERS: SubmanProvider[] = ['claude', 'copilot', 'o
 // isolation, so its discovery only works on the active account.
 export const SUBMAN_DISCOVER_PROVIDERS: SubmanProvider[] = ['claude', 'openai', 'copilot'];
 
-// The subman provider whose accounts a harness runs under (mirrors the
-// bridge's provider_for_harness). Absent = no subscription concept.
-export const PROVIDER_FOR_HARNESS: Record<string, SubmanProvider> = {
-  claude: 'claude',
-  codex: 'openai',
-  copilot: 'copilot',
+// provider → harnesses that can run its subscriptions, home harness first
+// (mirrors the bridge's HARNESSES_FOR_PROVIDER / subman's capability map).
+// Empty = no harness (zai is API-key only).
+export const HARNESSES_FOR_PROVIDER: Record<SubmanProvider, string[]> = {
+  claude: ['claude', 'pi', 'omp'],
+  copilot: ['copilot', 'pi', 'omp'],
+  openai: ['codex', 'pi', 'omp'],
+  zai: [],
+};
+
+// Derived reverse map: the providers whose subscriptions a harness can run.
+export const PROVIDERS_FOR_HARNESS: Record<string, SubmanProvider[]> = (() => {
+  const out: Record<string, SubmanProvider[]> = {};
+  for (const provider of SUBMAN_PROVIDERS) {
+    for (const harness of HARNESSES_FOR_PROVIDER[provider]) {
+      (out[harness] ??= []).push(provider);
+    }
+  }
+  return out;
+})();
+
+// The harness whose native credentials a provider's snapshot stores.
+export const HOME_HARNESS: Record<SubmanProvider, string | undefined> = {
+  claude: HARNESSES_FOR_PROVIDER.claude[0],
+  copilot: HARNESSES_FOR_PROVIDER.copilot[0],
+  openai: HARNESSES_FOR_PROVIDER.openai[0],
+  zai: undefined,
 };
 
 export interface SubmanAccount {
@@ -332,8 +353,19 @@ export interface SubmanAccount {
   plan: string | null;
   // Models this subscription carries (editable; feeds agent-def dropdowns).
   models: string[];
+  // Harnesses this subscription is enabled for (home harness always
+  // included). Optional so the UI tolerates an older subman CLI.
+  harnesses?: string[];
   created_at: string;
   last_used_at: string;
+}
+
+// The harnesses an account is enabled for, defaulting to the provider's
+// home harness when the CLI predates the field.
+export function accountHarnesses(a: SubmanAccount): string[] {
+  if (a.harnesses?.length) return a.harnesses;
+  const home = HOME_HARNESS[a.provider];
+  return home ? [home] : [];
 }
 
 export interface SubmanUsageWindow {
@@ -560,7 +592,7 @@ export interface TaskMessage {
 }
 
 // Known harness names (aciddog-run's allowlist) — agent-definition form fallback.
-export const TASK_HARNESSES = ['claude', 'codex', 'copilot', 'opencode', 'pi', 'omp'];
+export const TASK_HARNESSES = ['claude', 'codex', 'copilot', 'pi', 'omp'];
 
 export type PkgScope = 'user' | 'project' | 'sub';
 
@@ -578,7 +610,7 @@ export interface PkgTarget {
 
 // Harnesses with per-subscription package overlays (mirrors the bridge's
 // SUB_HARNESSES: exactly the ones subman can isolate via a config-dir env
-// var — copilot can't; opencode/pi/omp have no subscription concept).
+// var — copilot can't; pi/omp have no per-sub package overlays).
 export const PKG_SUB_HARNESSES = ['claude', 'codex'] as const;
 
 // Which subman provider owns a sub-capable harness's accounts.

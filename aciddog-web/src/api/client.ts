@@ -810,6 +810,11 @@ export const submanRemove = (provider: string, name: string) =>
 export const submanSetModels = (provider: string, name: string, models: string[]) =>
   post<{ output: string }>('/api/subman/models', { provider, name, models });
 
+// Replace the harnesses an account is enabled for (the provider's home
+// harness is always kept server-side).
+export const submanSetHarnesses = (provider: string, name: string, harnesses: string[]) =>
+  post<{ output: string }>('/api/subman/harnesses', { provider, name, harnesses });
+
 // Scrape the account's models from its harness's /model picker (spawns a
 // headless session server-side; can take a couple of minutes).
 export const submanDiscoverModels = (provider: string, name: string) =>

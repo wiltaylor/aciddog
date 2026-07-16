@@ -257,23 +257,75 @@ pub(super) async fn agent_def_save(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     if let Some(sub) = &subscription {
-        let Some(provider) = crate::subman::provider_for_harness(&req.harness) else {
+        let candidates = crate::subman::providers_for_harness(&req.harness);
+        if candidates.is_empty() {
             return Err(ApiError::bad_request(format!(
                 "harness '{}' does not use subscriptions",
                 req.harness
             )));
+        }
+        let (qualified, name) = crate::subman::parse_subscription_ref(sub)?;
+        // Qualified refs name their provider; bare names must match exactly
+        // one candidate provider's account with this harness enabled.
+        let probe: Vec<&str> = match qualified {
+            Some(provider) => {
+                if !candidates.contains(&provider) {
+                    return Err(ApiError::bad_request(format!(
+                        "'{provider}' subscriptions cannot run on harness '{}' (supported: {})",
+                        req.harness,
+                        candidates.join(", ")
+                    )));
+                }
+                vec![provider]
+            }
+            None => candidates.clone(),
         };
-        crate::pkg::validate_name(sub)?;
-        match crate::subman::account_exists(&state, provider, sub).await {
-            Ok(true) => {}
-            Ok(false) => {
+        let mut enabled: Vec<&str> = Vec::new();
+        let mut disabled: Vec<&str> = Vec::new();
+        for provider in probe {
+            match crate::subman::account_row(&state, provider, name).await {
+                Ok(Some(row)) => {
+                    if crate::subman::row_harnesses(provider, &row)
+                        .iter()
+                        .any(|h| h == &req.harness)
+                    {
+                        enabled.push(provider);
+                    } else {
+                        disabled.push(provider);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(ApiError::bad_request(format!(
+                        "cannot verify subscription '{sub}': {e:?}"
+                    )));
+                }
+            }
+        }
+        match (enabled.len(), disabled.first()) {
+            (1, _) => {}
+            (0, Some(provider)) => {
                 return Err(ApiError::bad_request(format!(
-                    "no {provider} account named '{sub}' (see Settings → Accounts)"
+                    "{provider} account '{name}' exists but harness '{}' is not enabled for \
+                     it — toggle it in Settings → Subscriptions",
+                    req.harness
                 )));
             }
-            Err(e) => {
+            (0, None) => {
                 return Err(ApiError::bad_request(format!(
-                    "cannot verify subscription '{sub}': {e:?}"
+                    "no account named '{name}' usable by harness '{}' (see Settings → Accounts)",
+                    req.harness
+                )));
+            }
+            _ => {
+                return Err(ApiError::bad_request(format!(
+                    "subscription name '{name}' is ambiguous for harness '{}'; qualify it: {}",
+                    req.harness,
+                    enabled
+                        .iter()
+                        .map(|p| format!("{p}/{name}"))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
                 )));
             }
         }
@@ -292,12 +344,7 @@ pub(super) async fn agent_def_save(
         .map(str::trim_end)
         .filter(|prompt| !prompt.is_empty())
         .map(str::to_owned);
-    if system_prompt.is_some()
-        && !matches!(
-            req.harness.as_str(),
-            "claude" | "codex" | "opencode" | "pi" | "omp"
-        )
-    {
+    if system_prompt.is_some() && !crate::runner_defaults::supports(&req.harness) {
         return Err(ApiError::bad_request(format!(
             "harness '{}' does not support per-session system prompts",
             req.harness

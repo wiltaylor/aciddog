@@ -19,7 +19,13 @@ import type {
   SystemPromptMode,
   VaultGrant,
 } from '../../api/types';
-import { PROVIDER_FOR_HARNESS, TASK_HARNESSES } from '../../api/types';
+import { PROVIDERS_FOR_HARNESS, TASK_HARNESSES } from '../../api/types';
+import {
+  accountsUsableBy,
+  findAccount,
+  qualifySubscription,
+  subscriptionKey,
+} from '../../state/subscriptions';
 import type { Notify } from '../taskman/notify';
 
 interface DefEditor {
@@ -31,7 +37,8 @@ interface DefEditor {
   prompt: string;
   systemPrompt: string;
   systemPromptMode: SystemPromptMode;
-  // subman account name; '' = the globally active account.
+  // subman account ref (`provider/name`, or a legacy bare name kept as-is
+  // when ambiguous); '' = the globally active account.
   subscription: string;
   vaults: VaultGrant[];
   disabledTools: string[];
@@ -125,20 +132,23 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
     .then(setAccounts)
     .catch(() => setAccounts([]));
 
-  // Accounts usable by a harness (its provider's), and the selected one.
-  const accountsFor = (harness: string) => {
-    const provider = PROVIDER_FOR_HARNESS[harness];
-    return provider ? accounts().filter((a) => a.provider === provider) : [];
-  };
-  const selectedAccount = (e: DefEditor) =>
-    accountsFor(e.harness).find((a) => a.name === e.subscription);
+  // Accounts usable by a harness (any provider that supports it, with the
+  // harness enabled on the account), and the selected one.
+  const accountsFor = (harness: string) => accountsUsableBy(harness, accounts());
+  const selectedAccount = (e: DefEditor) => findAccount(e.subscription, e.harness, accounts());
   // The account whose model list feeds the Model dropdown: the selected
-  // subscription, else the provider's active account (what a spawn without
-  // --subscription runs on). No account at all = free-text fallback.
-  const modelAccount = (e: DefEditor) =>
-    selectedAccount(e) ?? accountsFor(e.harness).find((a) => a.active);
+  // subscription, else — only when the harness has a single provider — the
+  // provider's active account (what a spawn without --subscription runs
+  // on; a multi-provider harness like pi runs its OWN global login, so an
+  // active-account guess would mislead). No account at all = free text.
+  const modelAccount = (e: DefEditor) => {
+    if (selectedAccount(e)) return selectedAccount(e);
+    return (PROVIDERS_FOR_HARNESS[e.harness] ?? []).length === 1
+      ? accountsFor(e.harness).find((a) => a.active)
+      : undefined;
+  };
   const accountMissing = (def: AgentDef) =>
-    !!def.subscription && !accountsFor(def.harness).some((a) => a.name === def.subscription);
+    !!def.subscription && !findAccount(def.subscription, def.harness, accounts());
 
   const openEditor = (def?: AgentDef) =>
     setEditor(
@@ -151,7 +161,8 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
             prompt: def.prompt ?? '',
             systemPrompt: def.system_prompt ?? '',
             systemPromptMode: def.system_prompt_mode ?? 'append',
-            subscription: def.subscription ?? '',
+            // Legacy bare refs get qualified on open when unambiguous.
+            subscription: qualifySubscription(def.subscription ?? '', def.harness, accounts()),
             vaults: def.vaults ?? [],
             disabledTools: def.disabled_tools ?? [],
             pinned: def.pinned,
@@ -314,8 +325,8 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
                       // ones the new harness doesn't know (mirrors server
                       // validation).
                       disabledTools: e().disabledTools.filter((t) => valid.has(t)),
-                      subscription: accountsFor(harness).some((a) => a.name === e().subscription)
-                        ? e().subscription
+                      subscription: findAccount(e().subscription, harness, accounts())
+                        ? qualifySubscription(e().subscription, harness, accounts())
                         : '',
                       systemPrompt: promptModes.length ? e().systemPrompt : '',
                       systemPromptMode: promptModes.includes(e().systemPromptMode)
@@ -327,7 +338,7 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
                   <For each={harnessOptions()}>{(h) => <option value={h}>{h}</option>}</For>
                 </select>
               </label>
-              <Show when={PROVIDER_FOR_HARNESS[e().harness]}>
+              <Show when={(PROVIDERS_FOR_HARNESS[e().harness] ?? []).length > 0}>
                 <label class="agent-def-field">
                   <span>Subscription</span>
                   <select
@@ -338,7 +349,7 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
                   >
                     <option value="">(active account)</option>
                     <For each={accountsFor(e().harness)}>
-                      {(a) => <option value={a.name}>{a.name}</option>}
+                      {(a) => <option value={subscriptionKey(a)}>{subscriptionKey(a)}</option>}
                     </For>
                     {/* A referenced account that no longer exists stays
                         selectable so the def can be inspected and fixed. */}

@@ -141,8 +141,8 @@ pub(crate) fn parse_repo_url(s: &str, fs_root: &Path) -> Result<String, PkgError
 /// Harnesses that support per-subscription package overlays: exactly the
 /// ones aciddog-subman can isolate via a config-dir env var (mirrors
 /// subman's provider isolation and aciddog-pkg's sub_capable — keep in
-/// sync). Copilot has a provider but no config-dir isolation; opencode/pi/
-/// omp have no subscription concept.
+/// sync). Copilot has a provider but no config-dir isolation; pi/omp have
+/// no subscription concept.
 pub const SUB_HARNESSES: &[&str] = &["claude", "codex"];
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -276,7 +276,7 @@ async fn resolve_target(
             .as_deref()
             .expect("validated by resolve_target_pure");
         let provider =
-            crate::subman::provider_for_harness(h).expect("sub harnesses always map to a provider");
+            crate::subman::sub_provider(h).expect("sub harnesses always map to a provider");
         if !crate::subman::account_exists(state, provider, a).await? {
             return Err(PkgError::InvalidInput(format!(
                 "no {provider} account named '{a}' — add one in Settings → Accounts"

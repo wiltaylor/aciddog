@@ -44,24 +44,68 @@ pub const DISCOVER_PROVIDERS: &[&str] = &["claude", "openai", "copilot"];
 
 pub type SubmanLock = Arc<tokio::sync::Mutex<()>>;
 
-/// The subman provider whose accounts a harness runs under. None = the
-/// harness has no subscription concept (opencode/pi/omp).
-pub fn provider_for_harness(harness: &str) -> Option<&'static str> {
-    match harness {
-        "claude" => Some("claude"),
-        "codex" => Some("openai"),
-        "copilot" => Some("copilot"),
-        _ => None,
+/// provider → harnesses that can run its subscriptions, home harness first.
+/// Mirrors aciddog-subman's `provider::harnesses()` capability map — keep
+/// the two in sync.
+pub const HARNESSES_FOR_PROVIDER: &[(&str, &[&str])] = &[
+    ("claude", &["claude", "pi", "omp"]),
+    ("copilot", &["copilot", "pi", "omp"]),
+    ("openai", &["codex", "pi", "omp"]),
+    ("zai", &[]),
+];
+
+pub fn harnesses_for_provider(provider: &str) -> &'static [&'static str] {
+    HARNESSES_FOR_PROVIDER
+        .iter()
+        .find(|(p, _)| *p == provider)
+        .map(|(_, hs)| *hs)
+        .unwrap_or(&[])
+}
+
+/// The providers whose subscriptions a harness can run (derived reverse of
+/// the capability map). Empty = the harness has no subscription concept.
+pub fn providers_for_harness(harness: &str) -> Vec<&'static str> {
+    HARNESSES_FOR_PROVIDER
+        .iter()
+        .filter(|(_, hs)| hs.contains(&harness))
+        .map(|(p, _)| *p)
+        .collect()
+}
+
+/// The provider whose HOME harness this is — the pkg sub-overlay scope
+/// (claude→claude, codex→openai). pi/omp run other providers' subscriptions
+/// but have no per-sub package overlays.
+pub fn sub_provider(harness: &str) -> Option<&'static str> {
+    HARNESSES_FOR_PROVIDER
+        .iter()
+        .find(|(_, hs)| hs.first() == Some(&harness))
+        .map(|(p, _)| *p)
+}
+
+/// Split an agent-def subscription reference: `name` (provider inferred
+/// from the harness) or `provider/name`. Both halves are validated.
+pub fn parse_subscription_ref(s: &str) -> Result<(Option<&str>, &str), PkgError> {
+    match s.split_once('/') {
+        Some((provider, name)) => {
+            validate_provider(provider)?;
+            pkg::validate_name(name)?;
+            Ok((Some(provider), name))
+        }
+        None => {
+            pkg::validate_name(s)?;
+            Ok((None, s))
+        }
     }
 }
 
-/// Does a subman account exist? Degrades to an error the caller can turn
-/// into a save-time 400 (subman missing, CLI failure).
-pub async fn account_exists(
+/// One account's `list --json` row (None = no such account). Degrades to an
+/// error the caller can turn into a save-time 400 (subman missing, CLI
+/// failure).
+pub async fn account_row(
     state: &AppState,
     provider: &str,
     name: &str,
-) -> Result<bool, PkgError> {
+) -> Result<Option<Value>, PkgError> {
     let out = run_subman(
         &state.cfg,
         &["list", provider, "--json"],
@@ -70,9 +114,35 @@ pub async fn account_exists(
     )
     .await?;
     let v = pkg::json_result(out)?;
-    Ok(v["accounts"]
-        .as_array()
-        .is_some_and(|rows| rows.iter().any(|r| r["name"].as_str() == Some(name))))
+    Ok(v["accounts"].as_array().and_then(|rows| {
+        rows.iter()
+            .find(|r| r["name"].as_str() == Some(name))
+            .cloned()
+    }))
+}
+
+/// Does a subman account exist?
+pub async fn account_exists(
+    state: &AppState,
+    provider: &str,
+    name: &str,
+) -> Result<bool, PkgError> {
+    Ok(account_row(state, provider, name).await?.is_some())
+}
+
+/// The harnesses an account row is enabled for; a missing field (older
+/// subman CLI) degrades to the provider's home harness.
+pub fn row_harnesses(provider: &str, row: &Value) -> Vec<String> {
+    if let Some(list) = row["harnesses"].as_array() {
+        return list
+            .iter()
+            .filter_map(|h| h.as_str().map(str::to_string))
+            .collect();
+    }
+    harnesses_for_provider(provider)
+        .first()
+        .map(|h| vec![h.to_string()])
+        .unwrap_or_default()
 }
 
 fn validate_provider(s: &str) -> Result<&str, PkgError> {
@@ -282,6 +352,63 @@ pub async fn models_handler(
     Ok(Json(json!({ "output": pkg::text_result(out)? })))
 }
 
+#[derive(Deserialize)]
+pub struct HarnessesBody {
+    provider: String,
+    name: String,
+    harnesses: Vec<String>,
+}
+
+/// POST /api/subman/harnesses — replace the harnesses an account is enabled
+/// for. The provider's home harness is always kept (subman enforces this
+/// too); every entry must be in the provider's capability list.
+pub async fn harnesses_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<HarnessesBody>,
+) -> Result<Json<Value>, ApiError> {
+    validate_provider(&body.provider)?;
+    pkg::validate_name(&body.name)?;
+    let supported = harnesses_for_provider(&body.provider);
+    if supported.is_empty() {
+        return Err(PkgError::InvalidInput(format!(
+            "provider '{}' has no harness CLIs",
+            body.provider
+        ))
+        .into());
+    }
+    if body.harnesses.len() > 8 {
+        return Err(PkgError::InvalidInput("too many harnesses".into()).into());
+    }
+    let mut harnesses: Vec<&str> = Vec::new();
+    for h in &body.harnesses {
+        let h = h.as_str().trim();
+        if !supported.contains(&h) {
+            return Err(PkgError::InvalidInput(format!(
+                "harness '{h}' does not support {} subscriptions (supported: {})",
+                body.provider,
+                supported.join(", ")
+            ))
+            .into());
+        }
+        if !harnesses.contains(&h) {
+            harnesses.push(h);
+        }
+    }
+    let home = supported[0];
+    if !harnesses.contains(&home) {
+        harnesses.insert(0, home);
+    }
+    let mut args = vec!["harnesses", &body.provider, &body.name];
+    for h in &harnesses {
+        args.push("--set");
+        args.push(h);
+    }
+    let _lock = state.subman_lock.lock().await;
+    let out = run_subman(&state.cfg, &args, None, MUTATE_TIMEOUT).await?;
+    Ok(Json(json!({ "output": pkg::text_result(out)? })))
+}
+
 /// POST /api/subman/discover_models — replace an account's model list with
 /// the ones scraped from its harness's /model picker. Holds `subman_lock`
 /// for the whole run: UI-triggered subman mutations queue behind a rare
@@ -360,5 +487,53 @@ mod tests {
             assert!(PROVIDERS.contains(p), "{p} not a provider");
         }
         assert!(!DISCOVER_PROVIDERS.contains(&"zai"));
+    }
+
+    #[test]
+    fn capability_map_is_consistent() {
+        // Every capability-map provider is allowlisted, and every harness
+        // it names is a real session harness.
+        for (p, hs) in HARNESSES_FOR_PROVIDER {
+            assert!(PROVIDERS.contains(p), "{p} not a provider");
+            for h in *hs {
+                assert!(
+                    crate::sessions::HARNESSES.contains(h),
+                    "{h} not a session harness"
+                );
+            }
+        }
+        // Home-harness inverse agrees with the pkg sub scope.
+        for h in crate::pkg::SUB_HARNESSES {
+            assert!(sub_provider(h).is_some(), "{h} lost its sub provider");
+        }
+        assert_eq!(sub_provider("claude"), Some("claude"));
+        assert_eq!(sub_provider("codex"), Some("openai"));
+        assert_eq!(sub_provider("pi"), None);
+        // Reverse map: pi runs claude + openai (+ copilot) subscriptions.
+        let pi = providers_for_harness("pi");
+        assert!(pi.contains(&"claude") && pi.contains(&"openai"));
+        assert!(providers_for_harness("nope").is_empty());
+    }
+
+    #[test]
+    fn subscription_refs_parse_and_validate() {
+        assert_eq!(parse_subscription_ref("work").unwrap(), (None, "work"));
+        assert_eq!(
+            parse_subscription_ref("claude/work").unwrap(),
+            (Some("claude"), "work")
+        );
+        assert!(parse_subscription_ref("bogus/work").is_err());
+        assert!(parse_subscription_ref("claude/-x").is_err());
+        assert!(parse_subscription_ref("claude/a/b").is_err());
+        assert!(parse_subscription_ref("").is_err());
+    }
+
+    #[test]
+    fn row_harnesses_defaults_to_home() {
+        let row = serde_json::json!({"name": "w", "harnesses": ["claude", "pi"]});
+        assert_eq!(row_harnesses("claude", &row), vec!["claude", "pi"]);
+        let old_row = serde_json::json!({"name": "w"});
+        assert_eq!(row_harnesses("claude", &old_row), vec!["claude"]);
+        assert!(row_harnesses("zai", &old_row).is_empty());
     }
 }

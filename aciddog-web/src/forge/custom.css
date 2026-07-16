@@ -2341,6 +2341,40 @@ body.pane-dragging .pane-frame-head {
   width: 140px;
 }
 
+/* Harness toggle chips: which harnesses a subscription is enabled for.
+   Same chrome as .sub-model-chip; is-on = enabled, is-locked = the home
+   harness (owns the snapshot, cannot be disabled). */
+.sub-harnesses {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 0;
+}
+.sub-harness-chip {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  padding: 1px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-sm, 4px);
+  background: var(--bg-2);
+  color: var(--fg-3);
+  cursor: pointer;
+}
+.sub-harness-chip.is-on {
+  color: var(--fg-1);
+  border-color: var(--accent-border, var(--border-strong));
+  background: var(--accent-bg-subtle, var(--bg-3));
+}
+.sub-harness-chip.is-locked {
+  cursor: default;
+  opacity: 0.85;
+}
+.sub-harness-chip:disabled:not(.is-locked) {
+  cursor: default;
+  opacity: 0.6;
+}
+
 /* Topbar usage pill: same quiet chrome as .conn-status, but clickable. */
 .usage-pill {
   background: none;
