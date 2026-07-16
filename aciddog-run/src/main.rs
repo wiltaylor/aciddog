@@ -63,10 +63,11 @@ fn run(cli: Cli) -> Result<i32> {
             disable_tool,
             args,
         } => {
-            // Claude/Codex subscriptions use isolated, shared per-account
-            // workspaces; Copilot flips the global account; the rest reject.
+            // Claude/Codex/pi/omp subscriptions use isolated, shared
+            // per-account workspaces (resolved inside run_session); Copilot
+            // flips the global account; the rest reject.
             if let Some(name) = &subscription
-                && runner::creds::isolated_provider(&harness).is_none()
+                && runner::creds::isolated_providers(&harness).is_empty()
             {
                 select_subscription(&harness, name)?;
             }

@@ -39,14 +39,23 @@ impl ProviderId {
         }
     }
 
-    /// The harness CLI whose credentials this provider owns.
-    pub fn harness(&self) -> Option<&'static str> {
+    /// The harness CLIs that can run under this provider's subscriptions.
+    /// First entry is the HOME harness — the one whose native credential
+    /// files the provider snapshot stores and whose CLI drives login/import.
+    /// pi and omp are pi-mono-lineage CLIs with their own multi-provider
+    /// credential stores; adapters in `crate::harness` translate tokens.
+    pub fn harnesses(&self) -> &'static [&'static str] {
         match self {
-            ProviderId::Claude => Some("claude"),
-            ProviderId::Copilot => Some("copilot"),
-            ProviderId::Openai => Some("codex"),
-            ProviderId::Zai => None,
+            ProviderId::Claude => &["claude", "pi", "omp"],
+            ProviderId::Copilot => &["copilot", "pi", "omp"],
+            ProviderId::Openai => &["codex", "pi", "omp"],
+            ProviderId::Zai => &[],
         }
+    }
+
+    /// The harness CLI whose credentials this provider owns natively.
+    pub fn home_harness(&self) -> Option<&'static str> {
+        self.harnesses().first().copied()
     }
 }
 

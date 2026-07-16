@@ -5,8 +5,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use base64_decode::jwt_claims;
 use serde_json::Value;
+
+use crate::harness::jwt_claims;
 
 use crate::usage::{ProviderUsage, UsageWindow};
 
@@ -95,46 +96,6 @@ fn read_auth(root: &Path) -> Result<Value> {
     serde_json::from_slice(&bytes).with_context(|| format!("failed to parse {}", path.display()))
 }
 
-/// Minimal unverified-JWT payload decode (claims only, for the email label).
-mod base64_decode {
-    use serde_json::Value;
-
-    pub fn jwt_claims(jwt: &str) -> Option<Value> {
-        let payload = jwt.split('.').nth(1)?;
-        let bytes = b64url(payload)?;
-        match serde_json::from_slice(&bytes) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                eprintln!(
-                    "aciddog-subman: warning: unparseable JWT claims (OpenAI changed its token format?): {e}"
-                );
-                None
-            }
-        }
-    }
-
-    fn b64url(s: &str) -> Option<Vec<u8>> {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = Vec::with_capacity(s.len() * 3 / 4 + 3);
-        let mut buf: u32 = 0;
-        let mut bits = 0;
-        for &c in s.as_bytes() {
-            if c == b'=' {
-                break;
-            }
-            let v = TABLE.iter().position(|&t| t == c)? as u32;
-            buf = (buf << 6) | v;
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push((buf >> bits) as u8);
-            }
-        }
-        Some(out)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,7 +127,7 @@ mod tests {
     fn decodes_jwt_claims() {
         // {"email":"a@b.c"} base64url, unsigned test token.
         let payload = "eyJlbWFpbCI6ImFAYi5jIn0";
-        let claims = base64_decode::jwt_claims(&format!("x.{payload}.y")).unwrap();
+        let claims = jwt_claims(&format!("x.{payload}.y")).unwrap();
         assert_eq!(claims["email"].as_str(), Some("a@b.c"));
     }
 }

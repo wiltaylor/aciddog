@@ -920,3 +920,306 @@ fn materialize_unions_package_overlay() {
             "aciddog-pkg sub purge claude work",
         ));
 }
+
+// ---- multi-harness subscriptions ------------------------------------------
+
+fn write_live_claude_json(tmp: &TempDir, access: &str, refresh: &str, expires_ms: i64) {
+    write_live_claude(
+        tmp,
+        &format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"{access}","refreshToken":"{refresh}","expiresAt":{expires_ms},"scopes":["user:inference"],"subscriptionType":"max"}}}}"#
+        ),
+    );
+}
+
+fn pi_auth(tmp: &TempDir) -> std::path::PathBuf {
+    tmp.path().join("home/.pi/agent/auth.json")
+}
+
+#[test]
+fn harnesses_set_validates_and_lists() {
+    let tmp = TempDir::new().unwrap();
+    write_live_claude_json(&tmp, "a1", "r1", 1000);
+    cmd(&tmp).args(["import", "claude", "work"]).assert().success();
+
+    // Default: home harness only.
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["harnesses", "claude", "work", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["harnesses"], serde_json::json!(["claude"]));
+
+    // Unsupported harness refused.
+    cmd(&tmp)
+        .args(["harnesses", "claude", "work", "--set", "codex"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("does not support"));
+
+    // Enable pi + omp; the home harness is forced in and kept first.
+    cmd(&tmp)
+        .args(["harnesses", "claude", "work", "--set", "pi", "--set", "omp"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("claude, pi, omp"));
+
+    // list --json rows carry the harness list (bridge contract).
+    let v = json_stdout(cmd(&tmp).args(["list", "--json"]).assert().success());
+    assert_eq!(
+        v["accounts"][0]["harnesses"],
+        serde_json::json!(["claude", "pi", "omp"])
+    );
+}
+
+#[test]
+fn materialize_pi_subtree_and_sync_freshest_wins() {
+    let tmp = TempDir::new().unwrap();
+    write_live_claude_json(&tmp, "a1", "r1", 1000);
+    cmd(&tmp).args(["import", "claude", "work"]).assert().success();
+    cmd(&tmp)
+        .args(["harnesses", "claude", "work", "--set", "pi"])
+        .assert()
+        .success();
+
+    // A pre-existing global pi store with a foreign (zai) entry.
+    std::fs::create_dir_all(pi_auth(&tmp).parent().unwrap()).unwrap();
+    std::fs::write(&pi_auth(&tmp), r#"{"zai":{"type":"api_key","key":"zk"}}"#).unwrap();
+
+    let ws = tmp.path().join("ws");
+
+    // Home-harness subtree.
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["materialize", "claude", "work", "--harness", "claude", "--json", "--dir"])
+            .arg(&ws)
+            .assert()
+            .success(),
+    );
+    let claude_cfg = std::path::PathBuf::from(v["env"]["CLAUDE_CONFIG_DIR"].as_str().unwrap());
+    assert_eq!(claude_cfg, ws.join("claude/.claude"));
+    assert!(claude_cfg.join(".credentials.json").is_file());
+
+    // pi subtree in the SAME workspace: foreign entry travels, ours added.
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["materialize", "claude", "work", "--harness", "pi", "--json", "--dir"])
+            .arg(&ws)
+            .assert()
+            .success(),
+    );
+    let pi_agent = std::path::PathBuf::from(v["env"]["PI_CODING_AGENT_DIR"].as_str().unwrap());
+    assert_eq!(pi_agent, ws.join("pi/.pi/agent"));
+    let auth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(pi_agent.join("auth.json")).unwrap())
+            .unwrap();
+    assert_eq!(auth["anthropic"]["access"], "a1");
+    assert_eq!(auth["anthropic"]["type"], "oauth");
+    assert_eq!(auth["zai"]["key"], "zk");
+
+    // Rebuilding an existing subtree is refused (the runner removes first).
+    cmd(&tmp)
+        .args(["materialize", "claude", "work", "--harness", "pi", "--dir"])
+        .arg(&ws)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("already exists"));
+
+    // sync needs the runner's workspace marker.
+    std::fs::write(ws.join(".aciddog-session.json"), "{}").unwrap();
+
+    // Claude refreshes its token inside the workspace.
+    std::fs::write(
+        claude_cfg.join(".credentials.json"),
+        r#"{"claudeAiOauth":{"accessToken":"a2","refreshToken":"r2","expiresAt":2000,"scopes":["user:inference"],"subscriptionType":"max"}}"#,
+    )
+    .unwrap();
+
+    // Freshest (a2) fans out to the pi subtree, the snapshot, and — the
+    // account being active — the live home copy.
+    cmd(&tmp)
+        .args(["sync", "claude", "work", "--from", "claude", "--dir"])
+        .arg(&ws)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("3 targets updated"));
+    let auth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(pi_agent.join("auth.json")).unwrap())
+            .unwrap();
+    assert_eq!(auth["anthropic"]["access"], "a2");
+    assert_eq!(auth["anthropic"]["expires"], 2000);
+    let snap: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            tmp.path()
+                .join("data/store/claude/work/files/.claude/.credentials.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snap["claudeAiOauth"]["accessToken"], "a2");
+    assert_eq!(snap["claudeAiOauth"]["subscriptionType"], "max");
+    let live: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(live_claude(&tmp)).unwrap()).unwrap();
+    assert_eq!(live["claudeAiOauth"]["accessToken"], "a2");
+
+    // Idempotent: a second run writes nothing.
+    cmd(&tmp)
+        .args(["sync", "claude", "work", "--from", "claude", "--dir"])
+        .arg(&ws)
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("0 targets updated"));
+
+    // A vanished workspace is not an error (exit-race with the runner).
+    cmd(&tmp)
+        .args(["sync", "claude", "work", "--dir"])
+        .arg(tmp.path().join("nope"))
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("nothing to sync"));
+}
+
+#[test]
+fn materialize_omp_copies_db_and_requires_it() {
+    let tmp = TempDir::new().unwrap();
+    write_live_claude_json(&tmp, "a1", "r1", 1000);
+    cmd(&tmp).args(["import", "claude", "work"]).assert().success();
+    cmd(&tmp)
+        .args(["harnesses", "claude", "work", "--set", "omp"])
+        .assert()
+        .success();
+
+    let ws = tmp.path().join("ws");
+
+    // No global omp db: the schema belongs to omp, so materialize refuses.
+    cmd(&tmp)
+        .args(["materialize", "claude", "work", "--harness", "omp", "--dir"])
+        .arg(&ws)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("run omp once"));
+
+    // Seed a global omp db (omp's auth schema) with a foreign zai row.
+    let global_db = tmp.path().join("home/.omp/agent/agent.db");
+    std::fs::create_dir_all(global_db.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&global_db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE auth_credentials (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider TEXT NOT NULL,
+            credential_type TEXT NOT NULL,
+            data TEXT NOT NULL,
+            disabled_cause TEXT DEFAULT NULL,
+            identity_key TEXT DEFAULT NULL,
+            created_at INTEGER,
+            updated_at INTEGER
+        );
+        CREATE TABLE auth_schema_version (version INTEGER NOT NULL);
+        INSERT INTO auth_schema_version VALUES (5);
+        INSERT INTO auth_credentials (provider, credential_type, data, created_at, updated_at)
+            VALUES ('zai', 'api_key', '{\"key\":\"zk\"}', 1, 1);
+        INSERT INTO auth_credentials (provider, credential_type, data, created_at, updated_at)
+            VALUES ('anthropic', 'oauth', '{\"access\":\"stale\",\"refresh\":\"stale\",\"expires\":1}', 1, 1);",
+    )
+    .unwrap();
+    drop(conn);
+
+    let v = json_stdout(
+        cmd(&tmp)
+            .args(["materialize", "claude", "work", "--harness", "omp", "--json", "--dir"])
+            .arg(&ws)
+            .assert()
+            .success(),
+    );
+    let omp_agent = std::path::PathBuf::from(v["env"]["PI_CODING_AGENT_DIR"].as_str().unwrap());
+    assert_eq!(omp_agent, ws.join("omp/.omp/agent"));
+
+    // The workspace db is a private copy: zai row travels, the global
+    // anthropic login was scrubbed and replaced by the account's token.
+    let conn = rusqlite::Connection::open(omp_agent.join("agent.db")).unwrap();
+    let data: String = conn
+        .query_row(
+            "SELECT data FROM auth_credentials WHERE provider='anthropic'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(v["access"], "a1");
+    let zai: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM auth_credentials WHERE provider='zai'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(zai, 1);
+    drop(conn);
+
+    // The global db is untouched.
+    let conn = rusqlite::Connection::open(&global_db).unwrap();
+    let data: String = conn
+        .query_row(
+            "SELECT data FROM auth_credentials WHERE provider='anthropic'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(data.contains("stale"));
+}
+
+#[test]
+fn switch_fan_out_respects_ownership() {
+    let tmp = TempDir::new().unwrap();
+    write_live_claude_json(&tmp, "a1", "r1", 1000);
+    cmd(&tmp).args(["import", "claude", "work"]).assert().success();
+    cmd(&tmp)
+        .args(["harnesses", "claude", "work", "--set", "pi"])
+        .assert()
+        .success();
+
+    // Case 1: pi is installed (agent dir exists) with NO anthropic entry —
+    // switch writes one and records ownership.
+    std::fs::create_dir_all(pi_auth(&tmp).parent().unwrap()).unwrap();
+    cmd(&tmp).args(["switch", "claude", "work"]).assert().success();
+    let auth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(pi_auth(&tmp)).unwrap()).unwrap();
+    assert_eq!(auth["anthropic"]["access"], "a1");
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("data/state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["harness_entries"]["pi"]["claude"], "work");
+
+    // Case 2: an unmanaged pi login is never overwritten.
+    let tmp2 = TempDir::new().unwrap();
+    write_live_claude_json(&tmp2, "a1", "r1", 1000);
+    cmd(&tmp2).args(["import", "claude", "work"]).assert().success();
+    cmd(&tmp2)
+        .args(["harnesses", "claude", "work", "--set", "pi"])
+        .assert()
+        .success();
+    std::fs::create_dir_all(pi_auth(&tmp2).parent().unwrap()).unwrap();
+    std::fs::write(
+        &pi_auth(&tmp2),
+        r#"{"anthropic":{"type":"oauth","access":"users-own","refresh":"users-own","expires":9}}"#,
+    )
+    .unwrap();
+    cmd(&tmp2)
+        .args(["switch", "claude", "work"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("its own claude login"));
+    let auth: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(pi_auth(&tmp2)).unwrap()).unwrap();
+    assert_eq!(auth["anthropic"]["access"], "users-own");
+
+    // Removing the owning account drops the ownership record.
+    cmd(&tmp).args(["remove", "claude", "work"]).assert().success();
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(tmp.path().join("data/state.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(state["harness_entries"].is_null() || state["harness_entries"]["pi"].is_null());
+}

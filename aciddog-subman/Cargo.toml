@@ -21,6 +21,7 @@ chrono.workspace = true
 dirs.workspace = true
 libc.workspace = true
 reqwest = { workspace = true, features = ["blocking", "json"] }
+rusqlite = { workspace = true, features = ["backup"] }
 
 [dev-dependencies]
 assert_cmd.workspace = true

@@ -17,6 +17,11 @@ pub struct State {
     pub version: u32,
     #[serde(default)]
     pub active: BTreeMap<String, String>,
+    /// Which global pi/omp credential entries subman wrote: harness →
+    /// provider → account. An entry NOT recorded here belongs to the user's
+    /// own login and is never overwritten by switch/sync fan-out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub harness_entries: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 fn one() -> u32 {
@@ -39,6 +44,10 @@ pub struct Meta {
     /// accounts migrate without a rewrite.
     #[serde(default)]
     pub models: Vec<String>,
+    /// Harnesses this subscription is enabled for. Empty = home harness
+    /// only (pre-multi-harness accounts migrate without a rewrite).
+    #[serde(default)]
+    pub harnesses: Vec<String>,
 }
 
 /// Holds an exclusive flock on `<data>/.lock` for the guard's lifetime.
@@ -111,12 +120,25 @@ pub fn effective_models(meta: &Meta) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The harnesses this account is enabled for, falling back to the
+/// provider's home harness when the stored list is empty.
+pub fn effective_harnesses(meta: &Meta) -> Vec<String> {
+    if !meta.harnesses.is_empty() {
+        return meta.harnesses.clone();
+    }
+    ProviderId::parse(&meta.provider)
+        .and_then(|id| id.home_harness())
+        .map(|h| vec![h.to_string()])
+        .unwrap_or_default()
+}
+
 pub fn load_state(dirs: &Dirs) -> Result<State> {
     let path = dirs.state_file();
     if !path.exists() {
         return Ok(State {
             version: 1,
             active: BTreeMap::new(),
+            harness_entries: BTreeMap::new(),
         });
     }
     let bytes =
@@ -289,6 +311,7 @@ mod tests {
             name: "work".into(),
             provider: "claude".into(),
             models: Vec::new(),
+            harnesses: Vec::new(),
             created_at: now_iso(),
             last_used_at: now_iso(),
             label: Some("me@example.com".into()),

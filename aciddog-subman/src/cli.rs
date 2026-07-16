@@ -68,9 +68,14 @@ pub enum Command {
     Materialize {
         provider: String,
         name: String,
-        /// The session dir to create (must not already contain files)
+        /// The session dir to create (must not already contain files).
+        /// With --harness, the shared workspace holding per-harness subtrees.
         #[arg(long)]
         dir: PathBuf,
+        /// Build the `<dir>/<harness>/` subtree for this harness instead of
+        /// the legacy root layout
+        #[arg(long)]
+        harness: Option<String>,
     },
     /// Copy refreshed credentials back from a session dir into the store
     /// (and the live home copy when the account is the active one)
@@ -80,6 +85,28 @@ pub enum Command {
         /// The session dir a previous `materialize` created
         #[arg(long)]
         dir: PathBuf,
+        /// Collect from the `<dir>/<harness>/` subtree
+        #[arg(long)]
+        harness: Option<String>,
+    },
+    /// Fan the freshest OAuth token out across a shared credential
+    /// workspace's harness subtrees, the account snapshot, and (when the
+    /// account is active) the live home copies. Idempotent.
+    Sync {
+        provider: String,
+        name: String,
+        /// The shared workspace holding per-harness subtrees
+        #[arg(long)]
+        dir: PathBuf,
+        /// The harness whose credential change triggered this sync
+        /// (tie-break preference only)
+        #[arg(long)]
+        from: Option<String>,
+        /// Internal: the caller (aciddog-run) already holds the runtime
+        /// workspace flock — do not take it here (it is not reentrant
+        /// across processes and would deadlock)
+        #[arg(long)]
+        locked: bool,
     },
     /// Show or edit an account's model list (no flags = show; --json ok)
     Models {
@@ -101,6 +128,15 @@ pub enum Command {
         /// picker (spawns a headless session via aciddog-run)
         #[arg(long, conflicts_with_all = ["add", "remove", "set", "clear"])]
         discover: bool,
+    },
+    /// Show or set the harnesses an account is enabled for (no flags =
+    /// show; the provider's home harness is always included)
+    Harnesses {
+        provider: String,
+        name: String,
+        /// Replace the enabled-harness list (repeatable)
+        #[arg(long)]
+        set: Vec<String>,
     },
     /// Delete an account's stored snapshot
     Remove { provider: String, name: String },

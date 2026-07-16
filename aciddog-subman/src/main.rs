@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod dirs;
+mod harness;
 mod isolate;
 mod login;
 mod ops;
@@ -8,6 +9,7 @@ mod provider;
 mod providers;
 mod store;
 mod swap;
+mod sync;
 mod usage;
 
 use anyhow::Result;
@@ -85,16 +87,48 @@ fn run(cli: Cli) -> Result<i32> {
             provider,
             name,
             dir,
+            harness,
         } => {
-            isolate::materialize(&dirs, parse_provider(&provider)?, &name, &dir, cli.json)?;
+            isolate::materialize(
+                &dirs,
+                parse_provider(&provider)?,
+                &name,
+                harness.as_deref(),
+                &dir,
+                cli.json,
+            )?;
         }
         Command::Collect {
             provider,
             name,
             dir,
+            harness,
         } => {
             no_json(cli.json)?;
-            isolate::collect(&dirs, parse_provider(&provider)?, &name, &dir)?;
+            isolate::collect(
+                &dirs,
+                parse_provider(&provider)?,
+                &name,
+                harness.as_deref(),
+                &dir,
+            )?;
+        }
+        Command::Sync {
+            provider,
+            name,
+            dir,
+            from,
+            locked,
+        } => {
+            no_json(cli.json)?;
+            sync::sync(
+                &dirs,
+                parse_provider(&provider)?,
+                &name,
+                &dir,
+                from.as_deref(),
+                locked,
+            )?;
         }
         Command::Models {
             provider,
@@ -124,6 +158,16 @@ fn run(cli: Cli) -> Result<i32> {
                     cli.json,
                 )?;
             }
+        }
+        Command::Harnesses {
+            provider,
+            name,
+            set,
+        } => {
+            if !set.is_empty() {
+                no_json(cli.json)?;
+            }
+            ops::harnesses(&dirs, parse_provider(&provider)?, &name, &set, cli.json)?;
         }
         Command::Remove { provider, name } => {
             no_json(cli.json)?;

@@ -25,6 +25,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "signa
 portable-pty = "0.9"
 crossterm.workspace = true
 regex.workspace = true
+notify.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 dirs.workspace = true

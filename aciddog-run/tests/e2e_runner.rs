@@ -774,13 +774,14 @@ fn subscription_isolation_materializes_and_collects() {
     .unwrap();
 
     // Stub subman: records every invocation; materialize also fabricates a
-    // credential file and prints the JSON contract.
+    // credential subtree and prints the JSON contract (`--harness` layout:
+    // the mini-home lives at <dir>/<harness>/). `sync` just succeeds.
     let calls = base.join("calls.log");
     let stub = base.join("subman.sh");
     std::fs::write(
         &stub,
         format!(
-            "#!/bin/sh\necho \"$@\" >> {calls}\nif [ \"$1\" = materialize ]; then\n  for a; do dir=$a; done\n  mkdir -p \"$dir/.claude\"\n  echo secret > \"$dir/.claude/.credentials.json\"\n  printf '{{\"dir\":\"%s\",\"env\":{{\"CLAUDE_CONFIG_DIR\":\"%s/.claude\"}},\"provider\":\"claude\",\"name\":\"%s\"}}' \"$dir\" \"$dir\" \"$3\"\nfi\nexit 0\n",
+            "#!/bin/sh\necho \"$@\" >> {calls}\nif [ \"$1\" = materialize ]; then\n  for a; do dir=$a; done\n  mkdir -p \"$dir/claude/.claude\"\n  echo secret > \"$dir/claude/.claude/.credentials.json\"\n  printf '{{\"dir\":\"%s\",\"env\":{{\"CLAUDE_CONFIG_DIR\":\"%s/claude/.claude\"}},\"provider\":\"claude\",\"name\":\"%s\",\"harness\":\"claude\"}}' \"$dir\" \"$dir\" \"$3\"\nfi\nexit 0\n",
             calls = calls.display()
         ),
     )
@@ -844,7 +845,7 @@ fn subscription_isolation_materializes_and_collects() {
     assert!(!stale.exists(), "stale creds dir survived the sweep");
     assert_eq!(
         log.lines()
-            .filter(|line| line.starts_with("materialize claude alt"))
+            .filter(|line| line.starts_with("materialize claude alt --harness claude"))
             .count(),
         1,
         "same-account sessions should materialize once: {log}"
@@ -852,7 +853,7 @@ fn subscription_isolation_materializes_and_collects() {
 
     // Both harness children point at the exact same account workspace.
     let cred_dir = base.join("rt/creds/claude/alt");
-    let want = format!("CLAUDE_CONFIG_DIR={}/.claude", cred_dir.display());
+    let want = format!("CLAUDE_CONFIG_DIR={}/claude/.claude", cred_dir.display());
     for socket in [&socket_a, &socket_b] {
         let info = rpc(socket, "session.info", json!({}));
         let child_pid = info["child_pid"].as_u64().expect("child pid") as u32;
@@ -864,20 +865,42 @@ fn subscription_isolation_materializes_and_collects() {
             "harness env missing {want}"
         );
     }
-    assert!(cred_dir.join(".claude/.credentials.json").exists());
+    assert!(cred_dir.join("claude/.claude/.credentials.json").exists());
     assert!(cred_dir.join(format!(".aciddog-leases/{pid_a}")).exists());
     assert!(cred_dir.join(format!(".aciddog-leases/{pid_b}")).exists());
+    // Leases carry the harness so per-subtree rebuilds can tell owners apart.
+    let lease: Value = serde_json::from_slice(
+        &std::fs::read(cred_dir.join(format!(".aciddog-leases/{pid_a}"))).unwrap(),
+    )
+    .expect("lease JSON");
+    assert_eq!(lease["harness"], "claude");
 
-    // A refresh written by either process is the same file its sibling sees.
+    // A refresh written by either process is the same file its sibling
+    // sees, and the file watcher pushes it out via `subman sync`.
     std::fs::write(
-        cred_dir.join(".claude/.credentials.json"),
+        cred_dir.join("claude/.claude/.credentials.json"),
         "refreshed-shared-token",
     )
     .unwrap();
     assert_eq!(
-        std::fs::read_to_string(cred_dir.join(".claude/.credentials.json")).unwrap(),
+        std::fs::read_to_string(cred_dir.join("claude/.claude/.credentials.json")).unwrap(),
         "refreshed-shared-token"
     );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = std::fs::read_to_string(&calls).unwrap();
+        if log
+            .lines()
+            .any(|line| line.starts_with("sync claude alt") && line.contains("--from claude"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watcher never ran subman sync: {log}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     let stop = |pid: u32, socket: &Path| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
@@ -893,7 +916,7 @@ fn subscription_isolation_materializes_and_collects() {
         }
     };
 
-    // First exit collects but cannot remove the workspace while B is leased.
+    // First exit syncs but cannot remove the workspace while B is leased.
     stop(pid_a, &socket_a);
     assert!(
         cred_dir.exists(),
@@ -902,15 +925,16 @@ fn subscription_isolation_materializes_and_collects() {
     assert!(!cred_dir.join(format!(".aciddog-leases/{pid_a}")).exists());
     assert!(cred_dir.join(format!(".aciddog-leases/{pid_b}")).exists());
 
-    // Last exit collects the newest shared token and removes the workspace.
+    // Last exit syncs the newest shared token into the store and removes
+    // the workspace.
     stop(pid_b, &socket_b);
     let log = std::fs::read_to_string(&calls).unwrap();
     assert!(
         log.lines()
-            .filter(|line| line.starts_with("collect claude alt"))
+            .filter(|line| line.starts_with("sync claude alt"))
             .count()
             >= 2,
-        "both exits should collect the shared credentials: {log}"
+        "both exits should sync the shared credentials: {log}"
     );
     assert!(
         !cred_dir.exists(),

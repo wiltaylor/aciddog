@@ -24,11 +24,13 @@ pub enum Command {
     /// All flags must precede the harness positional — anything after it is
     /// passed through to the harness binary.
     Run {
-        /// Harness to run: claude | codex | copilot | opencode | pi | omp
+        /// Harness to run: claude | codex | copilot | pi | omp
         harness: String,
-        /// Run under this aciddog-subman account. Claude/Codex: isolated
-        /// per-account credentials shared by sessions on the same account;
-        /// Copilot: switches the global active account first
+        /// Run under this aciddog-subman account, as `name` or
+        /// `provider/name` (pi/omp support several providers — qualify when
+        /// ambiguous). Claude/Codex/pi/omp: isolated per-account credentials
+        /// shared by sessions on the same account, with cross-harness token
+        /// sync; Copilot: switches the global active account first
         #[arg(long)]
         subscription: Option<String>,
         /// Register this session as an agent in aciddog-task under this name
@@ -101,7 +103,7 @@ pub enum Command {
     },
     /// Install or remove persistent state-reporting integration for a harness
     Integrate {
-        /// Harness: codex | opencode
+        /// Harness: codex
         harness: String,
         #[arg(long)]
         remove: bool,

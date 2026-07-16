@@ -25,7 +25,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use crate::config::Config;
 use crate::dirs::Dirs;
 
-pub const HARNESSES: &[&str] = &["claude", "codex", "copilot", "opencode", "pi", "omp"];
+pub const HARNESSES: &[&str] = &["claude", "codex", "copilot", "pi", "omp"];
 
 struct RegistryGuard {
     dirs: Dirs,
@@ -228,13 +228,20 @@ fn run_host(
     // env. The sweep first reclaims dirs left behind by killed hosts.
     creds::sweep(dirs);
     let mut cred_session = None;
-    if let Some(name) = subscription
-        && creds::isolated_provider(harness).is_some()
+    let mut subscription_ref = subscription.map(str::to_string);
+    if let Some(spec) = subscription
+        && !creds::isolated_providers(harness).is_empty()
     {
-        let (session, cred_env) = creds::materialize(dirs, harness, name, pid)?;
+        let (provider, name) = creds::resolve_subscription(harness, spec)?;
+        // Session metadata carries the resolved qualified form, so badges
+        // and `sessions --json` stay unambiguous for pi/omp.
+        subscription_ref = Some(format!("{provider}/{name}"));
+        let (session, cred_env) = creds::materialize(dirs, harness, &provider, &name, pid)?;
         envs.extend(cred_env);
         cred_session = Some(session);
     }
+    // Live cross-harness token propagation for the session's workspace.
+    let sync_watcher = cred_session.as_ref().and_then(creds::spawn_watcher);
     envs.extend(plan.extra_env.iter().cloned());
 
     // aciddog-task integration: resolve the agent identity and register
@@ -340,7 +347,7 @@ fn run_host(
         capabilities: plan.capabilities,
         agent_name: agent_name.map(str::to_string),
         model: (!model.is_empty()).then(|| model.to_string()),
-        subscription: subscription.map(str::to_string),
+        subscription: subscription_ref.clone(),
     });
 
     let attachments = Arc::new(terminal::Attachments::new(
@@ -381,7 +388,7 @@ fn run_host(
             started_at,
             aciddog_run_version: env!("CARGO_PKG_VERSION").to_string(),
             model: (!model.is_empty()).then(|| model.to_string()),
-            subscription: subscription.map(str::to_string),
+            subscription: subscription_ref.clone(),
             agent_name: agent_name.map(str::to_string),
             pinned,
             mail_worker,
@@ -535,8 +542,10 @@ fn run_host(
     if let Some(capture) = chat_log {
         capture.finish(status.exit_code() as i32);
     }
-    // Harness fully exited: sync refreshed tokens back into the subman
-    // store and drop the session dir (Drop covers the early-error paths).
+    // Harness fully exited: stop watching first (no sync may race the
+    // removal), then sync refreshed tokens back into the subman store and
+    // drop the session dir (Drop covers the early-error paths).
+    drop(sync_watcher);
     if let Some(mut session) = cred_session {
         session.finish();
     }

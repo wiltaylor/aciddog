@@ -22,6 +22,7 @@ pub fn list(dirs: &Dirs, provider: Option<ProviderId>, json: bool) -> Result<()>
                     "label": m.label,
                     "plan": m.plan,
                     "models": store::effective_models(m),
+                    "harnesses": store::effective_harnesses(m),
                     "created_at": m.created_at,
                     "last_used_at": m.last_used_at,
                 })
@@ -131,6 +132,66 @@ pub fn models(
     Ok(())
 }
 
+/// Show or replace the harnesses an account is enabled for. The provider's
+/// home harness is always kept in the list — its native credential files
+/// are the snapshot's source of truth.
+pub fn harnesses(
+    dirs: &Dirs,
+    provider: ProviderId,
+    name: &str,
+    set: &[String],
+    json: bool,
+) -> Result<()> {
+    if set.is_empty() {
+        let meta = store::load_meta(dirs, provider, name)?;
+        let harnesses = store::effective_harnesses(&meta);
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "provider": meta.provider, "name": meta.name, "harnesses": harnesses,
+                }))?
+            );
+        } else {
+            for h in harnesses {
+                println!("{h}");
+            }
+        }
+        return Ok(());
+    }
+
+    let supported = provider.harnesses();
+    if supported.is_empty() {
+        anyhow::bail!("{provider} has no harness CLIs");
+    }
+    for h in set {
+        if !supported.contains(&h.as_str()) {
+            anyhow::bail!(
+                "harness '{h}' does not support {provider} subscriptions (supported: {})",
+                supported.join(", ")
+            );
+        }
+    }
+    let home = provider.home_harness().expect("non-empty harness list");
+    let mut list: Vec<String> = vec![home.to_string()];
+    for h in set {
+        if !list.iter().any(|x| x == h) {
+            list.push(h.clone());
+        }
+    }
+    let _lock = store::lock(dirs)?;
+    let mut meta = store::load_meta(dirs, provider, name)?;
+    meta.harnesses = list;
+    store::save_meta(dirs, &meta)?;
+    println!(
+        "{} {} harnesses: {}",
+        provider,
+        name,
+        store::effective_harnesses(&meta).join(", ")
+    );
+    Ok(())
+}
+
 /// Scrape the models an account can run by driving its harness's /model
 /// picker through `aciddog-run discover models`. Entirely LOCK-FREE: the
 /// spawned session shells `subman materialize/collect`, which take the
@@ -139,7 +200,7 @@ pub fn models(
 pub fn run_discovery(dirs: &Dirs, id: ProviderId, name: &str) -> Result<Vec<String>> {
     store::validate_name(name)?;
     let harness = id
-        .harness()
+        .home_harness()
         .ok_or_else(|| anyhow::anyhow!("{id} has no harness CLI to discover models from"))?;
     store::load_meta(dirs, id, name)?;
 
@@ -279,7 +340,7 @@ pub fn remove(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
     // Per-subscription packages die with the account. Best-effort shell-out
     // (aciddog-pkg owns the overlay + its lockfile/state); on failure the
     // user gets the exact command to run.
-    if let Some(harness) = id.harness() {
+    if let Some(harness) = id.home_harness() {
         let overlay = dirs.pkg_overlay_dir(harness, name);
         if overlay.exists() {
             let purged = std::process::Command::new("aciddog-pkg")
@@ -296,12 +357,24 @@ pub fn remove(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
             }
         }
     }
+    let mut state_dirty = false;
     if was_active {
         state.active.remove(id.name());
-        store::save_state(dirs, &state)?;
+        state_dirty = true;
         eprintln!(
             "aciddog-subman: note: '{name}' was active — its live credential files are left in place and are now unmanaged"
         );
+    }
+    // Global pi/omp entries this account owned become unmanaged too.
+    for owners in state.harness_entries.values_mut() {
+        if owners.get(id.name()).map(String::as_str) == Some(name) {
+            owners.remove(id.name());
+            state_dirty = true;
+        }
+    }
+    state.harness_entries.retain(|_, owners| !owners.is_empty());
+    if state_dirty {
+        store::save_state(dirs, &state)?;
     }
     println!("removed {id}/{name}");
     Ok(())
@@ -323,7 +396,7 @@ pub fn rename(dirs: &Dirs, id: ProviderId, old: &str, new: &str) -> Result<()> {
     )?;
     // The overlay cannot be moved: its deploy state and hook commands record
     // absolute paths under the old account name.
-    if let Some(harness) = id.harness()
+    if let Some(harness) = id.home_harness()
         && dirs.pkg_overlay_dir(harness, old).exists()
     {
         eprintln!(
@@ -335,8 +408,18 @@ pub fn rename(dirs: &Dirs, id: ProviderId, old: &str, new: &str) -> Result<()> {
     meta.name = new.to_string();
     store::save_meta(dirs, &meta)?;
     let mut state = store::load_state(dirs)?;
+    let mut state_dirty = false;
     if store::active_name(&state, id) == Some(old) {
         state.active.insert(id.name().to_string(), new.to_string());
+        state_dirty = true;
+    }
+    for owners in state.harness_entries.values_mut() {
+        if owners.get(id.name()).map(String::as_str) == Some(old) {
+            owners.insert(id.name().to_string(), new.to_string());
+            state_dirty = true;
+        }
+    }
+    if state_dirty {
         store::save_state(dirs, &state)?;
     }
     println!("renamed {id}/{old} -> {id}/{new}");

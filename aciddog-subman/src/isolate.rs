@@ -26,27 +26,112 @@ use crate::swap;
 /// into the real config, so it gets a private copy instead.
 const CLAUDE_STATE_FILE: &str = ".claude.json";
 
-pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bool) -> Result<()> {
+/// Materialize an account's credentials for one harness.
+///
+/// Without `--harness` (legacy layout, kept for old aciddog-run binaries)
+/// the workspace root itself is the mini-home and must be empty. With
+/// `--harness h` the mini-home is the `<dir>/<h>/` subtree — the shared
+/// workspace may already hold other harnesses' subtrees, the runner's
+/// marker and its lease dir; only the subtree itself must not exist yet.
+pub fn materialize(
+    dirs: &Dirs,
+    id: ProviderId,
+    name: &str,
+    harness: Option<&str>,
+    dir: &Path,
+    json: bool,
+) -> Result<()> {
     store::validate_name(name)?;
-    let Some(spec) = isolation(id) else {
-        bail!(
+    // Isolation support is validated before the store is touched, so an
+    // unsupported provider fails the same way whether or not the account
+    // exists.
+    match harness {
+        None if isolation(id).is_none() => bail!(
             "per-session isolation is not supported for {id}{}",
             if id == ProviderId::Copilot {
                 " (no config-dir env var; use the global 'switch' instead)"
             } else {
                 ""
             }
-        );
-    };
+        ),
+        Some(h) if crate::harness::subtree(id, h).is_none() => {
+            bail!("harness '{h}' cannot be credential-isolated for {id}")
+        }
+        _ => {}
+    }
     let _lock = store::lock(dirs)?;
     if !store::account_exists(dirs, id, name) {
         bail!("no account '{name}' for provider {id} (see 'aciddog-subman list {id}')");
     }
 
-    ensure_private_dir(dir)?;
-    if std::fs::read_dir(dir)?.next().is_some() {
-        bail!("session dir {} is not empty", dir.display());
+    let (root, env_var, env_dir_rel) = match harness {
+        None => {
+            let spec = isolation(id).expect("checked above");
+            ensure_private_dir(dir)?;
+            if std::fs::read_dir(dir)?.next().is_some() {
+                bail!("session dir {} is not empty", dir.display());
+            }
+            (dir.to_path_buf(), spec.env_var, spec.config_rel)
+        }
+        Some(h) => {
+            let meta = store::load_meta(dirs, id, name)?;
+            if !store::effective_harnesses(&meta).iter().any(|x| x == h) {
+                bail!(
+                    "account {id}/{name} is not enabled for harness '{h}' \
+                     (see 'aciddog-subman harnesses {id} {name}')"
+                );
+            }
+            let spec = crate::harness::subtree(id, h).expect("checked above");
+            let root = dir.join(h);
+            if root.exists() {
+                bail!("harness subtree {} already exists", root.display());
+            }
+            ensure_private_dir(dir)?;
+            ensure_private_dir(&root)?;
+            (root, spec.env_var, spec.env_dir_rel)
+        }
+    };
+
+    let built = match harness {
+        Some("pi") => materialize_pi(dirs, id, name, &root),
+        Some("omp") => materialize_omp(dirs, id, name, &root),
+        // None or the home harness: the native symlink farm.
+        _ => materialize_home_native(dirs, id, name, &root),
+    };
+    if let Err(e) = built {
+        // A half-built subtree would block the retry ("already exists").
+        if harness.is_some() {
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        return Err(e);
     }
+
+    let mut meta = store::load_meta(dirs, id, name)?;
+    meta.last_used_at = store::now_iso();
+    store::save_meta(dirs, &meta)?;
+
+    let env_value = root.join(env_dir_rel).display().to_string();
+    if json {
+        let mut out = serde_json::json!({
+            "dir": dir.display().to_string(),
+            "env": { env_var: env_value },
+            "provider": id.name(),
+            "name": name,
+        });
+        if let Some(h) = harness {
+            out["harness"] = serde_json::json!(h);
+        }
+        println!("{}", serde_json::to_string_pretty(&out)?);
+    } else {
+        println!("{env_var}={env_value}");
+    }
+    Ok(())
+}
+
+/// The home harness's native config: symlink farm + private credential
+/// copies, rooted at `root` (the legacy workspace root, or `<ws>/<home>/`).
+fn materialize_home_native(dirs: &Dirs, id: ProviderId, name: &str, root: &Path) -> Result<()> {
+    let spec = isolation(id).expect("caller checked isolation support");
 
     // The credential rel-paths this provider owns — excluded from the farm.
     let cred_rels: Vec<String> = cred_paths(id)
@@ -70,9 +155,9 @@ pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bo
     // those files no longer reach the global config — acceptable, and only
     // for pairs that actually have sub packages.
     let real_cfg = dirs.home.join(spec.config_rel);
-    let session_cfg = dir.join(spec.config_rel);
+    let session_cfg = root.join(spec.config_rel);
     ensure_private_dir(&session_cfg)?;
-    let overlay_home = id.harness().map(|h| dirs.pkg_overlay_dir(h, name));
+    let overlay_home = id.home_harness().map(|h| dirs.pkg_overlay_dir(h, name));
     let overlay_cfg = overlay_home
         .as_ref()
         .map(|p| p.join(spec.config_rel))
@@ -127,7 +212,7 @@ pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bo
             );
         }
         for rel in stored {
-            store::copy_file_private(&files.join(&rel), &dir.join(&rel))?;
+            store::copy_file_private(&files.join(&rel), &root.join(&rel))?;
         }
     }
 
@@ -173,25 +258,85 @@ pub fn materialize(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path, json: bo
             }
         }
     }
+    Ok(())
+}
 
-    let mut meta = store::load_meta(dirs, id, name)?;
-    meta.last_used_at = store::now_iso();
-    store::save_meta(dirs, &meta)?;
+/// The snapshot's provider token, required for building pi/omp subtrees.
+fn snapshot_token(dirs: &Dirs, id: ProviderId, name: &str) -> Result<crate::harness::Token> {
+    let home = id.home_harness().expect("providers with subtrees have a home harness");
+    crate::harness::read_token(id, home, &store::files_dir(dirs, id, name))?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "account '{name}' has no stored {id} credentials; re-login with \
+             'aciddog-subman login {id} --name {name}'"
+        )
+    })
+}
 
-    let env_value = session_cfg.display().to_string();
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "dir": dir.display().to_string(),
-                "env": { spec.env_var: env_value },
-                "provider": id.name(),
-                "name": name,
-            }))?
-        );
-    } else {
-        println!("{}={env_value}", spec.env_var);
+/// pi subtree: symlink farm over the global agent dir (sessions, settings,
+/// models) with a PRIVATE auth.json — a copy of the global one when present
+/// (other providers' entries travel with the session), our provider's entry
+/// replaced by the account's token.
+fn materialize_pi(dirs: &Dirs, id: ProviderId, name: &str, root: &Path) -> Result<()> {
+    let token = snapshot_token(dirs, id, name)?;
+    let agent_rel = Path::new(".pi/agent");
+    let session_agent = root.join(agent_rel);
+    ensure_private_dir(&session_agent)?;
+    let real_agent = dirs.home.join(agent_rel);
+    if let Ok(entries) = std::fs::read_dir(&real_agent) {
+        for item in entries.flatten() {
+            let Some(entry_name) = item.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if entry_name == "auth.json"
+                || entry_name.starts_with("auth.json.")
+                || entry_name.ends_with(".subman-tmp")
+            {
+                continue;
+            }
+            std::os::unix::fs::symlink(item.path(), session_agent.join(&entry_name))
+                .with_context(|| format!("failed to link .pi/agent/{entry_name}"))?;
+        }
     }
+    let global_auth = real_agent.join("auth.json");
+    if global_auth.is_file() {
+        store::copy_file_private(&global_auth, &session_agent.join("auth.json"))?;
+    }
+    crate::harness::write_token(id, "pi", root, &token)?;
+    Ok(())
+}
+
+/// omp subtree: symlink farm over the global agent dir with a PRIVATE
+/// agent.db (sqlite-backup copy, scrubbed of our provider's rows before the
+/// account's token is inserted). No global db = omp has never run; its
+/// schema belongs to omp, so bail instead of inventing it.
+fn materialize_omp(dirs: &Dirs, id: ProviderId, name: &str, root: &Path) -> Result<()> {
+    let token = snapshot_token(dirs, id, name)?;
+    let agent_rel = Path::new(".omp/agent");
+    let real_agent = dirs.home.join(agent_rel);
+    let global_db = real_agent.join("agent.db");
+    if !global_db.is_file() {
+        bail!(
+            "{} does not exist — run omp once so it creates its database",
+            global_db.display()
+        );
+    }
+    let session_agent = root.join(agent_rel);
+    ensure_private_dir(&session_agent)?;
+    if let Ok(entries) = std::fs::read_dir(&real_agent) {
+        for item in entries.flatten() {
+            let Some(entry_name) = item.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if entry_name.starts_with("agent.db") || entry_name.ends_with(".subman-tmp") {
+                continue;
+            }
+            std::os::unix::fs::symlink(item.path(), session_agent.join(&entry_name))
+                .with_context(|| format!("failed to link .omp/agent/{entry_name}"))?;
+        }
+    }
+    crate::harness::omp::copy_db(&global_db, &session_agent.join("agent.db"))?;
+    crate::harness::omp::delete_provider_rows(root, id)?;
+    crate::harness::write_token(id, "omp", root, &token)?;
     Ok(())
 }
 
@@ -330,8 +475,47 @@ fn patch_claude_identity(dirs: &Dirs, name: &str, state_path: &Path) -> Result<(
     store::write_private(state_path, serde_json::to_string(&state)?.as_bytes())
 }
 
-pub fn collect(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path) -> Result<()> {
+/// Collect refreshed credentials from a session workspace back into the
+/// account snapshot (and the live home copy when the account is active).
+/// `--harness` selects a `<dir>/<h>/` subtree; pi/omp collect token-level
+/// via the adapters, the home harness copies its native files whole.
+pub fn collect(dirs: &Dirs, id: ProviderId, name: &str, harness: Option<&str>, dir: &Path) -> Result<()> {
     store::validate_name(name)?;
+    match harness {
+        None => collect_home_native(dirs, id, name, dir),
+        Some(h) if Some(h) == id.home_harness() => {
+            collect_home_native(dirs, id, name, &dir.join(h))
+        }
+        Some(h @ ("pi" | "omp")) => {
+            if crate::harness::subtree(id, h).is_none() {
+                bail!("harness '{h}' cannot be credential-isolated for {id}");
+            }
+            let _lock = store::lock(dirs)?;
+            let mut meta = store::load_meta(dirs, id, name)?;
+            let root = dir.join(h);
+            let Some(token) = crate::harness::read_token(id, h, &root)? else {
+                eprintln!(
+                    "aciddog-subman: warning: no {id} credentials in {}; keeping the stored snapshot",
+                    root.display()
+                );
+                return Ok(());
+            };
+            let home = id.home_harness().expect("pi/omp providers have a home harness");
+            crate::harness::write_token(id, home, &store::files_dir(dirs, id, name), &token)?;
+            let state = store::load_state(dirs)?;
+            if store::active_name(&state, id) == Some(name) {
+                crate::harness::write_token(id, home, &dirs.home, &token)?;
+            }
+            meta.last_used_at = store::now_iso();
+            store::save_meta(dirs, &meta)?;
+            println!("collected {id}/{name} credentials from {}", root.display());
+            Ok(())
+        }
+        Some(h) => bail!("harness '{h}' cannot be credential-isolated for {id}"),
+    }
+}
+
+fn collect_home_native(dirs: &Dirs, id: ProviderId, name: &str, dir: &Path) -> Result<()> {
     if isolation(id).is_none() {
         bail!("per-session isolation is not supported for {id}");
     }

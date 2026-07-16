@@ -112,6 +112,101 @@ pub fn sync_back(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
             store::copy_file_private(&dirs.home.join(&rel), &files.join(&rel))?;
         }
     }
+
+    // Global pi/omp entries subman wrote for this account refresh
+    // independently of the home-native files; a fresher token there wins
+    // the snapshot. (Missing meta = mid-import: no owned entries yet.)
+    let Some(home) = id.home_harness() else {
+        return Ok(());
+    };
+    let Ok(meta) = store::load_meta(dirs, id, name) else {
+        return Ok(());
+    };
+    let state = store::load_state(dirs)?;
+    let snapshot = crate::harness::read_token(id, home, &files).ok().flatten();
+    let mut best = snapshot.clone();
+    for h in store::effective_harnesses(&meta) {
+        if h == home || crate::harness::subtree(id, &h).is_none() {
+            continue;
+        }
+        let owned = state
+            .harness_entries
+            .get(&h)
+            .and_then(|m| m.get(id.name()))
+            .map(String::as_str)
+            == Some(name);
+        if !owned {
+            continue;
+        }
+        if let Ok(Some(t)) = crate::harness::read_token(id, &h, &dirs.home)
+            && t.expires_ms.unwrap_or(0)
+                > best.as_ref().and_then(|b| b.expires_ms).unwrap_or(i64::MIN)
+        {
+            best = Some(t);
+        }
+    }
+    if let Some(best) = best
+        && snapshot.as_ref() != Some(&best)
+    {
+        crate::harness::write_token(id, home, &files, &best)?;
+    }
+    Ok(())
+}
+
+/// Push the (new) active account's token into the global pi/omp stores for
+/// every harness it is enabled on. Entries subman did not write (the user's
+/// own logins) are never overwritten — warn and skip; ownership is recorded
+/// in `state.harness_entries`.
+fn fan_out(dirs: &Dirs, id: ProviderId, name: &str, state: &mut store::State) -> Result<()> {
+    let Some(home) = id.home_harness() else {
+        return Ok(());
+    };
+    let meta = store::load_meta(dirs, id, name)?;
+    let token = crate::harness::read_token(id, home, &store::files_dir(dirs, id, name))?;
+    let Some(token) = token else {
+        return Ok(());
+    };
+    for h in store::effective_harnesses(&meta) {
+        if h == home {
+            continue;
+        }
+        let Some(spec) = crate::harness::subtree(id, &h) else {
+            continue;
+        };
+        // Never conjure a store the harness hasn't created: an absent agent
+        // dir means the tool isn't installed/used on this machine.
+        if !dirs.home.join(spec.env_dir_rel).exists() {
+            continue;
+        }
+        let owned = state
+            .harness_entries
+            .get(&h)
+            .and_then(|m| m.get(id.name()))
+            .is_some();
+        let existing = crate::harness::read_token(id, &h, &dirs.home).unwrap_or_else(|e| {
+            eprintln!("aciddog-subman: warning: unreadable global {h} entry: {e:#}");
+            None
+        });
+        if existing.is_some() && !owned {
+            eprintln!(
+                "aciddog-subman: warning: {h} has its own {id} login, which subman did not \
+                 write; leaving it alone (log out of {h} to let subman manage it)"
+            );
+            continue;
+        }
+        match crate::harness::write_token(id, &h, &dirs.home, &token) {
+            Ok(_) => {
+                state
+                    .harness_entries
+                    .entry(h.clone())
+                    .or_default()
+                    .insert(id.name().to_string(), name.to_string());
+            }
+            Err(e) => eprintln!(
+                "aciddog-subman: warning: could not write the {id} token into {h}: {e:#}"
+            ),
+        }
+    }
     Ok(())
 }
 
@@ -143,25 +238,24 @@ pub fn restore(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Warn (or, with `strict`, fail) when an aciddog-run session for this
-/// provider's harness is live: it can refresh tokens mid-swap.
+/// Warn (or, with `strict`, fail) when an aciddog-run session for any of
+/// this provider's harnesses is live: it can refresh tokens mid-swap.
 pub fn check_live_sessions(dirs: &Dirs, id: ProviderId, strict: bool) -> Result<()> {
-    let Some(harness) = id.harness() else {
-        return Ok(());
-    };
-    let live = live_sessions(&dirs.run_runtime(), harness);
-    if live.is_empty() {
-        return Ok(());
+    for harness in id.harnesses() {
+        let live = live_sessions(&dirs.run_runtime(), harness);
+        if live.is_empty() {
+            continue;
+        }
+        let pids: Vec<String> = live.iter().map(|p| p.to_string()).collect();
+        let msg = format!(
+            "a {harness} session is running (aciddog-run pid {}); it may refresh tokens during the swap",
+            pids.join(", ")
+        );
+        if strict {
+            anyhow::bail!("{msg} (--strict)");
+        }
+        eprintln!("aciddog-subman: warning: {msg}");
     }
-    let pids: Vec<String> = live.iter().map(|p| p.to_string()).collect();
-    let msg = format!(
-        "a {harness} session is running (aciddog-run pid {}); it may refresh tokens during the swap",
-        pids.join(", ")
-    );
-    if strict {
-        anyhow::bail!("{msg} (--strict)");
-    }
-    eprintln!("aciddog-subman: warning: {msg}");
     Ok(())
 }
 
@@ -229,6 +323,9 @@ pub fn switch(dirs: &Dirs, id: ProviderId, name: &str, strict: bool) -> Result<(
     }
 
     state.active.insert(id.name().to_string(), name.to_string());
+    if let Err(e) = fan_out(dirs, id, name, &mut state) {
+        eprintln!("aciddog-subman: warning: pi/omp fan-out failed: {e:#}");
+    }
     store::save_state(dirs, &state)?;
     let mut meta = store::load_meta(dirs, id, name)?;
     meta.last_used_at = store::now_iso();
@@ -275,6 +372,7 @@ pub fn import(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            harnesses: Vec::new(),
             created_at: now.clone(),
             last_used_at: now,
             label,
@@ -384,6 +482,7 @@ mod tests {
                 name: name.into(),
                 provider: "claude".into(),
                 models: Vec::new(),
+                harnesses: Vec::new(),
                 created_at: now.clone(),
                 last_used_at: now,
                 label: None,
@@ -555,7 +654,7 @@ mod tests {
 
         // A session pinned to "a" gets a's token AND a's identity.
         let session = tmp.path().join("session");
-        crate::isolate::materialize(&d, ProviderId::Claude, "a", &session, false).unwrap();
+        crate::isolate::materialize(&d, ProviderId::Claude, "a", None, &session, false).unwrap();
         assert_eq!(
             std::fs::read_to_string(session.join(".claude/.credentials.json")).unwrap(),
             "TOKEN-A"
@@ -631,7 +730,7 @@ mod tests {
         make_account(&d, "b", r#"{"claudeAiOauth":{"accessToken":"sk-test-b"}}"#);
 
         let session = tmp.path().join("session");
-        crate::isolate::materialize(&d, ProviderId::Claude, "b", &session, false).unwrap();
+        crate::isolate::materialize(&d, ProviderId::Claude, "b", None, &session, false).unwrap();
         unsafe { std::env::remove_var("ACIDDOG_SUBMAN_CLAUDE_PROFILE_URL") };
 
         let identity: serde_json::Value = serde_json::from_slice(
