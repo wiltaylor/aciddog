@@ -1092,13 +1092,55 @@ fn materialize_omp_copies_db_and_requires_it() {
 
     let ws = tmp.path().join("ws");
 
-    // No global omp db: the schema belongs to omp, so materialize refuses.
+    // No global omp db and no omp binary: the schema belongs to omp, so
+    // materialize refuses (the auto-init shell-out finds nothing to run).
     cmd(&tmp)
+        .env("ACIDDOG_SUBMAN_OMP_BIN", tmp.path().join("no-such-omp"))
         .args(["materialize", "claude", "work", "--harness", "omp", "--dir"])
         .arg(&ws)
         .assert()
         .failure()
         .stderr(predicates::str::contains("run omp once"));
+
+    // With an omp that initializes its own db on first use, materialize
+    // auto-creates it instead of failing. The stub copies a pre-built
+    // template db, standing in for omp's own schema creation.
+    let template = tmp.path().join("template.db");
+    let conn = rusqlite::Connection::open(&template).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE auth_credentials (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider TEXT NOT NULL,
+            credential_type TEXT NOT NULL,
+            data TEXT NOT NULL,
+            disabled_cause TEXT DEFAULT NULL,
+            identity_key TEXT DEFAULT NULL,
+            created_at INTEGER,
+            updated_at INTEGER
+        );
+        CREATE TABLE auth_schema_version (version INTEGER NOT NULL);
+        INSERT INTO auth_schema_version VALUES (5);",
+    )
+    .unwrap();
+    drop(conn);
+    let fake_omp = tmp.path().join("fake-omp.sh");
+    std::fs::write(
+        &fake_omp,
+        format!(
+            "#!/bin/sh\nmkdir -p \"$HOME/.omp/agent\"\ncp {} \"$HOME/.omp/agent/agent.db\"\n",
+            template.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_omp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    cmd(&tmp)
+        .env("ACIDDOG_SUBMAN_OMP_BIN", &fake_omp)
+        .args(["materialize", "claude", "work", "--harness", "omp", "--json", "--dir"])
+        .arg(&ws)
+        .assert()
+        .success();
+    std::fs::remove_dir_all(&ws).unwrap();
+    std::fs::remove_dir_all(tmp.path().join("home/.omp")).unwrap();
 
     // Seed a global omp db (omp's auth schema) with a foreign zai row.
     let global_db = tmp.path().join("home/.omp/agent/agent.db");

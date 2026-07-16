@@ -1095,3 +1095,49 @@ fn discover_models_fails_loud_when_never_ready() {
         "discovery session survived the failure"
     );
 }
+
+/// A startup failure inside the detached session host surfaces the child's
+/// actual error on the caller's stderr — not just a pointer at runner.log.
+/// (Regression: "run omp once so it creates its database" was invisible to
+/// the bridge, which only saw "failed during startup".)
+#[test]
+fn detach_startup_failure_quotes_the_child_error() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let base = tmp.path();
+    for sub in ["rt", "cfg", "cache", "data", "state"] {
+        std::fs::create_dir_all(base.join(sub)).unwrap();
+    }
+    // Stub subman whose materialize always refuses with a distinctive reason.
+    let stub = base.join("subman.sh");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\nif [ \"$1\" = materialize ]; then\n  echo 'aciddog-subman: error: agent.db missing — run omp once first' >&2\n  exit 1\nfi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    cmd.args(["run", "--detach", "--subscription", "alt", "claude"])
+        .stdin(std::process::Stdio::null());
+    for (key, sub) in [
+        ("ACIDDOG_RUN_RUNTIME_DIR", "rt"),
+        ("ACIDDOG_RUN_CONFIG_DIR", "cfg"),
+        ("ACIDDOG_RUN_CACHE_DIR", "cache"),
+        ("ACIDDOG_RUN_DATA_DIR", "data"),
+        ("ACIDDOG_RUN_STATE_DIR", "state"),
+    ] {
+        cmd.env(key, base.join(sub));
+    }
+    cmd.env("ACIDDOG_RUN_SUBMAN_BIN", &stub);
+    let output = cmd.output().expect("run --detach");
+    assert!(!output.status.success(), "materialize failure must fail the spawn");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("run omp once first"),
+        "child's error not surfaced: {stderr}"
+    );
+    assert!(
+        !stderr.contains("failed during startup (see"),
+        "should quote the reason, not point at the log: {stderr}"
+    );
+}

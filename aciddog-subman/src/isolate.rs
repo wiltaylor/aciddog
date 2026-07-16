@@ -315,6 +315,10 @@ fn materialize_omp(dirs: &Dirs, id: ProviderId, name: &str, root: &Path) -> Resu
     let real_agent = dirs.home.join(agent_rel);
     let global_db = real_agent.join("agent.db");
     if !global_db.is_file() {
+        // First use of omp on this machine: let omp create its own db.
+        crate::harness::omp::init_global_db(&dirs.home);
+    }
+    if !global_db.is_file() {
         bail!(
             "{} does not exist — run omp once so it creates its database",
             global_db.display()

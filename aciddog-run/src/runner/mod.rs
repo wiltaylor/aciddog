@@ -68,6 +68,10 @@ pub fn run_session(params: &RunParams, config: &Config, dirs: &Dirs) -> Result<i
     dirs.ensure_runtime()
         .context("failed to create runtime dir")?;
     let initial_size = term::size();
+    // The child's stderr lands in the shared log after daemonize; remember
+    // where the log ends now so a startup failure can quote the child's own
+    // error instead of pointing at the file.
+    let log_offset = std::fs::metadata(dirs.log_file()).map(|m| m.len()).unwrap_or(0);
     let mut ready_pipe = [0; 2];
     if unsafe { libc::pipe(ready_pipe.as_mut_ptr()) } < 0 {
         return Err(std::io::Error::last_os_error()).context("failed to create readiness pipe");
@@ -96,11 +100,16 @@ pub fn run_session(params: &RunParams, config: &Config, dirs: &Dirs) -> Result<i
         unsafe { libc::close(ready_pipe[0]) };
         if read != 1 || status != b'R' {
             let mut child_status = 0;
+            // waitpid first: the child prints its error on the way out, so
+            // after it is reaped the log tail is complete.
             unsafe { libc::waitpid(pid, &mut child_status, 0) };
-            anyhow::bail!(
-                "session host {pid} failed during startup (see {})",
-                dirs.log_file().display()
-            );
+            match child_error(&dirs.log_file(), log_offset) {
+                Some(reason) => anyhow::bail!("{reason}"),
+                None => anyhow::bail!(
+                    "session host {pid} failed during startup (see {})",
+                    dirs.log_file().display()
+                ),
+            }
         }
         if params.detach {
             // The readiness byte arrives after the socket binds, so the
@@ -550,6 +559,23 @@ fn run_host(
         session.finish();
     }
     Ok(status.exit_code() as i32)
+}
+
+/// The failed child's own error, from the bytes it appended to the shared
+/// log (main.rs prints `aciddog-run: error: …` to the daemonized stderr on
+/// the way out). Reading from the pre-fork offset keeps concurrent
+/// sessions' lines and stale failures out of the answer.
+fn child_error(log: &std::path::Path, offset: u64) -> Option<String> {
+    use std::io::{Read, Seek};
+    let mut file = std::fs::File::open(log).ok()?;
+    file.seek(std::io::SeekFrom::Start(offset)).ok()?;
+    let mut appended = String::new();
+    file.take(64 * 1024).read_to_string(&mut appended).ok()?;
+    appended
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("aciddog-run: error: "))
+        .map(str::to_string)
 }
 
 fn daemonize_stdio(dirs: &Dirs) -> Result<()> {

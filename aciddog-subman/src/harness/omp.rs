@@ -135,6 +135,41 @@ pub fn write(id: ProviderId, root: &Path, tok: &Token) -> Result<bool> {
     Ok(changed)
 }
 
+/// Best-effort creation of omp's global database by running a cheap omp
+/// subcommand — the schema is omp's (versioned in `auth_schema_version`),
+/// so omp must create it, never subman. `omp auth` opens the credential
+/// store (creating the db) and exits. Missing binary, failure, or a hang
+/// (killed after a grace period) just means the db stays absent and the
+/// caller reports it.
+pub fn init_global_db(home: &Path) {
+    let bin = std::env::var("ACIDDOG_SUBMAN_OMP_BIN").unwrap_or_else(|_| "omp".into());
+    let Ok(mut child) = std::process::Command::new(bin)
+        .arg("auth")
+        .env("HOME", home)
+        .env_remove("PI_CODING_AGENT_DIR")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
 /// Copy an agent.db safely while omp may be writing it (sqlite backup API,
 /// not fs::copy — a raw copy of a WAL db mid-write can be corrupt).
 pub fn copy_db(src: &Path, dst: &Path) -> Result<()> {
