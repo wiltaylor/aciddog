@@ -191,6 +191,46 @@ fn run_host(
         crate::system_prompt::validate_supported(harness, prompt.mode)?;
     }
     let hooks_wanted = overrides.and_then(|h| h.hooks).unwrap_or(true);
+
+    let mut envs = vec![
+        ("ACIDDOG_RUN".to_string(), "1".to_string()),
+        (
+            "ACIDDOG_RUN_SOCKET".to_string(),
+            socket_path.display().to_string(),
+        ),
+        ("ACIDDOG_RUN_SESSION".to_string(), pid.to_string()),
+    ];
+    // Headless spawns (bridge/task daemon) have no TERM, and harnesses read
+    // it once at startup to decide on color — the emulator and every attach
+    // client speak 256color, so guarantee it.
+    if std::env::var("TERM").map_or(true, |t| t.is_empty() || t == "dumb") {
+        envs.push(("TERM".to_string(), "xterm-256color".to_string()));
+    }
+    // Per-session credential isolation, resolved BEFORE the launch plan:
+    // pi/omp handlers scope model resolution to the subscription's provider.
+    // The sweep first reclaims dirs left behind by killed hosts.
+    creds::sweep(dirs);
+    let mut cred_session = None;
+    let mut subscription_ref = subscription.map(str::to_string);
+    let mut subscription_provider = String::new();
+    if let Some(spec) = subscription
+        && !creds::isolated_providers(harness).is_empty()
+    {
+        let (provider, name) = creds::resolve_subscription(harness, spec)?;
+        // Session metadata carries the resolved qualified form, so badges
+        // and `sessions --json` stay unambiguous for pi/omp.
+        subscription_ref = Some(format!("{provider}/{name}"));
+        // Multi-provider harnesses need model refs scoped to the provider.
+        if matches!(harness, "pi" | "omp") {
+            subscription_provider = creds::pi_provider_key(&provider).to_string();
+        }
+        let (session, cred_env) = creds::materialize(dirs, harness, &provider, &name, pid)?;
+        envs.extend(cred_env);
+        cred_session = Some(session);
+    }
+    // Live cross-harness token propagation for the session's workspace.
+    let sync_watcher = cred_session.as_ref().and_then(creds::spawn_watcher);
+
     let launch_ctx = state::adapter::LaunchCtx {
         socket_path: &socket_path,
         cache_dir: &dirs.ext_cache(),
@@ -208,6 +248,7 @@ fn run_host(
             .unwrap_or(crate::system_prompt::SystemPromptMode::Append),
         task_session: task_activation.is_some(),
         disabled_tools,
+        subscription_provider: &subscription_provider,
     };
     let plan = if hooks_wanted {
         adapter.prepare_launch(&launch_ctx)?
@@ -217,40 +258,6 @@ fn run_host(
     };
 
     let (rows, cols) = initial_size;
-
-    let mut envs = vec![
-        ("ACIDDOG_RUN".to_string(), "1".to_string()),
-        (
-            "ACIDDOG_RUN_SOCKET".to_string(),
-            socket_path.display().to_string(),
-        ),
-        ("ACIDDOG_RUN_SESSION".to_string(), pid.to_string()),
-    ];
-    // Headless spawns (bridge/task daemon) have no TERM, and harnesses read
-    // it once at startup to decide on color — the emulator and every attach
-    // client speak 256color, so guarantee it.
-    if std::env::var("TERM").map_or(true, |t| t.is_empty() || t == "dumb") {
-        envs.push(("TERM".to_string(), "xterm-256color".to_string()));
-    }
-    // Per-session credential isolation: materialize the chosen subman
-    // account into a private config dir and point the harness at it via
-    // env. The sweep first reclaims dirs left behind by killed hosts.
-    creds::sweep(dirs);
-    let mut cred_session = None;
-    let mut subscription_ref = subscription.map(str::to_string);
-    if let Some(spec) = subscription
-        && !creds::isolated_providers(harness).is_empty()
-    {
-        let (provider, name) = creds::resolve_subscription(harness, spec)?;
-        // Session metadata carries the resolved qualified form, so badges
-        // and `sessions --json` stay unambiguous for pi/omp.
-        subscription_ref = Some(format!("{provider}/{name}"));
-        let (session, cred_env) = creds::materialize(dirs, harness, &provider, &name, pid)?;
-        envs.extend(cred_env);
-        cred_session = Some(session);
-    }
-    // Live cross-harness token propagation for the session's workspace.
-    let sync_watcher = cred_session.as_ref().and_then(creds::spawn_watcher);
     envs.extend(plan.extra_env.iter().cloned());
 
     // aciddog-task integration: resolve the agent identity and register

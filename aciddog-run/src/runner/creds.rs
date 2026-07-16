@@ -118,6 +118,18 @@ pub fn resolve_subscription(harness: &str, spec: &str) -> Result<(String, String
     }
 }
 
+/// The provider id pi/omp key their credentials and models by. Mirrors
+/// aciddog-subman's `harness::pi_provider_key` — keep the two in sync.
+pub fn pi_provider_key(provider: &str) -> &'static str {
+    match provider {
+        "claude" => "anthropic",
+        "openai" => "openai-codex",
+        "copilot" => "github-copilot",
+        "zai" => "zai",
+        _ => "",
+    }
+}
+
 pub fn creds_root(dirs: &Dirs) -> PathBuf {
     dirs.runtime.join("creds")
 }

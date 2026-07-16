@@ -31,6 +31,10 @@ pub struct Launch {
     pub task_session: bool,
     /// Tool ids to disable, mapped to the harness's own mechanism.
     pub disabled_tools: Vec<String>,
+    /// pi-ecosystem provider id of the session's subscription ("anthropic",
+    /// "openai-codex", …); "" = none. pi/omp handlers qualify `--model` and
+    /// scope `--models` with it.
+    pub subscription_provider: String,
 }
 
 impl From<&LaunchCtx<'_>> for Launch {
@@ -46,6 +50,7 @@ impl From<&LaunchCtx<'_>> for Launch {
             system_prompt_mode: ctx.system_prompt_mode.as_str().to_string(),
             task_session: ctx.task_session,
             disabled_tools: ctx.disabled_tools.to_vec(),
+            subscription_provider: ctx.subscription_provider.to_string(),
         }
     }
 }

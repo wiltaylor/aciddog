@@ -128,6 +128,7 @@ mod tests {
             system_prompt_mode: "append".into(),
             task_session: false,
             disabled_tools: vec![],
+            subscription_provider: String::new(),
         };
         let plan: Result<types::Plan, String> =
             vm.call_unit(&unit, "prepare_launch", (launch,)).unwrap();

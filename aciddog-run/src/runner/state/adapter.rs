@@ -31,6 +31,12 @@ pub struct LaunchCtx<'a> {
     pub task_session: bool,
     /// Tool ids to disable, mapped per harness by the handler.
     pub disabled_tools: &'a [String],
+    /// The pi-ecosystem provider id of the session's subscription
+    /// ("anthropic" | "openai-codex" | "github-copilot" | "zai"); "" = no
+    /// subscription or a harness with its own single provider. pi/omp
+    /// handlers scope model resolution to it — bare model ids would
+    /// otherwise resolve credential-blind across every provider.
+    pub subscription_provider: &'a str,
 }
 
 #[derive(Debug)]

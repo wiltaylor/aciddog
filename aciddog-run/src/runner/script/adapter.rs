@@ -156,6 +156,7 @@ mod tests {
             system_prompt_mode: crate::system_prompt::SystemPromptMode::Append,
             task_session: false,
             disabled_tools: &[],
+            subscription_provider: "",
         }
     }
 
@@ -182,6 +183,7 @@ mod tests {
             system_prompt_mode: crate::system_prompt::SystemPromptMode::Append,
             task_session: false,
             disabled_tools: &[],
+            subscription_provider: "",
         };
         HarnessAdapter::prepare_launch(adapter, &ctx).unwrap()
     }
@@ -211,6 +213,7 @@ mod tests {
             system_prompt_mode: mode,
             task_session: false,
             disabled_tools: &[],
+            subscription_provider: "",
         };
         HarnessAdapter::prepare_launch(adapter, &ctx).unwrap()
     }
@@ -297,7 +300,7 @@ mod tests {
 
     #[test]
     fn explicit_harness_system_prompt_arguments_win() {
-        use crate::system_prompt::SystemPromptMode::{Append, Replace};
+        use crate::system_prompt::SystemPromptMode::Append;
 
         let tmp = tempfile::tempdir().unwrap();
         for name in ["claude", "pi", "omp"] {
@@ -778,5 +781,64 @@ mod tests {
 
         let p = plan(&embedded("omp"), tmp.path(), tmp.path(), &[]);
         assert_eq!(p.args[0], "--hook");
+    }
+
+    /// Plan with a subscription provider set (pi/omp model scoping).
+    fn plan_sub(
+        adapter: &ScriptAdapter,
+        home: &Path,
+        args: &[String],
+        model: &str,
+        provider: &str,
+    ) -> LaunchPlan {
+        let ctx = LaunchCtx {
+            socket_path: Path::new("/tmp/aciddog-run-test.sock"),
+            cache_dir: home,
+            home,
+            user_args: args,
+            model,
+            prompt: "",
+            system_prompt: "",
+            system_prompt_mode: crate::system_prompt::SystemPromptMode::Append,
+            task_session: false,
+            disabled_tools: &[],
+            subscription_provider: provider,
+        };
+        HarnessAdapter::prepare_launch(adapter, &ctx).unwrap()
+    }
+
+    #[test]
+    fn pi_and_omp_scope_models_to_the_subscription_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["pi", "omp"] {
+            // Bare model ids get provider-qualified: they would otherwise
+            // resolve credential-blind across every provider the tool knows.
+            let p = plan_sub(&embedded(name), tmp.path(), &[], "gpt-5.6-luna", "openai-codex");
+            let i = p.args.iter().position(|a| a == "--model").unwrap();
+            assert_eq!(p.args[i + 1], "openai-codex/gpt-5.6-luna", "{name}");
+
+            // Already-qualified ids pass through untouched.
+            let p = plan_sub(&embedded(name), tmp.path(), &[], "zai/glm-5.2", "anthropic");
+            let i = p.args.iter().position(|a| a == "--model").unwrap();
+            assert_eq!(p.args[i + 1], "zai/glm-5.2", "{name}");
+
+            // No model: nothing injected — pi/omp's own startup default is
+            // credential-aware, and the workspace only carries the
+            // subscription's OAuth token.
+            let p = plan_sub(&embedded(name), tmp.path(), &[], "", "anthropic");
+            assert!(!p.args.iter().any(|a| a.starts_with("--model")), "{name}");
+
+            // User model flags win.
+            let user = vec!["--model".to_string(), "user-pick".to_string()];
+            let p = plan_sub(&embedded(name), tmp.path(), &user, "other", "anthropic");
+            assert_eq!(p.args.iter().filter(|a| *a == "--model").count(), 1, "{name}");
+            let i = p.args.iter().position(|a| a == "--model").unwrap();
+            assert_eq!(p.args[i + 1], "user-pick", "{name}");
+
+            // No subscription: bare model stays bare (single-login flow).
+            let p = plan_sub(&embedded(name), tmp.path(), &[], "m1", "");
+            let i = p.args.iter().position(|a| a == "--model").unwrap();
+            assert_eq!(p.args[i + 1], "m1", "{name}");
+        }
     }
 }

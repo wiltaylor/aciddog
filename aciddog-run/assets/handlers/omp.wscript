@@ -40,11 +40,19 @@ fn has_flag(args: List[string], flags: List[string]) -> bool {
 fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
     let ext = harness::materialize_asset(ctx.cache_dir, "pi-state.ts")?
     let args = ["--hook", ext].concat(ctx.user_args)
-    // `run --model`: omp takes --model; user args win.
+    // `run --model`: omp takes --model; user args win. A subscription pins
+    // the provider — a bare model id would resolve credential-blind across
+    // every provider omp knows (`gpt-5.6-luna` hits the API-key `openai`
+    // provider, not the codex subscription), so qualify it. No model at all
+    // is fine: omp's own default is credential-aware.
     if ctx.model != "" {
-        if !has_flag(args, ["--model"]) {
+        if !has_flag(args, ["--model", "--provider"]) {
             args.push("--model")
-            args.push(ctx.model)
+            if ctx.subscription_provider != "" && !ctx.model.contains("/") {
+                args.push(ctx.subscription_provider + "/" + ctx.model)
+            } else {
+                args.push(ctx.model)
+            }
         }
     }
     if ctx.system_prompt != "" {

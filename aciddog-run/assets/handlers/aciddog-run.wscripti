@@ -13,6 +13,7 @@ struct Launch {
     system_prompt_mode: string,
     task_session: bool,
     disabled_tools: List[string],
+    subscription_provider: string,
 }
 
 struct EnvVar {
