@@ -75,6 +75,9 @@ pub struct Workspace {
     /// Packages declared in workspace.wcl — desired state, converged by the
     /// bridge's package sync (boot reconcile + on-edit + manual).
     pub packages: Vec<crate::workspace_store::PackageDecl>,
+    /// Test definitions declared in workspace.wcl; kept in the snapshot so
+    /// the Tests section renders them without extra fetches.
+    pub tests: Vec<crate::workspace_store::TestDef>,
     /// Names of leader agent definitions (`leader = true` in workspace.wcl);
     /// kept in the snapshot so the sidebar lists them without extra fetches.
     pub leaders: Vec<String>,
@@ -336,6 +339,7 @@ impl Sessions {
                         ws.root,
                         ws.repos,
                         ws.packages,
+                        ws.tests,
                         crate::workspace_store::leader_names(&ws.agents),
                     ) {
                         tracing::warn!("load workspace: {e}");
@@ -375,6 +379,7 @@ impl Sessions {
                     ws.root,
                     ws.repos,
                     ws.packages,
+                    ws.tests,
                     crate::workspace_store::leader_names(&ws.agents),
                 );
             }
@@ -394,9 +399,11 @@ impl Sessions {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_workspace(
         &self,
         ws_id: String,
@@ -404,6 +411,7 @@ impl Sessions {
         root: PathBuf,
         repos: Vec<crate::workspace_store::RepoDef>,
         packages: Vec<crate::workspace_store::PackageDecl>,
+        tests: Vec<crate::workspace_store::TestDef>,
         leaders: Vec<String>,
     ) -> Result<String, SessionError> {
         let (ws_id, tab_id) = {
@@ -423,6 +431,7 @@ impl Sessions {
                 root: root.display().to_string(),
                 repos,
                 packages,
+                tests,
                 leaders,
                 pkg_sync: None,
             });
@@ -614,6 +623,33 @@ impl Sessions {
             ws.packages = packages;
         }
         self.emit_state_changed("packages_changed");
+    }
+
+    /// Re-read the workspace's test definitions from workspace.wcl into the
+    /// snapshot and notify clients. Called after every test-def mutation.
+    pub fn refresh_workspace_tests(&self, id: &str) {
+        let Some(root) = self.workspace_root(id) else {
+            return;
+        };
+        let tests = if root.join("workspace.wcl").is_file() {
+            match crate::workspace_store::read(&root) {
+                Ok(ws) => ws.tests,
+                Err(e) => {
+                    tracing::warn!(workspace = %id, "refresh tests: {e:#}");
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        {
+            let mut s = self.state.lock().unwrap();
+            let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
+                return;
+            };
+            ws.tests = tests;
+        }
+        self.emit_state_changed("tests_changed");
     }
 
     /// Re-read the workspace's leader agent names from workspace.wcl into

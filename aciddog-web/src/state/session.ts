@@ -37,6 +37,7 @@ import type {
 } from '../api/types';
 import { layoutLeaves, withRatio } from './layout';
 import { taskman } from './taskman';
+import { testsStore } from './tests';
 
 export interface SessionState {
   connected: boolean;
@@ -450,6 +451,8 @@ export function createSessionStore() {
       // The bridge only publishes taskd availability *transitions*; after a
       // disconnect (bridge restart, sleep) this client may have missed one.
       void taskman.recheck();
+      // Test runs converge via events too — close the missed-event window.
+      testsStore.refetch();
     });
     socket.on('close', () => {
       // Connection dropped (or never opened). Show it — and if the token has
@@ -481,6 +484,9 @@ export function createSessionStore() {
     // Task-manager changes (kanban/mailboxes/agents): the taskman store owns
     // the debounced, kind-scoped refetch.
     socket.onEvent('task_changed', (data) => taskman.notifyTaskChanged(data));
+    // Test-runner changes: status transitions + live output chunks.
+    socket.onEvent('test_changed', (data) => testsStore.notifyTestChanged(data));
+    socket.onEvent('test_output', (data) => testsStore.notifyTestOutput(data));
     socket.onEvent('ui.open_url', revealFromHint);
     socket.onEvent('ui.open_desktop', revealFromHint);
     // Non-loopback urls: the bridge opens no pane — hand them to this

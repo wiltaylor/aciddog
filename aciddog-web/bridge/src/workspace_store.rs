@@ -116,6 +116,72 @@ pub struct ScriptDef {
     pub mailbox: bool,
 }
 
+pub const DEFAULT_TEST_TIMEOUT_SECS: u64 = 3600;
+
+fn default_test_timeout() -> u64 {
+    DEFAULT_TEST_TIMEOUT_SECS
+}
+
+/// A long-running test suite declared in `workspace.wcl` (e2e/UI tests not
+/// tied to a task — usually a justfile recipe):
+///
+/// ```wcl
+/// test "e2e-ui" {
+///   command = "just e2e"
+///   repo = "myapp"
+///   dir = "web"
+///   timeout = 5400
+///   env = ["HEADLESS=1"]
+///   environment {
+///     template = "e2e-runner"
+///     ttl_minutes = 120
+///   }
+/// }
+/// ```
+///
+/// Without `environment` the command runs on the host in the repo's main
+/// checkout (`repo`/`dir` pick the cwd; absent = workspace root). With it,
+/// the bridge creates an ephemeral environment from the template and runs the
+/// command inside — `repo`/`dir` don't apply there, but the repo's url is
+/// exported as `ACIDDOG_TEST_REPO_URL` so the command can clone.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TestDef {
+    pub name: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(default = "default_test_timeout")]
+    pub timeout_secs: u64,
+    /// `KEY=VALUE` pairs exported before the command runs.
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<TestEnvRef>,
+}
+
+/// The ephemeral-environment binding of a test definition.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TestEnvRef {
+    pub template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_minutes: Option<u64>,
+}
+
+/// An `env` entry: `KEY=VALUE` with a POSIX identifier key (structurally
+/// excludes option injection and whitespace keys).
+pub(crate) fn valid_env_pair(s: &str) -> bool {
+    s.split_once('=').is_some_and(|(key, _)| {
+        !key.is_empty()
+            && key
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
 /// An inbound webhook declared in `workspace.wcl`:
 ///
 /// ```wcl
@@ -254,6 +320,7 @@ pub struct StoredWorkspace {
     pub root: PathBuf,
     pub agents: Vec<AgentDef>,
     pub scripts: Vec<ScriptDef>,
+    pub tests: Vec<TestDef>,
     pub vaults: Vec<VaultDef>,
     pub repos: Vec<RepoDef>,
     pub packages: Vec<PackageDecl>,
@@ -324,6 +391,7 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
         root: root.to_path_buf(),
         agents: read_agents(&doc, &config),
         scripts: read_scripts(&doc, &config),
+        tests: read_tests(&doc, &config),
         vaults: read_vaults(&doc, &config),
         repos: read_repos(&doc, &config),
         packages: read_packages(&doc, &config),
@@ -405,6 +473,105 @@ fn read_scripts(doc: &Document, config: &Path) -> Vec<ScriptDef> {
         });
     }
     scripts
+}
+
+/// Parse the top-level `test "<name>" { … }` blocks. Same leniency contract
+/// as `read_scripts`: an invalid block warns and is skipped.
+fn read_tests(doc: &Document, config: &Path) -> Vec<TestDef> {
+    let mut tests: Vec<TestDef> = Vec::new();
+    for block in doc.blocks().filter(|b| b.kind() == "test") {
+        let Some(name) = block
+            .labels()
+            .ok()
+            .and_then(|labels| labels.into_iter().next())
+            .as_ref()
+            .and_then(as_string)
+        else {
+            tracing::warn!(path = %config.display(), "skipping test block without a name label");
+            continue;
+        };
+        if !valid_slug(&name) || tests.iter().any(|t| t.name == name) {
+            tracing::warn!(path = %config.display(), test = %name, "skipping invalid or duplicate test definition");
+            continue;
+        }
+        let field = |key: &str| {
+            block
+                .field(key)
+                .and_then(|f| f.value().ok())
+                .and_then(as_string)
+        };
+        let command = field("command").map(|value| value.trim_end_matches('\n').to_string());
+        let Some(command) = command.filter(|command| !command.trim().is_empty()) else {
+            tracing::warn!(path = %config.display(), test = %name, "skipping test: missing command");
+            continue;
+        };
+        let timeout_secs = match block.field("timeout") {
+            None => DEFAULT_TEST_TIMEOUT_SECS,
+            Some(f) => {
+                let Some(timeout) = f.value().ok().and_then(as_u64) else {
+                    tracing::warn!(path = %config.display(), test = %name, "skipping test: timeout must be an integer");
+                    continue;
+                };
+                timeout
+            }
+        };
+        if !(1..=86_400).contains(&timeout_secs) {
+            tracing::warn!(path = %config.display(), test = %name, "skipping test: timeout must be 1-86400 seconds");
+            continue;
+        }
+        let repo = field("repo").filter(|s| !s.is_empty());
+        if repo.as_deref().is_some_and(|r| !valid_slug(r)) {
+            tracing::warn!(path = %config.display(), test = %name, "skipping test: repo must be a kebab-case slug");
+            continue;
+        }
+        let env: Vec<String> = block
+            .field("env")
+            .and_then(|f| f.value().ok())
+            .map(|value| match value {
+                Value::List(items) => items.iter().filter_map(as_string).collect(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        if let Some(bad) = env.iter().find(|pair| !valid_env_pair(pair)) {
+            tracing::warn!(path = %config.display(), test = %name, pair = %bad, "skipping test: env entries must be \"KEY=VALUE\"");
+            continue;
+        }
+        let environment = block
+            .blocks()
+            .find(|b| b.kind() == "environment")
+            .map(|env| {
+                let template = env
+                    .field("template")
+                    .and_then(|f| f.value().ok())
+                    .and_then(as_string)
+                    .unwrap_or_default();
+                let ttl_minutes = env
+                    .field("ttl_minutes")
+                    .and_then(|f| f.value().ok())
+                    .and_then(wcl_u64);
+                TestEnvRef {
+                    template,
+                    ttl_minutes,
+                }
+            });
+        if environment
+            .as_ref()
+            .is_some_and(|env| env.template.trim().is_empty())
+        {
+            tracing::warn!(path = %config.display(), test = %name, "skipping test: environment block requires a template");
+            continue;
+        }
+        tests.push(TestDef {
+            name,
+            command,
+            repo,
+            dir: field("dir").filter(|s| !s.is_empty()),
+            timeout_secs,
+            env,
+            environment,
+        });
+    }
+    tests
 }
 
 /// Parse the top-level `agent "<name>" { … }` blocks. An invalid block warns
@@ -833,6 +1000,7 @@ pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
         root,
         agents: Vec::new(),
         scripts: Vec::new(),
+        tests: Vec::new(),
         vaults: Vec::new(),
         repos: Vec::new(),
         packages: Vec::new(),
@@ -997,6 +1165,41 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         content.push_str("}\n");
     }
+    for test in &ws.tests {
+        content.push_str(&format!(
+            "\ntest \"{}\" {{\n  command = {}\n",
+            test.name,
+            quote(&test.command)
+        ));
+        if let Some(repo) = &test.repo {
+            content.push_str(&format!("  repo = {}\n", quote(repo)));
+        }
+        if let Some(dir) = &test.dir {
+            content.push_str(&format!("  dir = {}\n", quote(dir)));
+        }
+        if test.timeout_secs != DEFAULT_TEST_TIMEOUT_SECS {
+            content.push_str(&format!("  timeout = {}\n", test.timeout_secs));
+        }
+        if !test.env.is_empty() {
+            content.push_str(&format!(
+                "  env = [{}]\n",
+                test.env
+                    .iter()
+                    .map(|pair| quote(pair))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if let Some(env) = &test.environment {
+            content.push_str("  environment {\n");
+            content.push_str(&format!("    template = {}\n", quote(&env.template)));
+            if let Some(ttl) = env.ttl_minutes {
+                content.push_str(&format!("    ttl_minutes = {ttl}\n"));
+            }
+            content.push_str("  }\n");
+        }
+        content.push_str("}\n");
+    }
     for hook in &ws.webhooks {
         content.push_str(&format!(
             "\nwebhook \"{}\" {{\n  to = {}\n  secret_file = {}\n",
@@ -1032,11 +1235,12 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
 /// Rewrite only the identity, preserving the agent, repo and package
 /// definitions on disk (the in-memory `Workspace` doesn't carry the agents).
 pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
-    let (agents, scripts, vaults, repos, packages, webhooks) = read(root)
+    let (agents, scripts, tests, vaults, repos, packages, webhooks) = read(root)
         .map(|ws| {
             (
                 ws.agents,
                 ws.scripts,
+                ws.tests,
                 ws.vaults,
                 ws.repos,
                 ws.packages,
@@ -1050,6 +1254,7 @@ pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
         root: root.to_path_buf(),
         agents,
         scripts,
+        tests,
         vaults,
         repos,
         packages,
@@ -1145,6 +1350,30 @@ pub fn delete_script(root: &Path, name: &str) -> Result<()> {
     ws.scripts.retain(|script| script.name != name);
     if ws.scripts.len() == before {
         bail!("no script named \"{name}\"");
+    }
+    write(&ws)
+}
+
+pub fn upsert_test(root: &Path, def: TestDef, prev_name: Option<&str>) -> Result<()> {
+    let mut ws = read(root)?;
+    let prev = prev_name.unwrap_or(&def.name);
+    if def.name != prev && ws.tests.iter().any(|test| test.name == def.name) {
+        bail!("a test named \"{}\" already exists", def.name);
+    }
+    match ws.tests.iter_mut().find(|test| test.name == prev) {
+        Some(slot) => *slot = def,
+        None if prev_name.is_some() => bail!("no test named \"{prev}\""),
+        None => ws.tests.push(def),
+    }
+    write(&ws)
+}
+
+pub fn delete_test(root: &Path, name: &str) -> Result<()> {
+    let mut ws = read(root)?;
+    let before = ws.tests.len();
+    ws.tests.retain(|test| test.name != name);
+    if ws.tests.len() == before {
+        bail!("no test named \"{name}\"");
     }
     write(&ws)
 }
@@ -1517,6 +1746,85 @@ mod tests {
         assert_eq!(scripts.len(), 1);
         assert_eq!(scripts[0].name, "good");
         assert_eq!(scripts[0].timeout_secs, DEFAULT_SCRIPT_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn test_definitions_round_trip_rename_and_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = create(temp.path(), "Tests").unwrap();
+        ws.tests = vec![
+            TestDef {
+                name: "e2e-ui".into(),
+                command: "just e2e".into(),
+                repo: Some("myapp".into()),
+                dir: Some("web".into()),
+                timeout_secs: 5400,
+                env: vec!["HEADLESS=1".into(), "BASE_URL=http://localhost:3000".into()],
+                environment: Some(TestEnvRef {
+                    template: "e2e-runner".into(),
+                    ttl_minutes: Some(120),
+                }),
+            },
+            TestDef {
+                name: "smoke".into(),
+                command: "just smoke".into(),
+                repo: None,
+                dir: None,
+                timeout_secs: DEFAULT_TEST_TIMEOUT_SECS,
+                env: Vec::new(),
+                environment: None,
+            },
+        ];
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().tests, ws.tests);
+        let source = std::fs::read_to_string(ws.root.join("workspace.wcl")).unwrap();
+        assert!(source.contains("template = \"e2e-runner\""));
+        // Defaults stay silent.
+        assert_eq!(source.matches("timeout =").count(), 1);
+
+        // Identity rewrite keeps the definitions.
+        write_identity(&ws.root, &ws.id, "Renamed").unwrap();
+        assert_eq!(read(&ws.root).unwrap().tests, ws.tests);
+
+        // Rename via upsert; renaming onto an existing name fails.
+        let renamed = TestDef {
+            name: "smoke-fast".into(),
+            ..ws.tests[1].clone()
+        };
+        upsert_test(&ws.root, renamed.clone(), Some("smoke")).unwrap();
+        assert_eq!(read(&ws.root).unwrap().tests[1], renamed);
+        let clash = TestDef {
+            name: "e2e-ui".into(),
+            ..renamed
+        };
+        assert!(upsert_test(&ws.root, clash, Some("smoke-fast")).is_err());
+
+        delete_test(&ws.root, "smoke-fast").unwrap();
+        assert_eq!(read(&ws.root).unwrap().tests.len(), 1);
+        assert!(delete_test(&ws.root, "smoke-fast").is_err());
+    }
+
+    #[test]
+    fn invalid_test_blocks_are_skipped_not_fatal() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Tests").unwrap();
+        let path = ws.root.join("workspace.wcl");
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(
+            "\ntest \"good\" { command = \"just e2e\" }\n\
+             test \"good\" { command = \"duplicate\" }\n\
+             test \"Bad Name\" { command = \"true\" }\n\
+             test \"missing\" {}\n\
+             test \"slow\" { command = \"true\" timeout = 0 }\n\
+             test \"bad-env\" { command = \"true\" env = [\"-inject\"] }\n\
+             test \"bad-tpl\" { command = \"true\" environment {} }\n",
+        );
+        std::fs::write(path, source).unwrap();
+        let tests = read(&ws.root).unwrap().tests;
+        assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].name, "good");
+        assert_eq!(tests[0].timeout_secs, DEFAULT_TEST_TIMEOUT_SECS);
+        assert!(tests[0].environment.is_none());
     }
 
     #[test]

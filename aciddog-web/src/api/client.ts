@@ -55,6 +55,8 @@ import type {
   TaskMessage,
   TaskTag,
   TaskTagColor,
+  TestDef,
+  TestRun,
   WorkspaceAgentsResponse,
   ScriptDef,
   WorkspaceRepo,
@@ -234,6 +236,54 @@ export const deleteScriptDef = (workspaceId: string, name: string) =>
     workspace_id: workspaceId,
     name,
   }).then((r) => r.scripts);
+
+// --- Test runner (workspace `test` blocks + /api/test/*) --------------------
+// Definitions ride on the state snapshot (Workspace.tests); runs live in the
+// bridge's run store. Live updates: `test_changed` (status transitions) and
+// `test_output` (cursor-based output chunks) bus events.
+
+export const saveTestDef = (workspaceId: string, def: TestDef, prevName?: string) =>
+  post<{ tests: TestDef[] }>('/api/workspace/test_def/save', {
+    workspace_id: workspaceId,
+    name: def.name,
+    command: def.command,
+    timeout_secs: def.timeout_secs ?? 3600,
+    env: def.env ?? [],
+    ...(def.repo ? { repo: def.repo } : {}),
+    ...(def.dir ? { dir: def.dir } : {}),
+    ...(def.environment ? { environment: def.environment } : {}),
+    ...(prevName ? { prev_name: prevName } : {}),
+  }).then((r) => r.tests);
+
+export const deleteTestDef = (workspaceId: string, name: string) =>
+  post<{ tests: TestDef[] }>('/api/workspace/test_def/delete', {
+    workspace_id: workspaceId,
+    name,
+  }).then((r) => r.tests);
+
+export const testRun = (workspaceId: string, test: string) =>
+  post<{ run: TestRun }>('/api/test/run', { workspace_id: workspaceId, test }).then((r) => r.run);
+
+export const testCancel = (workspaceId: string, runId: string) =>
+  post<{ run: TestRun }>('/api/test/cancel', { workspace_id: workspaceId, run_id: runId }).then(
+    (r) => r.run,
+  );
+
+export const testRuns = (workspace: string, test?: string) =>
+  apiGet<{ runs: TestRun[] }>('/api/test/runs', {
+    workspace,
+    ...(test ? { test } : {}),
+  }).then((r) => r.runs ?? []);
+
+export interface TestOutputChunk {
+  data: string;
+  cursor: number;
+  done: boolean;
+  status: TestRun['status'];
+}
+
+export const testOutput = (workspace: string, run: string, cursor = 0) =>
+  apiGet<TestOutputChunk>('/api/test/output', { workspace, run, cursor: String(cursor) });
 
 // Where a headless agent instance runs: a repo's main checkout, an existing
 // worktree, or a new worktree created on the fly (branch off the default).

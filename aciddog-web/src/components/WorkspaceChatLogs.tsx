@@ -271,7 +271,10 @@ export default function WorkspaceChatLogs(props: {
                 >
                   chat
                 </button>
-                <button classList={{ 'is-active': view() === 'raw' }} onClick={() => setView('raw')}>
+                <button
+                  classList={{ 'is-active': view() === 'raw' }}
+                  onClick={() => setView('raw')}
+                >
                   raw
                 </button>
                 <Show when={view() === 'raw'}>
@@ -310,9 +313,7 @@ export default function WorkspaceChatLogs(props: {
                             </button>
                             <div class="chatlog-event-meta">
                               <span>{event.role || event.kind}</span>
-                              <time>
-                                {event.at ? new Date(event.at).toLocaleTimeString() : ''}
-                              </time>
+                              <time>{event.at ? new Date(event.at).toLocaleTimeString() : ''}</time>
                             </div>
                             <div class="chatlog-event-body">
                               {event.content || event.kind || 'event'}

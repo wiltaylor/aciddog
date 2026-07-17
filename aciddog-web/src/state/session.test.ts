@@ -50,7 +50,16 @@ const baseState = (over: Partial<SessionState> = {}): SessionState => ({
 const twoPaneState = (over: Partial<SessionState> = {}): SessionState =>
   baseState({
     workspaces: [
-      { id: 'ws1', number: 1, name: 'main', root: '/home/user', repos: [], packages: [], leaders: [] },
+      {
+        id: 'ws1',
+        number: 1,
+        name: 'main',
+        root: '/home/user',
+        repos: [],
+        packages: [],
+        tests: [],
+        leaders: [],
+      },
     ],
     tabs: [{ id: 't1', workspace_id: 'ws1', name: 'shell', focused_pane_id: 'p1' }],
     panes: [pane('p1'), pane('p2', { kind: 'web', title: 'docs', url: 'http://d' })],
@@ -97,8 +106,26 @@ describe('createSessionStore selection', () => {
   // Canned bridge snapshot so doRefresh() can run without a network.
   const snapshot: BridgeState = {
     workspaces: [
-      { id: 'ws1', number: 1, name: 'one', root: '/home/user', repos: [], packages: [], leaders: [] },
-      { id: 'ws2', number: 2, name: 'two', root: '/home/user', repos: [], packages: [], leaders: [] },
+      {
+        id: 'ws1',
+        number: 1,
+        name: 'one',
+        root: '/home/user',
+        repos: [],
+        packages: [],
+        tests: [],
+        leaders: [],
+      },
+      {
+        id: 'ws2',
+        number: 2,
+        name: 'two',
+        root: '/home/user',
+        repos: [],
+        packages: [],
+        tests: [],
+        leaders: [],
+      },
     ],
     tabs: [
       { id: 't1', workspace_id: 'ws1', name: 'shell', focused_pane_id: 'p1' },

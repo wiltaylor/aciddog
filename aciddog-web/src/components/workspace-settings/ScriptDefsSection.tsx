@@ -187,15 +187,17 @@ export default function ScriptDefsSection(props: { workspaceId: string; notify: 
                 type="checkbox"
                 checked={value().mailbox}
                 disabled={saving()}
-                onChange={(event) => setEditor({ ...value(), mailbox: event.currentTarget.checked })}
+                onChange={(event) =>
+                  setEditor({ ...value(), mailbox: event.currentTarget.checked })
+                }
               />
               <span class="pinned-agent-switch" aria-hidden="true" />
               <span>
                 <strong>Give this script a mailbox</strong>
                 <small>
                   Mail addressed to it runs the command once per message (in the workspace root,
-                  with <code>ACIDDOG_MAIL_FROM</code>/<code>BODY</code>/<code>ID</code> set);
-                  exit 0 marks the message read.
+                  with <code>ACIDDOG_MAIL_FROM</code>/<code>BODY</code>/<code>ID</code> set); exit 0
+                  marks the message read.
                 </small>
               </span>
             </label>

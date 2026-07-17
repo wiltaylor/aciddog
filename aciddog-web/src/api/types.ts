@@ -16,6 +16,8 @@ export interface Workspace {
   // Packages declared in workspace.wcl — desired state, converged by the
   // bridge's package sync.
   packages: PackageDecl[];
+  // Test definitions declared in workspace.wcl (the Tests section).
+  tests: TestDef[];
   // Names of leader agent definitions (sidebar entries above Boards).
   leaders: string[];
   // Last package-sync outcome (live state; how boot-sync failures surface).
@@ -157,6 +159,44 @@ export interface ScriptDef {
   // Give the script a task-daemon mailbox: each incoming message runs the
   // command once (ACIDDOG_MAIL_* env), acked on exit 0.
   mailbox?: boolean;
+}
+
+// A long-running test suite declared in workspace.wcl (bridge-owned `test`
+// block). Without `environment` the command runs on the host in the repo's
+// main checkout; with it, inside an ephemeral environment created from the
+// named aciddog-env template.
+export interface TestDef {
+  name: string;
+  // Free-form shell, usually a justfile recipe ("just e2e").
+  command: string;
+  // Workspace repo whose main checkout is the cwd; absent = workspace root.
+  repo?: string | null;
+  // Relative subdir inside the cwd (host mode).
+  dir?: string | null;
+  timeout_secs?: number;
+  // Extra "KEY=VALUE" pairs exported before the command runs.
+  env?: string[];
+  environment?: { template: string; ttl_minutes?: number | null } | null;
+}
+
+export type TestRunStatus = 'running' | 'passed' | 'failed' | 'error' | 'timeout' | 'cancelled';
+
+// One test run (bridge-owned; persisted history + live runs).
+export interface TestRun {
+  id: string;
+  workspace_id: string;
+  test: string;
+  status: TestRunStatus;
+  exit_code?: number | null;
+  // Unix seconds.
+  started_at: number;
+  finished_at?: number | null;
+  duration_ms?: number | null;
+  // Bounded output kept on finished runs; live output streams separately.
+  output_tail?: string;
+  // Ephemeral environment id (environment mode only).
+  env_id?: string | null;
+  error?: string | null;
 }
 
 export interface VaultGrant {

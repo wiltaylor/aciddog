@@ -41,6 +41,8 @@ import Consoles from './components/Consoles';
 import WorkspaceAgents from './components/WorkspaceAgents';
 import RepoView from './components/RepoView';
 import WorkspaceChatLogs from './components/WorkspaceChatLogs';
+import WorkspaceTests from './components/tests/WorkspaceTests';
+import { testsStore } from './state/tests';
 
 function externalHost(url: string): string {
   try {
@@ -112,6 +114,8 @@ function Dashboard() {
   // and point it at the active workspace's board.
   onMount(() => void taskman.start());
   createEffect(() => taskman.setWorkspace(state.activeWorkspaceId ?? null));
+  // Same for the test-runner store (Tests view + sidebar running badge).
+  createEffect(() => testsStore.setWorkspace(state.activeWorkspaceId ?? null));
 
   const [dark, setDark] = createSignal(true);
   const toggleTheme = () => {
@@ -398,6 +402,12 @@ function Dashboard() {
                 workspaceId={state.activeWorkspaceId!}
                 initialLogId={activeChatLog()}
                 onSelected={() => setActiveChatLog(null)}
+              />
+            </Show>
+            <Show when={workspaceView() === 'tests'}>
+              <WorkspaceTests
+                session={session}
+                onOpenSettings={() => setWorkspaceView('settings')}
               />
             </Show>
             <Show when={workspaceView() === 'mail'}>

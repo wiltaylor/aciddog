@@ -9,6 +9,7 @@ import GeneralSection from './workspace-settings/GeneralSection';
 import ReposSection from './workspace-settings/ReposSection';
 import ScriptDefsSection from './workspace-settings/ScriptDefsSection';
 import TagsSection from './workspace-settings/TagsSection';
+import TestDefsSection from './workspace-settings/TestDefsSection';
 import WorkspaceVaultsSection from './workspace-settings/WorkspaceVaultsSection';
 import { ToastHost, createToast } from './taskman/notify';
 
@@ -28,7 +29,7 @@ export default function WorkspaceSettings(props: { session: SessionStore }) {
         <div>
           <span class="eyebrow">workspace.wcl</span>
           <h1>Settings</h1>
-          <p>Name, board automation, repositories, packages and agent definitions.</p>
+          <p>Name, board automation, repositories, packages, agent definitions and tests.</p>
         </div>
       </header>
 
@@ -49,6 +50,12 @@ export default function WorkspaceSettings(props: { session: SessionStore }) {
             <WorkspaceVaultsSection workspaceId={w().id} notify={notify} />
             <AgentDefsSection workspaceId={w().id} notify={notify} />
             <ScriptDefsSection workspaceId={w().id} notify={notify} />
+            <TestDefsSection
+              workspaceId={w().id}
+              repos={w().repos}
+              tests={w().tests}
+              notify={notify}
+            />
           </>
         )}
       </Show>

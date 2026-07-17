@@ -14,17 +14,27 @@ import {
   SquareKanban,
   Inbox,
   ScrollText,
+  FlaskConical,
 } from 'lucide-solid';
 
 import type { SessionStore } from '../state/session';
 import { taskman } from '../state/taskman';
+import { testsStore } from '../state/tests';
 import { useIsMobile } from '../state/mobile';
 import InlineEdit from './InlineEdit';
 
 // The active workspace's sub-pages. 'workspace' is the tabbed pane grid;
 // everything else is a full-body index view (App.tsx switches on this).
 export type WorkspaceView =
-  'workspace' | 'consoles' | 'agents' | 'repo' | 'board' | 'mail' | 'chatlogs' | 'settings';
+  | 'workspace'
+  | 'consoles'
+  | 'agents'
+  | 'tests'
+  | 'repo'
+  | 'board'
+  | 'mail'
+  | 'chatlogs'
+  | 'settings';
 
 // Left nav: the workspace list. On mobile it becomes an off-canvas drawer
 // (open/onClose) and hosts the topbar actions in a footer.
@@ -249,6 +259,20 @@ export default function Sidebar(props: {
                     {state.panes.filter((p) => p.workspace_id === w.id && p.agent).length}
                   </span>
                 </button>
+                <Show when={w.tests.length > 0}>
+                  <button
+                    classList={{ 'is-active': props.activeView === 'tests' }}
+                    onClick={() => goView('tests')}
+                  >
+                    <FlaskConical size={13} strokeWidth={1.5} />
+                    <span>Tests</span>
+                    <Show when={testsStore.state.runs.some((r) => r.status === 'running')}>
+                      <span class="side-count">
+                        {testsStore.state.runs.filter((r) => r.status === 'running').length}
+                      </span>
+                    </Show>
+                  </button>
+                </Show>
                 <For each={w.repos}>
                   {(r) => (
                     <button

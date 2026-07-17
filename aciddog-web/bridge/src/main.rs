@@ -30,6 +30,7 @@ mod sessions;
 mod subman;
 mod taskman;
 mod term;
+mod testrunner;
 mod webhook;
 mod workspace_store;
 
@@ -137,7 +138,12 @@ async fn main() -> Result<()> {
         agent_supervisor_notify,
         script_runs: Arc::new(tokio::sync::Mutex::new(Default::default())),
         runner_config_lock: Arc::new(tokio::sync::Mutex::new(())),
+        tests: testrunner::TestRuns::new(cfg.clone(), bus.clone()),
     };
+
+    // Ephemeral environments left over from test runs of a previous bridge
+    // life are orphans — destroy them (the env daemon's TTL reaper backstops).
+    testrunner::spawn_boot_reconcile(state.clone());
 
     // Column automation: agent dispatch remains serialized; scripts spawn
     // independently so a long compile never stalls subsequent entries.

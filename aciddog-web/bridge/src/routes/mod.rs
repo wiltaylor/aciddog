@@ -49,6 +49,8 @@ pub struct AppState {
     pub agent_supervisor_notify: Arc<tokio::sync::Notify>,
     /// Task+column keys with a column script currently running.
     pub script_runs: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    /// Workspace test runs: live buffers + persisted history.
+    pub tests: crate::testrunner::TestRuns,
     /// Serializes UI-owned aciddog-run harness-default writes.
     pub runner_config_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -136,6 +138,18 @@ pub fn router(state: AppState) -> Router {
             "/api/workspace/script_def/delete",
             post(agents::script_def_delete),
         )
+        .route(
+            "/api/workspace/test_def/save",
+            post(crate::testrunner::def_save_handler),
+        )
+        .route(
+            "/api/workspace/test_def/delete",
+            post(crate::testrunner::def_delete_handler),
+        )
+        .route("/api/test/run", post(crate::testrunner::run_handler))
+        .route("/api/test/cancel", post(crate::testrunner::cancel_handler))
+        .route("/api/test/runs", get(crate::testrunner::runs_handler))
+        .route("/api/test/output", get(crate::testrunner::output_handler))
         .route(
             "/api/workspace/package/add",
             post(crate::pkg_sync::package_add_handler),

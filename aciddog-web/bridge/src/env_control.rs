@@ -18,10 +18,7 @@ use crate::{
     workspace_store::{AgentDef, EnvGrant},
 };
 
-async fn call(cfg: &Config, method: &str, params: Value) -> Result<Value> {
-    let auth = tokio::fs::read_to_string(&cfg.env_admin_token)
-        .await
-        .with_context(|| format!("read {}", cfg.env_admin_token.display()))?;
+async fn raw_call(cfg: &Config, auth: &str, method: &str, params: Value) -> Result<Value> {
     let stream = UnixStream::connect(&cfg.env_sock)
         .await
         .with_context(|| format!("connect env daemon at {}", cfg.env_sock.display()))?;
@@ -30,7 +27,7 @@ async fn call(cfg: &Config, method: &str, params: Value) -> Result<Value> {
         .write_all(
             format!(
                 "{}\n",
-                json!({"id":1,"method":method,"params":params,"auth":auth.trim()})
+                json!({"id":1,"method":method,"params":params,"auth":auth})
             )
             .as_bytes(),
         )
@@ -45,6 +42,71 @@ async fn call(cfg: &Config, method: &str, params: Value) -> Result<Value> {
         )
     }
     Ok(value.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// Administrator call (token from `cfg.env_admin_token`).
+pub(crate) async fn call(cfg: &Config, method: &str, params: Value) -> Result<Value> {
+    let auth = tokio::fs::read_to_string(&cfg.env_admin_token)
+        .await
+        .with_context(|| format!("read {}", cfg.env_admin_token.display()))?;
+    raw_call(cfg, auth.trim(), method, params).await
+}
+
+/// Capability-authenticated call (an issued session token).
+pub(crate) async fn call_token(
+    cfg: &Config,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    raw_call(cfg, token, method, params).await
+}
+
+/// Mint a single-environment capability for one test run, scoped to the
+/// pseudo-agent identity `test-runner`/`<run id>`.
+pub(crate) async fn issue_test_capability(
+    cfg: &Config,
+    workspace: &str,
+    run_id: &str,
+    template: &str,
+    ttl_minutes: u64,
+) -> Result<String> {
+    let value = call(
+        cfg,
+        "session.issue",
+        json!({
+            "workspace": workspace,
+            "agent": crate::testrunner::TEST_RUNNER_AGENT,
+            "instance": run_id,
+            "grant": {
+                "templates": [template],
+                "arbitrary": false,
+                "max_environments": 1,
+                "ttl_minutes": ttl_minutes,
+            },
+        }),
+    )
+    .await?;
+    value["token"]
+        .as_str()
+        .map(str::to_owned)
+        .context("session.issue returned no token")
+}
+
+/// Reject a template name the daemon doesn't know.
+pub(crate) async fn validate_template(cfg: &Config, template: &str) -> Result<()> {
+    let value = call(cfg, "template.list", json!({})).await?;
+    let known = value["templates"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+        .collect::<std::collections::HashSet<_>>();
+    if !known.contains(template) {
+        anyhow::bail!("environment template '{template}' does not exist")
+    }
+    Ok(())
 }
 
 pub async fn issue(

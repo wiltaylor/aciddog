@@ -69,8 +69,9 @@ describe('accountsUsableBy', () => {
 
   it('lists supported-but-unenabled accounts for the picker hint', () => {
     const zai = account({ provider: 'zai', name: 'glm' }); // no harnesses enabled
-    expect(accountsNeedingEnable('omp', [...accounts, zai]).map((a) => `${a.provider}/${a.name}`))
-      .toEqual(['claude/work', 'claude/personal', 'openai/work', 'zai/glm']);
+    expect(
+      accountsNeedingEnable('omp', [...accounts, zai]).map((a) => `${a.provider}/${a.name}`),
+    ).toEqual(['claude/work', 'claude/personal', 'openai/work', 'zai/glm']);
     expect(accountsNeedingEnable('claude', accounts)).toEqual([]);
     expect(accountsUsableBy('omp', [zai])).toEqual([]);
   });

@@ -188,6 +188,15 @@ pub(super) async fn agent_def_save(
     State(state): State<AppState>,
     Json(req): Json<AgentDefSaveReq>,
 ) -> Result<Json<Value>, ApiError> {
+    // Reserved: test-run environment capabilities are issued under this
+    // pseudo-agent identity; a real definition with the name would revoke
+    // in-flight test environments when stopped.
+    if req.name == crate::testrunner::TEST_RUNNER_AGENT {
+        return Err(ApiError::bad_request(format!(
+            "\"{}\" is a reserved agent name",
+            crate::testrunner::TEST_RUNNER_AGENT
+        )));
+    }
     crate::remote_control::validate_grants(&state.cfg, &req.remotes)
         .await
         .map_err(|e| ApiError::bad_request(format!("invalid remote grants: {e:#}")))?;

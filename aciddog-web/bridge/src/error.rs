@@ -46,6 +46,13 @@ impl ApiError {
             message: message.into(),
         }
     }
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "conflict".into(),
+            message: message.into(),
+        }
+    }
 }
 
 impl From<FsError> for ApiError {

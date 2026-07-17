@@ -21,10 +21,7 @@ use crate::{
     workspace_store::{AgentDef, RemoteGrant},
 };
 
-async fn call(cfg: &Config, method: &str, params: Value) -> Result<Value> {
-    let auth = tokio::fs::read_to_string(&cfg.remote_admin_token)
-        .await
-        .with_context(|| format!("read {}", cfg.remote_admin_token.display()))?;
+async fn raw_call(cfg: &Config, auth: &str, method: &str, params: Value) -> Result<Value> {
     let stream = UnixStream::connect(&cfg.remote_sock)
         .await
         .with_context(|| {
@@ -38,7 +35,7 @@ async fn call(cfg: &Config, method: &str, params: Value) -> Result<Value> {
         .write_all(
             format!(
                 "{}\n",
-                json!({"id":1,"method":method,"params":params,"auth":auth.trim()})
+                json!({"id":1,"method":method,"params":params,"auth":auth})
             )
             .as_bytes(),
         )
@@ -55,6 +52,50 @@ async fn call(cfg: &Config, method: &str, params: Value) -> Result<Value> {
         )
     }
     Ok(value.get("result").cloned().unwrap_or(Value::Null))
+}
+
+/// Administrator call (token from `cfg.remote_admin_token`).
+async fn call(cfg: &Config, method: &str, params: Value) -> Result<Value> {
+    let auth = tokio::fs::read_to_string(&cfg.remote_admin_token)
+        .await
+        .with_context(|| format!("read {}", cfg.remote_admin_token.display()))?;
+    raw_call(cfg, auth.trim(), method, params).await
+}
+
+/// Capability-authenticated call (an issued session token).
+pub(crate) async fn call_token(
+    cfg: &Config,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    raw_call(cfg, token, method, params).await
+}
+
+/// Self-issue a capability for one machine (the test runner's exec channel
+/// into an ephemeral environment).
+pub(crate) async fn issue_machine_token(
+    cfg: &Config,
+    workspace: &str,
+    agent: &str,
+    instance: &str,
+    machine: &str,
+) -> Result<String> {
+    let value = call(
+        cfg,
+        "session.issue",
+        json!({
+            "workspace": workspace,
+            "agent": agent,
+            "instance": instance,
+            "grants": [{"machine": machine}],
+        }),
+    )
+    .await?;
+    value["token"]
+        .as_str()
+        .map(str::to_owned)
+        .context("session.issue returned no token")
 }
 
 pub async fn issue(
