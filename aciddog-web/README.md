@@ -115,6 +115,47 @@ filter) is skipped with a bridge log warning, and — like every hand-edited
 block — won't survive the next UI-triggered `workspace.wcl` rewrite, so check
 the logs after editing.
 
+## Cron jobs
+
+Scheduled automation per workspace: a job fires on a 5-field cron expression
+(local time) or a simple interval, and runs one of three actions — a
+workspace script, task-daemon mail, or a new kanban ticket. Managed in
+workspace settings (with a last-run status and a Run-now button) or declared
+by hand as `cron` blocks in `workspace.wcl`:
+
+```wcl
+cron "morning-report" {
+  schedule = "0 9 * * 1-5"   # min hour dom month dow — or: every = "15m"
+  script = "gen-report"      # a workspace script definition, run in the root
+}
+
+cron "interval-ping" {
+  every = "15m"
+  mail {
+    to = "user"              # "user" or a mailbox-enabled definition name
+    body = "Check the dashboards."
+  }
+}
+
+cron "weekly-triage" {
+  schedule = "0 9 * * 1"
+  ticket {
+    title = "Weekly triage"  # lands on the board, unassigned
+    description = "Sweep the backlog."
+    # column = "c-…"         # optional (default: the first column)
+    # board = "b-…"          # optional (default: the workspace's board)
+  }
+}
+```
+
+The scheduler ticks once per minute and re-reads `workspace.wcl` each tick,
+so hand edits apply without a restart. Missed minutes are skipped (no
+catch-up after downtime); interval jobs first fire one interval after the
+bridge sees them and reset on restart; a job never overlaps itself. Exactly
+one trigger (`schedule` | `every`) and one action (`script` | `mail` |
+`ticket`) per job; `enabled = false` pauses one. Last-run outcomes live in
+memory only. From the CLI: `aciddog cron list` and `aciddog cron run <name>`.
+
 ## Container
 
 A self-contained environment — the bridge, the UI, a Linux desktop, and a

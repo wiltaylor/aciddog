@@ -18,6 +18,10 @@ export interface Workspace {
   packages: PackageDecl[];
   // Test definitions declared in workspace.wcl (the Tests section).
   tests: TestDef[];
+  // Cron job definitions declared in workspace.wcl (settings section).
+  crons: CronDef[];
+  // Last cron run outcome per job (live state; resets on bridge restart).
+  cron_runs?: CronRunStatus[];
   // Names of leader agent definitions (sidebar entries above Boards).
   leaders: string[];
   // Last package-sync outcome (live state; how boot-sync failures surface).
@@ -177,6 +181,39 @@ export interface TestDef {
   // Extra "KEY=VALUE" pairs exported before the command runs.
   env?: string[];
   environment?: { template: string; ttl_minutes?: number | null } | null;
+}
+
+// A scheduled job declared in workspace.wcl (bridge-owned `cron` block).
+// Exactly one trigger (schedule | every) and one action (script | mail |
+// ticket); the bridge's scheduler ticks per minute against local time.
+export interface CronDef {
+  name: string;
+  // 5-field cron expression (minute hour dom month dow).
+  schedule?: string | null;
+  // Simple interval: "<n>m" | "<n>h" | "<n>d".
+  every?: string | null;
+  // Workspace script definition to run (by name).
+  script?: string | null;
+  // Task-daemon mail to send (to: "user" or a mailbox definition name).
+  mail?: { to: string; body: string } | null;
+  // Kanban ticket to create; board/column default to the workspace's
+  // default board and its first column.
+  ticket?: {
+    title: string;
+    description?: string;
+    column?: string | null;
+    board?: string | null;
+  } | null;
+  enabled: boolean;
+}
+
+// A cron job's last-run outcome (live state on the snapshot).
+export interface CronRunStatus {
+  name: string;
+  status: 'ok' | 'error';
+  message?: string | null;
+  // Unix seconds of the run's completion.
+  at: number;
 }
 
 export type TestRunStatus = 'running' | 'passed' | 'failed' | 'error' | 'timeout' | 'cancelled';

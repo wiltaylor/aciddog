@@ -72,10 +72,12 @@ escape hatch, snapshot and the event stream (`events` prints NDJSON
 terminal --agent claude` starts an agent pane; `pane image` hands a file to a
 pane's agent; `term read <pane>` captures a terminal pane's screen.
 
-`agent script test runner` — workspace.wcl definitions: agents (spawn/stop/
-attach headless instances; `agent def save --from-json` takes the full
-definition shape), column scripts, test suites (`test run --follow` streams
-output and exits non-zero unless the run passes).
+`agent script test cron runner` — workspace.wcl definitions: agents
+(spawn/stop/attach headless instances; `agent def save --from-json` takes the
+full definition shape), column scripts, test suites (`test run --follow`
+streams output and exits non-zero unless the run passes), and cron jobs
+(`cron list` shows schedules + last-run status; `cron run <name>` fires one
+now and exits non-zero unless it succeeds).
 
 `task mail` — the kanban proxy: boards, columns, tags, tasks (add/show/edit/
 move/assign/block/answer/log/attachments) and mailboxes.

@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod api;
 pub mod auth;
+pub mod cron;
 pub mod fsgit;
 pub mod misc;
 pub mod panes;
@@ -50,6 +51,7 @@ pub async fn dispatch(ctx: &Ctx, cmd: Command) -> Result<()> {
         Command::Agent(c) => agent::run(ctx, c).await,
         Command::Script(c) => agent::script(ctx, c).await,
         Command::Test(c) => test::run(ctx, c).await,
+        Command::Cron(c) => cron::run(ctx, c).await,
         Command::Runner(c) => agent::runner(ctx, c).await,
         Command::Task(c) => task::run(ctx, c).await,
         Command::Mail(c) => task::mail(ctx, c).await,

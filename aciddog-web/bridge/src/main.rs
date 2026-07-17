@@ -11,6 +11,7 @@ mod agentsock;
 mod auth;
 mod chatlogs;
 mod config;
+mod cron;
 mod desktop;
 mod env_control;
 mod error;
@@ -139,6 +140,7 @@ async fn main() -> Result<()> {
         script_runs: Arc::new(tokio::sync::Mutex::new(Default::default())),
         runner_config_lock: Arc::new(tokio::sync::Mutex::new(())),
         tests: testrunner::TestRuns::new(cfg.clone(), bus.clone()),
+        crons: cron::CronRuntime::default(),
     };
 
     // Ephemeral environments left over from test runs of a previous bridge
@@ -171,6 +173,10 @@ async fn main() -> Result<()> {
     // package-declaring workspace once at boot, detached (failures surface on
     // the workspace's pkg_sync status).
     pkg_sync::spawn_boot_reconcile(state.clone());
+
+    // Workspace cron jobs: tick every wall-clock minute, re-reading each
+    // workspace.wcl so definition edits take effect without a restart.
+    cron::spawn_scheduler(state.clone());
 
     // Pinned definitions are desired state, not one-shot launches. Reconcile
     // immediately after loading workspaces and periodically thereafter so a

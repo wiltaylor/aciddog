@@ -138,6 +138,9 @@ pub enum Command {
     /// Workspace test suites (define/run/follow)
     #[command(subcommand)]
     Test(TestCmd),
+    /// Workspace cron jobs (scheduled scripts, mail or tickets)
+    #[command(subcommand)]
+    Cron(CronCmd),
     /// Harness default prompts for aciddog-run
     #[command(subcommand)]
     Runner(RunnerCmd),
@@ -555,6 +558,22 @@ pub enum TestCmd {
         /// Keep polling until the run finishes
         #[arg(long)]
         follow: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CronCmd {
+    /// List cron jobs and their last-run status
+    List {
+        #[command(flatten)]
+        ws: WsOpt,
+    },
+    /// Fire a cron job now (runs even when disabled); exit reflects the outcome
+    Run {
+        /// Cron job name
+        name: String,
+        #[command(flatten)]
+        ws: WsOpt,
     },
 }
 

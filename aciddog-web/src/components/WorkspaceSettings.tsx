@@ -5,6 +5,7 @@ import WorkspacePackagesSection from './WorkspacePackagesSection';
 import AgentDefsSection from './workspace-settings/AgentDefsSection';
 import BoardsSection from './workspace-settings/BoardsSection';
 import ColumnsSection from './workspace-settings/ColumnsSection';
+import CronDefsSection from './workspace-settings/CronDefsSection';
 import GeneralSection from './workspace-settings/GeneralSection';
 import ReposSection from './workspace-settings/ReposSection';
 import ScriptDefsSection from './workspace-settings/ScriptDefsSection';
@@ -54,6 +55,12 @@ export default function WorkspaceSettings(props: { session: SessionStore }) {
               workspaceId={w().id}
               repos={w().repos}
               tests={w().tests}
+              notify={notify}
+            />
+            <CronDefsSection
+              workspaceId={w().id}
+              crons={w().crons}
+              cronRuns={w().cron_runs ?? []}
               notify={notify}
             />
           </>

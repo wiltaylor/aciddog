@@ -60,7 +60,7 @@ pub async fn deliver_handler(
         return Ok(Json(json!({"ok": true, "delivered": false})));
     }
     let mail_body = format_mail_body(&hook, event, &payload);
-    let message = send_webhook_mail(&state.cfg.taskd_sock, &workspace, &def.to, &mail_body).await?;
+    let message = send_system_mail(&state.cfg.taskd_sock, &workspace, &def.to, &mail_body).await?;
     Ok(Json(
         json!({"ok": true, "delivered": true, "message": message}),
     ))
@@ -222,12 +222,13 @@ fn format_mail_body(hook: &str, event: Option<&str>, payload: &Value) -> String 
     lines.join("\n")
 }
 
-/// Resolve the target mailbox and send. `to` names a workspace definition; it
-/// is resolved to the agent id here (the daemon's own name resolution is
-/// global and rejects a name shared by two workspaces) and must have an
-/// active mailbox — the error message lands in the sender's delivery log,
-/// the only debugging surface a webhook has.
-async fn send_webhook_mail(
+/// Resolve the target mailbox and send `from: "system"` mail. `to` is `user`
+/// or a workspace definition name; the latter is resolved to the agent id
+/// here (the daemon's own name resolution is global and rejects a name shared
+/// by two workspaces) and must have an active mailbox — the error message
+/// lands in the sender's delivery log, the only debugging surface a webhook
+/// has. Shared with the cron scheduler's mail action.
+pub(crate) async fn send_system_mail(
     sock: &Path,
     workspace: &str,
     to: &str,
@@ -435,12 +436,12 @@ mod tests {
             }
         });
 
-        let id = send_webhook_mail(&sock, "demo", "ci-fixer", "CI failed")
+        let id = send_system_mail(&sock, "demo", "ci-fixer", "CI failed")
             .await
             .unwrap();
         assert_eq!(id, json!("m-1"));
         // An unknown definition is a delivery-time error, not a silent drop.
-        assert!(send_webhook_mail(&sock, "demo", "nobody", "x")
+        assert!(send_system_mail(&sock, "demo", "nobody", "x")
             .await
             .is_err());
     }

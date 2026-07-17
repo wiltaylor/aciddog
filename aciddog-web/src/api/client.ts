@@ -13,6 +13,8 @@ import type {
   BridgeState,
   ChatLogManifest,
   ChatLogRecord,
+  CronDef,
+  CronRunStatus,
   FsList,
   FsRead,
   GitBranchStatus,
@@ -236,6 +238,37 @@ export const deleteScriptDef = (workspaceId: string, name: string) =>
     workspace_id: workspaceId,
     name,
   }).then((r) => r.scripts);
+
+// --- Cron jobs (workspace `cron` blocks + /api/cron/*) ----------------------
+// Definitions ride on the state snapshot (Workspace.crons) alongside last-run
+// statuses (Workspace.cron_runs); save/delete responses carry the updated
+// definition list.
+
+export const saveCronDef = (workspaceId: string, def: CronDef, prevName?: string) =>
+  post<{ crons: CronDef[] }>('/api/workspace/cron_def/save', {
+    workspace_id: workspaceId,
+    name: def.name,
+    enabled: def.enabled,
+    ...(def.schedule ? { schedule: def.schedule } : {}),
+    ...(def.every ? { every: def.every } : {}),
+    ...(def.script ? { script: def.script } : {}),
+    ...(def.mail ? { mail: def.mail } : {}),
+    ...(def.ticket ? { ticket: def.ticket } : {}),
+    ...(prevName ? { prev_name: prevName } : {}),
+  }).then((r) => r.crons);
+
+export const deleteCronDef = (workspaceId: string, name: string) =>
+  post<{ crons: CronDef[] }>('/api/workspace/cron_def/delete', {
+    workspace_id: workspaceId,
+    name,
+  }).then((r) => r.crons);
+
+// Fire a job now (regardless of `enabled`); resolves with the run's outcome.
+export const cronRun = (workspaceId: string, name: string) =>
+  post<{ status: CronRunStatus }>('/api/cron/run', {
+    workspace_id: workspaceId,
+    name,
+  }).then((r) => r.status);
 
 // --- Test runner (workspace `test` blocks + /api/test/*) --------------------
 // Definitions ride on the state snapshot (Workspace.tests); runs live in the

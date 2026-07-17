@@ -213,6 +213,69 @@ pub struct WebhookDef {
     pub enabled: bool,
 }
 
+/// A scheduled job declared in `workspace.wcl`:
+///
+/// ```wcl
+/// cron "morning-report" {
+///   schedule = "0 9 * * 1-5"   // or: every = "15m" (exactly one trigger)
+///   script = "gen-report"      // exactly one action: script | mail | ticket
+/// }
+/// cron "interval-ping" {
+///   every = "15m"
+///   mail {
+///     to = "user"
+///     body = "Check the dashboards."
+///   }
+/// }
+/// ```
+///
+/// The bridge's scheduler ([`crate::cron`]) re-reads definitions every minute,
+/// so hand edits take effect without a restart. `script` names a workspace
+/// [`ScriptDef`] and `mail.to` a mailbox (`user` or a definition name) — both
+/// resolved at fire time, like webhook targets, so a job whose target doesn't
+/// exist yet still survives wcl rewrites.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CronDef {
+    pub name: String,
+    /// 5-field cron expression (minute hour dom month dow), local time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    /// Simple interval: `<n>m` | `<n>h` | `<n>d`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every: Option<String>,
+    /// Run a workspace script definition (by name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// Send task-daemon mail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<CronMail>,
+    /// Create a kanban ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<CronTicket>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CronMail {
+    /// `user` or a mailbox-enabled agent/script definition name.
+    pub to: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CronTicket {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// Target column id; absent = the board's first column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    /// Target board id; absent = the workspace's default board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VaultGrant {
     /// `global/<name>` or `workspace/<name>`.
@@ -325,6 +388,7 @@ pub struct StoredWorkspace {
     pub repos: Vec<RepoDef>,
     pub packages: Vec<PackageDecl>,
     pub webhooks: Vec<WebhookDef>,
+    pub crons: Vec<CronDef>,
 }
 
 pub fn discover(base: &Path) -> Result<Vec<StoredWorkspace>> {
@@ -396,6 +460,7 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
         repos: read_repos(&doc, &config),
         packages: read_packages(&doc, &config),
         webhooks: read_webhooks(&doc, &config),
+        crons: read_crons(&doc, &config),
     })
 }
 
@@ -978,6 +1043,128 @@ fn read_webhooks(doc: &Document, config: &Path) -> Vec<WebhookDef> {
     webhooks
 }
 
+/// Parse the top-level `cron "<name>" { … }` blocks. Same leniency contract
+/// as `read_webhooks`: an invalid block warns and is skipped. Trigger
+/// expressions are validated here so the scheduler never re-warns per tick.
+fn read_crons(doc: &Document, config: &Path) -> Vec<CronDef> {
+    let mut crons: Vec<CronDef> = Vec::new();
+    for block in doc.blocks().filter(|b| b.kind() == "cron") {
+        let Some(name) = block
+            .labels()
+            .ok()
+            .and_then(|labels| labels.into_iter().next())
+            .as_ref()
+            .and_then(as_string)
+        else {
+            tracing::warn!(path = %config.display(), "skipping cron block without a name label");
+            continue;
+        };
+        if !valid_slug(&name) {
+            tracing::warn!(path = %config.display(), cron = %name, "skipping cron: name must be a kebab-case slug");
+            continue;
+        }
+        if crons.iter().any(|c| c.name == name) {
+            tracing::warn!(path = %config.display(), cron = %name, "skipping duplicate cron definition");
+            continue;
+        }
+        let field = |key: &str| {
+            block
+                .field(key)
+                .and_then(|f| f.value().ok())
+                .and_then(as_string)
+        };
+        let schedule = field("schedule").filter(|s| !s.trim().is_empty());
+        let every = field("every").filter(|s| !s.trim().is_empty());
+        match (&schedule, &every) {
+            (Some(expr), None) => {
+                if let Err(e) = crate::cron::CronExpr::parse(expr) {
+                    tracing::warn!(path = %config.display(), cron = %name, "skipping cron: invalid schedule: {e}");
+                    continue;
+                }
+            }
+            (None, Some(expr)) => {
+                if let Err(e) = crate::cron::parse_every(expr) {
+                    tracing::warn!(path = %config.display(), cron = %name, "skipping cron: invalid every: {e}");
+                    continue;
+                }
+            }
+            _ => {
+                tracing::warn!(path = %config.display(), cron = %name, "skipping cron: exactly one of schedule or every is required");
+                continue;
+            }
+        }
+        let script = field("script").filter(|s| !s.is_empty());
+        if script.as_deref().is_some_and(|s| !valid_slug(s)) {
+            tracing::warn!(path = %config.display(), cron = %name, "skipping cron: script must be a kebab-case definition name");
+            continue;
+        }
+        let mail = block.blocks().find(|b| b.kind() == "mail").map(|b| {
+            let sub = |key: &str| {
+                b.field(key)
+                    .and_then(|f| f.value().ok())
+                    .and_then(as_string)
+                    .unwrap_or_default()
+            };
+            CronMail {
+                to: sub("to"),
+                body: sub("body"),
+            }
+        });
+        if let Some(mail) = &mail {
+            if mail.to != "user" && !valid_slug(&mail.to) {
+                tracing::warn!(path = %config.display(), cron = %name, "skipping cron: mail.to must be \"user\" or a kebab-case definition name");
+                continue;
+            }
+            if mail.body.trim().is_empty() {
+                tracing::warn!(path = %config.display(), cron = %name, "skipping cron: mail.body is required");
+                continue;
+            }
+        }
+        let ticket = block.blocks().find(|b| b.kind() == "ticket").map(|b| {
+            let sub = |key: &str| {
+                b.field(key)
+                    .and_then(|f| f.value().ok())
+                    .and_then(as_string)
+            };
+            CronTicket {
+                title: sub("title").unwrap_or_default(),
+                description: sub("description").unwrap_or_default(),
+                column: sub("column").filter(|s| !s.is_empty()),
+                board: sub("board").filter(|s| !s.is_empty()),
+            }
+        });
+        if ticket.as_ref().is_some_and(|t| t.title.trim().is_empty()) {
+            tracing::warn!(path = %config.display(), cron = %name, "skipping cron: ticket.title is required");
+            continue;
+        }
+        let actions = usize::from(script.is_some())
+            + usize::from(mail.is_some())
+            + usize::from(ticket.is_some());
+        if actions != 1 {
+            tracing::warn!(path = %config.display(), cron = %name, "skipping cron: exactly one of script, mail or ticket is required");
+            continue;
+        }
+        let enabled = block
+            .field("enabled")
+            .and_then(|f| f.value().ok())
+            .and_then(|value| match value {
+                Value::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(true);
+        crons.push(CronDef {
+            name,
+            schedule,
+            every,
+            script,
+            mail,
+            ticket,
+            enabled,
+        });
+    }
+    crons
+}
+
 pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
     std::fs::create_dir_all(base)?;
     let display = if requested_name.trim().is_empty() {
@@ -1005,6 +1192,7 @@ pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
         repos: Vec::new(),
         packages: Vec::new(),
         webhooks: Vec::new(),
+        crons: Vec::new(),
     };
     if let Err(e) = write(&ws) {
         let _ = std::fs::remove_dir(&ws.root);
@@ -1225,6 +1413,45 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         content.push_str("}\n");
     }
+    for cron in &ws.crons {
+        content.push_str(&format!("\ncron \"{}\" {{\n", cron.name));
+        if let Some(schedule) = &cron.schedule {
+            content.push_str(&format!("  schedule = {}\n", quote(schedule)));
+        }
+        if let Some(every) = &cron.every {
+            content.push_str(&format!("  every = {}\n", quote(every)));
+        }
+        if let Some(script) = &cron.script {
+            content.push_str(&format!("  script = {}\n", quote(script)));
+        }
+        if let Some(mail) = &cron.mail {
+            content.push_str("  mail {\n");
+            content.push_str(&format!("    to = {}\n", quote(&mail.to)));
+            content.push_str(&format!("    body = {}\n", quote(&mail.body)));
+            content.push_str("  }\n");
+        }
+        if let Some(ticket) = &cron.ticket {
+            content.push_str("  ticket {\n");
+            content.push_str(&format!("    title = {}\n", quote(&ticket.title)));
+            if !ticket.description.is_empty() {
+                content.push_str(&format!(
+                    "    description = {}\n",
+                    quote(&ticket.description)
+                ));
+            }
+            if let Some(column) = &ticket.column {
+                content.push_str(&format!("    column = {}\n", quote(column)));
+            }
+            if let Some(board) = &ticket.board {
+                content.push_str(&format!("    board = {}\n", quote(board)));
+            }
+            content.push_str("  }\n");
+        }
+        if !cron.enabled {
+            content.push_str("  enabled = false\n");
+        }
+        content.push_str("}\n");
+    }
     let path = ws.root.join("workspace.wcl");
     let tmp = ws.root.join(".workspace.wcl.tmp");
     std::fs::write(&tmp, content)?;
@@ -1235,7 +1462,7 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
 /// Rewrite only the identity, preserving the agent, repo and package
 /// definitions on disk (the in-memory `Workspace` doesn't carry the agents).
 pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
-    let (agents, scripts, tests, vaults, repos, packages, webhooks) = read(root)
+    let (agents, scripts, tests, vaults, repos, packages, webhooks, crons) = read(root)
         .map(|ws| {
             (
                 ws.agents,
@@ -1245,6 +1472,7 @@ pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
                 ws.repos,
                 ws.packages,
                 ws.webhooks,
+                ws.crons,
             )
         })
         .unwrap_or_default();
@@ -1259,6 +1487,7 @@ pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
         repos,
         packages,
         webhooks,
+        crons,
     })
 }
 
@@ -1374,6 +1603,30 @@ pub fn delete_test(root: &Path, name: &str) -> Result<()> {
     ws.tests.retain(|test| test.name != name);
     if ws.tests.len() == before {
         bail!("no test named \"{name}\"");
+    }
+    write(&ws)
+}
+
+pub fn upsert_cron(root: &Path, def: CronDef, prev_name: Option<&str>) -> Result<()> {
+    let mut ws = read(root)?;
+    let prev = prev_name.unwrap_or(&def.name);
+    if def.name != prev && ws.crons.iter().any(|cron| cron.name == def.name) {
+        bail!("a cron job named \"{}\" already exists", def.name);
+    }
+    match ws.crons.iter_mut().find(|cron| cron.name == prev) {
+        Some(slot) => *slot = def,
+        None if prev_name.is_some() => bail!("no cron job named \"{prev}\""),
+        None => ws.crons.push(def),
+    }
+    write(&ws)
+}
+
+pub fn delete_cron(root: &Path, name: &str) -> Result<()> {
+    let mut ws = read(root)?;
+    let before = ws.crons.len();
+    ws.crons.retain(|cron| cron.name != name);
+    if ws.crons.len() == before {
+        bail!("no cron job named \"{name}\"");
     }
     write(&ws)
 }
@@ -2053,6 +2306,102 @@ mod tests {
         assert_eq!(loaded.webhooks.len(), 1);
         assert_eq!(loaded.webhooks[0].secret_file, "/etc/hook.secret");
         assert!(loaded.webhooks[0].enabled);
+    }
+
+    #[test]
+    fn cron_definitions_round_trip_rename_and_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = create(temp.path(), "Crons").unwrap();
+        ws.crons = vec![
+            CronDef {
+                name: "morning-report".into(),
+                schedule: Some("0 9 * * 1-5".into()),
+                every: None,
+                script: Some("gen-report".into()),
+                mail: None,
+                ticket: None,
+                enabled: false,
+            },
+            CronDef {
+                name: "interval-ping".into(),
+                schedule: None,
+                every: Some("15m".into()),
+                script: None,
+                mail: Some(CronMail {
+                    to: "user".into(),
+                    body: "Check the dashboards.\nLine \"two\".".into(),
+                }),
+                ticket: None,
+                enabled: true,
+            },
+            CronDef {
+                name: "weekly-triage".into(),
+                schedule: Some("0 9 * * 1".into()),
+                every: None,
+                script: None,
+                mail: None,
+                ticket: Some(CronTicket {
+                    title: "Weekly triage".into(),
+                    description: "Sweep the backlog.".into(),
+                    column: Some("c-123".into()),
+                    board: Some("b-456".into()),
+                }),
+                enabled: true,
+            },
+        ];
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().crons, ws.crons);
+
+        write_identity(&ws.root, &ws.id, "Renamed").unwrap();
+        assert_eq!(read(&ws.root).unwrap().crons, ws.crons);
+
+        // Rename via upsert; a clash with an existing name errors.
+        let mut renamed = ws.crons[1].clone();
+        renamed.name = "interval-pong".into();
+        upsert_cron(&ws.root, renamed.clone(), Some("interval-ping")).unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert!(loaded.crons.contains(&renamed));
+        assert!(!loaded.crons.iter().any(|c| c.name == "interval-ping"));
+        let mut clash = renamed.clone();
+        clash.name = "weekly-triage".into();
+        assert!(upsert_cron(&ws.root, clash, Some("interval-pong")).is_err());
+        assert!(upsert_cron(&ws.root, renamed, Some("nope")).is_err());
+
+        delete_cron(&ws.root, "interval-pong").unwrap();
+        assert!(!read(&ws.root)
+            .unwrap()
+            .crons
+            .iter()
+            .any(|c| c.name == "interval-pong"));
+        assert!(delete_cron(&ws.root, "interval-pong").is_err());
+    }
+
+    #[test]
+    fn invalid_cron_blocks_are_skipped_not_fatal() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Crons").unwrap();
+        let content = format!(
+            "workspace {{\n  version = 1\n  id = \"{}\"\n  name = \"Crons\"\n}}\n\n\
+             cron \"ok\" {{\n  every = \"15m\"\n  script = \"lint\"\n}}\n\n\
+             cron \"both-triggers\" {{\n  schedule = \"* * * * *\"\n  every = \"15m\"\n  script = \"lint\"\n}}\n\n\
+             cron \"no-trigger\" {{\n  script = \"lint\"\n}}\n\n\
+             cron \"bad-schedule\" {{\n  schedule = \"61 * * * *\"\n  script = \"lint\"\n}}\n\n\
+             cron \"bad-every\" {{\n  every = \"15x\"\n  script = \"lint\"\n}}\n\n\
+             cron \"no-action\" {{\n  every = \"15m\"\n}}\n\n\
+             cron \"two-actions\" {{\n  every = \"15m\"\n  script = \"lint\"\n  mail {{\n    to = \"user\"\n    body = \"x\"\n  }}\n}}\n\n\
+             cron \"bad-mail-to\" {{\n  every = \"15m\"\n  mail {{\n    to = \"Not A Slug\"\n    body = \"x\"\n  }}\n}}\n\n\
+             cron \"empty-mail-body\" {{\n  every = \"15m\"\n  mail {{\n    to = \"user\"\n  }}\n}}\n\n\
+             cron \"empty-ticket-title\" {{\n  every = \"15m\"\n  ticket {{\n    description = \"x\"\n  }}\n}}\n\n\
+             cron \"Bad Name\" {{\n  every = \"15m\"\n  script = \"lint\"\n}}\n\n\
+             cron \"ok\" {{\n  every = \"30m\"\n  script = \"dup\"\n}}\n",
+            ws.id
+        );
+        std::fs::write(ws.root.join("workspace.wcl"), content).unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.crons.len(), 1);
+        assert_eq!(loaded.crons[0].name, "ok");
+        assert_eq!(loaded.crons[0].script.as_deref(), Some("lint"));
+        assert!(loaded.crons[0].enabled);
     }
 
     #[test]

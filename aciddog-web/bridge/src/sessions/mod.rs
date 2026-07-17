@@ -78,6 +78,12 @@ pub struct Workspace {
     /// Test definitions declared in workspace.wcl; kept in the snapshot so
     /// the Tests section renders them without extra fetches.
     pub tests: Vec<crate::workspace_store::TestDef>,
+    /// Cron job definitions declared in workspace.wcl; kept in the snapshot
+    /// so the settings section renders them without extra fetches.
+    pub crons: Vec<crate::workspace_store::CronDef>,
+    /// Last cron run outcome per job (live state, not persisted).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cron_runs: Vec<crate::cron::CronRunStatus>,
     /// Names of leader agent definitions (`leader = true` in workspace.wcl);
     /// kept in the snapshot so the sidebar lists them without extra fetches.
     pub leaders: Vec<String>,
@@ -340,6 +346,7 @@ impl Sessions {
                         ws.repos,
                         ws.packages,
                         ws.tests,
+                        ws.crons,
                         crate::workspace_store::leader_names(&ws.agents),
                     ) {
                         tracing::warn!("load workspace: {e}");
@@ -380,6 +387,7 @@ impl Sessions {
                     ws.repos,
                     ws.packages,
                     ws.tests,
+                    ws.crons,
                     crate::workspace_store::leader_names(&ws.agents),
                 );
             }
@@ -400,6 +408,7 @@ impl Sessions {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -412,6 +421,7 @@ impl Sessions {
         repos: Vec<crate::workspace_store::RepoDef>,
         packages: Vec<crate::workspace_store::PackageDecl>,
         tests: Vec<crate::workspace_store::TestDef>,
+        crons: Vec<crate::workspace_store::CronDef>,
         leaders: Vec<String>,
     ) -> Result<String, SessionError> {
         let (ws_id, tab_id) = {
@@ -432,6 +442,8 @@ impl Sessions {
                 repos,
                 packages,
                 tests,
+                crons,
+                cron_runs: Vec::new(),
                 leaders,
                 pkg_sync: None,
             });
@@ -650,6 +662,49 @@ impl Sessions {
             ws.tests = tests;
         }
         self.emit_state_changed("tests_changed");
+    }
+
+    /// Re-read the workspace's cron job definitions from workspace.wcl into
+    /// the snapshot and notify clients. Called after every cron-def mutation.
+    pub fn refresh_workspace_crons(&self, id: &str) {
+        let Some(root) = self.workspace_root(id) else {
+            return;
+        };
+        let crons = if root.join("workspace.wcl").is_file() {
+            match crate::workspace_store::read(&root) {
+                Ok(ws) => ws.crons,
+                Err(e) => {
+                    tracing::warn!(workspace = %id, "refresh crons: {e:#}");
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        {
+            let mut s = self.state.lock().unwrap();
+            let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
+                return;
+            };
+            ws.crons = crons;
+        }
+        self.emit_state_changed("crons_changed");
+    }
+
+    /// Record a cron job's last-run outcome (live state shown in the
+    /// workspace settings section; replaced per job name).
+    pub fn set_cron_run(&self, id: &str, status: crate::cron::CronRunStatus) {
+        {
+            let mut s = self.state.lock().unwrap();
+            let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
+                return;
+            };
+            match ws.cron_runs.iter_mut().find(|r| r.name == status.name) {
+                Some(slot) => *slot = status,
+                None => ws.cron_runs.push(status),
+            }
+        }
+        self.emit_state_changed("cron_run");
     }
 
     /// Re-read the workspace's leader agent names from workspace.wcl into

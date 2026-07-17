@@ -58,6 +58,7 @@ const twoPaneState = (over: Partial<SessionState> = {}): SessionState =>
         repos: [],
         packages: [],
         tests: [],
+        crons: [],
         leaders: [],
       },
     ],
@@ -114,6 +115,7 @@ describe('createSessionStore selection', () => {
         repos: [],
         packages: [],
         tests: [],
+        crons: [],
         leaders: [],
       },
       {
@@ -124,6 +126,7 @@ describe('createSessionStore selection', () => {
         repos: [],
         packages: [],
         tests: [],
+        crons: [],
         leaders: [],
       },
     ],

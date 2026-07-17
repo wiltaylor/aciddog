@@ -53,6 +53,11 @@ impl ApiError {
             message: message.into(),
         }
     }
+    /// The human-readable detail, for callers that record errors as plain
+    /// text (cron last-run statuses) rather than HTTP responses.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
 }
 
 impl From<FsError> for ApiError {

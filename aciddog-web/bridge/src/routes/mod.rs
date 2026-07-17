@@ -51,6 +51,8 @@ pub struct AppState {
     pub script_runs: Arc<tokio::sync::Mutex<HashSet<String>>>,
     /// Workspace test runs: live buffers + persisted history.
     pub tests: crate::testrunner::TestRuns,
+    /// Cron scheduler bookkeeping (running flags + fire anchors).
+    pub crons: crate::cron::CronRuntime,
     /// Serializes UI-owned aciddog-run harness-default writes.
     pub runner_config_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -146,6 +148,15 @@ pub fn router(state: AppState) -> Router {
             "/api/workspace/test_def/delete",
             post(crate::testrunner::def_delete_handler),
         )
+        .route(
+            "/api/workspace/cron_def/save",
+            post(crate::cron::def_save_handler),
+        )
+        .route(
+            "/api/workspace/cron_def/delete",
+            post(crate::cron::def_delete_handler),
+        )
+        .route("/api/cron/run", post(crate::cron::run_handler))
         .route("/api/test/run", post(crate::testrunner::run_handler))
         .route("/api/test/cancel", post(crate::testrunner::cancel_handler))
         .route("/api/test/runs", get(crate::testrunner::runs_handler))

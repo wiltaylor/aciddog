@@ -51,6 +51,8 @@ unwraps both; `aciddog api` shows the raw wire form.
 | `POST /api/workspace/test_def/save\|delete` | `test save\|rm` |
 | `POST /api/test/run\|cancel` | `test run [--follow]` / `test cancel` |
 | `GET /api/test/runs\|output` | `test runs` / `test output [--follow]` |
+| `POST /api/workspace/cron_def/save\|delete` | *(api only; defs also ride `/api/state` → `workspaces[].crons`)* |
+| `POST /api/cron/run` | `cron run <NAME> -w …` (`cron list` reads the state snapshot) |
 | `GET /api/runner/harness-defaults` | `runner defaults` |
 | `POST /api/runner/harness-default` | `runner set-default <HARNESS> --prompt … --mode …` |
 
@@ -60,6 +62,12 @@ vaults: [{vault, access: "read"|"write"}], disabled_tools: [],
 remotes: [{machine, elevation, interactive, blocked_commands}],
 environments?: {templates, arbitrary, max_environments, ttl_minutes?},
 pinned, task_worktree, mailbox, leader, prev_name?}`.
+
+`cron_def save` body: `{workspace_id, name, enabled, prev_name?}` plus exactly
+one trigger — `schedule` (5-field cron, local time) or `every` (`"15m"|"2h"|
+"1d"`) — and exactly one action: `script` (a workspace script name), `mail:
+{to, body}` (`to` = `"user"` or a mailbox definition name) or `ticket:
+{title, description?, column?, board?}`.
 
 ## Tasks + mail (503 `taskd_unavailable` when the task daemon is down)
 

@@ -87,6 +87,15 @@ aciddog test save e2e -w "$WS" --command "just test" --repo proj
 aciddog test run e2e -w "$WS" --follow         # streams output; exit 0 iff passed
 ```
 
+Cron jobs (scheduled scripts/mail/tickets; defined in workspace settings or
+as `cron` blocks in workspace.wcl — create via `api POST
+/api/workspace/cron_def/save`, see `reference/routes.md`):
+
+```sh
+aciddog cron list -w "$WS"                     # schedules + last-run status
+aciddog cron run morning-report -w "$WS"       # fire now; exit 0 iff it succeeded
+```
+
 Packages, subscriptions, environments:
 
 ```sh

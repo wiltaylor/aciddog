@@ -400,6 +400,26 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `src/components/tests/WorkspaceTests.tsx` (chatlogs-style two-pane: suite
   list, run-history strip, live log with pinned auto-scroll + 2 s cursor-poll
   belt-and-braces while running).
+- **Workspace cron jobs** (`bridge/src/cron.rs`): scheduled automation
+  declared as `cron "<name>" { schedule|every … script|mail{}|ticket{}
+  enabled? }` blocks in workspace.wcl (`workspace_store::CronDef`, on the
+  snapshot as `Workspace.crons`; CRUD `POST /api/workspace/cron_def/save|
+  delete` + settings section `workspace-settings/CronDefsSection.tsx`).
+  Exactly one trigger — `schedule` (in-house 5-field cron matcher, local
+  time, numeric only, dom/dow OR rule) or `every` (`<n>m|h|d`) — and one
+  action: **script** (a workspace ScriptDef run standalone in the workspace
+  root, the mailbox-script model — `ACIDDOG_TASK_{WORKSPACE,SOCKET}` +
+  `ACIDDOG_CRON_NAME`, exit 0 = success), **mail** (`webhook::
+  send_system_mail`, `from: "system"`, `to` = `user` or a definition name
+  resolved at fire time) or **ticket** (`task.create`; `board` defaults to
+  the workspace's default board). The scheduler (`spawn_scheduler` in
+  main.rs) ticks each wall-clock minute and re-reads every workspace.wcl, so
+  WCL edits apply live; missed minutes skip (no catch-up), `every` anchors
+  when first seen and resets on restart, and `AppState.crons`
+  (`CronRuntime`) guards double-fires/overlap — `POST /api/cron/run` (CLI
+  `aciddog cron run`, UI Run button) fires synchronously, ignoring
+  `enabled`, 409 while running. Last-run outcomes are live snapshot state
+  (`Workspace.cron_runs`, the pkg_sync pattern; reset on restart).
 - **web↔agent channel** (bridge is the daemon): `bridge/src/agent.rs` listens
   on `~/.webui/agent.sock`; the **`webui` CLI** (`bridge/src/bin/webui.rs`)
   sends commands — `webui open <url>` → loopback-hosted urls (localhost/
