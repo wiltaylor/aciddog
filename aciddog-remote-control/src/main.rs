@@ -8,6 +8,7 @@ mod model;
 mod protocol;
 mod pty;
 mod store;
+mod vnc;
 
 use anyhow::Result;
 use clap::Parser;
@@ -36,5 +37,6 @@ fn run() -> Result<()> {
             command,
         } => local::exec(&dirs, &machine, elevated, &command.join(" ")),
         cli::Command::Shell(command) => local::shell_command(&dirs, command),
+        cli::Command::Vnc(command) => local::vnc_command(&dirs, command),
     }
 }

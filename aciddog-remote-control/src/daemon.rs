@@ -24,10 +24,11 @@ use crate::{
     crypto::{self, MasterKey},
     dirs::Dirs,
     endpoint,
-    model::{Capability, Grant, MachineKind, ShellSnapshot, SshConfig},
+    model::{Capability, CommandConfig, Grant, MachineKind, ShellSnapshot, SshConfig, VncEndpoint},
     protocol::{Message, PairCode},
     pty,
     store::Store,
+    vnc,
 };
 
 pub struct Shared {
@@ -493,7 +494,11 @@ impl Shared {
                 for shell in shells {
                     self.close_shell(&shell);
                 }
-                self.store.lock().unwrap().delete_machine(machine)?;
+                {
+                    let store = self.store.lock().unwrap();
+                    store.remove_grants_for_machine(machine)?;
+                    store.delete_machine(machine)?;
+                }
                 json!({"deleted":true})
             }
             "machine.connect" => {
@@ -567,6 +572,59 @@ impl Shared {
                     &blocked,
                 )?;
                 serde_json::to_value(machine)?
+            }
+            "machine.add_command" => {
+                let cfg: CommandConfig = serde_json::from_value(
+                    p.get("command").cloned().context("command is required")?,
+                )?;
+                if let Some(via) = &cfg.via {
+                    let host = self
+                        .store
+                        .lock()
+                        .unwrap()
+                        .machine(via)?
+                        .with_context(|| format!("via machine {via} not found"))?;
+                    if host.kind != MachineKind::Ssh {
+                        bail!("via machine must be an SSH machine")
+                    }
+                }
+                for (key, _) in &cfg.env {
+                    if key.is_empty()
+                        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        bail!("invalid environment variable name {key:?}")
+                    }
+                }
+                let vnc: Option<VncEndpoint> = p
+                    .get("vnc")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?;
+                if vnc.is_some() && cfg.via.is_some() {
+                    bail!("VNC endpoints on remote (via) machines are not supported")
+                }
+                let machine = self.store.lock().unwrap().add_command(
+                    strp(p, "name")?,
+                    p.get("display_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(strp(p, "name")?),
+                    &cfg,
+                    vnc.as_ref(),
+                    &strings(p, "blocked_commands")?,
+                )?;
+                serde_json::to_value(machine)?
+            }
+            "session.grant" => {
+                let grant: Grant =
+                    serde_json::from_value(p.get("grant").cloned().context("grant is required")?)?;
+                let granted = self.store.lock().unwrap().append_grant(
+                    strp(p, "workspace")?,
+                    strp(p, "agent")?,
+                    p.get("instance").and_then(Value::as_str),
+                    grant,
+                )?;
+                json!({"granted":granted})
             }
             "session.issue" => {
                 let grants: Vec<Grant> =
@@ -725,6 +783,35 @@ impl Shared {
                 self.close_shell(shell);
                 json!({"closed":true})
             }
+            "vnc.screenshot" => {
+                let machine = self.vnc_machine(cap, strp(p, "machine")?)?;
+                let endpoint = machine.vnc.context("machine has no VNC endpoint")?;
+                let mut client = vnc::VncClient::connect(&endpoint)?;
+                let rgb = client.screenshot()?;
+                let (width, height) = (client.width, client.height);
+                let dir = self.dirs.screenshots();
+                std::fs::create_dir_all(&dir)?;
+                let path = dir.join(format!(
+                    "{}-{}.png",
+                    machine.name,
+                    Utc::now().format("%Y%m%dT%H%M%S%3f")
+                ));
+                write_png(&path, width, height, &rgb)?;
+                json!({"path":path.display().to_string(),"width":width,"height":height})
+            }
+            "vnc.input" => {
+                let machine = self.vnc_machine(cap, strp(p, "machine")?)?;
+                let endpoint = machine.vnc.context("machine has no VNC endpoint")?;
+                let events_list = p
+                    .get("events")
+                    .and_then(Value::as_array)
+                    .context("events is required")?;
+                let mut client = vnc::VncClient::connect(&endpoint)?;
+                for event in events_list {
+                    apply_vnc_event(&mut client, event)?;
+                }
+                json!({"done":true,"events":events_list.len()})
+            }
             _ => bail!("unknown agent method {method}"),
         })
     }
@@ -750,7 +837,7 @@ impl Shared {
             .machines()?
             .into_iter()
             .map(|mut m| {
-                m.online = online.contains(&m.name) || m.kind == MachineKind::Ssh;
+                m.online = online.contains(&m.name) || m.kind != MachineKind::Native;
                 let elevated = elevation_online.contains(&m.name);
                 let mut value = serde_json::to_value(m).unwrap_or(Value::Null);
                 value["elevation_online"] = json!(elevated);
@@ -826,6 +913,9 @@ impl Shared {
                     .map_err(|_| anyhow::anyhow!("machine disconnected"))
             }
             MachineKind::Ssh => self.spawn_ssh(&machine, &shell, cols, rows, elevated, events),
+            MachineKind::Command => {
+                self.spawn_command(&machine, &shell, cols, rows, elevated, events)
+            }
         };
         if let Err(e) = spawn {
             self.shells.lock().unwrap().remove(&shell);
@@ -843,6 +933,27 @@ impl Shared {
         events: &mpsc::UnboundedSender<pty::PtyEvent>,
     ) -> Result<()> {
         let cfg = machine.ssh.as_ref().context("missing SSH configuration")?;
+        let (mut args, env) = self.ssh_invocation(machine, cfg, shell)?;
+        if elevated && cfg.elevation_profile.as_deref() == Some("sudo") {
+            args.push("sudo -S -p '[aciddog-sudo]' -- sh -l".into())
+        }
+        let handle = pty::spawn(shell, "ssh", &args, None, &env, cols, rows, events.clone())?;
+        if elevated && cfg.elevation_profile.as_deref() == Some("enable") {
+            handle.input(
+                format!("{}\n", cfg.enable_command.as_deref().unwrap_or("enable")).as_bytes(),
+            )?;
+        }
+        self.local_ptys.lock().unwrap().insert(shell.into(), handle);
+        Ok(())
+    }
+    /// Build the base `ssh` argv (through `user@host`) and env for a machine.
+    #[allow(clippy::type_complexity)]
+    fn ssh_invocation(
+        &self,
+        machine: &crate::model::Machine,
+        cfg: &SshConfig,
+        shell: &str,
+    ) -> Result<(Vec<String>, Vec<(String, String)>)> {
         let dir = self.dirs.runtime.join(format!("ssh-{shell}"));
         std::fs::create_dir_all(&dir)?;
         let known = dir.join("known_hosts");
@@ -890,17 +1001,73 @@ impl Shared {
             prepare_askpass(&dir, &mut env, &pass)?;
         }
         args.push(format!("{}@{}", cfg.username, cfg.host));
-        if elevated && cfg.elevation_profile.as_deref() == Some("sudo") {
-            args.push("sudo -S -p '[aciddog-sudo]' -- sh -l".into())
+        Ok((args, env))
+    }
+    /// PTY for a command machine: spawn its argv locally, or wrapped in ssh
+    /// on the `via` machine.
+    fn spawn_command(
+        &self,
+        machine: &crate::model::Machine,
+        shell: &str,
+        cols: u16,
+        rows: u16,
+        elevated: bool,
+        events: &mpsc::UnboundedSender<pty::PtyEvent>,
+    ) -> Result<()> {
+        if elevated {
+            bail!("elevation is not supported on command machines")
         }
-        let handle = pty::spawn(shell, "ssh", &args, None, &env, cols, rows, events.clone())?;
-        if elevated && cfg.elevation_profile.as_deref() == Some("enable") {
-            handle.input(
-                format!("{}\n", cfg.enable_command.as_deref().unwrap_or("enable")).as_bytes(),
-            )?;
+        let cfg = machine
+            .command
+            .as_ref()
+            .context("missing command configuration")?;
+        if cfg.argv.is_empty() {
+            bail!("command machine has an empty argv")
         }
+        let handle = match &cfg.via {
+            None => pty::spawn(
+                shell,
+                &cfg.argv[0],
+                &cfg.argv[1..],
+                cfg.cwd.as_deref().map(std::path::Path::new),
+                &cfg.env,
+                cols,
+                rows,
+                events.clone(),
+            )?,
+            Some(via) => {
+                let host = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .machine(via)?
+                    .with_context(|| format!("via machine {via} not found"))?;
+                if host.kind != MachineKind::Ssh {
+                    bail!("via machine must be an SSH machine")
+                }
+                let host_cfg = host.ssh.as_ref().context("missing SSH configuration")?;
+                let (mut args, env) = self.ssh_invocation(&host, host_cfg, shell)?;
+                args.push(remote_command(cfg));
+                pty::spawn(shell, "ssh", &args, None, &env, cols, rows, events.clone())?
+            }
+        };
         self.local_ptys.lock().unwrap().insert(shell.into(), handle);
         Ok(())
+    }
+    fn vnc_machine(&self, cap: &Capability, name: &str) -> Result<crate::model::Machine> {
+        let grant = cap
+            .grants
+            .iter()
+            .find(|g| g.machine == name)
+            .context("machine is not granted to this agent")?;
+        if !grant.vnc {
+            bail!("VNC control is not granted")
+        }
+        self.store
+            .lock()
+            .unwrap()
+            .machine(name)?
+            .context("machine not found")
     }
     fn authorize_shell(&self, auth: &str, shell: &str) -> Result<()> {
         let shells = self.shells.lock().unwrap();
@@ -1162,6 +1329,86 @@ fn prune_transcripts(shared: &Shared) {
             total = total.saturating_sub(size);
         }
     }
+}
+/// Render a CommandConfig as a single ssh remote command:
+/// `cd <cwd> && K=V ... exec <argv...>` with everything shell-quoted.
+fn remote_command(cfg: &CommandConfig) -> String {
+    let mut parts = Vec::new();
+    if let Some(cwd) = &cfg.cwd {
+        parts.push(format!("cd {} &&", shell_quote(cwd)));
+    }
+    for (key, value) in &cfg.env {
+        parts.push(format!("{key}={}", shell_quote(value)));
+    }
+    parts.push("exec".into());
+    parts.extend(cfg.argv.iter().map(|a| shell_quote(a)));
+    parts.join(" ")
+}
+fn shell_quote(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@".contains(&b))
+    {
+        value.into()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+fn apply_vnc_event(client: &mut vnc::VncClient, event: &Value) -> Result<()> {
+    match event
+        .get("type")
+        .and_then(Value::as_str)
+        .context("event type is required")?
+    {
+        "key" => {
+            let chord = vnc::parse_chord(strp(event, "key")?)?;
+            match event.get("down").and_then(Value::as_bool) {
+                Some(down) => {
+                    for &keysym in &chord {
+                        client.key(keysym, down)?;
+                    }
+                }
+                None => client.chord(&chord)?,
+            }
+        }
+        "text" => client.text(strp(event, "text")?)?,
+        "move" => client.pointer(i64p(event, "x")?, i64p(event, "y")?, 0)?,
+        "click" => client.click(
+            i64p(event, "x")?,
+            i64p(event, "y")?,
+            vnc::button_mask(
+                event
+                    .get("button")
+                    .and_then(Value::as_str)
+                    .unwrap_or("left"),
+            )?,
+        )?,
+        "scroll" => client.scroll(
+            i64p(event, "x")?,
+            i64p(event, "y")?,
+            event.get("delta").and_then(Value::as_i64).unwrap_or(1),
+        )?,
+        other => bail!("unknown vnc input event type {other:?}"),
+    }
+    Ok(())
+}
+fn write_png(path: &std::path::Path, width: u16, height: u16, rgb: &[u8]) -> Result<()> {
+    let file = std::fs::File::create(path)?;
+    let mut encoder = png::Encoder::new(
+        std::io::BufWriter::new(file),
+        u32::from(width),
+        u32::from(height),
+    );
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(rgb)?;
+    Ok(())
+}
+fn i64p(p: &Value, k: &str) -> Result<i64> {
+    p.get(k)
+        .and_then(Value::as_i64)
+        .with_context(|| format!("{k} is required"))
 }
 fn strp<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
     p.get(k)

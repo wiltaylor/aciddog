@@ -46,6 +46,9 @@ pub struct AgentDef {
     /// Stable registered remote-machine grants for this definition.
     #[serde(default)]
     pub remotes: Vec<RemoteGrant>,
+    /// Ephemeral-environment capability (docker/vmlab) for this definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environments: Option<EnvGrant>,
     /// Keep one workspace-scoped instance running continuously.
     #[serde(default)]
     pub pinned: bool,
@@ -73,6 +76,25 @@ pub struct RemoteGrant {
     pub interactive: bool,
     #[serde(default)]
     pub blocked_commands: Vec<String>,
+}
+
+/// Ephemeral-environment capability for an agent definition: which env
+/// templates it may spin up, whether it may pass arbitrary specs, and its
+/// concurrency/TTL limits. Parsed from an `environment { ... }` block.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EnvGrant {
+    #[serde(default)]
+    pub templates: Vec<String>,
+    #[serde(default)]
+    pub arbitrary: bool,
+    #[serde(default = "default_max_environments")]
+    pub max_environments: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_minutes: Option<u64>,
+}
+
+fn default_max_environments() -> u32 {
+    2
 }
 
 pub const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 600;
@@ -529,6 +551,44 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
                     })
                 })
                 .collect(),
+            environments: block
+                .blocks()
+                .find(|b| b.kind() == "environment")
+                .map(|grant| {
+                    let list = |key: &str| {
+                        grant
+                            .field(key)
+                            .and_then(|f| f.value().ok())
+                            .map(|value| match value {
+                                Value::List(items) => {
+                                    items.iter().filter_map(as_string).collect()
+                                }
+                                _ => Vec::new(),
+                            })
+                            .unwrap_or_default()
+                    };
+                    let u64_value = |key: &str| {
+                        grant
+                            .field(key)
+                            .and_then(|f| f.value().ok())
+                            .and_then(crate::workspace_store::wcl_u64)
+                    };
+                    EnvGrant {
+                        templates: list("templates"),
+                        arbitrary: grant
+                            .field("arbitrary")
+                            .and_then(|f| f.value().ok())
+                            .and_then(|value| match value {
+                                Value::Bool(value) => Some(*value),
+                                _ => None,
+                            })
+                            .unwrap_or(false),
+                        max_environments: u64_value("max")
+                            .map(|n| n as u32)
+                            .unwrap_or_else(default_max_environments),
+                        ttl_minutes: u64_value("ttl_minutes"),
+                    }
+                }),
             pinned: bool_field("pinned").unwrap_or(false),
             task_worktree: bool_field("task_worktree").unwrap_or(true),
             mailbox: bool_field("mailbox").unwrap_or(true),
@@ -881,6 +941,27 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
             }
             content.push_str("  }\n");
         }
+        if let Some(env) = &agent.environments {
+            content.push_str("  environment {\n");
+            if !env.templates.is_empty() {
+                content.push_str(&format!(
+                    "    templates = [{}]\n",
+                    env.templates
+                        .iter()
+                        .map(|t| quote(t))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if env.arbitrary {
+                content.push_str("    arbitrary = true\n");
+            }
+            content.push_str(&format!("    max = {}\n", env.max_environments));
+            if let Some(ttl) = env.ttl_minutes {
+                content.push_str(&format!("    ttl_minutes = {ttl}\n"));
+            }
+            content.push_str("  }\n");
+        }
         if agent.pinned {
             content.push_str("  pinned = true\n");
         }
@@ -1180,6 +1261,22 @@ fn as_string(value: &Value) -> Option<String> {
     }
 }
 
+pub(crate) fn wcl_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::U8(n) => Some(u64::from(*n)),
+        Value::U16(n) => Some(u64::from(*n)),
+        Value::U32(n) => Some(u64::from(*n)),
+        Value::U64(n) => Some(*n),
+        Value::I8(n) => u64::try_from(*n).ok(),
+        Value::I16(n) => u64::try_from(*n).ok(),
+        Value::I32(n) => u64::try_from(*n).ok(),
+        Value::I64(n) => u64::try_from(*n).ok(),
+        Value::Usize(n) => u64::try_from(*n).ok(),
+        Value::Isize(n) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
 pub(crate) fn valid_slug(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('-')
@@ -1259,6 +1356,12 @@ mod tests {
                     interactive: false,
                     blocked_commands: vec!["rm\\s+-rf".into()],
                 }],
+                environments: Some(EnvGrant {
+                    templates: vec!["dev-shell".into()],
+                    arbitrary: true,
+                    max_environments: 3,
+                    ttl_minutes: Some(120),
+                }),
                 pinned: true,
                 task_worktree: false,
                 mailbox: false,
@@ -1275,6 +1378,7 @@ mod tests {
                 vaults: Vec::new(),
                 disabled_tools: Vec::new(),
                 remotes: Vec::new(),
+                environments: None,
                 pinned: false,
                 task_worktree: true,
                 mailbox: true,
@@ -1325,6 +1429,7 @@ mod tests {
             vaults: Vec::new(),
             disabled_tools: Vec::new(),
             remotes: Vec::new(),
+            environments: None,
             pinned: false,
             task_worktree: true,
             mailbox: true,

@@ -40,6 +40,9 @@ pub enum Command {
     /// Manage persistent remote PTY shells.
     #[command(subcommand)]
     Shell(ShellCommand),
+    /// Control a machine's graphical console over VNC.
+    #[command(subcommand)]
+    Vnc(VncCommand),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -86,6 +89,41 @@ pub enum EndpointCommand {
     },
     /// Print the endpoint public key and daemon configuration.
     Info,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum VncCommand {
+    /// Capture the console framebuffer to a PNG; prints its path.
+    Screenshot {
+        machine: String,
+        /// Copy the PNG to this path instead of the daemon's screenshot dir.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Press a key or `+`-separated chord (e.g. "ctrl+alt+delete").
+    Key { machine: String, chord: String },
+    /// Type text.
+    Type { machine: String, text: String },
+    /// Move the pointer (framebuffer pixels).
+    Move { machine: String, x: i64, y: i64 },
+    /// Click at (x, y).
+    Click {
+        machine: String,
+        x: i64,
+        y: i64,
+        #[arg(long, default_value = "left")]
+        button: String,
+    },
+    /// Scroll at (x, y); positive delta scrolls up.
+    Scroll {
+        machine: String,
+        x: i64,
+        y: i64,
+        #[arg(long, default_value_t = 1)]
+        delta: i64,
+    },
+    /// Send a raw JSON array of input events.
+    Input { machine: String, events: String },
 }
 
 #[derive(Subcommand, Debug)]

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub enum MachineKind {
     Native,
     Ssh,
+    Command,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,9 +21,36 @@ pub struct Machine {
     pub public_key: Option<String>,
     pub ssh: Option<SshConfig>,
     #[serde(default)]
+    pub command: Option<CommandConfig>,
+    #[serde(default)]
+    pub vnc: Option<VncEndpoint>,
+    #[serde(default)]
     pub blocked_commands: Vec<String>,
     pub created_at: String,
     pub last_seen_at: Option<String>,
+}
+
+/// A machine whose PTY is an arbitrary argv — the connect path for ephemeral
+/// environments (`docker exec`, `vmlab exec`, ...). Stores no secrets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandConfig {
+    pub argv: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// Run argv on this SSH machine instead of locally.
+    #[serde(default)]
+    pub via: Option<String>,
+}
+
+/// A VNC console reachable from the daemon host (auth-less RFB only, the
+/// QEMU/`-vnc unix:` default). Remote tunnelled endpoints are not supported.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum VncEndpoint {
+    Unix { path: String },
+    Tcp { host: String, port: u16 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +81,8 @@ pub struct Grant {
     pub elevation: bool,
     #[serde(default)]
     pub interactive: bool,
+    #[serde(default)]
+    pub vnc: bool,
     #[serde(default)]
     pub blocked_commands: Vec<String>,
 }

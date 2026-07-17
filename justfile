@@ -18,6 +18,8 @@ mod aciddog-merge
 mod aciddog-common
 # Encrypted remote endpoint/SSH session broker
 mod aciddog-remote-control
+# Ephemeral environment daemon (docker + vmlab)
+mod aciddog-env
 # Browser workspace (SolidJS frontend + Rust bridge)
 mod aciddog-web
 
@@ -29,8 +31,8 @@ main:
 
 # Run every project's full check gate
 [group('quality')]
-check: aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-web::check
+check: aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-env::check aciddog-web::check
 
 # Run every project's tests
 [group('test')]
-test: aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-web::test
+test: aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-env::test aciddog-web::test

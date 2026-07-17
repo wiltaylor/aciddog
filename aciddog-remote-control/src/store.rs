@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
     crypto::{MasterKey, random_token, token_hash},
-    model::{Capability, Grant, Machine, MachineKind, SshConfig},
+    model::{Capability, CommandConfig, Grant, Machine, MachineKind, SshConfig, VncEndpoint},
 };
 
 pub struct Store {
@@ -26,6 +26,16 @@ impl Store {
           CREATE TABLE IF NOT EXISTS pairings(token_hash TEXT PRIMARY KEY,expires_at INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS capabilities(token_hash TEXT PRIMARY KEY,json TEXT NOT NULL,revoked INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS transcripts(id TEXT PRIMARY KEY,machine TEXT NOT NULL,agent TEXT NOT NULL,path TEXT NOT NULL,started_at TEXT NOT NULL,ended_at TEXT,size INTEGER NOT NULL DEFAULT 0);")?;
+        for ddl in [
+            "ALTER TABLE machines ADD COLUMN command_json TEXT",
+            "ALTER TABLE machines ADD COLUMN vnc_json TEXT",
+        ] {
+            if let Err(error) = db.execute_batch(ddl)
+                && !error.to_string().contains("duplicate column")
+            {
+                return Err(error.into());
+            }
+        }
         Ok(Self { db, key })
     }
     pub fn locked(&self) -> bool {
@@ -109,6 +119,87 @@ impl Store {
         }
         self.machine(name)?.context("machine write failed")
     }
+    /// Register (or idempotently re-register) a command machine. Unlike
+    /// `add_ssh` this stores no secrets, so it works on a locked daemon —
+    /// the ephemeral-environment daemon registers machines through here.
+    pub fn add_command(
+        &self,
+        name: &str,
+        display: &str,
+        cfg: &CommandConfig,
+        vnc: Option<&VncEndpoint>,
+        blocked: &[String],
+    ) -> Result<Machine> {
+        if !crate::model::valid_slug(name) {
+            bail!("machine name must be a kebab-case slug")
+        };
+        if cfg.argv.is_empty() {
+            bail!("command argv must not be empty")
+        }
+        for p in blocked {
+            regex::Regex::new(p).with_context(|| format!("invalid blocked command regex {p:?}"))?;
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.db.execute("INSERT INTO machines(id,name,display_name,kind,approved,command_json,vnc_json,blocked_json,created_at) VALUES(?,?,?,?,1,?,?,?,?) ON CONFLICT(name) DO UPDATE SET display_name=excluded.display_name,kind=excluded.kind,approved=1,command_json=excluded.command_json,vnc_json=excluded.vnc_json,blocked_json=excluded.blocked_json",params![id,name,display,"command",serde_json::to_string(cfg)?,vnc.map(serde_json::to_string).transpose()?,serde_json::to_string(blocked)?,Utc::now().to_rfc3339()])?;
+        self.machine(name)?.context("machine write failed")
+    }
+    /// Add (or replace, matched by machine name) a grant on the live
+    /// capabilities of an agent identity. Returns how many were updated.
+    pub fn append_grant(
+        &self,
+        workspace: &str,
+        agent: &str,
+        instance: Option<&str>,
+        grant: Grant,
+    ) -> Result<u32> {
+        if self.machine(&grant.machine)?.is_none() {
+            bail!("unknown remote machine {}", grant.machine)
+        }
+        for p in &grant.blocked_commands {
+            regex::Regex::new(p)?;
+        }
+        self.rewrite_capabilities(|cap| {
+            if cap.workspace != workspace
+                || cap.agent != agent
+                || instance.is_some_and(|i| cap.instance.as_deref() != Some(i))
+            {
+                return false;
+            }
+            cap.grants.retain(|g| g.machine != grant.machine);
+            cap.grants.push(grant.clone());
+            true
+        })
+    }
+    /// Strip a machine's grants from every live capability (machine deleted).
+    pub fn remove_grants_for_machine(&self, machine: &str) -> Result<u32> {
+        self.rewrite_capabilities(|cap| {
+            let before = cap.grants.len();
+            cap.grants.retain(|g| g.machine != machine);
+            cap.grants.len() != before
+        })
+    }
+    fn rewrite_capabilities(&self, mut edit: impl FnMut(&mut Capability) -> bool) -> Result<u32> {
+        let mut q = self
+            .db
+            .prepare("SELECT token_hash,json FROM capabilities WHERE revoked=0")?;
+        let rows = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>();
+        let mut updated = 0;
+        for (hash, json) in rows {
+            let mut cap: Capability = serde_json::from_str(&json)?;
+            if !edit(&mut cap) {
+                continue;
+            }
+            self.db.execute(
+                "UPDATE capabilities SET json=? WHERE token_hash=?",
+                params![serde_json::to_string(&cap)?, hash],
+            )?;
+            updated += 1;
+        }
+        Ok(updated)
+    }
     pub fn put_secret(&self, id: &str, name: &str, value: &[u8]) -> Result<()> {
         let encrypted = self.master()?.encrypt(value)?;
         self.db.execute("INSERT INTO secrets(machine_id,key,value) VALUES(?,?,?) ON CONFLICT(machine_id,key) DO UPDATE SET value=excluded.value",params![id,name,encrypted])?;
@@ -148,13 +239,13 @@ impl Store {
         Ok(())
     }
     pub fn machine(&self, name: &str) -> Result<Option<Machine>> {
-        self.db.query_row("SELECT id,name,display_name,kind,approved,public_key,ssh_json,blocked_json,created_at,last_seen_at FROM machines WHERE name=?",[name],row_machine).optional().map_err(Into::into)
+        self.db.query_row("SELECT id,name,display_name,kind,approved,public_key,ssh_json,blocked_json,created_at,last_seen_at,command_json,vnc_json FROM machines WHERE name=?",[name],row_machine).optional().map_err(Into::into)
     }
     pub fn machine_by_key(&self, key: &str) -> Result<Option<Machine>> {
-        self.db.query_row("SELECT id,name,display_name,kind,approved,public_key,ssh_json,blocked_json,created_at,last_seen_at FROM machines WHERE public_key=?",[key],row_machine).optional().map_err(Into::into)
+        self.db.query_row("SELECT id,name,display_name,kind,approved,public_key,ssh_json,blocked_json,created_at,last_seen_at,command_json,vnc_json FROM machines WHERE public_key=?",[key],row_machine).optional().map_err(Into::into)
     }
     pub fn machines(&self) -> Result<Vec<Machine>> {
-        let mut q=self.db.prepare("SELECT id,name,display_name,kind,approved,public_key,ssh_json,blocked_json,created_at,last_seen_at FROM machines ORDER BY name")?;
+        let mut q=self.db.prepare("SELECT id,name,display_name,kind,approved,public_key,ssh_json,blocked_json,created_at,last_seen_at,command_json,vnc_json FROM machines ORDER BY name")?;
         Ok(q.query_map([], row_machine)?
             .filter_map(Result::ok)
             .collect())
@@ -250,19 +341,23 @@ fn row_machine(row: &rusqlite::Row<'_>) -> rusqlite::Result<Machine> {
     let kind: String = row.get(3)?;
     let ssh: Option<String> = row.get(6)?;
     let blocked: String = row.get(7)?;
+    let command: Option<String> = row.get(10)?;
+    let vnc: Option<String> = row.get(11)?;
     Ok(Machine {
         id: row.get(0)?,
         name: row.get(1)?,
         display_name: row.get(2)?,
-        kind: if kind == "ssh" {
-            MachineKind::Ssh
-        } else {
-            MachineKind::Native
+        kind: match kind.as_str() {
+            "ssh" => MachineKind::Ssh,
+            "command" => MachineKind::Command,
+            _ => MachineKind::Native,
         },
         approved: row.get(4)?,
         online: false,
         public_key: row.get(5)?,
         ssh: ssh.and_then(|v| serde_json::from_str(&v).ok()),
+        command: command.and_then(|v| serde_json::from_str(&v).ok()),
+        vnc: vnc.and_then(|v| serde_json::from_str(&v).ok()),
         blocked_commands: serde_json::from_str(&blocked).unwrap_or_default(),
         created_at: row.get(8)?,
         last_seen_at: row.get(9)?,
@@ -315,6 +410,7 @@ mod tests {
                     machine: "host-one".into(),
                     elevation: false,
                     interactive: true,
+                    vnc: false,
                     blocked_commands: vec!["shutdown".into()],
                 }],
             )
@@ -330,6 +426,67 @@ mod tests {
             1
         );
         assert!(store.capability(&token).is_err());
+    }
+
+    #[test]
+    fn command_machines_upsert_and_grants_follow_machine_lifecycle() {
+        let temp = tempfile::tempdir().unwrap();
+        // No master key: command machines must work on a locked daemon.
+        let store = Store::open(&temp.path().join("store.sqlite3"), None).unwrap();
+        let cfg = CommandConfig {
+            argv: vec!["docker".into(), "exec".into(), "-it".into(), "c1".into()],
+            cwd: None,
+            env: vec![],
+            via: None,
+        };
+        let vnc = VncEndpoint::Unix {
+            path: "/run/vnc.sock".into(),
+        };
+        let machine = store
+            .add_command("env-dev-1", "dev shell", &cfg, Some(&vnc), &[])
+            .unwrap();
+        assert_eq!(machine.kind, MachineKind::Command);
+        assert!(machine.approved);
+        assert_eq!(machine.command.as_ref().unwrap().argv[0], "docker");
+        assert!(machine.vnc.is_some());
+        // Re-registration is an upsert that keeps the original id.
+        let again = store
+            .add_command("env-dev-1", "dev shell 2", &cfg, None, &[])
+            .unwrap();
+        assert_eq!(again.id, machine.id);
+        assert_eq!(again.display_name, "dev shell 2");
+        assert!(again.vnc.is_none());
+
+        let token = store
+            .issue("workspace", "coder", Some("pid-1".into()), vec![])
+            .unwrap();
+        let granted = store
+            .append_grant(
+                "workspace",
+                "coder",
+                Some("pid-1"),
+                Grant {
+                    machine: "env-dev-1".into(),
+                    elevation: false,
+                    interactive: true,
+                    vnc: true,
+                    blocked_commands: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(granted, 1);
+        let cap = store.capability(&token).unwrap();
+        assert_eq!(cap.grants.len(), 1);
+        assert!(cap.grants[0].vnc);
+        // Other identities are untouched.
+        assert_eq!(
+            store
+                .append_grant("workspace", "coder", Some("pid-2"), cap.grants[0].clone())
+                .unwrap(),
+            0
+        );
+        assert_eq!(store.remove_grants_for_machine("env-dev-1").unwrap(), 1);
+        assert!(store.capability(&token).unwrap().grants.is_empty());
     }
 
     #[test]

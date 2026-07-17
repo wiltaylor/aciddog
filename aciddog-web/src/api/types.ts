@@ -110,6 +110,8 @@ export interface AgentDef {
   // Harness tool ids disabled for instances (from the harness's catalog).
   disabled_tools?: string[];
   remotes?: RemoteGrant[];
+  // Ephemeral-environment capability (docker/vmlab templates).
+  environments?: EnvGrant | null;
   pinned: boolean;
   // Task launches default to the task worktree; false starts in repo main.
   task_worktree?: boolean;
@@ -125,6 +127,13 @@ export interface RemoteGrant {
   elevation: boolean;
   interactive: boolean;
   blocked_commands: string[];
+}
+
+export interface EnvGrant {
+  templates: string[];
+  arbitrary: boolean;
+  max_environments: number;
+  ttl_minutes?: number | null;
 }
 
 export interface RemoteMachine {

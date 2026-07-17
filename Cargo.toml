@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["aciddog-run", "aciddog-pkg", "aciddog-subman", "aciddog-task", "aciddog-memory", "aciddog-merge", "aciddog-common", "aciddog-remote-control", "aciddog-web/bridge"]
+members = ["aciddog-run", "aciddog-pkg", "aciddog-subman", "aciddog-task", "aciddog-memory", "aciddog-merge", "aciddog-common", "aciddog-remote-control", "aciddog-env", "aciddog-web/bridge"]
 
 [workspace.dependencies]
 # external crates, referenced by git (self-contained; lockfile pins the commit)

@@ -165,6 +165,8 @@ pub(super) struct AgentDefSaveReq {
     #[serde(default)]
     remotes: Vec<crate::workspace_store::RemoteGrant>,
     #[serde(default)]
+    environments: Option<crate::workspace_store::EnvGrant>,
+    #[serde(default)]
     pinned: bool,
     #[serde(default = "default_task_worktree")]
     task_worktree: bool,
@@ -189,6 +191,11 @@ pub(super) async fn agent_def_save(
     crate::remote_control::validate_grants(&state.cfg, &req.remotes)
         .await
         .map_err(|e| ApiError::bad_request(format!("invalid remote grants: {e:#}")))?;
+    if let Some(grant) = &req.environments {
+        crate::env_control::validate_grant(&state.cfg, grant)
+            .await
+            .map_err(|e| ApiError::bad_request(format!("invalid environment grant: {e:#}")))?;
+    }
     for grant in &req.vaults {
         if !matches!(grant.access.as_str(), "read" | "write")
             || !grant.vault.split_once('/').is_some_and(|(scope, name)| {
@@ -379,6 +386,7 @@ pub(super) async fn agent_def_save(
         vaults: req.vaults,
         disabled_tools,
         remotes: req.remotes,
+        environments: req.environments,
         pinned: req.pinned,
         task_worktree: req.task_worktree,
         mailbox: req.mailbox,
@@ -410,6 +418,16 @@ pub(super) async fn agent_def_save(
     {
         tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
             "revoke remote-control capabilities on agent save failed");
+    }
+    if let Err(error) = crate::env_control::revoke_agent(
+        &state.cfg,
+        &workspace_id,
+        previous_name.as_deref().unwrap_or(&agent_name),
+    )
+    .await
+    {
+        tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
+            "revoke environment capabilities on agent save failed");
     }
     state.sessions.refresh_workspace_agents(&workspace_id);
     state.agent_supervisor_notify.notify_one();
@@ -774,6 +792,12 @@ pub(super) async fn agent_def_delete(
         tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
             "revoke remote-control capabilities on agent delete failed");
     }
+    if let Err(error) =
+        crate::env_control::revoke_agent(&state.cfg, &workspace_id, &agent_name).await
+    {
+        tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
+            "revoke environment capabilities on agent delete failed");
+    }
     state.sessions.refresh_workspace_agents(&workspace_id);
     state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
@@ -997,6 +1021,18 @@ pub(crate) async fn spawn_agent_definition(
         cmd.env("ACIDDOG_REMOTE_TOKEN", token)
             .env("ACIDDOG_REMOTE_SOCKET", &state.cfg.remote_sock);
     }
+    let env_token = crate::env_control::issue(
+        &state.cfg,
+        workspace_id,
+        def,
+        Some(registration_name.clone()),
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("issue environment capability: {e:#}")))?;
+    if let Some(token) = &env_token {
+        cmd.env("ACIDDOG_ENV_TOKEN", token)
+            .env("ACIDDOG_ENV_SOCKET", &state.cfg.env_sock);
+    }
     if let Some(task) = ticket {
         cmd.env("ACIDDOG_TASK_TASK", task);
     }
@@ -1068,11 +1104,17 @@ pub(crate) async fn spawn_agent_definition(
             if let Some(token) = &remote_token {
                 let _ = crate::remote_control::revoke(&state.cfg, token).await;
             }
+            if let Some(token) = &env_token {
+                let _ = crate::env_control::revoke(&state.cfg, token).await;
+            }
             return Err(ApiError::internal("agent spawn timed out"));
         }
         Ok(Err(error)) => {
             if let Some(token) = &remote_token {
                 let _ = crate::remote_control::revoke(&state.cfg, token).await;
+            }
+            if let Some(token) = &env_token {
+                let _ = crate::env_control::revoke(&state.cfg, token).await;
             }
             return Err(ApiError::internal(format!("run aciddog-run: {error}")));
         }
@@ -1081,6 +1123,9 @@ pub(crate) async fn spawn_agent_definition(
     if !output.status.success() {
         if let Some(token) = &remote_token {
             let _ = crate::remote_control::revoke(&state.cfg, token).await;
+        }
+        if let Some(token) = &env_token {
+            let _ = crate::env_control::revoke(&state.cfg, token).await;
         }
         return Err(ApiError::internal(format!(
             "aciddog-run run --detach failed: {}",
@@ -1092,6 +1137,9 @@ pub(crate) async fn spawn_agent_definition(
         Err(error) => {
             if let Some(token) = &remote_token {
                 let _ = crate::remote_control::revoke(&state.cfg, token).await;
+            }
+            if let Some(token) = &env_token {
+                let _ = crate::env_control::revoke(&state.cfg, token).await;
             }
             return Err(ApiError::internal(format!(
                 "invalid detach output: {error}"

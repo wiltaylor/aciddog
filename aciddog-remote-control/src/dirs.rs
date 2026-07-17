@@ -41,7 +41,8 @@ impl Dirs {
         for path in [&self.config, &self.data, &self.state, &self.runtime] {
             private_dir(path)?;
         }
-        private_dir(&self.state.join("transcripts"))
+        private_dir(&self.state.join("transcripts"))?;
+        private_dir(&self.state.join("screenshots"))
     }
     pub fn socket(&self) -> PathBuf {
         std::env::var_os("ACIDDOG_REMOTE_SOCKET")
@@ -62,6 +63,9 @@ impl Dirs {
     }
     pub fn transcripts(&self) -> PathBuf {
         self.state.join("transcripts")
+    }
+    pub fn screenshots(&self) -> PathBuf {
+        self.state.join("screenshots")
     }
 }
 

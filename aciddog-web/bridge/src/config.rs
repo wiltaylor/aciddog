@@ -63,6 +63,9 @@ pub struct Config {
     pub remote_sock: PathBuf,
     pub remote_admin_token: PathBuf,
     pub remote_native_url: String,
+    /// aciddog-env (ephemeral environments) daemon socket and admin token.
+    pub env_sock: PathBuf,
+    pub env_admin_token: PathBuf,
     /// Parent directory containing filesystem-backed workspaces.
     pub workspaces_dir: PathBuf,
     /// Git credential store (0700 dir; secrets 0600). Override:
@@ -210,6 +213,15 @@ impl Config {
                     .join("aciddog-remote-control/admin.token"),
             },
             remote_native_url: env_or("ACIDDOG_REMOTE_NATIVE_URL", "ws://127.0.0.1:8791"),
+            env_sock: env_socket_path(),
+            env_admin_token: match std::env::var("ACIDDOG_ENV_ADMIN_TOKEN_FILE") {
+                Ok(path) if !path.trim().is_empty() => PathBuf::from(path),
+                _ => std::env::var_os("XDG_CONFIG_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".config"))
+                    .join("aciddog-env/admin.token"),
+            },
             workspaces_dir,
             gitcred_dir,
             pkg_drafts_dir,
@@ -227,6 +239,18 @@ fn remote_socket_path() -> PathBuf {
             "/tmp/aciddog-remote-{}/aciddog-remote-control/daemon.sock",
             unsafe { libc::getuid() }
         )),
+    }
+}
+
+fn env_socket_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("ACIDDOG_ENV_SOCKET").filter(|v| !v.is_empty()) {
+        return PathBuf::from(path);
+    }
+    match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join("aciddog-env/daemon.sock"),
+        None => PathBuf::from(format!("/tmp/aciddog-env-{}/daemon.sock", unsafe {
+            libc::getuid()
+        })),
     }
 }
 

@@ -15,7 +15,12 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{cli::ShellCommand, daemon::Shared, dirs::Dirs, pty};
+use crate::{
+    cli::{ShellCommand, VncCommand},
+    daemon::Shared,
+    dirs::Dirs,
+    pty,
+};
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Request {
@@ -192,6 +197,66 @@ pub fn shell_command(dirs: &Dirs, command: ShellCommand) -> Result<()> {
             call(dirs, false, "shell.close", json!({"shell":shell}))?;
         }
         ShellCommand::Attach { shell } => attach(dirs, &shell)?,
+    }
+    Ok(())
+}
+pub fn vnc_command(dirs: &Dirs, command: VncCommand) -> Result<()> {
+    let input = |machine: &str, events: Value| -> Result<()> {
+        call(
+            dirs,
+            false,
+            "vnc.input",
+            json!({"machine":machine,"events":events}),
+        )?;
+        Ok(())
+    };
+    match command {
+        VncCommand::Screenshot { machine, out } => {
+            let v = call(dirs, false, "vnc.screenshot", json!({"machine":machine}))?;
+            let source = v["path"].as_str().context("daemon did not return a path")?;
+            let path = match out {
+                Some(out) => {
+                    std::fs::copy(source, &out)
+                        .with_context(|| format!("copying screenshot to {}", out.display()))?;
+                    let _ = std::fs::remove_file(source);
+                    out.display().to_string()
+                }
+                None => source.to_string(),
+            };
+            println!(
+                "{}",
+                json!({"path":path,"width":v["width"],"height":v["height"]})
+            );
+        }
+        VncCommand::Key { machine, chord } => input(&machine, json!([{"type":"key","key":chord}]))?,
+        VncCommand::Type { machine, text } => {
+            input(&machine, json!([{"type":"text","text":text}]))?
+        }
+        VncCommand::Move { machine, x, y } => {
+            input(&machine, json!([{"type":"move","x":x,"y":y}]))?
+        }
+        VncCommand::Click {
+            machine,
+            x,
+            y,
+            button,
+        } => input(
+            &machine,
+            json!([{"type":"click","x":x,"y":y,"button":button}]),
+        )?,
+        VncCommand::Scroll {
+            machine,
+            x,
+            y,
+            delta,
+        } => input(
+            &machine,
+            json!([{"type":"scroll","x":x,"y":y,"delta":delta}]),
+        )?,
+        VncCommand::Input { machine, events } => input(
+            &machine,
+            serde_json::from_str(&events).context("events must be a JSON array")?,
+        )?,
     }
     Ok(())
 }

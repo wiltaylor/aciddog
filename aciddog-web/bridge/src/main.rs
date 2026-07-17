@@ -12,6 +12,7 @@ mod auth;
 mod chatlogs;
 mod config;
 mod desktop;
+mod env_control;
 mod error;
 mod files;
 mod gitcred;

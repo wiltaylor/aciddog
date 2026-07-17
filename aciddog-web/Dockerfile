@@ -49,6 +49,7 @@ COPY aciddog-subman/ ./aciddog-subman/
 COPY aciddog-task/ ./aciddog-task/
 COPY aciddog-memory/ ./aciddog-memory/
 COPY aciddog-remote-control/ ./aciddog-remote-control/
+COPY aciddog-env/ ./aciddog-env/
 COPY aciddog-web/bridge/ ./aciddog-web/bridge/
 COPY --from=web /work/aciddog/aciddog-web/dist ./aciddog-web/dist
 # aciddog-run (agent PTY runner), aciddog-pkg (package/harness manager),
@@ -62,7 +63,8 @@ RUN cargo build --release -p aciddog-bridge --bin aciddog-bridge --bin webui \
     && cargo build --release -p aciddog-subman --bin aciddog-subman \
     && cargo build --release -p aciddog-task --bin aciddog-task \
     && cargo build --release -p aciddog-memory --bin aciddog-memory \
-    && cargo build --release -p aciddog-remote-control --bin aciddog-remote-control
+    && cargo build --release -p aciddog-remote-control --bin aciddog-remote-control \
+    && cargo build --release -p aciddog-env --bin aciddog-env
 
 # ---- runtime ----
 # Pinned by release (not :latest) so rebuilds are reproducible-ish. The
@@ -141,6 +143,7 @@ COPY --from=bridge /work/aciddog/target/release/aciddog-subman /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-task /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-memory /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-remote-control /usr/local/bin/
+COPY --from=bridge /work/aciddog/target/release/aciddog-env /usr/local/bin/
 
 # Make `webui open` the default browser: anything that shells out to xdg-open /
 # $BROWSER / www-browser to open a URL lands in a web tab. /usr/local/bin is
