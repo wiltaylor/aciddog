@@ -183,6 +183,9 @@ pub enum Command {
     /// Remote-control daemon passthrough (admin methods)
     #[command(subcommand)]
     Remote(RemoteCmd),
+    /// Local AI models (model daemon passthrough: targets, pulls, deployments)
+    #[command(subcommand)]
+    Model(ModelCmd),
     /// Deliver a test payload to a workspace webhook (hook-secret auth, no JWT)
     #[command(subcommand)]
     Webhook(WebhookCmd),
@@ -1531,6 +1534,72 @@ pub enum RemoteCmd {
     TranscriptRm { id: String },
     /// Delete a machine
     MachineRm { machine: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ModelCmd {
+    /// Call an allowlisted model-daemon admin method
+    Call {
+        method: String,
+        /// JSON params, default {}
+        params: Option<String>,
+    },
+    /// List model targets with probed hardware
+    Targets,
+    /// Probe a target's hardware (arch, RAM, GPUs, unified memory, disk)
+    Probe { target: String },
+    /// List runner presets
+    Runners,
+    /// List model presets
+    Models,
+    /// List models installed on targets
+    Installed {
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// List weight-pull jobs
+    Pulls {
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// Pull a model's weights onto a target
+    Pull { target: String, model: String },
+    /// Cancel a running pull
+    PullCancel { pull: String },
+    /// Retry a failed pull (resumes byte-exact)
+    PullRetry { pull: String },
+    /// List deployments
+    Deploys,
+    /// Deploy a model + runner onto a target
+    Deploy {
+        target: String,
+        model: String,
+        runner: String,
+        /// Deployment name (kebab-case slug)
+        #[arg(long)]
+        name: Option<String>,
+        /// Runner option overrides, key=value (repeatable)
+        #[arg(long = "set")]
+        options: Vec<String>,
+        /// Host port for the OpenAI-compatible API (default: runner preset)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Show one deployment
+    Status { deploy: String },
+    /// Tail a deployment's compose logs
+    Logs {
+        deploy: String,
+        #[arg(long, default_value_t = 200)]
+        tail: u32,
+    },
+    /// Stop and remove a deployment
+    Destroy { deploy: String },
+    /// Garbage-collect unreferenced cache blobs (and a target's model dirs)
+    Gc {
+        #[arg(long)]
+        target: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]

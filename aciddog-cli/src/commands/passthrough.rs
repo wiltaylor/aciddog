@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::cli::{EnvCmd, RemoteCmd};
+use crate::cli::{EnvCmd, ModelCmd, RemoteCmd};
 use crate::client::Ctx;
 use crate::commands::{emit, json_params};
 
@@ -12,6 +12,31 @@ const ENV_METHODS: &[&str] = &[
     "host.list",
     "env.list",
     "env.destroy",
+];
+
+/// Bridge-allowlisted model daemon admin methods (mirrors model_control.rs).
+const MODEL_METHODS: &[&str] = &[
+    "info",
+    "target.list",
+    "target.probe",
+    "runner.list",
+    "model.list",
+    "model.installed",
+    "model.gc",
+    "regcred.save",
+    "regcred.list",
+    "regcred.delete",
+    "regcred.assign",
+    "pull.start",
+    "pull.list",
+    "pull.get",
+    "pull.cancel",
+    "pull.retry",
+    "deploy.create",
+    "deploy.list",
+    "deploy.status",
+    "deploy.logs",
+    "deploy.destroy",
 ];
 
 /// Bridge-allowlisted remote-control admin methods (mirrors remote_control.rs).
@@ -61,6 +86,70 @@ pub async fn env(ctx: &Ctx, cmd: EnvCmd) -> Result<()> {
         EnvCmd::Destroy { env } => {
             call(ctx, path, ENV_METHODS, "env.destroy", json!({"env": env})).await?
         }
+    };
+    emit(ctx, &v);
+    Ok(())
+}
+
+pub async fn model(ctx: &Ctx, cmd: ModelCmd) -> Result<()> {
+    let path = "/api/model/call";
+    let c = |method: &'static str, params: Value| call(ctx, path, MODEL_METHODS, method, params);
+    let v = match cmd {
+        ModelCmd::Call { method, params } => {
+            call(
+                ctx,
+                path,
+                MODEL_METHODS,
+                &method,
+                json_params(params.as_deref())?,
+            )
+            .await?
+        }
+        ModelCmd::Targets => c("target.list", json!({})).await?,
+        ModelCmd::Probe { target } => c("target.probe", json!({"target": target})).await?,
+        ModelCmd::Runners => c("runner.list", json!({})).await?,
+        ModelCmd::Models => c("model.list", json!({})).await?,
+        ModelCmd::Installed { target } => c("model.installed", json!({"target": target})).await?,
+        ModelCmd::Pulls { target } => c("pull.list", json!({"target": target})).await?,
+        ModelCmd::Pull { target, model } => {
+            c("pull.start", json!({"target": target, "model": model})).await?
+        }
+        ModelCmd::PullCancel { pull } => c("pull.cancel", json!({"pull": pull})).await?,
+        ModelCmd::PullRetry { pull } => c("pull.retry", json!({"pull": pull})).await?,
+        ModelCmd::Deploys => c("deploy.list", json!({})).await?,
+        ModelCmd::Deploy {
+            target,
+            model,
+            runner,
+            name,
+            options,
+            port,
+        } => {
+            let mut opts = serde_json::Map::new();
+            for pair in options {
+                let (key, value) = pair
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("--set takes key=value pairs, got {pair:?}"))?;
+                opts.insert(key.to_string(), json!(value));
+            }
+            let mut params = json!({
+                "target": target, "model": model, "runner": runner,
+                "options": Value::Object(opts),
+            });
+            if let Some(name) = name {
+                params["name"] = json!(name);
+            }
+            if let Some(port) = port {
+                params["port"] = json!(port);
+            }
+            c("deploy.create", params).await?
+        }
+        ModelCmd::Status { deploy } => c("deploy.status", json!({"deploy": deploy})).await?,
+        ModelCmd::Logs { deploy, tail } => {
+            c("deploy.logs", json!({"deploy": deploy, "tail": tail})).await?
+        }
+        ModelCmd::Destroy { deploy } => c("deploy.destroy", json!({"deploy": deploy})).await?,
+        ModelCmd::Gc { target } => c("model.gc", json!({"target": target})).await?,
     };
     emit(ctx, &v);
     Ok(())

@@ -1,0 +1,607 @@
+use std::path::Path;
+
+use anyhow::Result;
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::model::{DeployStatus, Deployment, HardwareInfo, PullJob, PullStatus, TargetModel};
+use crate::token::{random_token, token_hash};
+
+pub struct Store {
+    db: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE IF NOT EXISTS deployments(
+               id TEXT PRIMARY KEY, name TEXT NOT NULL,
+               target TEXT NOT NULL, model TEXT NOT NULL, runner TEXT NOT NULL,
+               overrides_json TEXT NOT NULL, compose_project TEXT NOT NULL,
+               compose_path TEXT NOT NULL, api_port INTEGER NOT NULL,
+               model_path TEXT NOT NULL, status TEXT NOT NULL, error TEXT,
+               created_at TEXT NOT NULL, stopped_at TEXT);
+             CREATE TABLE IF NOT EXISTS target_hardware(
+               target TEXT PRIMARY KEY, json TEXT NOT NULL, probed_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS models(
+               manifest_digest TEXT PRIMARY KEY, reference TEXT NOT NULL,
+               files_json TEXT NOT NULL, total_bytes INTEGER NOT NULL,
+               resolved_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS blobs(
+               digest TEXT PRIMARY KEY, size INTEGER NOT NULL,
+               state TEXT NOT NULL, last_used TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS pull_jobs(
+               id TEXT PRIMARY KEY, reference TEXT NOT NULL, manifest_digest TEXT,
+               target TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL,
+               layers_total INTEGER NOT NULL DEFAULT 0,
+               layers_done INTEGER NOT NULL DEFAULT 0,
+               total_bytes INTEGER NOT NULL DEFAULT 0,
+               done_bytes INTEGER NOT NULL DEFAULT 0,
+               current_layer TEXT, error TEXT,
+               resumable INTEGER NOT NULL DEFAULT 0, dest_dir TEXT,
+               created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT);
+             CREATE UNIQUE INDEX IF NOT EXISTS active_pull_per_target
+               ON pull_jobs(target, reference)
+               WHERE status NOT IN ('ready','error','canceled');
+             CREATE TABLE IF NOT EXISTS target_models(
+               target TEXT NOT NULL, manifest_digest TEXT NOT NULL,
+               reference TEXT NOT NULL, dest_dir TEXT NOT NULL,
+               installed_at TEXT NOT NULL,
+               PRIMARY KEY(target, manifest_digest));
+             CREATE TABLE IF NOT EXISTS blob_tokens(
+               token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL,
+               digests_json TEXT NOT NULL, expires_at INTEGER NOT NULL,
+               revoked INTEGER NOT NULL DEFAULT 0);",
+        )?;
+        Ok(Self { db })
+    }
+
+    // --- deployments -----------------------------------------------------
+
+    pub fn insert_deploy(&self, d: &Deployment) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO deployments(id,name,target,model,runner,overrides_json,compose_project,compose_path,api_port,model_path,status,error,created_at,stopped_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                d.id, d.name, d.target, d.model, d.runner, d.overrides_json,
+                d.compose_project, d.compose_path, d.api_port, d.model_path,
+                d.status.as_str(), d.error, d.created_at, d.stopped_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_deploy(&self, d: &Deployment) -> Result<()> {
+        self.db.execute(
+            "UPDATE deployments SET status=?,error=?,stopped_at=?,api_port=?,model_path=? WHERE id=?",
+            params![d.status.as_str(), d.error, d.stopped_at, d.api_port, d.model_path, d.id],
+        )?;
+        Ok(())
+    }
+
+    pub fn deploy(&self, key: &str) -> Result<Option<Deployment>> {
+        self.db
+            .query_row(
+                &format!("{SELECT_DEPLOY} WHERE id=? OR name=?"),
+                params![key, key],
+                row_deploy,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn deploys(&self) -> Result<Vec<Deployment>> {
+        let mut q = self
+            .db
+            .prepare(&format!("{SELECT_DEPLOY} ORDER BY created_at"))?;
+        Ok(q.query_map([], row_deploy)?
+            .filter_map(Result::ok)
+            .collect())
+    }
+
+    pub fn live_deploys(&self) -> Result<Vec<Deployment>> {
+        Ok(self
+            .deploys()?
+            .into_iter()
+            .filter(|d| d.status.is_live() || d.status == DeployStatus::Stopping)
+            .collect())
+    }
+
+    // --- target hardware ---------------------------------------------------
+
+    pub fn hardware(&self, target: &str) -> Result<Option<HardwareInfo>> {
+        let json: Option<String> = self
+            .db
+            .query_row(
+                "SELECT json FROM target_hardware WHERE target=?",
+                [target],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+    }
+
+    pub fn set_hardware(&self, target: &str, hw: &HardwareInfo) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO target_hardware(target,json,probed_at) VALUES(?,?,?)
+             ON CONFLICT(target) DO UPDATE SET json=excluded.json, probed_at=excluded.probed_at",
+            params![target, serde_json::to_string(hw)?, hw.probed_at],
+        )?;
+        Ok(())
+    }
+
+    // --- resolved models + blob cache metadata -----------------------------
+
+    pub fn upsert_model(&self, m: &crate::model::ResolvedModel) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO models(manifest_digest,reference,files_json,total_bytes,resolved_at)
+             VALUES(?,?,?,?,?)
+             ON CONFLICT(manifest_digest) DO UPDATE SET
+               reference=excluded.reference, files_json=excluded.files_json,
+               total_bytes=excluded.total_bytes, resolved_at=excluded.resolved_at",
+            params![
+                m.manifest_digest,
+                m.reference,
+                serde_json::to_string(&m.files)?,
+                m.total_bytes,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn resolved_model(
+        &self,
+        manifest_digest: &str,
+    ) -> Result<Option<crate::model::ResolvedModel>> {
+        self.db
+            .query_row(
+                "SELECT reference,files_json,total_bytes FROM models WHERE manifest_digest=?",
+                [manifest_digest],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u64>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(reference, files_json, total_bytes)| {
+                Ok(crate::model::ResolvedModel {
+                    reference,
+                    manifest_digest: manifest_digest.to_string(),
+                    files: serde_json::from_str(&files_json)?,
+                    total_bytes,
+                })
+            })
+            .transpose()
+    }
+
+    pub fn set_blob(&self, digest: &str, size: u64, complete: bool) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO blobs(digest,size,state,last_used) VALUES(?,?,?,?)
+             ON CONFLICT(digest) DO UPDATE SET
+               size=excluded.size, state=excluded.state, last_used=excluded.last_used",
+            params![
+                digest,
+                size,
+                if complete { "complete" } else { "partial" },
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    // --- pull jobs ----------------------------------------------------------
+
+    pub fn insert_pull(&self, j: &PullJob) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO pull_jobs(id,reference,manifest_digest,target,model,status,layers_total,layers_done,total_bytes,done_bytes,current_layer,error,resumable,dest_dir,created_at,updated_at,finished_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                j.id, j.reference, j.manifest_digest, j.target, j.model,
+                j.status.as_str(), j.layers_total, j.layers_done, j.total_bytes,
+                j.done_bytes, j.current_layer, j.error, j.resumable, j.dest_dir,
+                j.created_at, j.updated_at, j.finished_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_pull(&self, j: &PullJob) -> Result<()> {
+        self.db.execute(
+            "UPDATE pull_jobs SET manifest_digest=?,status=?,layers_total=?,layers_done=?,total_bytes=?,done_bytes=?,current_layer=?,error=?,resumable=?,dest_dir=?,updated_at=?,finished_at=? WHERE id=?",
+            params![
+                j.manifest_digest, j.status.as_str(), j.layers_total, j.layers_done,
+                j.total_bytes, j.done_bytes, j.current_layer, j.error, j.resumable,
+                j.dest_dir, Utc::now().to_rfc3339(), j.finished_at, j.id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn pull(&self, id: &str) -> Result<Option<PullJob>> {
+        self.db
+            .query_row(&format!("{SELECT_PULL} WHERE id=?"), [id], row_pull)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn pulls(&self, target: Option<&str>) -> Result<Vec<PullJob>> {
+        match target {
+            Some(t) => {
+                let mut q = self
+                    .db
+                    .prepare(&format!("{SELECT_PULL} WHERE target=? ORDER BY created_at"))?;
+                Ok(q.query_map([t], row_pull)?.filter_map(Result::ok).collect())
+            }
+            None => {
+                let mut q = self
+                    .db
+                    .prepare(&format!("{SELECT_PULL} ORDER BY created_at"))?;
+                Ok(q.query_map([], row_pull)?.filter_map(Result::ok).collect())
+            }
+        }
+    }
+
+    /// An active (non-terminal) pull for the same target+reference, if any.
+    pub fn active_pull(&self, target: &str, reference: &str) -> Result<Option<PullJob>> {
+        self.db
+            .query_row(
+                &format!(
+                    "{SELECT_PULL} WHERE target=? AND reference=? AND status NOT IN ('ready','error','canceled')"
+                ),
+                params![target, reference],
+                row_pull,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn live_pulls(&self) -> Result<Vec<PullJob>> {
+        Ok(self
+            .pulls(None)?
+            .into_iter()
+            .filter(|j| !j.status.is_terminal())
+            .collect())
+    }
+
+    // --- installed models ---------------------------------------------------
+
+    pub fn set_target_model(&self, m: &TargetModel) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO target_models(target,manifest_digest,reference,dest_dir,installed_at)
+             VALUES(?,?,?,?,?)
+             ON CONFLICT(target,manifest_digest) DO UPDATE SET
+               reference=excluded.reference, dest_dir=excluded.dest_dir,
+               installed_at=excluded.installed_at",
+            params![
+                m.target,
+                m.manifest_digest,
+                m.reference,
+                m.dest_dir,
+                m.installed_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn target_models(&self, target: Option<&str>) -> Result<Vec<TargetModel>> {
+        let row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<TargetModel> {
+            Ok(TargetModel {
+                target: r.get(0)?,
+                manifest_digest: r.get(1)?,
+                reference: r.get(2)?,
+                dest_dir: r.get(3)?,
+                installed_at: r.get(4)?,
+            })
+        };
+        const SELECT: &str =
+            "SELECT target,manifest_digest,reference,dest_dir,installed_at FROM target_models";
+        match target {
+            Some(t) => {
+                let mut q = self.db.prepare(&format!("{SELECT} WHERE target=?"))?;
+                Ok(q.query_map([t], row)?.filter_map(Result::ok).collect())
+            }
+            None => {
+                let mut q = self.db.prepare(SELECT)?;
+                Ok(q.query_map([], row)?.filter_map(Result::ok).collect())
+            }
+        }
+    }
+
+    /// The installed copy of a reference on a target (latest install wins).
+    pub fn installed(&self, target: &str, reference: &str) -> Result<Option<TargetModel>> {
+        Ok(self
+            .target_models(Some(target))?
+            .into_iter()
+            .filter(|m| m.reference == reference)
+            .max_by(|a, b| a.installed_at.cmp(&b.installed_at)))
+    }
+
+    pub fn remove_target_model(&self, target: &str, manifest_digest: &str) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM target_models WHERE target=? AND manifest_digest=?",
+            params![target, manifest_digest],
+        )?;
+        Ok(())
+    }
+
+    // --- blob tokens (job-scoped read access for targets) --------------------
+
+    pub fn issue_blob_token(
+        &self,
+        job_id: &str,
+        digests: &[String],
+        ttl_secs: i64,
+    ) -> Result<String> {
+        let token = random_token();
+        self.db.execute(
+            "INSERT INTO blob_tokens(token_hash,job_id,digests_json,expires_at) VALUES(?,?,?,?)",
+            params![
+                token_hash(&token),
+                job_id,
+                serde_json::to_string(digests)?,
+                Utc::now().timestamp() + ttl_secs,
+            ],
+        )?;
+        Ok(token)
+    }
+
+    /// Validate a blob token for a digest; slides expiry while the job runs.
+    pub fn authorize_blob(&self, token: &str, digest: &str, ttl_secs: i64) -> Result<bool> {
+        let hash = token_hash(token);
+        let row: Option<(String, i64, bool)> = self
+            .db
+            .query_row(
+                "SELECT digests_json,expires_at,revoked FROM blob_tokens WHERE token_hash=?",
+                [&hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((digests_json, expires_at, false)) = row else {
+            return Ok(false);
+        };
+        if expires_at < Utc::now().timestamp() {
+            return Ok(false);
+        }
+        let digests: Vec<String> = serde_json::from_str(&digests_json)?;
+        if !digests.iter().any(|d| d == digest) {
+            return Ok(false);
+        }
+        self.db.execute(
+            "UPDATE blob_tokens SET expires_at=? WHERE token_hash=?",
+            params![Utc::now().timestamp() + ttl_secs, hash],
+        )?;
+        Ok(true)
+    }
+
+    pub fn revoke_job_tokens(&self, job_id: &str) -> Result<()> {
+        self.db
+            .execute("UPDATE blob_tokens SET revoked=1 WHERE job_id=?", [job_id])?;
+        Ok(())
+    }
+}
+
+const SELECT_DEPLOY: &str = "SELECT id,name,target,model,runner,overrides_json,compose_project,compose_path,api_port,model_path,status,error,created_at,stopped_at FROM deployments";
+
+fn row_deploy(row: &rusqlite::Row<'_>) -> rusqlite::Result<Deployment> {
+    let status: String = row.get(10)?;
+    Ok(Deployment {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        target: row.get(2)?,
+        model: row.get(3)?,
+        runner: row.get(4)?,
+        overrides_json: row.get(5)?,
+        compose_project: row.get(6)?,
+        compose_path: row.get(7)?,
+        api_port: row.get(8)?,
+        model_path: row.get(9)?,
+        status: DeployStatus::parse(&status),
+        error: row.get(11)?,
+        created_at: row.get(12)?,
+        stopped_at: row.get(13)?,
+    })
+}
+
+const SELECT_PULL: &str = "SELECT id,reference,manifest_digest,target,model,status,layers_total,layers_done,total_bytes,done_bytes,current_layer,error,resumable,dest_dir,created_at,updated_at,finished_at FROM pull_jobs";
+
+fn row_pull(row: &rusqlite::Row<'_>) -> rusqlite::Result<PullJob> {
+    let status: String = row.get(5)?;
+    Ok(PullJob {
+        id: row.get(0)?,
+        reference: row.get(1)?,
+        manifest_digest: row.get(2)?,
+        target: row.get(3)?,
+        model: row.get(4)?,
+        status: PullStatus::parse(&status),
+        layers_total: row.get(6)?,
+        layers_done: row.get(7)?,
+        total_bytes: row.get(8)?,
+        done_bytes: row.get(9)?,
+        current_layer: row.get(10)?,
+        error: row.get(11)?,
+        resumable: row.get(12)?,
+        dest_dir: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
+        finished_at: row.get(16)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ModelFile, ResolvedModel};
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("model.sqlite3")).unwrap();
+        (temp, store)
+    }
+
+    fn deploy(id: &str, status: DeployStatus) -> Deployment {
+        Deployment {
+            id: id.into(),
+            name: format!("dep-{id}"),
+            target: "spark".into(),
+            model: "qwen3".into(),
+            runner: "llama-server".into(),
+            overrides_json: "{}".into(),
+            compose_project: format!("aciddog-model-{id}"),
+            compose_path: format!("/var/lib/aciddog/model-runner/{id}/compose.yaml"),
+            api_port: 8080,
+            model_path: "/var/lib/aciddog/models/qwen3@sha256-abc".into(),
+            status,
+            error: None,
+            created_at: Utc::now().to_rfc3339(),
+            stopped_at: None,
+        }
+    }
+
+    fn pull_job(id: &str, target: &str, reference: &str, status: PullStatus) -> PullJob {
+        PullJob {
+            id: id.into(),
+            reference: reference.into(),
+            manifest_digest: None,
+            target: target.into(),
+            model: "qwen3".into(),
+            status,
+            layers_total: 0,
+            layers_done: 0,
+            total_bytes: 0,
+            done_bytes: 0,
+            current_layer: None,
+            error: None,
+            resumable: false,
+            dest_dir: None,
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn deployments_round_trip() {
+        let (_t, s) = store();
+        s.insert_deploy(&deploy("m1", DeployStatus::Pending))
+            .unwrap();
+        s.insert_deploy(&deploy("m2", DeployStatus::Stopped))
+            .unwrap();
+        let mut d = s.deploy("m1").unwrap().unwrap();
+        assert_eq!(d.status, DeployStatus::Pending);
+        d.status = DeployStatus::Running;
+        s.update_deploy(&d).unwrap();
+        assert_eq!(
+            s.deploy("m1").unwrap().unwrap().status,
+            DeployStatus::Running
+        );
+        // Lookup by name too.
+        assert_eq!(s.deploy("dep-m1").unwrap().unwrap().id, "m1");
+        assert_eq!(s.live_deploys().unwrap().len(), 1);
+        assert_eq!(s.deploys().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn hardware_cache_upserts() {
+        let (_t, s) = store();
+        assert!(s.hardware("spark").unwrap().is_none());
+        let hw = HardwareInfo {
+            arch: crate::model::Arch::Aarch64,
+            cpu_model: Some("Grace".into()),
+            cpus: 20,
+            ram_mb: 128 * 1024,
+            gpus: vec![],
+            unified_memory: true,
+            disk_total_mb: 1024 * 1024,
+            disk_free_mb: 512 * 1024,
+            probed_at: Utc::now().to_rfc3339(),
+        };
+        s.set_hardware("spark", &hw).unwrap();
+        s.set_hardware("spark", &hw).unwrap();
+        let got = s.hardware("spark").unwrap().unwrap();
+        assert_eq!(got.arch, crate::model::Arch::Aarch64);
+        assert!(got.unified_memory);
+    }
+
+    #[test]
+    fn pull_jobs_round_trip_and_dedup() {
+        let (_t, s) = store();
+        s.insert_pull(&pull_job("j1", "spark", "reg/m:1", PullStatus::Queued))
+            .unwrap();
+        // Second active pull for the same target+reference violates the index.
+        assert!(
+            s.insert_pull(&pull_job("j2", "spark", "reg/m:1", PullStatus::Queued))
+                .is_err()
+        );
+        // But another target is fine.
+        s.insert_pull(&pull_job("j3", "beast", "reg/m:1", PullStatus::Queued))
+            .unwrap();
+        let active = s.active_pull("spark", "reg/m:1").unwrap().unwrap();
+        assert_eq!(active.id, "j1");
+        let mut j = s.pull("j1").unwrap().unwrap();
+        j.status = PullStatus::Ready;
+        j.manifest_digest = Some("sha256:abc".into());
+        s.update_pull(&j).unwrap();
+        assert!(s.active_pull("spark", "reg/m:1").unwrap().is_none());
+        // A fresh pull may start once the old one is terminal.
+        s.insert_pull(&pull_job("j4", "spark", "reg/m:1", PullStatus::Queued))
+            .unwrap();
+        assert_eq!(s.pulls(Some("spark")).unwrap().len(), 2);
+        assert_eq!(s.live_pulls().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn models_blobs_and_target_models() {
+        let (_t, s) = store();
+        let m = ResolvedModel {
+            reference: "reg/m:1".into(),
+            manifest_digest: "sha256:abc".into(),
+            files: vec![ModelFile {
+                digest: "sha256:def".into(),
+                size: 10,
+                filename: "model.gguf".into(),
+                media_type: "application/octet-stream".into(),
+            }],
+            total_bytes: 10,
+        };
+        s.upsert_model(&m).unwrap();
+        s.upsert_model(&m).unwrap();
+        let got = s.resolved_model("sha256:abc").unwrap().unwrap();
+        assert_eq!(got.files[0].filename, "model.gguf");
+        s.set_blob("sha256:def", 10, false).unwrap();
+        s.set_blob("sha256:def", 10, true).unwrap();
+        s.set_target_model(&TargetModel {
+            target: "spark".into(),
+            manifest_digest: "sha256:abc".into(),
+            reference: "reg/m:1".into(),
+            dest_dir: "/models/m@sha256-abc".into(),
+            installed_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        assert_eq!(
+            s.installed("spark", "reg/m:1").unwrap().unwrap().dest_dir,
+            "/models/m@sha256-abc"
+        );
+        assert!(s.installed("beast", "reg/m:1").unwrap().is_none());
+        s.remove_target_model("spark", "sha256:abc").unwrap();
+        assert!(s.installed("spark", "reg/m:1").unwrap().is_none());
+    }
+
+    #[test]
+    fn blob_tokens_authorize_and_revoke() {
+        let (_t, s) = store();
+        let token = s
+            .issue_blob_token("j1", &["sha256:aaa".into(), "sha256:bbb".into()], 3600)
+            .unwrap();
+        assert!(s.authorize_blob(&token, "sha256:aaa", 3600).unwrap());
+        assert!(!s.authorize_blob(&token, "sha256:ccc", 3600).unwrap());
+        assert!(!s.authorize_blob("wrong", "sha256:aaa", 3600).unwrap());
+        s.revoke_job_tokens("j1").unwrap();
+        assert!(!s.authorize_blob(&token, "sha256:aaa", 3600).unwrap());
+    }
+}

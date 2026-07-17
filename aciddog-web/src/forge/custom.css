@@ -4390,3 +4390,93 @@ body.pane-dragging .pane-frame-head {
     display: inline-flex;
   }
 }
+
+/* --- Local models (Settings → Systems → Local models) -------------------- */
+
+.model-head-actions {
+  display: inline-flex;
+  gap: var(--sp-2);
+  align-items: center;
+}
+.model-target-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  border-top: 1px solid var(--border);
+  padding: var(--sp-2) 0;
+}
+.model-target-main {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  min-height: 34px;
+  flex-wrap: wrap;
+}
+.model-target-main span { color: var(--text-2); font-size: 13px; }
+.model-gpu-chips {
+  display: flex;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.model-gpu-chip {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-2);
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  padding: 2px var(--sp-2);
+}
+.model-error { color: var(--danger); }
+.model-pull-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+.model-progress {
+  height: 4px;
+  background: var(--bg-0);
+  border-radius: var(--r-sm);
+  overflow: hidden;
+}
+.model-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: var(--r-sm);
+  transition: width var(--dur-3) var(--ease-out);
+}
+.model-logs-modal { width: min(760px, 92vw); }
+.model-logs {
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  padding: var(--sp-3);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  max-height: 50vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.model-cred-form {
+  display: flex;
+  gap: var(--sp-2);
+  align-items: center;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border);
+  padding-top: var(--sp-2);
+}
+.model-cred-form input,
+.model-cred-form select {
+  background: var(--bg-0);
+  color: var(--text-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 6px 9px;
+  min-width: 140px;
+}
+/* Status badges in machine rows must not stretch like the info spans do. */
+.remote-machine-row .fbadge {
+  flex: 0 0 auto;
+}
