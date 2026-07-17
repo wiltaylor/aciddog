@@ -95,3 +95,21 @@ jobs:
       - run: cargo fmt -p aciddog-pkg --check
       - run: cargo clippy -p aciddog-pkg --all-targets -- -D warnings
       - run: cargo test -p aciddog-pkg
+
+  aciddog-cli:
+    name: aciddog-cli (fmt, clippy, cargo test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aciddog-cli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+      - run: cargo fmt -p aciddog-cli --check
+      - run: cargo clippy -p aciddog-cli --all-targets -- -D warnings
+      - run: cargo test -p aciddog-cli

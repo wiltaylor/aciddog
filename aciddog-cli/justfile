@@ -1,0 +1,17 @@
+[default, private]
+main:
+    @just --list
+
+[group('dev')]
+run *args:
+    cargo run --bin aciddog -- {{ args }}
+
+[group('quality')]
+test:
+    cargo test
+
+[group('quality')]
+check:
+    cargo fmt --check
+    cargo clippy --all-targets -- -D warnings
+    cargo test

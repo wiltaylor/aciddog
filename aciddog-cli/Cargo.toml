@@ -1,0 +1,34 @@
+[package]
+name = "aciddog-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Umbrella CLI (`aciddog`) for agentic control of aciddog: an HTTP client of the aciddog-web bridge"
+
+[[bin]]
+name = "aciddog"
+path = "src/main.rs"
+
+[dependencies]
+aciddog-common = { path = "../aciddog-common" }
+anyhow.workspace = true
+base64.workspace = true
+clap = { workspace = true, features = ["env"] }
+dirs.workspace = true
+futures.workspace = true
+hex.workspace = true
+hmac.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "io-std", "io-util"] }
+tokio-tungstenite.workspace = true
+wcl_lang.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+axum.workspace = true
+predicates.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full"] }

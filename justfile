@@ -22,6 +22,8 @@ mod aciddog-remote-control
 mod aciddog-env
 # Browser workspace (SolidJS frontend + Rust bridge)
 mod aciddog-web
+# Umbrella agent-control CLI (HTTP client of the web bridge)
+mod aciddog-cli
 
 [default, private]
 main:
@@ -31,8 +33,8 @@ main:
 
 # Run every project's full check gate
 [group('quality')]
-check: aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-env::check aciddog-web::check
+check: aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-env::check aciddog-web::check aciddog-cli::check
 
 # Run every project's tests
 [group('test')]
-test: aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-env::test aciddog-web::test
+test: aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-env::test aciddog-web::test aciddog-cli::test
