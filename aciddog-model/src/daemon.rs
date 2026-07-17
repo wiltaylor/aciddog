@@ -1,0 +1,837 @@
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use rand::RngCore;
+use serde_json::{Value, json};
+
+use crate::{
+    cache::BlobCache,
+    compose::{ComposeRunner, all_running, render_compose},
+    config::{Config, TargetConfig},
+    creds::CredStore,
+    dirs::Dirs,
+    exec::{HostExec, LocalExec},
+    model::{DeployStatus, Deployment, PullStatus, trim_slug, valid_slug},
+    rc::{RemoteControl, RemoteExec},
+    store::Store,
+    token,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeState {
+    Probing,
+    Failed(String),
+}
+
+pub struct Shared {
+    pub store: Mutex<Store>,
+    pub dirs: Dirs,
+    pub admin_token: String,
+    pub cache: BlobCache,
+    pub creds: CredStore,
+    pub probes: Mutex<HashMap<String, ProbeState>>,
+    /// Cancel flags of in-process pull jobs.
+    pub cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Runtime handle so blocking workers can spawn async pull jobs.
+    pub rt: tokio::runtime::Handle,
+}
+
+pub fn run(dirs: Dirs) -> Result<()> {
+    dirs.ensure()?;
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "aciddog_model=info".into()),
+        )
+        .init();
+    let _lock = acquire_lock(&dirs)?;
+    let store = Store::open(&dirs.database())?;
+    let admin_token = ensure_admin_token(&dirs)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let shared = Arc::new(Shared {
+        cache: BlobCache::new(dirs.blobs()),
+        creds: CredStore::new(&dirs),
+        store: Mutex::new(store),
+        dirs,
+        admin_token,
+        probes: Mutex::new(HashMap::new()),
+        cancels: Mutex::new(HashMap::new()),
+        rt: rt.handle().clone(),
+    });
+    rt.block_on(async move {
+        crate::pull::reconcile(&shared);
+        reconcile(&shared);
+        tokio::spawn(health_loop(shared.clone()));
+        crate::socket::serve(shared).await
+    })
+}
+
+fn ensure_admin_token(dirs: &Dirs) -> Result<String> {
+    if let Ok(v) = std::fs::read_to_string(dirs.admin_token())
+        && !v.trim().is_empty()
+    {
+        return Ok(v.trim().into());
+    }
+    let token = token::random_token();
+    crate::dirs::write_private(&dirs.admin_token(), format!("{token}\n").as_bytes())?;
+    Ok(token)
+}
+
+#[cfg(unix)]
+fn acquire_lock(dirs: &Dirs) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dirs.lock_file())?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        bail!("another aciddog-model daemon is already running")
+    }
+    Ok(file)
+}
+#[cfg(not(unix))]
+fn acquire_lock(_dirs: &Dirs) -> Result<std::fs::File> {
+    bail!("the model daemon is only supported on Unix hosts")
+}
+
+impl Shared {
+    pub fn config(&self) -> Result<Config> {
+        Config::load(&self.dirs.config_file())
+    }
+
+    fn host_exec(&self, target: &TargetConfig) -> Result<Box<dyn HostExec>> {
+        if target.machine == "local" {
+            return Ok(Box::new(LocalExec));
+        }
+        Ok(Box::new(RemoteExec {
+            rc: RemoteControl::resolve()?,
+            machine: target.machine.clone(),
+        }))
+    }
+
+    fn compose_runner(&self, config: &Config) -> ComposeRunner {
+        ComposeRunner::new(config.docker_bin.clone(), config.compose_timeout_secs)
+    }
+
+    fn target(&self, config: &Config, name: &str) -> Result<TargetConfig> {
+        config
+            .targets
+            .get(name)
+            .cloned()
+            .with_context(|| format!("unknown target {name:?}"))
+    }
+
+    pub fn dispatch(self: &Arc<Self>, auth: &str, method: &str, p: &Value) -> Result<Value> {
+        if method == "info" {
+            return Ok(json!({"version": env!("CARGO_PKG_VERSION")}));
+        }
+        if token::token_hash(auth) != token::token_hash(&self.admin_token) {
+            bail!("unauthorized")
+        }
+        self.admin_dispatch(method, p)
+    }
+
+    fn admin_dispatch(self: &Arc<Self>, method: &str, p: &Value) -> Result<Value> {
+        Ok(match method {
+            // --- targets ---------------------------------------------------
+            "target.list" => {
+                let config = self.config()?;
+                let store = self.store.lock().unwrap();
+                let probes = self.probes.lock().unwrap();
+                let mut targets: Vec<Value> = Vec::new();
+                let mut names: Vec<&String> = config.targets.keys().collect();
+                names.sort();
+                for name in names {
+                    let t = &config.targets[name];
+                    let hardware = store.hardware(name).unwrap_or(None);
+                    let (probing, probe_error) = match probes.get(name) {
+                        Some(ProbeState::Probing) => (true, None),
+                        Some(ProbeState::Failed(e)) => (false, Some(e.clone())),
+                        None => (false, None),
+                    };
+                    targets.push(json!({
+                        "name": name,
+                        "machine": t.machine,
+                        "model_dir": t.model_dir,
+                        "deploy_dir": t.deploy_dir,
+                        "hardware": hardware,
+                        "probing": probing,
+                        "probe_error": probe_error,
+                    }));
+                }
+                json!({"targets": targets})
+            }
+            "target.probe" => {
+                let name = strp(p, "target")?.to_string();
+                let config = self.config()?;
+                let target = self.target(&config, &name)?;
+                {
+                    let mut probes = self.probes.lock().unwrap();
+                    if probes.get(&name) == Some(&ProbeState::Probing) {
+                        return Ok(json!({"probing": true}));
+                    }
+                    probes.insert(name.clone(), ProbeState::Probing);
+                }
+                let shared = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = shared
+                        .host_exec(&target)
+                        .and_then(|exec| crate::probe::probe(exec.as_ref(), &target));
+                    let mut probes = shared.probes.lock().unwrap();
+                    match result {
+                        Ok(hw) => {
+                            let _ = shared.store.lock().unwrap().set_hardware(&name, &hw);
+                            probes.remove(&name);
+                        }
+                        Err(error) => {
+                            tracing::warn!(target=%name, "probe failed: {error:#}");
+                            probes.insert(name.clone(), ProbeState::Failed(format!("{error:#}")));
+                        }
+                    }
+                });
+                json!({"probing": true})
+            }
+            // --- presets ---------------------------------------------------
+            "runner.list" => {
+                let config = self.config()?;
+                let mut runners: Vec<Value> = config
+                    .runners
+                    .values()
+                    .map(|r| {
+                        json!({
+                            "name": r.name,
+                            "image": r.image,
+                            "image_aarch64": r.image_aarch64,
+                            "port": r.port,
+                            "gpus": r.gpus,
+                            "options": r.options.iter().map(|o| json!({
+                                "name": o.name, "flag": o.flag, "env": o.env, "default": o.default,
+                            })).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                runners.sort_by_key(|r| r["name"].as_str().unwrap_or("").to_string());
+                json!({"runners": runners})
+            }
+            "model.list" => {
+                let config = self.config()?;
+                let installed = self.store.lock().unwrap().target_models(None)?;
+                let mut models: Vec<Value> = config
+                    .models
+                    .values()
+                    .map(|m| {
+                        json!({
+                            "name": m.name,
+                            "reference": m.reference,
+                            "file": m.file,
+                            "context": m.context,
+                            "quant": m.quant,
+                            "family": m.family,
+                            "installed_on": installed
+                                .iter()
+                                .filter(|i| i.reference == m.reference)
+                                .map(|i| i.target.clone())
+                                .collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                models.sort_by_key(|m| m["name"].as_str().unwrap_or("").to_string());
+                json!({"models": models})
+            }
+            // --- registry credentials ---------------------------------------
+            "regcred.save" => {
+                self.creds.save(
+                    strp(p, "name")?,
+                    strp(p, "kind")?,
+                    p.get("username").and_then(Value::as_str),
+                    strp(p, "secret")?,
+                )?;
+                json!({"saved": true})
+            }
+            "regcred.list" => {
+                json!({
+                    "credentials": self.creds.list()?,
+                    "assignments": self.creds.assignments()?,
+                })
+            }
+            "regcred.delete" => {
+                self.creds.delete(strp(p, "name")?)?;
+                json!({"deleted": true})
+            }
+            "regcred.assign" => {
+                self.creds.assign(
+                    strp(p, "host")?,
+                    p.get("credential").and_then(Value::as_str),
+                )?;
+                json!({"assigned": true})
+            }
+            // --- pulls -------------------------------------------------------
+            "pull.start" => {
+                let job = crate::pull::start(
+                    self,
+                    strp(p, "target")?,
+                    strp(p, "model")?,
+                    p.get("blob_base_url")
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                )?;
+                json!({"pull": job})
+            }
+            "pull.list" => {
+                let pulls = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .pulls(p.get("target").and_then(Value::as_str))?;
+                json!({"pulls": pulls})
+            }
+            "pull.get" => {
+                let job = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .pull(strp(p, "pull")?)?
+                    .context("unknown pull")?;
+                json!({"pull": job})
+            }
+            "pull.cancel" => {
+                json!({"canceled": crate::pull::cancel(self, strp(p, "pull")?)?})
+            }
+            "pull.retry" => {
+                let job = crate::pull::retry(
+                    self,
+                    strp(p, "pull")?,
+                    p.get("blob_base_url")
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                )?;
+                json!({"pull": job})
+            }
+            // --- installed models + gc ----------------------------------------
+            "model.installed" => {
+                let models = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .target_models(p.get("target").and_then(Value::as_str))?;
+                json!({"installed": models})
+            }
+            "model.gc" => self.gc(p)?,
+            // --- blob authorization (bridge blob endpoint) ---------------------
+            "blob.authorize" => {
+                let digest = strp(p, "digest")?;
+                let token = strp(p, "token")?;
+                let authorized =
+                    self.store
+                        .lock()
+                        .unwrap()
+                        .authorize_blob(token, digest, 24 * 3600)?;
+                if !authorized {
+                    bail!("blob token rejected")
+                }
+                let path = self.cache.path(digest);
+                let size = std::fs::metadata(&path)
+                    .with_context(|| format!("blob {digest} is not cached"))?
+                    .len();
+                json!({"path": path.display().to_string(), "size": size})
+            }
+            // --- deployments -----------------------------------------------------
+            "deploy.create" => self.deploy_create(p)?,
+            "deploy.list" => {
+                json!({"deployments": self.store.lock().unwrap().deploys()?})
+            }
+            "deploy.status" => {
+                let deploy = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .deploy(strp(p, "deploy")?)?
+                    .context("unknown deployment")?;
+                json!({"deployment": deploy})
+            }
+            "deploy.logs" => {
+                let deploy = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .deploy(strp(p, "deploy")?)?
+                    .context("unknown deployment")?;
+                let tail = p.get("tail").and_then(Value::as_u64).unwrap_or(200) as u32;
+                let config = self.config()?;
+                let target = self.target(&config, &deploy.target)?;
+                let runner = self.compose_runner(&config);
+                let shared = self.clone();
+                let logs = tokio::task::block_in_place(move || -> Result<String> {
+                    let exec = shared.host_exec(&target)?;
+                    runner.logs(
+                        exec.as_ref(),
+                        &deploy.compose_path,
+                        &deploy.compose_project,
+                        tail,
+                    )
+                })?;
+                json!({"logs": logs})
+            }
+            "deploy.destroy" => {
+                let deploy = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .deploy(strp(p, "deploy")?)?
+                    .context("unknown deployment")?;
+                self.spawn_destroy(deploy)?;
+                json!({"destroying": true})
+            }
+            _ => bail!("unknown administrator method {method}"),
+        })
+    }
+
+    fn deploy_create(self: &Arc<Self>, p: &Value) -> Result<Value> {
+        let config = self.config()?;
+        let target_name = strp(p, "target")?;
+        let model_name = strp(p, "model")?;
+        let runner_name = strp(p, "runner")?;
+        let arch = self
+            .store
+            .lock()
+            .unwrap()
+            .hardware(target_name)?
+            .map(|hw| hw.arch);
+        let port = p.get("port").and_then(Value::as_u64).map(|n| n as u16);
+        let overrides = p.get("options").cloned().unwrap_or(Value::Null);
+        let input =
+            config.resolve_deploy(target_name, model_name, runner_name, &overrides, port, arch)?;
+        // One live deployment per (target, host port).
+        {
+            let store = self.store.lock().unwrap();
+            if store
+                .live_deploys()?
+                .iter()
+                .any(|d| d.target == input.target.name && d.api_port == input.api_port)
+            {
+                bail!(
+                    "port {} on target {:?} is already used by a live deployment",
+                    input.api_port,
+                    input.target.name
+                )
+            }
+        }
+        let mut suffix = [0u8; 2];
+        rand::rng().fill_bytes(&mut suffix);
+        let id = format!(
+            "m{:02x}{:02x}{}",
+            suffix[0],
+            suffix[1],
+            Utc::now().timestamp_micros() % 1_000_000
+        );
+        let name = match p.get("name").and_then(Value::as_str) {
+            Some(n) => {
+                if !valid_slug(n) {
+                    bail!("deployment name must be a kebab-case slug")
+                }
+                n.to_string()
+            }
+            None => trim_slug(&format!("{model_name}-{runner_name}-{}", &id[1..5])),
+        };
+        let installed = self
+            .store
+            .lock()
+            .unwrap()
+            .installed(target_name, &input.model.reference)?;
+        let deploy = Deployment {
+            id: id.clone(),
+            name,
+            target: target_name.to_string(),
+            model: model_name.to_string(),
+            runner: runner_name.to_string(),
+            overrides_json: serde_json::to_string(&json!({
+                "options": overrides, "port": port,
+            }))?,
+            compose_project: format!("aciddog-model-{id}"),
+            compose_path: format!("{}/{id}/compose.yaml", input.target.deploy_dir),
+            api_port: input.api_port,
+            model_path: installed
+                .as_ref()
+                .map(|m| m.dest_dir.clone())
+                .unwrap_or_default(),
+            status: if installed.is_some() {
+                DeployStatus::Pending
+            } else {
+                DeployStatus::Pulling
+            },
+            error: None,
+            created_at: Utc::now().to_rfc3339(),
+            stopped_at: None,
+        };
+        self.store.lock().unwrap().insert_deploy(&deploy)?;
+        let shared = self.clone();
+        let blob_base_url = p
+            .get("blob_base_url")
+            .and_then(Value::as_str)
+            .map(String::from);
+        let deploy_clone = deploy.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = shared.run_deploy(&deploy_clone, input, blob_base_url) {
+                tracing::warn!(deploy=%deploy_clone.id, "deployment failed: {error:#}");
+                let _ = shared.mark_deploy_error(&deploy_clone.id, &format!("{error:#}"));
+            }
+        });
+        Ok(json!({"deployment": deploy}))
+    }
+
+    /// The blocking deployment flow: ensure weights → write compose → up →
+    /// verify. Runs on the blocking pool.
+    fn run_deploy(
+        self: &Arc<Self>,
+        deploy: &Deployment,
+        input: crate::config::RenderInput,
+        blob_base_url: Option<String>,
+    ) -> Result<()> {
+        let config = self.config()?;
+        // Weights first (may take hours; status stays `pulling`).
+        // NB: bind before matching — a guard in the match scrutinee would be
+        // held for the whole pull-wait loop and deadlock the daemon.
+        let installed = {
+            let store = self.store.lock().unwrap();
+            store.installed(&deploy.target, &input.model.reference)?
+        };
+        let model_path = match installed {
+            Some(m) => m.dest_dir,
+            None => {
+                let job = crate::pull::start(self, &deploy.target, &deploy.model, blob_base_url)?;
+                loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    let job = self
+                        .store
+                        .lock()
+                        .unwrap()
+                        .pull(&job.id)?
+                        .context("pull job vanished")?;
+                    match job.status {
+                        PullStatus::Ready => {
+                            break job.dest_dir.context("ready pull has no dest dir")?;
+                        }
+                        PullStatus::Error => {
+                            bail!(
+                                "weight pull failed: {}",
+                                job.error.as_deref().unwrap_or("unknown error")
+                            )
+                        }
+                        PullStatus::Canceled => bail!("weight pull was canceled"),
+                        _ => {}
+                    }
+                    // Deployment destroyed while pulling?
+                    if let Some(current) = self.store.lock().unwrap().deploy(&deploy.id)?
+                        && !current.status.is_live()
+                    {
+                        bail!("deployment stopped while pulling")
+                    }
+                }
+            }
+        };
+        {
+            let store = self.store.lock().unwrap();
+            let mut updated = store.deploy(&deploy.id)?.context("deployment vanished")?;
+            if !updated.status.is_live() {
+                return Ok(());
+            }
+            updated.model_path = model_path.clone();
+            updated.status = DeployStatus::Starting;
+            store.update_deploy(&updated)?;
+        }
+        let yaml = render_compose(&input, &deploy.id, &deploy.compose_project, &model_path)?;
+        let runner = self.compose_runner(&config);
+        let exec = self.host_exec(&input.target)?;
+        runner.write_file(exec.as_ref(), &deploy.compose_path, yaml.as_bytes())?;
+        runner.up(exec.as_ref(), &deploy.compose_path, &deploy.compose_project)?;
+        let entries = runner.ps(exec.as_ref(), &deploy.compose_path, &deploy.compose_project)?;
+        if !all_running(&entries) {
+            let states: Vec<String> = entries
+                .iter()
+                .map(|e| format!("{}={}", e.name, e.state))
+                .collect();
+            bail!("compose came up unhealthy: [{}]", states.join(", "))
+        }
+        let store = self.store.lock().unwrap();
+        let mut updated = store.deploy(&deploy.id)?.context("deployment vanished")?;
+        updated.status = DeployStatus::Running;
+        store.update_deploy(&updated)?;
+        Ok(())
+    }
+
+    fn mark_deploy_error(&self, id: &str, message: &str) -> Result<()> {
+        let store = self.store.lock().unwrap();
+        let Some(mut deploy) = store.deploy(id)? else {
+            return Ok(());
+        };
+        deploy.status = DeployStatus::Error;
+        deploy.error = Some(message.into());
+        store.update_deploy(&deploy)?;
+        Ok(())
+    }
+
+    fn spawn_destroy(self: &Arc<Self>, mut deploy: Deployment) -> Result<()> {
+        if deploy.status == DeployStatus::Stopped {
+            return Ok(());
+        }
+        deploy.status = DeployStatus::Stopping;
+        self.store.lock().unwrap().update_deploy(&deploy)?;
+        let shared = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = shared.run_destroy(&deploy) {
+                tracing::warn!(deploy=%deploy.id, "destroy failed: {error:#}");
+                let _ = shared.mark_deploy_error(&deploy.id, &format!("destroy failed: {error:#}"));
+            }
+        });
+        Ok(())
+    }
+
+    fn run_destroy(self: &Arc<Self>, deploy: &Deployment) -> Result<()> {
+        let config = self.config()?;
+        let target = self.target(&config, &deploy.target)?;
+        let runner = self.compose_runner(&config);
+        let exec = self.host_exec(&target)?;
+        runner.down(exec.as_ref(), &deploy.compose_path, &deploy.compose_project)?;
+        let store = self.store.lock().unwrap();
+        let mut updated = store.deploy(&deploy.id)?.context("deployment vanished")?;
+        updated.status = DeployStatus::Stopped;
+        updated.stopped_at = Some(Utc::now().to_rfc3339());
+        store.update_deploy(&updated)?;
+        Ok(())
+    }
+
+    /// GC: drop unreferenced cache blobs, and with a `target` param also
+    /// remove unreferenced model dirs on that target.
+    fn gc(self: &Arc<Self>, p: &Value) -> Result<Value> {
+        // Cache: keep blobs of every model still installed somewhere or
+        // actively pulling.
+        let (installed, active) = {
+            let store = self.store.lock().unwrap();
+            (store.target_models(None)?, store.live_pulls()?)
+        };
+        let mut referenced = std::collections::HashSet::new();
+        {
+            let store = self.store.lock().unwrap();
+            for digest in installed
+                .iter()
+                .map(|m| m.manifest_digest.clone())
+                .chain(active.iter().filter_map(|j| j.manifest_digest.clone()))
+            {
+                if let Some(resolved) = store.resolved_model(&digest)? {
+                    for file in resolved.files {
+                        referenced.insert(file.digest);
+                    }
+                }
+            }
+        }
+        let freed = self.cache.gc(&referenced)?;
+        let mut removed_dirs: Vec<String> = Vec::new();
+        if let Some(target_name) = p.get("target").and_then(Value::as_str) {
+            if active.iter().any(|j| j.target == target_name) {
+                bail!("a pull is active on {target_name:?}; retry gc when it finishes")
+            }
+            let config = self.config()?;
+            let target = self.target(&config, target_name)?;
+            let keep: std::collections::HashSet<String> = {
+                let store = self.store.lock().unwrap();
+                let mut keep: std::collections::HashSet<String> = store
+                    .target_models(Some(target_name))?
+                    .into_iter()
+                    .map(|m| m.dest_dir)
+                    .collect();
+                for deploy in store.live_deploys()? {
+                    if deploy.target == target_name && !deploy.model_path.is_empty() {
+                        keep.insert(deploy.model_path);
+                    }
+                }
+                keep
+            };
+            let shared = self.clone();
+            removed_dirs = tokio::task::block_in_place(move || -> Result<Vec<String>> {
+                let exec = shared.host_exec(&target)?;
+                let out = exec
+                    .run(
+                        &[
+                            "sh".into(),
+                            "-c".into(),
+                            format!(
+                                "ls -1d {}/*@sha256-* 2>/dev/null || true",
+                                crate::exec::shell_quote(&target.model_dir)
+                            ),
+                        ],
+                        None,
+                        Duration::from_secs(60),
+                    )?
+                    .success_stdout("list model dirs")?;
+                let mut removed = Vec::new();
+                for line in out.lines() {
+                    let dir = line.trim_end_matches('\r').trim();
+                    if dir.is_empty() || !dir.starts_with('/') || keep.contains(dir) {
+                        continue;
+                    }
+                    exec.run(
+                        &[
+                            "sh".into(),
+                            "-c".into(),
+                            format!("rm -rf {}", crate::exec::shell_quote(dir)),
+                        ],
+                        None,
+                        Duration::from_secs(300),
+                    )?;
+                    removed.push(dir.to_string());
+                }
+                // Stale partials older than a week.
+                let _ = exec.run(
+                    &[
+                        "sh".into(),
+                        "-c".into(),
+                        format!(
+                            "find {}/.tmp -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {{}} + 2>/dev/null || true",
+                            crate::exec::shell_quote(&target.model_dir)
+                        ),
+                    ],
+                    None,
+                    Duration::from_secs(300),
+                );
+                Ok(removed)
+            })?;
+            // Drop store rows for removed dirs.
+            let store = self.store.lock().unwrap();
+            for model in store.target_models(Some(target_name))? {
+                if removed_dirs.contains(&model.dest_dir) {
+                    let _ = store.remove_target_model(target_name, &model.manifest_digest);
+                }
+            }
+        }
+        Ok(json!({"cache_bytes_freed": freed, "removed_dirs": removed_dirs}))
+    }
+}
+
+/// Startup reconcile: deployments are long-lived, so re-adopt what still
+/// runs, mark what is gone as stopped, and fail anything stuck mid-create.
+fn reconcile(shared: &Arc<Shared>) {
+    let deploys = match shared.store.lock().unwrap().live_deploys() {
+        Ok(deploys) => deploys,
+        Err(_) => return,
+    };
+    for deploy in deploys {
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            let result = check_deploy(&shared, &deploy);
+            if let Err(error) = result {
+                tracing::warn!(deploy=%deploy.id, "reconcile failed: {error:#}");
+            }
+        });
+    }
+}
+
+fn check_deploy(shared: &Arc<Shared>, deploy: &Deployment) -> Result<()> {
+    match deploy.status {
+        DeployStatus::Running | DeployStatus::Unhealthy | DeployStatus::Stopping => {
+            let config = shared.config()?;
+            let target = shared.target(&config, &deploy.target)?;
+            let runner = shared.compose_runner(&config);
+            let exec = shared.host_exec(&target)?;
+            let entries = runner.ps(exec.as_ref(), &deploy.compose_path, &deploy.compose_project);
+            let store = shared.store.lock().unwrap();
+            let mut updated = store.deploy(&deploy.id)?.context("deployment vanished")?;
+            match entries {
+                Ok(entries) if all_running(&entries) => {
+                    tracing::info!(deploy=%deploy.id, "re-adopted running deployment");
+                    updated.status = DeployStatus::Running;
+                }
+                Ok(entries) if entries.is_empty() => {
+                    updated.status = DeployStatus::Stopped;
+                    updated.stopped_at = Some(Utc::now().to_rfc3339());
+                }
+                Ok(_) => updated.status = DeployStatus::Unhealthy,
+                Err(error) => {
+                    tracing::warn!(deploy=%deploy.id, "reconcile ps failed: {error:#}");
+                    updated.status = DeployStatus::Unhealthy;
+                }
+            }
+            store.update_deploy(&updated)?;
+        }
+        DeployStatus::Pending | DeployStatus::Pulling | DeployStatus::Starting => {
+            // Mid-create work does not survive a restart.
+            let store = shared.store.lock().unwrap();
+            let mut updated = store.deploy(&deploy.id)?.context("deployment vanished")?;
+            updated.status = DeployStatus::Error;
+            updated.error = Some("daemon restarted mid-deploy; destroy and re-create".into());
+            store.update_deploy(&updated)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Periodic health check of running deployments.
+async fn health_loop(shared: Arc<Shared>) {
+    loop {
+        let interval = shared
+            .config()
+            .map(|c| c.health_interval_secs)
+            .unwrap_or(60)
+            .max(10);
+        tokio::time::sleep(Duration::from_secs(interval)).await;
+        let deploys = {
+            let store = shared.store.lock().unwrap();
+            match store.deploys() {
+                Ok(deploys) => deploys
+                    .into_iter()
+                    .filter(|d| matches!(d.status, DeployStatus::Running | DeployStatus::Unhealthy))
+                    .collect::<Vec<_>>(),
+                Err(_) => continue,
+            }
+        };
+        for deploy in deploys {
+            let shared = shared.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let result = (|| -> Result<()> {
+                    let config = shared.config()?;
+                    let target = shared.target(&config, &deploy.target)?;
+                    let runner = shared.compose_runner(&config);
+                    let exec = shared.host_exec(&target)?;
+                    let entries =
+                        runner.ps(exec.as_ref(), &deploy.compose_path, &deploy.compose_project)?;
+                    let store = shared.store.lock().unwrap();
+                    let mut updated = store.deploy(&deploy.id)?.context("deployment vanished")?;
+                    if !matches!(
+                        updated.status,
+                        DeployStatus::Running | DeployStatus::Unhealthy
+                    ) {
+                        return Ok(());
+                    }
+                    updated.status = if all_running(&entries) {
+                        DeployStatus::Running
+                    } else if entries.is_empty() {
+                        updated.stopped_at = Some(Utc::now().to_rfc3339());
+                        DeployStatus::Stopped
+                    } else {
+                        DeployStatus::Unhealthy
+                    };
+                    store.update_deploy(&updated)?;
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    tracing::debug!(deploy=%deploy.id, "health check failed: {error:#}");
+                }
+            })
+            .await;
+        }
+    }
+}
+
+fn strp<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
+    p.get(k)
+        .and_then(Value::as_str)
+        .with_context(|| format!("{k} is required"))
+}

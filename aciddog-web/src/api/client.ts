@@ -193,6 +193,9 @@ export const remoteControlCall = <T = unknown>(method: string, params: unknown =
 export const envCall = <T = unknown>(method: string, params: unknown = {}) =>
   post<T>('/api/env/call', { method, params });
 
+export const modelCall = <T = unknown>(method: string, params: unknown = {}) =>
+  post<T>('/api/model/call', { method, params });
+
 export const memoryVaults = (workspaceId?: string) =>
   apiGet<{ vaults: MemoryVault[] }>(
     '/api/memory/vaults',

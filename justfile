@@ -20,6 +20,8 @@ mod aciddog-common
 mod aciddog-remote-control
 # Ephemeral environment daemon (docker + vmlab)
 mod aciddog-env
+# Local AI model management daemon (targets, OCI pulls, compose runners)
+mod aciddog-model
 # Browser workspace (SolidJS frontend + Rust bridge)
 mod aciddog-web
 # Umbrella agent-control CLI (HTTP client of the web bridge)
@@ -33,8 +35,8 @@ main:
 
 # Run every project's full check gate
 [group('quality')]
-check: aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-env::check aciddog-web::check aciddog-cli::check
+check: aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-env::check aciddog-model::check aciddog-web::check aciddog-cli::check
 
 # Run every project's tests
 [group('test')]
-test: aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-env::test aciddog-web::test aciddog-cli::test
+test: aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-env::test aciddog-model::test aciddog-web::test aciddog-cli::test

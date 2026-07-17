@@ -4,6 +4,7 @@ import {
   Blocks,
   Boxes,
   Brain,
+  Cpu,
   KeyRound,
   Lock,
   RadioTower,
@@ -21,6 +22,7 @@ import TaskDefaultsPanel from './taskman/TaskDefaultsPanel';
 import MemoryVaultsPanel from './memory/MemoryVaultsPanel';
 import RemoteControlPanel from './remote/RemoteControlPanel';
 import EnvPanel from './env/EnvPanel';
+import LocalModelsPanel from './model/LocalModelsPanel';
 
 type Session = ReturnType<typeof createSessionStore>;
 
@@ -32,7 +34,8 @@ export type SettingsPage =
   | 'taskdefaults'
   | 'memory'
   | 'remote'
-  | 'environments';
+  | 'environments'
+  | 'localmodels';
 
 // Full-screen Settings: left nav, content on the right. Backed by aciddog-pkg
 // and aciddog-subman through the bridge's /api/pkg/* and /api/subman/* routes.
@@ -101,6 +104,12 @@ export default function Settings(props: {
           >
             <Boxes size={14} strokeWidth={1.5} /> Environments
           </a>
+          <a
+            classList={{ 'is-active': page() === 'localmodels' }}
+            onClick={() => setPage('localmodels')}
+          >
+            <Cpu size={14} strokeWidth={1.5} /> Local models
+          </a>
           <div class="eyebrow">Memory</div>
           <a classList={{ 'is-active': page() === 'memory' }} onClick={() => setPage('memory')}>
             <Brain size={14} strokeWidth={1.5} /> Global vaults
@@ -131,6 +140,9 @@ export default function Settings(props: {
           </Show>
           <Show when={page() === 'environments'}>
             <EnvPanel notify={notify} />
+          </Show>
+          <Show when={page() === 'localmodels'}>
+            <LocalModelsPanel notify={notify} />
           </Show>
         </div>
       </div>
