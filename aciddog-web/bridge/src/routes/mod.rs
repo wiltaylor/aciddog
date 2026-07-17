@@ -176,6 +176,15 @@ pub fn router(state: AppState) -> Router {
             post(misc::agent_image).layer(DefaultBodyLimit::max(IMAGE_BODY_LIMIT)),
         )
         .route("/api/desktop/ensure", post(misc::desktop_ensure))
+        // Inbound webhooks (workspace.wcl `webhook` blocks → task-daemon
+        // mail). Deliberately no AuthUser: external senders can't carry a
+        // forge JWT — each hook is authenticated by its own HMAC/token
+        // secret, enforced even in open mode (see webhook.rs).
+        .route(
+            "/api/webhook/{workspace}/{hook}",
+            post(crate::webhook::deliver_handler)
+                .layer(DefaultBodyLimit::max(crate::webhook::WEBHOOK_BODY_LIMIT)),
+        )
         .route("/api/fs/list", get(files::list_handler))
         .route("/api/fs/read", get(files::read_handler))
         .route("/api/fs/write", post(files::write_handler))

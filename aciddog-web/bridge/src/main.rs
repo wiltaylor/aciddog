@@ -29,6 +29,7 @@ mod sessions;
 mod subman;
 mod taskman;
 mod term;
+mod webhook;
 mod workspace_store;
 
 use std::sync::Arc;

@@ -39,6 +39,10 @@ tokio-tungstenite.workspace = true
 portable-pty = "0.8"
 libc.workspace = true
 wcl_lang.workspace = true
+sha2.workspace = true
+hex.workspace = true
+hmac.workspace = true
+subtle.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

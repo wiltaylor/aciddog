@@ -13,6 +13,8 @@ dependencies = [
  "bytes",
  "forge-server",
  "futures",
+ "hex",
+ "hmac",
  "jsonwebtoken",
  "libc",
  "portable-pty 0.8.1",
@@ -21,6 +23,8 @@ dependencies = [
  "rust-embed",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.28.0",
@@ -1578,6 +1582,15 @@ dependencies = [
  "thiserror 2.0.18",
  "ureq",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "hmac"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
+dependencies = [
+ "digest 0.10.7",
 ]
 
 [[package]]

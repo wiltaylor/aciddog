@@ -65,6 +65,56 @@ On a phone (viewport ≤768px) the sidebar collapses into a hamburger menu, and
 since split panes can't sit side-by-side, a secondary tab row switches between
 the current tab's panes one at a time.
 
+## Webhooks
+
+External events (a failing GitHub Actions run, a monitoring alert, …) can be
+delivered straight into a workspace's task-daemon mail, where the existing
+mail machinery takes over: an idle agent gets the message injected as a
+prompt, an offline `mailbox = true` agent definition is woken with a one-shot
+mail-worker instance, and a `mailbox = true` script runs once per message.
+
+Declare hooks as `webhook` blocks in the workspace's `workspace.wcl`:
+
+```wcl
+webhook "gh-actions" {
+  to = "ci-fixer"          # mailbox: "user" or an agent/script definition name
+  secret_file = "~/.config/aciddog-web/webhooks/gh-actions.secret"
+  event = "workflow_run"   # optional: X-GitHub-Event must equal this
+  filters = ["action=completed", "workflow_run.conclusion=failure"]  # optional
+  # enabled = false        # optional kill switch
+}
+```
+
+Each hook is served at `POST /api/webhook/<workspace-id>/<name>` and is
+authenticated by its **own secret**, not a login token — GitHub's
+`X-Hub-Signature-256` HMAC when present, otherwise a shared token in
+`Authorization: Bearer <secret>` or `X-Webhook-Token: <secret>`. This is
+enforced even when the bridge runs in open mode. The secret lives in
+`secret_file` (make it `0600`, keep it outside the workspace tree — agents
+run with the workspace as their working directory; never inline secrets in
+`workspace.wcl`).
+
+For GitHub: repo → Settings → Webhooks → payload URL
+`https://<your-host-or-tunnel>/api/webhook/<workspace-id>/<name>`, content
+type **application/json** (form-encoded is rejected), secret = the contents
+of `secret_file`. GitHub's `ping` handshake is answered without producing
+mail.
+
+`filters` are `dotted.path=value` payload-equality checks; **all** must match
+or the delivery is acknowledged with `{"delivered": false}` (2xx, so GitHub
+doesn't retry) and dropped. The example above mails only failed workflow
+runs. Matching deliveries land as a readable summary (event, action,
+repository, workflow, conclusion, run URL) plus the truncated JSON payload,
+sent `from: system` to the configured mailbox.
+
+Caveats: `to` is resolved at delivery time — the named definition must exist
+in the workspace with `mailbox = true` (the default), or the delivery fails
+with an explanatory error visible in the sender's delivery log. A `webhook`
+block that fails validation (bad name, missing `to`/`secret_file`, malformed
+filter) is skipped with a bridge log warning, and — like every hand-edited
+block — won't survive the next UI-triggered `workspace.wcl` rewrite, so check
+the logs after editing.
+
 ## Container
 
 A self-contained environment — the bridge, the UI, a Linux desktop, and a

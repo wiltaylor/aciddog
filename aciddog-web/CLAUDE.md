@@ -75,7 +75,18 @@ env prefix is a legacy naming choice).
     `POST /api/preview/session` (mints the preview cookie from the caller's
     JWT), and `/preview/{*target}` (`bridge/src/preview.rs`, the folded-in
     proxy, gated on that cookie). Login/`/api/ws`/`/api/events`/
-    `/api/desktop/vnc` are forge's. Error responses use the forge envelope
+    `/api/desktop/vnc` are forge's.
+    `POST /api/webhook/{workspace}/{hook}` (`bridge/src/webhook.rs`) is the
+    one deliberate `AuthUser` exception: external senders can't carry a forge
+    JWT, so each hook is authenticated by its own secret (GitHub
+    `X-Hub-Signature-256` HMAC, or Bearer/`X-Webhook-Token`), enforced even in
+    open mode. Hooks are `webhook "<name>" { to secret_file event? filters?
+    enabled? }` blocks in workspace.wcl (`workspace_store::WebhookDef`,
+    alongside the `agent`/`script`/`repo`/`package`/`vault` blocks); a
+    verified, filtered delivery becomes task-daemon mail (`from: "system"`) to
+    the `to` mailbox — the definition name is resolved to its agent id via
+    `agent.list {workspace}` at delivery time, and the existing mail
+    machinery (idle injection, mail-worker spawn, mailbox scripts) responds. Error responses use the forge envelope
     (`{ok:false, error}`); success bodies are plain JSON with no `ok` key
     (`@forge/client` returns them raw).
   - Config from env only (`.env.example`): forge's `FORGE_JWT_SECRET`/

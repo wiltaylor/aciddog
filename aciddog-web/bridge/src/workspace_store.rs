@@ -94,6 +94,37 @@ pub struct ScriptDef {
     pub mailbox: bool,
 }
 
+/// An inbound webhook declared in `workspace.wcl`:
+///
+/// ```wcl
+/// webhook "gh-actions" {
+///   to = "user"
+///   secret_file = "~/.config/aciddog-web/webhooks/gh-actions.secret"
+///   event = "workflow_run"
+///   filters = ["action=completed", "workflow_run.conclusion=failure"]
+/// }
+/// ```
+///
+/// Served at `POST /api/webhook/<workspace>/<name>`; a verified, filtered
+/// delivery lands as task-daemon mail in the `to` mailbox (`user` or a
+/// mailbox-enabled agent/script definition name — resolved at delivery time,
+/// not parse time, so a block whose target doesn't exist yet still survives
+/// wcl rewrites). `secret_file` is a path (never inline secret material —
+/// this file lives where agents run).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WebhookDef {
+    pub name: String,
+    pub to: String,
+    pub secret_file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    /// `dotted.path=value` payload-equality filters; all must match.
+    #[serde(default)]
+    pub filters: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VaultGrant {
     /// `global/<name>` or `workspace/<name>`.
@@ -204,6 +235,7 @@ pub struct StoredWorkspace {
     pub vaults: Vec<VaultDef>,
     pub repos: Vec<RepoDef>,
     pub packages: Vec<PackageDecl>,
+    pub webhooks: Vec<WebhookDef>,
 }
 
 pub fn discover(base: &Path) -> Result<Vec<StoredWorkspace>> {
@@ -273,6 +305,7 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
         vaults: read_vaults(&doc, &config),
         repos: read_repos(&doc, &config),
         packages: read_packages(&doc, &config),
+        webhooks: read_webhooks(&doc, &config),
     })
 }
 
@@ -637,6 +670,87 @@ fn read_packages(doc: &Document, config: &Path) -> Vec<PackageDecl> {
     packages
 }
 
+/// A webhook payload filter: `dotted.path=value` with non-empty path
+/// segments. The value may be empty (matches an empty-string field).
+pub(crate) fn valid_filter(s: &str) -> bool {
+    s.split_once('=').is_some_and(|(path, _)| {
+        !path.is_empty() && path.split('.').all(|segment| !segment.is_empty())
+    })
+}
+
+/// Parse the top-level `webhook "<name>" { … }` blocks. Same leniency
+/// contract as `read_repos`: an invalid block warns and is skipped.
+fn read_webhooks(doc: &Document, config: &Path) -> Vec<WebhookDef> {
+    let mut webhooks: Vec<WebhookDef> = Vec::new();
+    for block in doc.blocks().filter(|b| b.kind() == "webhook") {
+        let Some(name) = block
+            .labels()
+            .ok()
+            .and_then(|ls| ls.into_iter().next())
+            .as_ref()
+            .and_then(as_string)
+        else {
+            tracing::warn!(path = %config.display(), "skipping webhook block without a name label");
+            continue;
+        };
+        if !valid_slug(&name) {
+            tracing::warn!(path = %config.display(), webhook = %name, "skipping webhook: name must be a kebab-case slug");
+            continue;
+        }
+        if webhooks.iter().any(|w| w.name == name) {
+            tracing::warn!(path = %config.display(), webhook = %name, "skipping duplicate webhook definition");
+            continue;
+        }
+        let field = |key: &str| {
+            block
+                .field(key)
+                .and_then(|f| f.value().ok())
+                .and_then(as_string)
+        };
+        let Some(to) = field("to").filter(|s| !s.is_empty()) else {
+            tracing::warn!(path = %config.display(), webhook = %name, "skipping webhook: missing to (a mailbox: \"user\" or a definition name)");
+            continue;
+        };
+        if to != "user" && !valid_slug(&to) {
+            tracing::warn!(path = %config.display(), webhook = %name, "skipping webhook: to must be \"user\" or a kebab-case definition name");
+            continue;
+        }
+        let Some(secret_file) = field("secret_file").filter(|s| !s.trim().is_empty()) else {
+            tracing::warn!(path = %config.display(), webhook = %name, "skipping webhook: missing secret_file");
+            continue;
+        };
+        let filters: Vec<String> = block
+            .field("filters")
+            .and_then(|f| f.value().ok())
+            .map(|value| match value {
+                Value::List(items) => items.iter().filter_map(as_string).collect(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        if let Some(bad) = filters.iter().find(|f| !valid_filter(f)) {
+            tracing::warn!(path = %config.display(), webhook = %name, filter = %bad, "skipping webhook: filters must be \"dotted.path=value\"");
+            continue;
+        }
+        let enabled = block
+            .field("enabled")
+            .and_then(|f| f.value().ok())
+            .and_then(|value| match value {
+                Value::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(true);
+        webhooks.push(WebhookDef {
+            name,
+            to,
+            secret_file,
+            event: field("event").filter(|s| !s.is_empty()),
+            filters,
+            enabled,
+        });
+    }
+    webhooks
+}
+
 pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
     std::fs::create_dir_all(base)?;
     let display = if requested_name.trim().is_empty() {
@@ -662,6 +776,7 @@ pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
         vaults: Vec::new(),
         repos: Vec::new(),
         packages: Vec::new(),
+        webhooks: Vec::new(),
     };
     if let Err(e) = write(&ws) {
         let _ = std::fs::remove_dir(&ws.root);
@@ -801,6 +916,31 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         content.push_str("}\n");
     }
+    for hook in &ws.webhooks {
+        content.push_str(&format!(
+            "\nwebhook \"{}\" {{\n  to = {}\n  secret_file = {}\n",
+            hook.name,
+            quote(&hook.to),
+            quote(&hook.secret_file)
+        ));
+        if let Some(event) = &hook.event {
+            content.push_str(&format!("  event = {}\n", quote(event)));
+        }
+        if !hook.filters.is_empty() {
+            content.push_str(&format!(
+                "  filters = [{}]\n",
+                hook.filters
+                    .iter()
+                    .map(|f| quote(f))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !hook.enabled {
+            content.push_str("  enabled = false\n");
+        }
+        content.push_str("}\n");
+    }
     let path = ws.root.join("workspace.wcl");
     let tmp = ws.root.join(".workspace.wcl.tmp");
     std::fs::write(&tmp, content)?;
@@ -811,8 +951,17 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
 /// Rewrite only the identity, preserving the agent, repo and package
 /// definitions on disk (the in-memory `Workspace` doesn't carry the agents).
 pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
-    let (agents, scripts, vaults, repos, packages) = read(root)
-        .map(|ws| (ws.agents, ws.scripts, ws.vaults, ws.repos, ws.packages))
+    let (agents, scripts, vaults, repos, packages, webhooks) = read(root)
+        .map(|ws| {
+            (
+                ws.agents,
+                ws.scripts,
+                ws.vaults,
+                ws.repos,
+                ws.packages,
+                ws.webhooks,
+            )
+        })
         .unwrap_or_default();
     write(&StoredWorkspace {
         id: id.to_string(),
@@ -823,6 +972,7 @@ pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
         vaults,
         repos,
         packages,
+        webhooks,
     })
 }
 
@@ -1434,6 +1584,62 @@ mod tests {
         // Defaults hold for unspecified booleans.
         assert!(loaded.packages[0].worktrees);
         assert!(loaded.packages[0].git_exclude);
+    }
+
+    #[test]
+    fn webhook_definitions_round_trip_and_survive_identity_rewrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = create(temp.path(), "Hooks").unwrap();
+        ws.webhooks = vec![
+            WebhookDef {
+                name: "gh-actions".into(),
+                to: "ci-fixer".into(),
+                secret_file: "~/.config/aciddog-web/webhooks/gh-actions.secret".into(),
+                event: Some("workflow_run".into()),
+                filters: vec![
+                    "action=completed".into(),
+                    "workflow_run.conclusion=failure".into(),
+                ],
+                enabled: false,
+            },
+            WebhookDef {
+                name: "generic".into(),
+                to: "user".into(),
+                secret_file: "/etc/hook.secret".into(),
+                event: None,
+                filters: Vec::new(),
+                enabled: true,
+            },
+        ];
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().webhooks, ws.webhooks);
+
+        write_identity(&ws.root, &ws.id, "Renamed").unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.name, "Renamed");
+        assert_eq!(loaded.webhooks, ws.webhooks);
+    }
+
+    #[test]
+    fn invalid_webhook_blocks_are_skipped_not_fatal() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Hooks").unwrap();
+        let content = format!(
+            "workspace {{\n  version = 1\n  id = \"{}\"\n  name = \"Hooks\"\n}}\n\n\
+             webhook \"ok\" {{\n  to = \"user\"\n  secret_file = \"/etc/hook.secret\"\n}}\n\n\
+             webhook \"no-to\" {{\n  secret_file = \"/etc/hook.secret\"\n}}\n\n\
+             webhook \"no-secret\" {{\n  to = \"user\"\n}}\n\n\
+             webhook \"Bad Name\" {{\n  to = \"user\"\n  secret_file = \"/s\"\n}}\n\n\
+             webhook \"bad-to\" {{\n  to = \"Not A Slug\"\n  secret_file = \"/s\"\n}}\n\n\
+             webhook \"bad-filter\" {{\n  to = \"user\"\n  secret_file = \"/s\"\n  filters = [\"no-equals\"]\n}}\n\n\
+             webhook \"ok\" {{\n  to = \"user\"\n  secret_file = \"/dup\"\n}}\n",
+            ws.id
+        );
+        std::fs::write(ws.root.join("workspace.wcl"), content).unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.webhooks.len(), 1);
+        assert_eq!(loaded.webhooks[0].secret_file, "/etc/hook.secret");
+        assert!(loaded.webhooks[0].enabled);
     }
 
     #[test]
