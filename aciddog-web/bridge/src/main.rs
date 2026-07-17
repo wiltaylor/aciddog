@@ -9,6 +9,7 @@ mod agent;
 mod agentmon;
 mod agentsock;
 mod auth;
+mod benchmark;
 mod chatlogs;
 mod config;
 mod cron;
@@ -141,12 +142,16 @@ async fn main() -> Result<()> {
         script_runs: Arc::new(tokio::sync::Mutex::new(Default::default())),
         runner_config_lock: Arc::new(tokio::sync::Mutex::new(())),
         tests: testrunner::TestRuns::new(cfg.clone(), bus.clone()),
+        benchmarks: benchmark::BenchRuns::new(cfg.clone(), bus.clone()),
         crons: cron::CronRuntime::default(),
     };
 
     // Ephemeral environments left over from test runs of a previous bridge
     // life are orphans — destroy them (the env daemon's TTL reaper backstops).
     testrunner::spawn_boot_reconcile(state.clone());
+    // Same for benchmark runs: orphaned bench-runner environments and the
+    // model deployments recorded on runs that died with the bridge.
+    benchmark::spawn_boot_reconcile(state.clone());
 
     // Column automation: agent dispatch remains serialized; scripts spawn
     // independently so a long compile never stalls subsequent entries.

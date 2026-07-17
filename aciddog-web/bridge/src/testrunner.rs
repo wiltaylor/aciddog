@@ -36,15 +36,15 @@ use crate::workspace_store::TestDef;
 pub const TEST_RUNNER_AGENT: &str = "test-runner";
 
 /// Live output ring kept per active run (tail wins).
-const MAX_LIVE_BUFFER: usize = 256 * 1024;
-const TRIMMED_LIVE_BUFFER: usize = 224 * 1024;
+pub(crate) const MAX_LIVE_BUFFER: usize = 256 * 1024;
+pub(crate) const TRIMMED_LIVE_BUFFER: usize = 224 * 1024;
 /// Bounded output stored on the persisted run record.
-const MAX_TAIL_CHARS: usize = 32_000;
+pub(crate) const MAX_TAIL_CHARS: usize = 32_000;
 /// History caps: per workspace and per test definition (newest kept).
 const MAX_RUNS_PER_WORKSPACE: usize = 100;
 const MAX_RUNS_PER_TEST: usize = 20;
 /// How long an environment may take to reach ready.
-const ENV_CREATE_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const ENV_CREATE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,25 +106,27 @@ struct Inner {
 #[derive(Clone)]
 pub struct TestRuns(Arc<Inner>);
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn new_run_id() -> String {
+/// A time-ordered, collision-free run id with the given prefix (`tr` for
+/// test runs, `br` for benchmark runs).
+pub(crate) fn new_run_id(prefix: &str) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     let micros = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0);
-    format!("tr-{micros:x}{seq:02x}")
+    format!("{prefix}-{micros:x}{seq:02x}")
 }
 
 /// Last `max_chars` of a string, char-boundary safe.
-fn tail_chars(s: &str, max_chars: usize) -> String {
+pub(crate) fn tail_chars(s: &str, max_chars: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
     chars[chars.len().saturating_sub(max_chars)..]
         .iter()
@@ -132,7 +134,7 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
 }
 
 /// Nearest char boundary at or after `offset` (clamped to len).
-fn ceil_char_boundary(s: &str, offset: usize) -> usize {
+pub(crate) fn ceil_char_boundary(s: &str, offset: usize) -> usize {
     let mut i = offset.min(s.len());
     while i < s.len() && !s.is_char_boundary(i) {
         i += 1;
@@ -273,7 +275,7 @@ impl TestRuns {
                 )));
             }
             let run = TestRun {
-                id: new_run_id(),
+                id: new_run_id("tr"),
                 workspace_id: workspace_id.to_string(),
                 test: def.name.clone(),
                 status: RunStatus::Running,
@@ -456,7 +458,8 @@ impl TestRuns {
         run_id: &str,
         cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> RunOutcome {
-        let cwd = match host_cwd(state, workspace_id, def).await {
+        let cwd = match host_cwd(state, workspace_id, def.repo.as_deref(), def.dir.as_deref()).await
+        {
             Ok(cwd) => cwd,
             Err(message) => return RunOutcome::error(message),
         };
@@ -469,98 +472,26 @@ impl TestRuns {
             .env("ACIDDOG_TEST_WORKSPACE", workspace_id)
             .env("ACIDDOG_TEST_NAME", &def.name)
             .env("ACIDDOG_TEST_RUN", run_id)
-            .env("PATH", crate::taskman::script_path(state))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            // Own process group so cancellation kills the whole recipe tree,
-            // not just the `sh`.
-            .process_group(0);
+            .env("PATH", crate::taskman::script_path(state));
         for pair in &def.env {
             if let Some((key, value)) = pair.split_once('=') {
                 command.env(key, value);
             }
         }
 
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(e) => return RunOutcome::error(format!("could not start: {e}")),
-        };
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-        if let Some(stdout) = child.stdout.take() {
-            tokio::spawn(pump(stdout, tx.clone()));
+        let end = run_host_process(
+            command,
+            Duration::from_secs(def.timeout_secs),
+            cancel_rx,
+            |chunk| self.append_output(workspace_id, run_id, chunk),
+        )
+        .await;
+        match end {
+            ExecEnd::Exit(code) => RunOutcome::exit(code),
+            ExecEnd::Timeout => RunOutcome::timeout(def.timeout_secs),
+            ExecEnd::Cancelled => RunOutcome::cancelled(),
+            ExecEnd::Error(message) => RunOutcome::error(message),
         }
-        if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(pump(stderr, tx.clone()));
-        }
-        drop(tx);
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(def.timeout_secs);
-        // Once the child exits, grandchildren may still hold the pipes open;
-        // bound the drain instead of hanging until the test timeout.
-        let mut drain_deadline: Option<tokio::time::Instant> = None;
-        let mut exit_code: Option<Option<i32>> = None;
-        let mut pending = String::new();
-        let mut flush = tokio::time::interval(Duration::from_millis(100));
-        flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-        let outcome = loop {
-            let effective_deadline = drain_deadline.unwrap_or(deadline);
-            tokio::select! {
-                chunk = rx.recv() => match chunk {
-                    Some(data) => {
-                        pending.push_str(&String::from_utf8_lossy(&data));
-                        if pending.len() >= 4096 {
-                            self.append_output(workspace_id, run_id, &pending);
-                            pending.clear();
-                        }
-                    }
-                    None => {
-                        let code = match exit_code {
-                            Some(code) => code,
-                            None => match child.wait().await {
-                                Ok(status) => status.code(),
-                                Err(e) => break RunOutcome::error(format!("wait failed: {e}")),
-                            },
-                        };
-                        break RunOutcome::exit(code);
-                    }
-                },
-                status = child.wait(), if exit_code.is_none() => {
-                    match status {
-                        Ok(status) => {
-                            exit_code = Some(status.code());
-                            drain_deadline =
-                                Some(tokio::time::Instant::now() + Duration::from_secs(2));
-                        }
-                        Err(e) => break RunOutcome::error(format!("wait failed: {e}")),
-                    }
-                },
-                _ = flush.tick() => {
-                    if !pending.is_empty() {
-                        self.append_output(workspace_id, run_id, &pending);
-                        pending.clear();
-                    }
-                },
-                _ = tokio::time::sleep_until(effective_deadline) => {
-                    if let Some(code) = exit_code {
-                        // Drain window elapsed — the child already exited.
-                        break RunOutcome::exit(code);
-                    }
-                    kill_group(&mut child).await;
-                    break RunOutcome::timeout(def.timeout_secs);
-                },
-                _ = cancel_rx.changed() => {
-                    kill_group(&mut child).await;
-                    break RunOutcome::cancelled();
-                },
-            }
-        };
-        if !pending.is_empty() {
-            self.append_output(workspace_id, run_id, &pending);
-        }
-        outcome
     }
 
     /* ------------------------- environment mode ------------------------- */
@@ -589,9 +520,10 @@ impl TestRuns {
                 env_ref.template
             ),
         );
-        let env_token = match crate::env_control::issue_test_capability(
+        let env_token = match crate::env_control::issue_runner_capability(
             cfg,
             workspace_id,
+            TEST_RUNNER_AGENT,
             run_id,
             &env_ref.template,
             ttl_minutes,
@@ -628,62 +560,30 @@ impl TestRuns {
         let env_ref = def.environment.as_ref().expect("checked by caller");
 
         // Create + wait for ready.
-        let created = match crate::env_control::call_token(
+        let overall_deadline = tokio::time::Instant::now() + Duration::from_secs(def.timeout_secs);
+        let (env_id, machine) = match create_env_and_wait(
             cfg,
             env_token,
-            "env.create",
-            json!({"template": env_ref.template, "name": format!("test-{}", def.name)}),
+            &env_ref.template,
+            &format!("test-{}", def.name),
+            cancel_rx,
         )
         .await
         {
-            Ok(created) => created,
-            Err(e) => return RunOutcome::error(format!("environment create: {e:#}")),
-        };
-        let Some(env_id) = created["environment"]["id"].as_str().map(str::to_owned) else {
-            return RunOutcome::error("environment create returned no id".into());
-        };
-        let create_deadline = tokio::time::Instant::now() + ENV_CREATE_TIMEOUT;
-        let overall_deadline = tokio::time::Instant::now() + Duration::from_secs(def.timeout_secs);
-        let machine = loop {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
-                _ = cancel_rx.changed() => return RunOutcome::cancelled().with_env(&env_id),
-            }
-            if tokio::time::Instant::now() >= create_deadline {
-                return RunOutcome::error("environment did not become ready in time".into())
-                    .with_env(&env_id);
-            }
-            let status = match crate::env_control::call_token(
-                cfg,
-                env_token,
-                "env.status",
-                json!({"env": env_id}),
-            )
-            .await
-            {
-                Ok(status) => status,
-                Err(e) => {
-                    return RunOutcome::error(format!("environment status: {e:#}"))
-                        .with_env(&env_id)
+            EnvSetup::Ready { env_id, machine } => (env_id, machine),
+            EnvSetup::Cancelled { env_id } => {
+                let mut outcome = RunOutcome::cancelled();
+                if let Some(env_id) = env_id {
+                    outcome = outcome.with_env(&env_id);
                 }
-            };
-            let env = &status["environment"];
-            match env["status"].as_str().unwrap_or("") {
-                "ready" => match env["machine"].as_str() {
-                    Some(machine) => break machine.to_owned(),
-                    None => {
-                        return RunOutcome::error("ready environment has no machine".into())
-                            .with_env(&env_id)
-                    }
-                },
-                "error" => {
-                    return RunOutcome::error(format!(
-                        "environment failed: {}",
-                        env["error"].as_str().unwrap_or("unknown error")
-                    ))
-                    .with_env(&env_id)
+                return outcome;
+            }
+            EnvSetup::Failed { env_id, message } => {
+                let mut outcome = RunOutcome::error(message);
+                if let Some(env_id) = env_id {
+                    outcome = outcome.with_env(&env_id);
                 }
-                _ => {}
+                return outcome;
             }
         };
         self.append_note(
@@ -726,9 +626,8 @@ impl TestRuns {
         outcome.with_env(&env_id)
     }
 
-    /// Drive the command through the machine's PTY shell: one `shell.exec`
-    /// with `close: true` (the daemon appends an exit marker), polled via
-    /// cursor-based `shell.read`.
+    /// Drive the command through the machine's PTY shell (shared machinery in
+    /// [`exec_script_in_machine`]).
     #[allow(clippy::too_many_arguments)]
     async fn exec_in_machine(
         &self,
@@ -741,106 +640,355 @@ impl TestRuns {
         machine: &str,
         deadline: tokio::time::Instant,
     ) -> RunOutcome {
-        use base64::prelude::*;
-        let cfg = &state.cfg;
-        let shell = match crate::remote_control::call_token(
-            cfg,
-            rc_token,
-            "shell.open",
-            json!({"machine": machine}),
-        )
-        .await
-        {
-            Ok(v) => match v["shell"]["id"].as_str().map(str::to_owned) {
-                Some(shell) => shell,
-                None => return RunOutcome::error("shell.open returned no id".into()),
-            },
-            Err(e) => return RunOutcome::error(format!("shell open: {e:#}")),
-        };
-
         let script = env_script(state, workspace_id, def, run_id);
-        if let Err(e) = crate::remote_control::call_token(
-            cfg,
+        let end = exec_script_in_machine(
+            &state.cfg,
             rc_token,
-            "shell.exec",
-            json!({"shell": shell, "command": script, "close": true}),
+            machine,
+            &script,
+            deadline,
+            cancel_rx,
+            |chunk| self.append_output(workspace_id, run_id, chunk),
         )
-        .await
-        {
-            return RunOutcome::error(format!("shell exec: {e:#}"));
+        .await;
+        match end {
+            ExecEnd::Exit(code) => RunOutcome::exit(code),
+            ExecEnd::Timeout => RunOutcome::timeout(def.timeout_secs),
+            ExecEnd::Cancelled => RunOutcome::cancelled(),
+            ExecEnd::Error(message) => RunOutcome::error(message),
         }
+    }
+}
 
-        // PTY output is merged and line-ish; buffer partial lines so the
-        // daemon's `[aciddog-exit:N]` marker can be filtered out of the log.
-        let mut cursor = 0u64;
-        let mut linebuf = String::new();
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(300)) => {},
-                _ = cancel_rx.changed() => {
-                    let _ = crate::remote_control::call_token(
-                        cfg, rc_token, "shell.close", json!({"shell": shell})).await;
-                    return RunOutcome::cancelled();
-                },
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let _ = crate::remote_control::call_token(
-                    cfg,
-                    rc_token,
-                    "shell.close",
-                    json!({"shell": shell}),
-                )
-                .await;
-                return RunOutcome::timeout(def.timeout_secs);
-            }
-            let v = match crate::remote_control::call_token(
-                cfg,
-                rc_token,
-                "shell.read",
-                json!({"shell": shell, "cursor": cursor}),
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(e) => return RunOutcome::error(format!("shell read: {e:#}")),
-            };
-            if let Ok(data) = BASE64_STANDARD.decode(v["data"].as_str().unwrap_or("")) {
-                linebuf.push_str(&String::from_utf8_lossy(&data));
-                let mut out = String::new();
-                while let Some(pos) = linebuf.find('\n') {
-                    let line: String = linebuf.drain(..=pos).collect();
-                    if !line.contains("[aciddog-exit:") {
-                        out.push_str(&line);
+/* ------------------ shared execution machinery (tests + benchmarks) ------- */
+
+/// How a generic command execution ended. Shared by the test runner and the
+/// benchmark runner, which map it onto their own outcome types.
+pub(crate) enum ExecEnd {
+    Exit(Option<i32>),
+    Timeout,
+    Cancelled,
+    Error(String),
+}
+
+/// Spawn `command` on the host (stdio piped, own process group) and stream
+/// its merged output to `on_output` until exit/timeout/cancel. Timeout and
+/// cancellation SIGKILL the whole process group.
+pub(crate) async fn run_host_process(
+    mut command: tokio::process::Command,
+    timeout: Duration,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    mut on_output: impl FnMut(&str),
+) -> ExecEnd {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        // Own process group so cancellation kills the whole recipe tree,
+        // not just the `sh`.
+        .process_group(0);
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return ExecEnd::Error(format!("could not start: {e}")),
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    if let Some(stdout) = child.stdout.take() {
+        tokio::spawn(pump(stdout, tx.clone()));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(pump(stderr, tx.clone()));
+    }
+    drop(tx);
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    // Once the child exits, grandchildren may still hold the pipes open;
+    // bound the drain instead of hanging until the timeout.
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+    let mut exit_code: Option<Option<i32>> = None;
+    let mut pending = String::new();
+    let mut flush = tokio::time::interval(Duration::from_millis(100));
+    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let end = loop {
+        let effective_deadline = drain_deadline.unwrap_or(deadline);
+        tokio::select! {
+            chunk = rx.recv() => match chunk {
+                Some(data) => {
+                    pending.push_str(&String::from_utf8_lossy(&data));
+                    if pending.len() >= 4096 {
+                        on_output(&pending);
+                        pending.clear();
                     }
                 }
-                self.append_output(workspace_id, run_id, &out);
-            }
-            cursor = v["cursor"].as_u64().unwrap_or(cursor);
-            if v["shell"]["exited"].as_bool().unwrap_or(false) {
-                if !linebuf.is_empty() && !linebuf.contains("[aciddog-exit:") {
-                    let remainder = std::mem::take(&mut linebuf);
-                    self.append_output(workspace_id, run_id, &remainder);
+                None => {
+                    let code = match exit_code {
+                        Some(code) => code,
+                        None => match child.wait().await {
+                            Ok(status) => status.code(),
+                            Err(e) => break ExecEnd::Error(format!("wait failed: {e}")),
+                        },
+                    };
+                    break ExecEnd::Exit(code);
                 }
-                let code = v["shell"]["exit_code"].as_i64().map(|c| c as i32);
-                return RunOutcome::exit(code);
+            },
+            status = child.wait(), if exit_code.is_none() => {
+                match status {
+                    Ok(status) => {
+                        exit_code = Some(status.code());
+                        drain_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                    }
+                    Err(e) => break ExecEnd::Error(format!("wait failed: {e}")),
+                }
+            },
+            _ = flush.tick() => {
+                if !pending.is_empty() {
+                    on_output(&pending);
+                    pending.clear();
+                }
+            },
+            _ = tokio::time::sleep_until(effective_deadline) => {
+                if let Some(code) = exit_code {
+                    // Drain window elapsed — the child already exited.
+                    break ExecEnd::Exit(code);
+                }
+                kill_group(&mut child).await;
+                break ExecEnd::Timeout;
+            },
+            _ = cancel_rx.changed() => {
+                kill_group(&mut child).await;
+                break ExecEnd::Cancelled;
+            },
+        }
+    };
+    if !pending.is_empty() {
+        on_output(&pending);
+    }
+    end
+}
+
+/// The result of creating an ephemeral environment and waiting for ready.
+pub(crate) enum EnvSetup {
+    Ready {
+        env_id: String,
+        machine: String,
+    },
+    Cancelled {
+        env_id: Option<String>,
+    },
+    Failed {
+        env_id: Option<String>,
+        message: String,
+    },
+}
+
+/// `env.create` from a template under an issued capability token, then poll
+/// `env.status` until the environment is ready (bounded by
+/// [`ENV_CREATE_TIMEOUT`]).
+pub(crate) async fn create_env_and_wait(
+    cfg: &Config,
+    env_token: &str,
+    template: &str,
+    name: &str,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> EnvSetup {
+    let created = match crate::env_control::call_token(
+        cfg,
+        env_token,
+        "env.create",
+        json!({"template": template, "name": name}),
+    )
+    .await
+    {
+        Ok(created) => created,
+        Err(e) => {
+            return EnvSetup::Failed {
+                env_id: None,
+                message: format!("environment create: {e:#}"),
             }
+        }
+    };
+    let Some(env_id) = created["environment"]["id"].as_str().map(str::to_owned) else {
+        return EnvSetup::Failed {
+            env_id: None,
+            message: "environment create returned no id".into(),
+        };
+    };
+    let create_deadline = tokio::time::Instant::now() + ENV_CREATE_TIMEOUT;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+            _ = cancel_rx.changed() => return EnvSetup::Cancelled { env_id: Some(env_id) },
+        }
+        if tokio::time::Instant::now() >= create_deadline {
+            return EnvSetup::Failed {
+                env_id: Some(env_id),
+                message: "environment did not become ready in time".into(),
+            };
+        }
+        let status = match crate::env_control::call_token(
+            cfg,
+            env_token,
+            "env.status",
+            json!({"env": env_id}),
+        )
+        .await
+        {
+            Ok(status) => status,
+            Err(e) => {
+                return EnvSetup::Failed {
+                    env_id: Some(env_id),
+                    message: format!("environment status: {e:#}"),
+                }
+            }
+        };
+        let env = &status["environment"];
+        match env["status"].as_str().unwrap_or("") {
+            "ready" => match env["machine"].as_str() {
+                Some(machine) => {
+                    return EnvSetup::Ready {
+                        env_id,
+                        machine: machine.to_owned(),
+                    }
+                }
+                None => {
+                    return EnvSetup::Failed {
+                        env_id: Some(env_id),
+                        message: "ready environment has no machine".into(),
+                    }
+                }
+            },
+            "error" => {
+                return EnvSetup::Failed {
+                    env_id: Some(env_id),
+                    message: format!(
+                        "environment failed: {}",
+                        env["error"].as_str().unwrap_or("unknown error")
+                    ),
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Drive a script through a machine's PTY shell: one `shell.exec` with
+/// `close: true` (the daemon appends an exit marker), polled via cursor-based
+/// `shell.read`. The `[aciddog-exit:N]` marker line is filtered out of the
+/// streamed output.
+pub(crate) async fn exec_script_in_machine(
+    cfg: &Config,
+    rc_token: &str,
+    machine: &str,
+    script: &str,
+    deadline: tokio::time::Instant,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    mut on_output: impl FnMut(&str),
+) -> ExecEnd {
+    use base64::prelude::*;
+    let shell = match crate::remote_control::call_token(
+        cfg,
+        rc_token,
+        "shell.open",
+        json!({"machine": machine}),
+    )
+    .await
+    {
+        Ok(v) => match v["shell"]["id"].as_str().map(str::to_owned) {
+            Some(shell) => shell,
+            None => return ExecEnd::Error("shell.open returned no id".into()),
+        },
+        Err(e) => return ExecEnd::Error(format!("shell open: {e:#}")),
+    };
+
+    if let Err(e) = crate::remote_control::call_token(
+        cfg,
+        rc_token,
+        "shell.exec",
+        json!({"shell": shell, "command": script, "close": true}),
+    )
+    .await
+    {
+        return ExecEnd::Error(format!("shell exec: {e:#}"));
+    }
+
+    // PTY output is merged and line-ish; buffer partial lines so the
+    // daemon's `[aciddog-exit:N]` marker can be filtered out of the log.
+    let mut cursor = 0u64;
+    let mut linebuf = String::new();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(300)) => {},
+            _ = cancel_rx.changed() => {
+                let _ = crate::remote_control::call_token(
+                    cfg, rc_token, "shell.close", json!({"shell": shell})).await;
+                return ExecEnd::Cancelled;
+            },
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = crate::remote_control::call_token(
+                cfg,
+                rc_token,
+                "shell.close",
+                json!({"shell": shell}),
+            )
+            .await;
+            return ExecEnd::Timeout;
+        }
+        let v = match crate::remote_control::call_token(
+            cfg,
+            rc_token,
+            "shell.read",
+            json!({"shell": shell, "cursor": cursor}),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => return ExecEnd::Error(format!("shell read: {e:#}")),
+        };
+        if let Ok(data) = BASE64_STANDARD.decode(v["data"].as_str().unwrap_or("")) {
+            linebuf.push_str(&String::from_utf8_lossy(&data));
+            let mut out = String::new();
+            while let Some(pos) = linebuf.find('\n') {
+                let line: String = linebuf.drain(..=pos).collect();
+                if !line.contains("[aciddog-exit:") {
+                    out.push_str(&line);
+                }
+            }
+            on_output(&out);
+        }
+        cursor = v["cursor"].as_u64().unwrap_or(cursor);
+        if v["shell"]["exited"].as_bool().unwrap_or(false) {
+            if !linebuf.is_empty() && !linebuf.contains("[aciddog-exit:") {
+                let remainder = std::mem::take(&mut linebuf);
+                on_output(&remainder);
+            }
+            let code = v["shell"]["exit_code"].as_i64().map(|c| c as i32);
+            return ExecEnd::Exit(code);
         }
     }
 }
 
 /// Resolve a host run's working directory: the repo's main checkout (or the
 /// workspace root), with `dir` joined and confined below it.
-async fn host_cwd(state: &AppState, workspace_id: &str, def: &TestDef) -> Result<PathBuf, String> {
+pub(crate) async fn host_cwd(
+    state: &AppState,
+    workspace_id: &str,
+    repo: Option<&str>,
+    dir: Option<&str>,
+) -> Result<PathBuf, String> {
     let root = state
         .sessions
         .workspace_root(workspace_id)
         .ok_or_else(|| format!("workspace {workspace_id} has no directory"))?;
     let root =
         std::fs::canonicalize(&root).map_err(|e| format!("could not resolve workspace: {e}"))?;
-    let base = crate::gitrepo::resolve_spawn_dir(state, &root, def.repo.as_deref(), None, None)
+    let base = crate::gitrepo::resolve_spawn_dir(state, &root, repo, None, None)
         .await
         .map_err(|e| format!("could not resolve repo checkout: {e:?}"))?;
-    let Some(dir) = &def.dir else {
+    let Some(dir) = dir else {
         return Ok(base);
     };
     let rel = Path::new(dir);
@@ -900,7 +1048,7 @@ fn env_script(state: &AppState, workspace_id: &str, def: &TestDef, run_id: &str)
     format!("{}; {}", exports.join("; "), def.command)
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     if !value.is_empty()
         && value
             .bytes()

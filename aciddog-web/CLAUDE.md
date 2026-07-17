@@ -400,6 +400,34 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `src/components/tests/WorkspaceTests.tsx` (chatlogs-style two-pane: suite
   list, run-history strip, live log with pinned auto-scroll + 2 s cursor-poll
   belt-and-braces while running).
+- **Workspace benchmarks** (sidebar → Benchmarks): model benchmarking,
+  declared as `benchmark "<name>" { command repo? dir? timeout? env?
+  environment{}? case "<name>" { model{target model runner port? options?}? |
+  subscription? env? }+ }` blocks in workspace.wcl
+  (`workspace_store::BenchmarkDef`, snapshot `Workspace.benchmarks`; CRUD
+  `POST /api/workspace/benchmark_def/save|delete` + settings section
+  `workspace-settings/BenchmarkDefsSection.tsx`). The engine is
+  `bridge/src/benchmark.rs` (`AppState.benchmarks`, sharing testrunner's
+  exec machinery): `POST /api/benchmark/run` (one active run per def, 409),
+  `/api/benchmark/cancel`, `GET /api/benchmark/runs`, cursor-based
+  `GET /api/benchmark/output`. A run executes cases **sequentially** — a
+  `model` case first `deploy.create`s that config on the aciddog-model
+  daemon (name `bench-<runid>-<case>`), polls `deploy.status` to `running`
+  (generous ceiling; pulls are long), runs the command with
+  `ACIDDOG_BENCH{,_WORKSPACE,_RUN,_CASE,_MODEL,_MODEL_TARGET,_MODEL_RUNNER,
+  _MODEL_PORT,_SUBSCRIPTION}` + def/case env exported, and always
+  `deploy.destroy`s; `subscription` cases pass the account ref through;
+  neither = baseline. Host mode/environment mode mirror tests (environments
+  per case under the reserved pseudo-agent `bench-runner`). Metric lines
+  `ACIDDOG_BENCH_RESULT {json}` merge into the case's `metrics`; per-case
+  bounded output tails ride on the run record. Events `benchmark_output`
+  (case-tagged cursor chunks) + `benchmark_changed`; history persists under
+  `cfg.benchmark_runs_dir` (`HERDR_WEB_BENCHMARK_RUNS_DIR`); boot reconcile
+  destroys orphaned bench-runner envs and deployments recorded on runs that
+  died with the bridge. Frontend: `src/state/benchmarks.ts` +
+  `src/components/benchmarks/WorkspaceBenchmarks.tsx` (tests-pattern
+  two-pane with a per-case results table: status, mode chip, metrics,
+  expandable output). CLI: `aciddog bench …`.
 - **Workspace cron jobs** (`bridge/src/cron.rs`): scheduled automation
   declared as `cron "<name>" { schedule|every … script|mail{}|ticket{}
   enabled? }` blocks in workspace.wcl (`workspace_store::CronDef`, on the

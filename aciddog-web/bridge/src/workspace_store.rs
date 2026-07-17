@@ -169,6 +169,99 @@ pub struct TestEnvRef {
     pub ttl_minutes: Option<u64>,
 }
 
+pub const DEFAULT_BENCH_TIMEOUT_SECS: u64 = 600;
+
+fn default_bench_timeout() -> u64 {
+    DEFAULT_BENCH_TIMEOUT_SECS
+}
+
+/// A model benchmark declared in `workspace.wcl` (the Benchmarks section):
+///
+/// ```wcl
+/// benchmark "local-vs-cloud" {
+///   command = "python bench.py"
+///   repo = "myapp"
+///   dir = "bench"
+///   timeout = 600
+///   env = ["DATASET=smoke"]
+///   environment {
+///     template = "bench-runner"
+///     ttl_minutes = 30
+///   }
+///   case "qwen-7b" {
+///     model {
+///       target = "dgx"
+///       model = "qwen2.5-7b"
+///       runner = "vllm"
+///       port = 8080
+///       options = ["CTX=8192"]
+///     }
+///   }
+///   case "cloud" {
+///     subscription = "claude/work"
+///   }
+///   case "baseline" {}
+/// }
+/// ```
+///
+/// A run executes the cases **sequentially** — that's how "switch between
+/// model configurations" works: a `model` case deploys that configuration on
+/// the aciddog-model daemon first, waits until it is `running`, runs
+/// `command` once with `ACIDDOG_BENCH_*` context exported, and destroys the
+/// deployment afterwards. A `subscription` case passes the account ref
+/// through as `ACIDDOG_BENCH_SUBSCRIPTION`; a case with neither is a
+/// baseline. Like tests, the command runs on the host (`repo`/`dir` pick the
+/// cwd) or — with an `environment` block — inside a fresh ephemeral
+/// environment per case. Output lines of the form
+/// `ACIDDOG_BENCH_RESULT {json-object}` merge into the case's metrics.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BenchmarkDef {
+    pub name: String,
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    /// Per-case timeout in seconds.
+    #[serde(default = "default_bench_timeout")]
+    pub timeout_secs: u64,
+    /// `KEY=VALUE` pairs exported before the command runs (every case).
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Present = one ephemeral environment per case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<TestEnvRef>,
+    pub cases: Vec<BenchCaseDef>,
+}
+
+/// One benchmark case: at most one of `model` (a local-model deployment) and
+/// `subscription` (a provider account ref like `claude/work`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BenchCaseDef {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<BenchModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<String>,
+    /// Per-case `KEY=VALUE` overrides, exported after the def-level env.
+    #[serde(default)]
+    pub env: Vec<String>,
+}
+
+/// A local-model configuration deployed for the duration of one case
+/// (aciddog-model `deploy.create` parameters).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BenchModelRef {
+    pub target: String,
+    pub model: String,
+    pub runner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Runner option overrides as `KEY=VALUE` pairs.
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
 /// An `env` entry: `KEY=VALUE` with a POSIX identifier key (structurally
 /// excludes option injection and whitespace keys).
 pub(crate) fn valid_env_pair(s: &str) -> bool {
@@ -384,6 +477,7 @@ pub struct StoredWorkspace {
     pub agents: Vec<AgentDef>,
     pub scripts: Vec<ScriptDef>,
     pub tests: Vec<TestDef>,
+    pub benchmarks: Vec<BenchmarkDef>,
     pub vaults: Vec<VaultDef>,
     pub repos: Vec<RepoDef>,
     pub packages: Vec<PackageDecl>,
@@ -456,6 +550,7 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
         agents: read_agents(&doc, &config),
         scripts: read_scripts(&doc, &config),
         tests: read_tests(&doc, &config),
+        benchmarks: read_benchmarks(&doc, &config),
         vaults: read_vaults(&doc, &config),
         repos: read_repos(&doc, &config),
         packages: read_packages(&doc, &config),
@@ -637,6 +732,194 @@ fn read_tests(doc: &Document, config: &Path) -> Vec<TestDef> {
         });
     }
     tests
+}
+
+/// Parse a `KEY=VALUE` string-list field of a block; `None` on a bad pair.
+fn read_env_list(
+    block: &wcl_lang::Block<'_>,
+    key: &str,
+) -> std::result::Result<Vec<String>, String> {
+    let pairs: Vec<String> = block
+        .field(key)
+        .and_then(|f| f.value().ok())
+        .map(|value| match value {
+            Value::List(items) => items.iter().filter_map(as_string).collect(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
+    match pairs.iter().find(|pair| !valid_env_pair(pair)) {
+        Some(bad) => Err(bad.clone()),
+        None => Ok(pairs),
+    }
+}
+
+/// Parse the top-level `benchmark "<name>" { … }` blocks (with their nested
+/// `case` blocks). Same leniency contract as `read_tests`: an invalid block
+/// warns and is skipped.
+fn read_benchmarks(doc: &Document, config: &Path) -> Vec<BenchmarkDef> {
+    let mut benchmarks: Vec<BenchmarkDef> = Vec::new();
+    'blocks: for block in doc.blocks().filter(|b| b.kind() == "benchmark") {
+        let Some(name) = block
+            .labels()
+            .ok()
+            .and_then(|labels| labels.into_iter().next())
+            .as_ref()
+            .and_then(as_string)
+        else {
+            tracing::warn!(path = %config.display(), "skipping benchmark block without a name label");
+            continue;
+        };
+        if !valid_slug(&name) || benchmarks.iter().any(|b| b.name == name) {
+            tracing::warn!(path = %config.display(), benchmark = %name, "skipping invalid or duplicate benchmark definition");
+            continue;
+        }
+        let field = |key: &str| {
+            block
+                .field(key)
+                .and_then(|f| f.value().ok())
+                .and_then(as_string)
+        };
+        let command = field("command").map(|value| value.trim_end_matches('\n').to_string());
+        let Some(command) = command.filter(|command| !command.trim().is_empty()) else {
+            tracing::warn!(path = %config.display(), benchmark = %name, "skipping benchmark: missing command");
+            continue;
+        };
+        let timeout_secs = match block.field("timeout") {
+            None => DEFAULT_BENCH_TIMEOUT_SECS,
+            Some(f) => {
+                let Some(timeout) = f.value().ok().and_then(as_u64) else {
+                    tracing::warn!(path = %config.display(), benchmark = %name, "skipping benchmark: timeout must be an integer");
+                    continue;
+                };
+                timeout
+            }
+        };
+        if !(1..=86_400).contains(&timeout_secs) {
+            tracing::warn!(path = %config.display(), benchmark = %name, "skipping benchmark: timeout must be 1-86400 seconds");
+            continue;
+        }
+        let repo = field("repo").filter(|s| !s.is_empty());
+        if repo.as_deref().is_some_and(|r| !valid_slug(r)) {
+            tracing::warn!(path = %config.display(), benchmark = %name, "skipping benchmark: repo must be a kebab-case slug");
+            continue;
+        }
+        let env = match read_env_list(&block, "env") {
+            Ok(env) => env,
+            Err(bad) => {
+                tracing::warn!(path = %config.display(), benchmark = %name, pair = %bad, "skipping benchmark: env entries must be \"KEY=VALUE\"");
+                continue;
+            }
+        };
+        let environment = block
+            .blocks()
+            .find(|b| b.kind() == "environment")
+            .map(|env| TestEnvRef {
+                template: env
+                    .field("template")
+                    .and_then(|f| f.value().ok())
+                    .and_then(as_string)
+                    .unwrap_or_default(),
+                ttl_minutes: env
+                    .field("ttl_minutes")
+                    .and_then(|f| f.value().ok())
+                    .and_then(wcl_u64),
+            });
+        if environment
+            .as_ref()
+            .is_some_and(|env| env.template.trim().is_empty())
+        {
+            tracing::warn!(path = %config.display(), benchmark = %name, "skipping benchmark: environment block requires a template");
+            continue;
+        }
+        let mut cases: Vec<BenchCaseDef> = Vec::new();
+        for case in block.blocks().filter(|b| b.kind() == "case") {
+            let Some(case_name) = case
+                .labels()
+                .ok()
+                .and_then(|labels| labels.into_iter().next())
+                .as_ref()
+                .and_then(as_string)
+            else {
+                tracing::warn!(path = %config.display(), benchmark = %name, "skipping benchmark: case block without a name label");
+                continue 'blocks;
+            };
+            if !valid_slug(&case_name) || cases.iter().any(|c| c.name == case_name) {
+                tracing::warn!(path = %config.display(), benchmark = %name, case = %case_name, "skipping benchmark: invalid or duplicate case name");
+                continue 'blocks;
+            }
+            let sub = |key: &str| {
+                case.field(key)
+                    .and_then(|f| f.value().ok())
+                    .and_then(as_string)
+            };
+            let model = case.blocks().find(|b| b.kind() == "model").map(|m| {
+                let mf = |key: &str| {
+                    m.field(key)
+                        .and_then(|f| f.value().ok())
+                        .and_then(as_string)
+                        .unwrap_or_default()
+                };
+                let options = read_env_list(&m, "options");
+                let port = m
+                    .field("port")
+                    .and_then(|f| f.value().ok())
+                    .and_then(wcl_u64);
+                (
+                    BenchModelRef {
+                        target: mf("target"),
+                        model: mf("model"),
+                        runner: mf("runner"),
+                        port: port.and_then(|p| u16::try_from(p).ok()),
+                        options: options.clone().unwrap_or_default(),
+                    },
+                    options.is_err() || port.is_some_and(|p| u16::try_from(p).is_err()),
+                )
+            });
+            let subscription = sub("subscription").filter(|s| !s.trim().is_empty());
+            if let Some((model_ref, bad)) = &model {
+                if *bad
+                    || model_ref.target.trim().is_empty()
+                    || model_ref.model.trim().is_empty()
+                    || model_ref.runner.trim().is_empty()
+                {
+                    tracing::warn!(path = %config.display(), benchmark = %name, case = %case_name, "skipping benchmark: model block requires target, model and runner (options are \"KEY=VALUE\", port fits u16)");
+                    continue 'blocks;
+                }
+                if subscription.is_some() {
+                    tracing::warn!(path = %config.display(), benchmark = %name, case = %case_name, "skipping benchmark: a case may have a model or a subscription, not both");
+                    continue 'blocks;
+                }
+            }
+            let case_env = match read_env_list(&case, "env") {
+                Ok(env) => env,
+                Err(bad) => {
+                    tracing::warn!(path = %config.display(), benchmark = %name, case = %case_name, pair = %bad, "skipping benchmark: case env entries must be \"KEY=VALUE\"");
+                    continue 'blocks;
+                }
+            };
+            cases.push(BenchCaseDef {
+                name: case_name,
+                model: model.map(|(m, _)| m),
+                subscription,
+                env: case_env,
+            });
+        }
+        if cases.is_empty() {
+            tracing::warn!(path = %config.display(), benchmark = %name, "skipping benchmark: at least one case is required");
+            continue;
+        }
+        benchmarks.push(BenchmarkDef {
+            name,
+            command,
+            repo,
+            dir: field("dir").filter(|s| !s.is_empty()),
+            timeout_secs,
+            env,
+            environment,
+            cases,
+        });
+    }
+    benchmarks
 }
 
 /// Parse the top-level `agent "<name>" { … }` blocks. An invalid block warns
@@ -1188,6 +1471,7 @@ pub fn create(base: &Path, requested_name: &str) -> Result<StoredWorkspace> {
         agents: Vec::new(),
         scripts: Vec::new(),
         tests: Vec::new(),
+        benchmarks: Vec::new(),
         vaults: Vec::new(),
         repos: Vec::new(),
         packages: Vec::new(),
@@ -1388,6 +1672,80 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         content.push_str("}\n");
     }
+    for bench in &ws.benchmarks {
+        content.push_str(&format!(
+            "\nbenchmark \"{}\" {{\n  command = {}\n",
+            bench.name,
+            quote(&bench.command)
+        ));
+        if let Some(repo) = &bench.repo {
+            content.push_str(&format!("  repo = {}\n", quote(repo)));
+        }
+        if let Some(dir) = &bench.dir {
+            content.push_str(&format!("  dir = {}\n", quote(dir)));
+        }
+        if bench.timeout_secs != DEFAULT_BENCH_TIMEOUT_SECS {
+            content.push_str(&format!("  timeout = {}\n", bench.timeout_secs));
+        }
+        if !bench.env.is_empty() {
+            content.push_str(&format!(
+                "  env = [{}]\n",
+                bench
+                    .env
+                    .iter()
+                    .map(|pair| quote(pair))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if let Some(env) = &bench.environment {
+            content.push_str("  environment {\n");
+            content.push_str(&format!("    template = {}\n", quote(&env.template)));
+            if let Some(ttl) = env.ttl_minutes {
+                content.push_str(&format!("    ttl_minutes = {ttl}\n"));
+            }
+            content.push_str("  }\n");
+        }
+        for case in &bench.cases {
+            content.push_str(&format!("  case \"{}\" {{\n", case.name));
+            if let Some(model) = &case.model {
+                content.push_str("    model {\n");
+                content.push_str(&format!("      target = {}\n", quote(&model.target)));
+                content.push_str(&format!("      model = {}\n", quote(&model.model)));
+                content.push_str(&format!("      runner = {}\n", quote(&model.runner)));
+                if let Some(port) = model.port {
+                    content.push_str(&format!("      port = {port}\n"));
+                }
+                if !model.options.is_empty() {
+                    content.push_str(&format!(
+                        "      options = [{}]\n",
+                        model
+                            .options
+                            .iter()
+                            .map(|pair| quote(pair))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                content.push_str("    }\n");
+            }
+            if let Some(subscription) = &case.subscription {
+                content.push_str(&format!("    subscription = {}\n", quote(subscription)));
+            }
+            if !case.env.is_empty() {
+                content.push_str(&format!(
+                    "    env = [{}]\n",
+                    case.env
+                        .iter()
+                        .map(|pair| quote(pair))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            content.push_str("  }\n");
+        }
+        content.push_str("}\n");
+    }
     for hook in &ws.webhooks {
         content.push_str(&format!(
             "\nwebhook \"{}\" {{\n  to = {}\n  secret_file = {}\n",
@@ -1462,33 +1820,24 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
 /// Rewrite only the identity, preserving the agent, repo and package
 /// definitions on disk (the in-memory `Workspace` doesn't carry the agents).
 pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
-    let (agents, scripts, tests, vaults, repos, packages, webhooks, crons) = read(root)
-        .map(|ws| {
-            (
-                ws.agents,
-                ws.scripts,
-                ws.tests,
-                ws.vaults,
-                ws.repos,
-                ws.packages,
-                ws.webhooks,
-                ws.crons,
-            )
-        })
-        .unwrap_or_default();
-    write(&StoredWorkspace {
-        id: id.to_string(),
-        name: name.to_string(),
+    let mut ws = read(root).unwrap_or_else(|_| StoredWorkspace {
+        id: String::new(),
+        name: String::new(),
         root: root.to_path_buf(),
-        agents,
-        scripts,
-        tests,
-        vaults,
-        repos,
-        packages,
-        webhooks,
-        crons,
-    })
+        agents: Vec::new(),
+        scripts: Vec::new(),
+        tests: Vec::new(),
+        benchmarks: Vec::new(),
+        vaults: Vec::new(),
+        repos: Vec::new(),
+        packages: Vec::new(),
+        webhooks: Vec::new(),
+        crons: Vec::new(),
+    });
+    ws.id = id.to_string();
+    ws.name = name.to_string();
+    ws.root = root.to_path_buf();
+    write(&ws)
 }
 
 pub fn add_vault(root: &Path, name: &str) -> Result<()> {
@@ -1603,6 +1952,30 @@ pub fn delete_test(root: &Path, name: &str) -> Result<()> {
     ws.tests.retain(|test| test.name != name);
     if ws.tests.len() == before {
         bail!("no test named \"{name}\"");
+    }
+    write(&ws)
+}
+
+pub fn upsert_benchmark(root: &Path, def: BenchmarkDef, prev_name: Option<&str>) -> Result<()> {
+    let mut ws = read(root)?;
+    let prev = prev_name.unwrap_or(&def.name);
+    if def.name != prev && ws.benchmarks.iter().any(|b| b.name == def.name) {
+        bail!("a benchmark named \"{}\" already exists", def.name);
+    }
+    match ws.benchmarks.iter_mut().find(|b| b.name == prev) {
+        Some(slot) => *slot = def,
+        None if prev_name.is_some() => bail!("no benchmark named \"{prev}\""),
+        None => ws.benchmarks.push(def),
+    }
+    write(&ws)
+}
+
+pub fn delete_benchmark(root: &Path, name: &str) -> Result<()> {
+    let mut ws = read(root)?;
+    let before = ws.benchmarks.len();
+    ws.benchmarks.retain(|b| b.name != name);
+    if ws.benchmarks.len() == before {
+        bail!("no benchmark named \"{name}\"");
     }
     write(&ws)
 }
@@ -2078,6 +2451,126 @@ mod tests {
         assert_eq!(tests[0].name, "good");
         assert_eq!(tests[0].timeout_secs, DEFAULT_TEST_TIMEOUT_SECS);
         assert!(tests[0].environment.is_none());
+    }
+
+    #[test]
+    fn benchmark_definitions_round_trip_rename_and_delete() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = create(temp.path(), "Benchmarks").unwrap();
+        ws.benchmarks = vec![
+            BenchmarkDef {
+                name: "local-vs-cloud".into(),
+                command: "python bench.py".into(),
+                repo: Some("myapp".into()),
+                dir: Some("bench".into()),
+                timeout_secs: 1200,
+                env: vec!["DATASET=smoke".into()],
+                environment: Some(TestEnvRef {
+                    template: "bench-runner".into(),
+                    ttl_minutes: Some(30),
+                }),
+                cases: vec![
+                    BenchCaseDef {
+                        name: "qwen-7b".into(),
+                        model: Some(BenchModelRef {
+                            target: "dgx".into(),
+                            model: "qwen2.5-7b".into(),
+                            runner: "vllm".into(),
+                            port: Some(8080),
+                            options: vec!["CTX=8192".into()],
+                        }),
+                        subscription: None,
+                        env: vec!["MODE=local".into()],
+                    },
+                    BenchCaseDef {
+                        name: "cloud".into(),
+                        model: None,
+                        subscription: Some("claude/work".into()),
+                        env: Vec::new(),
+                    },
+                    BenchCaseDef {
+                        name: "baseline".into(),
+                        model: None,
+                        subscription: None,
+                        env: Vec::new(),
+                    },
+                ],
+            },
+            BenchmarkDef {
+                name: "quick".into(),
+                command: "true".into(),
+                repo: None,
+                dir: None,
+                timeout_secs: DEFAULT_BENCH_TIMEOUT_SECS,
+                env: Vec::new(),
+                environment: None,
+                cases: vec![BenchCaseDef {
+                    name: "only".into(),
+                    model: None,
+                    subscription: None,
+                    env: Vec::new(),
+                }],
+            },
+        ];
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().benchmarks, ws.benchmarks);
+        let source = std::fs::read_to_string(ws.root.join("workspace.wcl")).unwrap();
+        assert!(source.contains("case \"qwen-7b\""));
+        // Defaults stay silent.
+        assert_eq!(source.matches("timeout =").count(), 1);
+
+        // Identity rewrite keeps the definitions.
+        write_identity(&ws.root, &ws.id, "Renamed").unwrap();
+        assert_eq!(read(&ws.root).unwrap().benchmarks, ws.benchmarks);
+
+        // Rename via upsert; renaming onto an existing name fails.
+        let renamed = BenchmarkDef {
+            name: "quick-2".into(),
+            ..ws.benchmarks[1].clone()
+        };
+        upsert_benchmark(&ws.root, renamed.clone(), Some("quick")).unwrap();
+        assert_eq!(read(&ws.root).unwrap().benchmarks[1], renamed);
+        let clash = BenchmarkDef {
+            name: "local-vs-cloud".into(),
+            ..renamed
+        };
+        assert!(upsert_benchmark(&ws.root, clash, Some("quick-2")).is_err());
+
+        delete_benchmark(&ws.root, "quick-2").unwrap();
+        assert_eq!(read(&ws.root).unwrap().benchmarks.len(), 1);
+        assert!(delete_benchmark(&ws.root, "quick-2").is_err());
+    }
+
+    #[test]
+    fn invalid_benchmark_blocks_are_skipped_not_fatal() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Benchmarks").unwrap();
+        let path = ws.root.join("workspace.wcl");
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(
+            "\nbenchmark \"good\" { command = \"true\" case \"a\" {} }\n\
+             benchmark \"good\" { command = \"dup\" case \"a\" {} }\n\
+             benchmark \"Bad Name\" { command = \"true\" case \"a\" {} }\n\
+             benchmark \"no-command\" { case \"a\" {} }\n\
+             benchmark \"no-cases\" { command = \"true\" }\n\
+             benchmark \"dup-case\" { command = \"true\" case \"a\" {} case \"a\" {} }\n\
+             benchmark \"both\" { command = \"true\" case \"a\" {\n\
+               subscription = \"claude/work\"\n\
+               model { target = \"t\" model = \"m\" runner = \"r\" }\n\
+             } }\n\
+             benchmark \"bad-model\" { command = \"true\" case \"a\" { model { target = \"t\" } } }\n\
+             benchmark \"bad-env\" { command = \"true\" env = [\"-inject\"] case \"a\" {} }\n\
+             benchmark \"bad-case-env\" { command = \"true\" case \"a\" { env = [\"nope\"] } }\n\
+             benchmark \"bad-tpl\" { command = \"true\" environment {} case \"a\" {} }\n",
+        );
+        std::fs::write(path, source).unwrap();
+        let benchmarks = read(&ws.root).unwrap().benchmarks;
+        assert_eq!(benchmarks.len(), 1);
+        assert_eq!(benchmarks[0].name, "good");
+        assert_eq!(benchmarks[0].timeout_secs, DEFAULT_BENCH_TIMEOUT_SECS);
+        assert_eq!(benchmarks[0].cases.len(), 1);
+        assert!(benchmarks[0].cases[0].model.is_none());
+        assert!(benchmarks[0].cases[0].subscription.is_none());
     }
 
     #[test]

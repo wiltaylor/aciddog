@@ -3,6 +3,7 @@ import { createMemo, Show } from 'solid-js';
 import type { SessionStore } from '../state/session';
 import WorkspacePackagesSection from './WorkspacePackagesSection';
 import AgentDefsSection from './workspace-settings/AgentDefsSection';
+import BenchmarkDefsSection from './workspace-settings/BenchmarkDefsSection';
 import BoardsSection from './workspace-settings/BoardsSection';
 import ColumnsSection from './workspace-settings/ColumnsSection';
 import CronDefsSection from './workspace-settings/CronDefsSection';
@@ -55,6 +56,12 @@ export default function WorkspaceSettings(props: { session: SessionStore }) {
               workspaceId={w().id}
               repos={w().repos}
               tests={w().tests}
+              notify={notify}
+            />
+            <BenchmarkDefsSection
+              workspaceId={w().id}
+              repos={w().repos}
+              benchmarks={w().benchmarks}
               notify={notify}
             />
             <CronDefsSection

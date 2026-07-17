@@ -38,6 +38,7 @@ import type {
 import { layoutLeaves, withRatio } from './layout';
 import { taskman } from './taskman';
 import { testsStore } from './tests';
+import { benchmarksStore } from './benchmarks';
 
 export interface SessionState {
   connected: boolean;
@@ -451,8 +452,10 @@ export function createSessionStore() {
       // The bridge only publishes taskd availability *transitions*; after a
       // disconnect (bridge restart, sleep) this client may have missed one.
       void taskman.recheck();
-      // Test runs converge via events too — close the missed-event window.
+      // Test/benchmark runs converge via events too — close the
+      // missed-event window.
       testsStore.refetch();
+      benchmarksStore.refetch();
     });
     socket.on('close', () => {
       // Connection dropped (or never opened). Show it — and if the token has
@@ -487,6 +490,9 @@ export function createSessionStore() {
     // Test-runner changes: status transitions + live output chunks.
     socket.onEvent('test_changed', (data) => testsStore.notifyTestChanged(data));
     socket.onEvent('test_output', (data) => testsStore.notifyTestOutput(data));
+    // Benchmark-runner changes: same pattern, case-tagged output.
+    socket.onEvent('benchmark_changed', (data) => benchmarksStore.notifyBenchChanged(data));
+    socket.onEvent('benchmark_output', (data) => benchmarksStore.notifyBenchOutput(data));
     socket.onEvent('ui.open_url', revealFromHint);
     socket.onEvent('ui.open_desktop', revealFromHint);
     // Non-loopback urls: the bridge opens no pane — hand them to this

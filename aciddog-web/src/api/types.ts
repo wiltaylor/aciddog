@@ -18,6 +18,8 @@ export interface Workspace {
   packages: PackageDecl[];
   // Test definitions declared in workspace.wcl (the Tests section).
   tests: TestDef[];
+  // Benchmark definitions declared in workspace.wcl (the Benchmarks section).
+  benchmarks: BenchmarkDef[];
   // Cron job definitions declared in workspace.wcl (settings section).
   crons: CronDef[];
   // Last cron run outcome per job (live state; resets on bridge restart).
@@ -216,6 +218,44 @@ export interface CronRunStatus {
   at: number;
 }
 
+// A model benchmark declared in workspace.wcl (bridge-owned `benchmark`
+// block). A run executes the cases sequentially: `model` cases deploy that
+// configuration via aciddog-model first (destroyed afterwards),
+// `subscription` cases pass the account ref through, neither = baseline.
+export interface BenchmarkDef {
+  name: string;
+  // Free-form shell run once per case.
+  command: string;
+  repo?: string | null;
+  dir?: string | null;
+  // Per-case timeout.
+  timeout_secs?: number;
+  // "KEY=VALUE" pairs exported for every case.
+  env?: string[];
+  // Present = one ephemeral environment per case.
+  environment?: { template: string; ttl_minutes?: number | null } | null;
+  cases: BenchCaseDef[];
+}
+
+export interface BenchCaseDef {
+  name: string;
+  model?: BenchModelRef | null;
+  // Provider account ref ("claude/work"); mutually exclusive with model.
+  subscription?: string | null;
+  // Per-case "KEY=VALUE" overrides.
+  env?: string[];
+}
+
+// A local-model configuration deployed for the duration of one case.
+export interface BenchModelRef {
+  target: string;
+  model: string;
+  runner: string;
+  port?: number | null;
+  // Runner option overrides as "KEY=VALUE" pairs.
+  options?: string[];
+}
+
 export type TestRunStatus = 'running' | 'passed' | 'failed' | 'error' | 'timeout' | 'cancelled';
 
 // One test run (bridge-owned; persisted history + live runs).
@@ -233,6 +273,42 @@ export interface TestRun {
   output_tail?: string;
   // Ephemeral environment id (environment mode only).
   env_id?: string | null;
+  error?: string | null;
+}
+
+export type BenchCaseStatus =
+  'pending' | 'running' | 'passed' | 'failed' | 'error' | 'timeout' | 'cancelled';
+
+// One case of a benchmark run (bridge-owned).
+export interface BenchCaseResult {
+  name: string;
+  status: BenchCaseStatus;
+  exit_code?: number | null;
+  duration_ms?: number | null;
+  // Bounded per-case output tail (how scraped data comes back).
+  output_tail?: string;
+  // Merged ACIDDOG_BENCH_RESULT objects the command emitted.
+  metrics?: Record<string, unknown>;
+  // aciddog-model deployment id (model cases only).
+  deployment?: string | null;
+  // Ephemeral environment id (environment mode only).
+  env_id?: string | null;
+  error?: string | null;
+}
+
+// One benchmark run (bridge-owned; persisted history + live runs).
+export interface BenchRun {
+  id: string;
+  workspace_id: string;
+  benchmark: string;
+  status: TestRunStatus;
+  // Unix seconds.
+  started_at: number;
+  finished_at?: number | null;
+  duration_ms?: number | null;
+  cases: BenchCaseResult[];
+  // Whole-run output tail kept on finished runs.
+  output_tail?: string;
   error?: string | null;
 }
 

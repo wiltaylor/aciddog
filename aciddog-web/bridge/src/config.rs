@@ -83,6 +83,9 @@ pub struct Config {
     /// Persisted test-run history, one JSON file per workspace. Override:
     /// HERDR_WEB_TEST_RUNS_DIR.
     pub test_runs_dir: PathBuf,
+    /// Persisted benchmark-run history, one JSON file per workspace.
+    /// Override: HERDR_WEB_BENCHMARK_RUNS_DIR.
+    pub benchmark_runs_dir: PathBuf,
 }
 
 impl Config {
@@ -167,6 +170,15 @@ impl Config {
                 _ => home.join(".local/share"),
             }
             .join("aciddog-web/test-runs"),
+        };
+
+        let benchmark_runs_dir = match std::env::var("HERDR_WEB_BENCHMARK_RUNS_DIR") {
+            Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+            _ => match std::env::var("XDG_DATA_HOME") {
+                Ok(d) if !d.trim().is_empty() => PathBuf::from(d),
+                _ => home.join(".local/share"),
+            }
+            .join("aciddog-web/benchmark-runs"),
         };
 
         let tunnel_url_file = match std::env::var("HERDR_WEB_TUNNEL_URL_FILE") {
@@ -256,6 +268,7 @@ impl Config {
             gitcred_dir,
             pkg_drafts_dir,
             test_runs_dir,
+            benchmark_runs_dir,
         })
     }
 }

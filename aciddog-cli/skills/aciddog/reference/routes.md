@@ -37,7 +37,7 @@ unwraps both; `aciddog api` shows the raw wire form.
 | `POST /api/desktop/ensure` | `desktop ensure -w …` |
 | `GET /api/term/{pane_id}` (WebSocket) | `term read <PANE> [--strip-ansi]` |
 
-## Agent/script/test definitions + runner
+## Agent/script/test/benchmark definitions + runner
 
 | Route | Command |
 | ----- | ------- |
@@ -51,6 +51,9 @@ unwraps both; `aciddog api` shows the raw wire form.
 | `POST /api/workspace/test_def/save\|delete` | `test save\|rm` |
 | `POST /api/test/run\|cancel` | `test run [--follow]` / `test cancel` |
 | `GET /api/test/runs\|output` | `test runs` / `test output [--follow]` |
+| `POST /api/workspace/benchmark_def/save\|delete` | `bench save\|rm` (defs also ride `/api/state` → `workspaces[].benchmarks`; `bench list`) |
+| `POST /api/benchmark/run\|cancel` | `bench run [--follow]` / `bench cancel` |
+| `GET /api/benchmark/runs\|output` | `bench runs [--benchmark]` / `bench output [--follow]` |
 | `POST /api/workspace/cron_def/save\|delete` | *(api only; defs also ride `/api/state` → `workspaces[].crons`)* |
 | `POST /api/cron/run` | `cron run <NAME> -w …` (`cron list` reads the state snapshot) |
 | `GET /api/runner/harness-defaults` | `runner defaults` |
@@ -62,6 +65,17 @@ vaults: [{vault, access: "read"|"write"}], disabled_tools: [],
 remotes: [{machine, elevation, interactive, blocked_commands}],
 environments?: {templates, arbitrary, max_environments, ttl_minutes?},
 pinned, task_worktree, mailbox, leader, prev_name?}`.
+
+`benchmark_def save` body: `{workspace_id, name, command, repo?, dir?,
+timeout_secs, env: ["K=V"], environment?: {template, ttl_minutes?},
+cases: [{name, model?: {target, model, runner, port?, options: ["K=V"]},
+subscription?, env: ["K=V"]}], prev_name?}` — at least one case; a case takes
+a `model` (deployed via aciddog-model for the case, then destroyed) **or** a
+`subscription` (passed through as `ACIDDOG_BENCH_SUBSCRIPTION`), not both.
+Cases run sequentially; the command sees `ACIDDOG_BENCH{,_RUN,_CASE,
+_MODEL*,_SUBSCRIPTION}` and reports metrics by printing
+`ACIDDOG_BENCH_RESULT {json-object}` lines. CLI sugar: `bench save --case
+<name>` for baseline cases, `--cases-json <array>` for full specs.
 
 `cron_def save` body: `{workspace_id, name, enabled, prev_name?}` plus exactly
 one trigger — `schedule` (5-field cron, local time) or `every` (`"15m"|"2h"|

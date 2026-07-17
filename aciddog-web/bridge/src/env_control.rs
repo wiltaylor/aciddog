@@ -62,11 +62,13 @@ pub(crate) async fn call_token(
     raw_call(cfg, token, method, params).await
 }
 
-/// Mint a single-environment capability for one test run, scoped to the
-/// pseudo-agent identity `test-runner`/`<run id>`.
-pub(crate) async fn issue_test_capability(
+/// Mint a single-environment capability for one test/benchmark run, scoped
+/// to a reserved pseudo-agent identity (`test-runner` or `bench-runner`) and
+/// the run id as the instance.
+pub(crate) async fn issue_runner_capability(
     cfg: &Config,
     workspace: &str,
+    agent: &str,
     run_id: &str,
     template: &str,
     ttl_minutes: u64,
@@ -76,7 +78,7 @@ pub(crate) async fn issue_test_capability(
         "session.issue",
         json!({
             "workspace": workspace,
-            "agent": crate::testrunner::TEST_RUNNER_AGENT,
+            "agent": agent,
             "instance": run_id,
             "grant": {
                 "templates": [template],

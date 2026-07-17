@@ -113,7 +113,7 @@ pub async fn admin_call(
 
 /// The URL targets can reach this bridge on: explicit config override, else
 /// the public tunnel URL, else the bind address (fine on a LAN bind).
-async fn blob_base_url(cfg: &Config) -> Option<String> {
+pub(crate) async fn blob_base_url(cfg: &Config) -> Option<String> {
     if let Some(url) = &cfg.model_blob_base_url {
         return Some(url.clone());
     }

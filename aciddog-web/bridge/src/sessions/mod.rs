@@ -78,6 +78,9 @@ pub struct Workspace {
     /// Test definitions declared in workspace.wcl; kept in the snapshot so
     /// the Tests section renders them without extra fetches.
     pub tests: Vec<crate::workspace_store::TestDef>,
+    /// Benchmark definitions declared in workspace.wcl; kept in the snapshot
+    /// so the Benchmarks section renders them without extra fetches.
+    pub benchmarks: Vec<crate::workspace_store::BenchmarkDef>,
     /// Cron job definitions declared in workspace.wcl; kept in the snapshot
     /// so the settings section renders them without extra fetches.
     pub crons: Vec<crate::workspace_store::CronDef>,
@@ -346,6 +349,7 @@ impl Sessions {
                         ws.repos,
                         ws.packages,
                         ws.tests,
+                        ws.benchmarks,
                         ws.crons,
                         crate::workspace_store::leader_names(&ws.agents),
                     ) {
@@ -387,6 +391,7 @@ impl Sessions {
                     ws.repos,
                     ws.packages,
                     ws.tests,
+                    ws.benchmarks,
                     ws.crons,
                     crate::workspace_store::leader_names(&ws.agents),
                 );
@@ -409,6 +414,7 @@ impl Sessions {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -421,6 +427,7 @@ impl Sessions {
         repos: Vec<crate::workspace_store::RepoDef>,
         packages: Vec<crate::workspace_store::PackageDecl>,
         tests: Vec<crate::workspace_store::TestDef>,
+        benchmarks: Vec<crate::workspace_store::BenchmarkDef>,
         crons: Vec<crate::workspace_store::CronDef>,
         leaders: Vec<String>,
     ) -> Result<String, SessionError> {
@@ -442,6 +449,7 @@ impl Sessions {
                 repos,
                 packages,
                 tests,
+                benchmarks,
                 crons,
                 cron_runs: Vec::new(),
                 leaders,
@@ -662,6 +670,34 @@ impl Sessions {
             ws.tests = tests;
         }
         self.emit_state_changed("tests_changed");
+    }
+
+    /// Re-read the workspace's benchmark definitions from workspace.wcl into
+    /// the snapshot and notify clients. Called after every benchmark-def
+    /// mutation.
+    pub fn refresh_workspace_benchmarks(&self, id: &str) {
+        let Some(root) = self.workspace_root(id) else {
+            return;
+        };
+        let benchmarks = if root.join("workspace.wcl").is_file() {
+            match crate::workspace_store::read(&root) {
+                Ok(ws) => ws.benchmarks,
+                Err(e) => {
+                    tracing::warn!(workspace = %id, "refresh benchmarks: {e:#}");
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        {
+            let mut s = self.state.lock().unwrap();
+            let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
+                return;
+            };
+            ws.benchmarks = benchmarks;
+        }
+        self.emit_state_changed("benchmarks_changed");
     }
 
     /// Re-read the workspace's cron job definitions from workspace.wcl into

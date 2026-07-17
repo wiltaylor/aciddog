@@ -44,6 +44,8 @@ import RepoView from './components/RepoView';
 import WorkspaceChatLogs from './components/WorkspaceChatLogs';
 import WorkspaceTests from './components/tests/WorkspaceTests';
 import { testsStore } from './state/tests';
+import WorkspaceBenchmarks from './components/benchmarks/WorkspaceBenchmarks';
+import { benchmarksStore } from './state/benchmarks';
 
 function externalHost(url: string): string {
   try {
@@ -117,6 +119,8 @@ function Dashboard() {
   createEffect(() => taskman.setWorkspace(state.activeWorkspaceId ?? null));
   // Same for the test-runner store (Tests view + sidebar running badge).
   createEffect(() => testsStore.setWorkspace(state.activeWorkspaceId ?? null));
+  // And the benchmark-runner store (Benchmarks view + sidebar badge).
+  createEffect(() => benchmarksStore.setWorkspace(state.activeWorkspaceId ?? null));
 
   const [dark, setDark] = createSignal(true);
   const toggleTheme = () => {
@@ -407,6 +411,12 @@ function Dashboard() {
             </Show>
             <Show when={workspaceView() === 'tests'}>
               <WorkspaceTests
+                session={session}
+                onOpenSettings={() => setWorkspaceView('settings')}
+              />
+            </Show>
+            <Show when={workspaceView() === 'bench'}>
+              <WorkspaceBenchmarks
                 session={session}
                 onOpenSettings={() => setWorkspaceView('settings')}
               />

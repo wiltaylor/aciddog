@@ -16,11 +16,13 @@ import {
   MessagesSquare,
   ScrollText,
   FlaskConical,
+  Gauge,
 } from 'lucide-solid';
 
 import type { SessionStore } from '../state/session';
 import { taskman } from '../state/taskman';
 import { testsStore } from '../state/tests';
+import { benchmarksStore } from '../state/benchmarks';
 import { useIsMobile } from '../state/mobile';
 import InlineEdit from './InlineEdit';
 
@@ -31,6 +33,7 @@ export type WorkspaceView =
   | 'consoles'
   | 'agents'
   | 'tests'
+  | 'bench'
   | 'repo'
   | 'board'
   | 'mail'
@@ -283,6 +286,20 @@ export default function Sidebar(props: {
                     <Show when={testsStore.state.runs.some((r) => r.status === 'running')}>
                       <span class="side-count">
                         {testsStore.state.runs.filter((r) => r.status === 'running').length}
+                      </span>
+                    </Show>
+                  </button>
+                </Show>
+                <Show when={w.benchmarks.length > 0}>
+                  <button
+                    classList={{ 'is-active': props.activeView === 'bench' }}
+                    onClick={() => goView('bench')}
+                  >
+                    <Gauge size={13} strokeWidth={1.5} />
+                    <span>Benchmarks</span>
+                    <Show when={benchmarksStore.state.runs.some((r) => r.status === 'running')}>
+                      <span class="side-count">
+                        {benchmarksStore.state.runs.filter((r) => r.status === 'running').length}
                       </span>
                     </Show>
                   </button>
