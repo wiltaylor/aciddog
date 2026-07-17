@@ -1,6 +1,7 @@
 mod agents;
 mod attachments;
 mod boards;
+mod chat;
 mod columns;
 mod mail;
 mod migrate;
@@ -18,8 +19,8 @@ use serde_json::Value;
 
 use crate::dirs::ensure_private_dir;
 use crate::model::{
-    Agent, Board, Column, DefaultColumn, DefaultTag, Message, Tag, Task, default_column_seed,
-    default_tag_seed,
+    Agent, Board, ChatMessage, ChatSession, Column, DefaultColumn, DefaultTag, Message, Tag, Task,
+    default_column_seed, default_tag_seed,
 };
 
 use migrate::{STATE_VERSION, migrate};
@@ -50,6 +51,11 @@ pub struct State {
     pub agents: Vec<Agent>,
     pub tasks: Vec<Task>,
     pub messages: Vec<Message>,
+    /// Multi-agent chat sessions and their messages (v5).
+    #[serde(default)]
+    pub chats: Vec<ChatSession>,
+    #[serde(default)]
+    pub chat_messages: Vec<ChatMessage>,
 }
 
 impl Default for State {
@@ -65,6 +71,8 @@ impl Default for State {
             agents: Vec::new(),
             tasks: Vec::new(),
             messages: Vec::new(),
+            chats: Vec::new(),
+            chat_messages: Vec::new(),
         }
     }
 }

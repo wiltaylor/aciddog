@@ -63,6 +63,20 @@ aciddog term read <pane-id> --strip-ansi | tail -40
 Headless (pane-less) instances can be attached first:
 `aciddog agent attach <pid> -w <ws> --json` → returns the new pane.
 
+## 2b. Run a chat session across several agents
+
+```sh
+# Participants are mailbox-enabled agent definitions. Pinned defs answer from
+# their standing instance; the rest are spun up for the chat's duration.
+CH=$(aciddog chat create "Release planning" -w "$WS" \
+  --agent coder --agent reviewer --json | jq -r .chat.id)
+aciddog chat post "$CH" "What's left before we can cut 1.4?"
+# Replies arrive asynchronously — agents post only when they have something
+# to add. Poll the thread or watch task_changed events (kind chat.message):
+aciddog chat show "$CH"
+aciddog chat close "$CH"        # stops the spun-up participants
+```
+
 ## 3. Run a workspace test suite and read the results
 
 ```sh

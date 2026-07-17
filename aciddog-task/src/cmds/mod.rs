@@ -6,7 +6,7 @@
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::cli::{AgentCmd, Cli, ColumnCmd, Command, DefaultsCmd, MailCmd, TaskCmd};
+use crate::cli::{AgentCmd, ChatCmd, Cli, ColumnCmd, Command, DefaultsCmd, MailCmd, TaskCmd};
 use crate::client::Client;
 use crate::dirs::Dirs;
 use crate::model::ACTOR_USER;
@@ -115,6 +115,7 @@ pub fn run(cli: Cli, dirs: &Dirs) -> Result<i32> {
         Command::Column(cmd) => run_column(cmd, dirs, json_out)?,
         Command::Task(cmd) => run_task(cmd, dirs, json_out)?,
         Command::Mail(cmd) => run_mail(cmd, dirs, json_out)?,
+        Command::Chat(cmd) => run_chat(cmd, dirs, json_out)?,
     }
     Ok(0)
 }
@@ -866,6 +867,90 @@ fn run_mail(cmd: MailCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
             done(json_out, &result, || {
                 println!("pruned {} message(s)", result["pruned"]);
             });
+        }
+    }
+    Ok(())
+}
+
+// ----- chat -------------------------------------------------------------------
+
+fn run_chat(cmd: ChatCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
+    let mut client = Client::connect(dirs)?;
+    match cmd {
+        ChatCmd::List { workspace, all } => {
+            let workspace = workspace.or_else(env_workspace);
+            let result = client.call(
+                "chat.list",
+                json!({"workspace": workspace, "open_only": !all}),
+            )?;
+            done(json_out, &result, || {
+                let chats = result["chats"].as_array().cloned().unwrap_or_default();
+                if chats.is_empty() {
+                    println!("no chats");
+                    return;
+                }
+                println!(
+                    "{:<16} {:<12} {:<8} {:<4} TITLE",
+                    "ID", "WORKSPACE", "STATUS", "N"
+                );
+                for c in chats {
+                    println!(
+                        "{:<16} {:<12} {:<8} {:<4} {}",
+                        c["id"].as_str().unwrap_or("?"),
+                        c["workspace"].as_str().unwrap_or("?"),
+                        c["status"].as_str().unwrap_or("?"),
+                        c["participants"].as_array().map(Vec::len).unwrap_or(0),
+                        c["title"].as_str().unwrap_or("?"),
+                    );
+                }
+            });
+        }
+        ChatCmd::Show { id } => {
+            let result = client.call("chat.get", json!({"id": id}))?;
+            done(json_out, &result, || {
+                let c = &result["chat"];
+                println!(
+                    "{} — {} ({})",
+                    c["id"].as_str().unwrap_or("?"),
+                    c["title"].as_str().unwrap_or("?"),
+                    c["status"].as_str().unwrap_or("?"),
+                );
+                println!(
+                    "participants: {}",
+                    c["participants"]
+                        .as_array()
+                        .map(|p| p
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", "))
+                        .unwrap_or_default()
+                );
+                for m in result["messages"].as_array().cloned().unwrap_or_default() {
+                    println!(
+                        "\n[{}] {}:",
+                        m["sent_at"].as_str().unwrap_or("?"),
+                        m["from"].as_str().unwrap_or("?"),
+                    );
+                    println!("{}", m["body"].as_str().unwrap_or(""));
+                }
+            });
+        }
+        ChatCmd::Post { id, body } => {
+            let result = client.call(
+                "chat.post",
+                json!({"id": id, "body": body, "from": identity()}),
+            )?;
+            done(json_out, &result, || {
+                println!(
+                    "posted {} to {id}",
+                    result["message"]["id"].as_str().unwrap_or("?")
+                );
+            });
+        }
+        ChatCmd::Close { id } => {
+            let result = client.call("chat.close", json!({"id": id}))?;
+            done(json_out, &result, || println!("closed {id}"));
         }
     }
     Ok(())

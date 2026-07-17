@@ -73,7 +73,9 @@ pub fn run_session(params: &RunParams, config: &Config, dirs: &Dirs) -> Result<i
     // The child's stderr lands in the shared log after daemonize; remember
     // where the log ends now so a startup failure can quote the child's own
     // error instead of pointing at the file.
-    let log_offset = std::fs::metadata(dirs.log_file()).map(|m| m.len()).unwrap_or(0);
+    let log_offset = std::fs::metadata(dirs.log_file())
+        .map(|m| m.len())
+        .unwrap_or(0);
     let mut ready_pipe = [0; 2];
     if unsafe { libc::pipe(ready_pipe.as_mut_ptr()) } < 0 {
         return Err(std::io::Error::last_os_error()).context("failed to create readiness pipe");
@@ -273,6 +275,7 @@ fn run_host(
         .unwrap_or_default();
     let pinned = std::env::var("ACIDDOG_PINNED_AGENT").is_ok_and(|value| value == "1");
     let mail_worker = std::env::var("ACIDDOG_MAIL_WORKER").is_ok_and(|value| value == "1");
+    let chat = std::env::var("ACIDDOG_CHAT_AGENT").is_ok_and(|value| value == "1");
     let task_meta = taskbridge::SessionMeta {
         harness: harness.to_string(),
         cwd: session_cwd.clone(),
@@ -419,6 +422,7 @@ fn run_host(
             agent_name: agent_name.map(str::to_string),
             pinned,
             mail_worker,
+            chat,
         },
     )?;
     let _registry_guard = RegistryGuard {
@@ -564,7 +568,10 @@ fn run_host(
     if params.resume_session.is_some()
         && status.exit_code() != 0
         && harness_started.elapsed() < std::time::Duration::from_secs(10)
-        && native_session.lock().map(|slot| slot.is_none()).unwrap_or(false)
+        && native_session
+            .lock()
+            .map(|slot| slot.is_none())
+            .unwrap_or(false)
         && let Some(act) = &task_activation
         && let (Some(task), Some(definition)) = (&act.task, agent_name)
     {

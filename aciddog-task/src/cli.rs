@@ -48,6 +48,9 @@ pub enum Command {
     /// Send, read and acknowledge mailbox messages
     #[command(subcommand)]
     Mail(MailCmd),
+    /// Participate in multi-agent chat sessions
+    #[command(subcommand)]
+    Chat(ChatCmd),
     /// Print the agent identity from the environment
     Whoami,
     /// Subscribe to daemon change events and stream them
@@ -332,6 +335,25 @@ pub enum AttachCmd {
         /// Attachment name or id
         file: String,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ChatCmd {
+    /// List chat sessions
+    List {
+        /// Workspace id; default: $ACIDDOG_TASK_WORKSPACE
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Include closed chats
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show a chat's thread
+    Show { id: String },
+    /// Post a message to a chat (author = your agent identity, else `user`)
+    Post { id: String, body: String },
+    /// Close a chat session
+    Close { id: String },
 }
 
 #[derive(Subcommand, Debug)]

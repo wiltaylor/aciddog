@@ -80,6 +80,16 @@ aciddog mail unread && aciddog mail inbox      # agent ↔ user mail
 aciddog mail send <agent-id> "status?" --task t-xxxx
 ```
 
+Chat sessions (multi-agent conversations; messages fan out to every
+participant, who reply only when they have something to add):
+
+```sh
+aciddog chat create "Design review" -w "$WS" --agent coder --agent reviewer
+aciddog chat post ch-xxxx "How should we split this work?"
+aciddog chat show ch-xxxx                      # the thread so far
+aciddog chat close ch-xxxx                     # stops spun-up participants
+```
+
 Tests (long-running suites declared per workspace):
 
 ```sh

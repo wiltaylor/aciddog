@@ -45,6 +45,8 @@ pub(crate) struct RunnerSession {
     pub(crate) pinned: bool,
     #[serde(default)]
     mail_worker: bool,
+    #[serde(default)]
+    chat: bool,
     state: Option<String>,
     attachments: Option<u64>,
 }
@@ -53,7 +55,13 @@ pub(crate) enum AgentSpawnPurpose<'a> {
     Manual,
     Ticket(&'a str),
     Pinned,
-    MailWorker { agent_id: &'a str },
+    MailWorker {
+        agent_id: &'a str,
+    },
+    /// Chat-session participant: stays alive (receiving chat fan-out mail
+    /// through the idle mailbox driver) until its last open chat closes,
+    /// when the supervisor reaps it.
+    Chat,
 }
 
 fn has_pinned_instance(sessions: &[RunnerSession], name: &str) -> bool {
@@ -522,7 +530,59 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
                 continue;
             }
         };
+        // Definitions participating in an open chat session (participants are
+        // mailbox agent ids; map them back to definition names). Non-pinned
+        // participants get an instance for the duration of the chat.
+        let chat_defs: std::collections::HashSet<String> = match crate::taskman::call(
+            &state.cfg.taskd_sock,
+            "chat.list",
+            json!({"workspace": workspace.id, "open_only": true}),
+        )
+        .await
+        {
+            Ok(value) => value["chats"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|chat| chat["participants"].as_array().cloned().unwrap_or_default())
+                .filter_map(|id| {
+                    let id = id.as_str()?;
+                    mailboxes
+                        .iter()
+                        .find(|agent| agent["id"].as_str() == Some(id))
+                        .and_then(|agent| agent["name"].as_str())
+                        .map(str::to_owned)
+                })
+                .collect(),
+            Err(error) => {
+                tracing::warn!(workspace = %workspace.id, error = ?error, "list open chats");
+                Default::default()
+            }
+        };
         for def in defs {
+            if chat_defs.contains(&def.name)
+                && !def.pinned
+                && !live
+                    .iter()
+                    .any(|session| session.agent_name.as_deref() == Some(&def.name))
+            {
+                match spawn_agent_definition(
+                    state,
+                    &workspace.id,
+                    &def,
+                    std::path::Path::new(&workspace.root),
+                    AgentSpawnPurpose::Chat,
+                )
+                .await
+                {
+                    Ok(ready) => {
+                        tracing::info!(workspace = %workspace.id, agent = %def.name, pid = ready["pid"].as_u64(), "started chat participant")
+                    }
+                    Err(error) => {
+                        tracing::warn!(workspace = %workspace.id, agent = %def.name, error = ?error, "start chat participant")
+                    }
+                }
+            }
             if def.pinned && !has_pinned_instance(&live, &def.name) {
                 match spawn_agent_definition(
                     state,
@@ -560,9 +620,11 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
                 supervisor.mail_retries.remove(&retry_key);
                 continue;
             }
-            // Pinned and ordinary definition-owned sessions already run the
-            // same idle mailbox driver; never race them with a worker.
+            // Pinned, chat-participant and ordinary definition-owned sessions
+            // already run the same idle mailbox driver; never race them with
+            // a worker.
             if def.pinned
+                || chat_defs.contains(&def.name)
                 || live
                     .iter()
                     .any(|session| session.agent_name.as_deref() == Some(&def.name))
@@ -599,6 +661,26 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
             retry.next_spawn = now + std::time::Duration::from_secs(seconds);
             if let Err(error) = result {
                 tracing::warn!(workspace = %workspace.id, agent = %def.name, error = ?error, retry_seconds = seconds, "start mail worker");
+            }
+        }
+
+        // Chat-purpose instances whose definition no longer participates in
+        // any open chat have served their duration — reap them.
+        for session in &live {
+            if session.chat
+                && session
+                    .agent_name
+                    .as_deref()
+                    .is_none_or(|name| !chat_defs.contains(name))
+            {
+                match stop_runner_session(state, session.pid).await {
+                    Ok(()) => {
+                        tracing::info!(workspace = %workspace.id, agent = ?session.agent_name, pid = session.pid, "stopped chat participant")
+                    }
+                    Err(error) => {
+                        tracing::warn!(workspace = %workspace.id, pid = session.pid, error = ?error, "stop chat participant")
+                    }
+                }
             }
         }
 
@@ -1053,6 +1135,9 @@ pub(crate) async fn spawn_agent_definition(
             cmd.env("ACIDDOG_MAIL_WORKER", "1")
                 .env("ACIDDOG_TASK_AGENT", agent_id);
         }
+        AgentSpawnPurpose::Chat => {
+            cmd.env("ACIDDOG_CHAT_AGENT", "1");
+        }
         AgentSpawnPurpose::Manual | AgentSpawnPurpose::Ticket(_) => {}
     }
     // Harness CLIs install into ~/.local/bin (the persistent volume), but the
@@ -1093,6 +1178,11 @@ pub(crate) async fn spawn_agent_definition(
         )),
         (Some(task), None) => Some(ticket_prompt(base_prompt.as_deref(), task)),
         (None, _) => base_prompt,
+    };
+    let prompt = if matches!(purpose, AgentSpawnPurpose::Chat) {
+        Some(append_prompt(prompt.as_deref(), CHAT_PROMPT))
+    } else {
+        prompt
     };
     if let Some(prompt) = &prompt {
         cmd.args(["--prompt", prompt]);
@@ -1219,6 +1309,16 @@ fn remote_prompt(
     Some(append_prompt(base, &instruction))
 }
 
+/// Standing instruction for chat-session participants. The per-message
+/// fan-out mail repeats the reply mechanics with the concrete chat id.
+const CHAT_PROMPT: &str = "You are a participant in one or more chat sessions on this workspace. \
+Chat messages are delivered to your mailbox and injected here automatically; each carries its \
+chat id. Reply ONLY when you have something genuinely valuable to add — most messages need no \
+reply from you, and staying silent is the correct default. To reply run \
+`aciddog-task chat post <chat-id> \"<message>\"`; read a thread with \
+`aciddog-task chat show <chat-id>`. Do not use `aciddog-task mail send` to answer chat messages. \
+Between messages, wait idle — do not start unrelated work.";
+
 fn append_prompt(base: Option<&str>, instruction: &str) -> String {
     match base.filter(|prompt| !prompt.trim().is_empty()) {
         Some(base) => format!("{}\n\n{}", base.trim_end(), instruction),
@@ -1281,10 +1381,16 @@ pub(super) async fn workspace_agent_stop(
             req.pid
         )));
     }
+    stop_runner_session(&state, req.pid).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `aciddog-run stop --session <pid>`. Callers gate on workspace membership.
+async fn stop_runner_session(state: &AppState, pid: u32) -> Result<(), ApiError> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         tokio::process::Command::new(&state.cfg.aciddog_run_bin)
-            .args(["stop", "--session", &req.pid.to_string()])
+            .args(["stop", "--session", &pid.to_string()])
             .output(),
     )
     .await
@@ -1296,7 +1402,7 @@ pub(super) async fn workspace_agent_stop(
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -1451,6 +1557,7 @@ mod tests {
             agent_name: Some(name.into()),
             pinned,
             mail_worker: false,
+            chat: false,
             state: None,
             attachments: None,
         };

@@ -34,6 +34,7 @@ import Settings from './components/Settings';
 import type { SettingsPage } from './components/Settings';
 import WorkspaceBoard from './components/taskman/WorkspaceBoard';
 import WorkspaceMail from './components/taskman/WorkspaceMail';
+import WorkspaceChats from './components/taskman/WorkspaceChats';
 import WorkspaceSettings from './components/WorkspaceSettings';
 import { taskman } from './state/taskman';
 import UsagePill from './components/subman/UsagePill';
@@ -412,6 +413,9 @@ function Dashboard() {
             </Show>
             <Show when={workspaceView() === 'mail'}>
               <WorkspaceMail />
+            </Show>
+            <Show when={workspaceView() === 'chats'}>
+              <WorkspaceChats />
             </Show>
             <Show when={workspaceView() === 'settings'}>
               <WorkspaceSettings session={session} />

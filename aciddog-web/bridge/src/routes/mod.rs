@@ -439,6 +439,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/task/mailbox/send", post(taskman::mail_send_handler))
         .route("/api/task/mailbox/ack", post(taskman::mail_ack_handler))
+        .route("/api/task/chats", get(taskman::chats_handler))
+        .route("/api/task/chat", get(taskman::chat_get_handler))
+        .route("/api/task/chat/create", post(taskman::chat_create_handler))
+        .route("/api/task/chat/post", post(taskman::chat_post_handler))
+        .route("/api/task/chat/close", post(taskman::chat_close_handler))
         // Web-pane preview proxy (all methods; gated on the preview cookie).
         .route(
             "/preview/{*target}",

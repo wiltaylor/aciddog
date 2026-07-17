@@ -55,6 +55,7 @@ pub async fn dispatch(ctx: &Ctx, cmd: Command) -> Result<()> {
         Command::Runner(c) => agent::runner(ctx, c).await,
         Command::Task(c) => task::run(ctx, c).await,
         Command::Mail(c) => task::mail(ctx, c).await,
+        Command::Chat(c) => task::chat(ctx, c).await,
         Command::Memory(c) => misc::memory(ctx, c).await,
         Command::Chatlog(c) => misc::chatlog(ctx, c).await,
         Command::Fs(c) => fsgit::fs(ctx, c).await,

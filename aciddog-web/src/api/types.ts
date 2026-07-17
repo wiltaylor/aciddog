@@ -727,6 +727,28 @@ export interface TaskMessage {
   acked_at?: string | null;
 }
 
+// A multi-agent chat session on a workspace. Participants are the daemon
+// agent ids of definition mailboxes; every posted message fans out to them
+// as ordinary mail.
+export interface TaskChat {
+  id: string;
+  workspace: string;
+  title: string;
+  participants: string[];
+  status: 'open' | 'closed';
+  created_at: string;
+  closed_at?: string | null;
+}
+
+export interface TaskChatMessage {
+  id: string;
+  chat: string;
+  // 'user' or a participant agent id.
+  from: string;
+  body: string;
+  sent_at: string;
+}
+
 // Known harness names (aciddog-run's allowlist) — agent-definition form fallback.
 export const TASK_HARNESSES = ['claude', 'codex', 'copilot', 'pi', 'omp'];
 

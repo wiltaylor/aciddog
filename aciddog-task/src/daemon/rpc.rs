@@ -708,6 +708,40 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
         }
         "mail.unread" => Ok(json!({"counts": shared.read(|s| s.unread_counts())})),
 
+        // ----- chat ----------------------------------------------------------
+        "chat.create" => {
+            let workspace = p_str_req(&params, "workspace")?;
+            let title = p_str_req(&params, "title")?;
+            let participants = p_str_vec(&params, "participants")
+                .ok_or_else(|| RpcError::invalid_params("missing 'participants'"))?;
+            let chat = shared.mutate(|s| s.create_chat(&workspace, &title, &participants))?;
+            Ok(json!({"chat": chat}))
+        }
+        "chat.list" => {
+            let workspace = p_str(&params, "workspace");
+            let open_only = p_bool(&params, "open_only").unwrap_or(false);
+            Ok(json!({"chats": shared.read(|s| s.chats(workspace.as_deref(), open_only))}))
+        }
+        "chat.get" => {
+            let id = p_str_req(&params, "id")?;
+            shared.read(|s| {
+                let chat = s.chat(&id).cloned().map_err(RpcError::from)?;
+                Ok(json!({"chat": chat, "messages": s.chat_messages(&id)}))
+            })
+        }
+        "chat.post" => {
+            let id = p_str_req(&params, "id")?;
+            let body = p_str_req(&params, "body")?;
+            let from = p_str(&params, "from").unwrap_or_else(|| ACTOR_USER.into());
+            let msg = shared.mutate(|s| s.post_chat(&id, &from, &body))?;
+            Ok(json!({"message": msg}))
+        }
+        "chat.close" => {
+            let id = p_str_req(&params, "id")?;
+            let chat = shared.mutate(|s| s.close_chat(&id))?;
+            Ok(json!({"chat": chat}))
+        }
+
         _ => Err(RpcError::method_not_found(method)),
     }
 }
@@ -797,6 +831,14 @@ mod tests {
                 "missing 'file'",
             ),
             ("mail.ack", json!({}), "missing 'ids'"),
+            ("chat.create", json!({}), "missing 'workspace'"),
+            (
+                "chat.create",
+                json!({"workspace": "ws1", "title": "t"}),
+                "missing 'participants'",
+            ),
+            ("chat.post", json!({"id": "ch-x"}), "missing 'body'"),
+            ("chat.close", json!({}), "missing 'id'"),
             (
                 "agent.definitions.reconcile",
                 json!({"workspace": "ws1"}),
@@ -876,6 +918,197 @@ mod tests {
         // …and without one the config's prune_days applies.
         let pruned = dispatch(&sh, "mail.prune", json!({})).await.unwrap();
         assert_eq!(pruned["pruned"], 1);
+    }
+
+    /// Register a definition mailbox and return its agent id.
+    async fn mailbox_agent(sh: &Shared, workspace: &str, name: &str) -> String {
+        // Reconcile keeps existing mailboxes, so register each definition
+        // with the full cumulative list per workspace in these tests.
+        let existing = dispatch(sh, "agent.list", json!({"workspace": workspace}))
+            .await
+            .unwrap();
+        let mut names: Vec<String> = existing["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["name"].as_str().map(str::to_owned))
+            .collect();
+        names.push(name.to_string());
+        let agents = dispatch(
+            sh,
+            "agent.definitions.reconcile",
+            json!({"workspace": workspace, "definitions": names}),
+        )
+        .await
+        .unwrap();
+        agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .and_then(|a| a["id"].as_str())
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn chat_dispatch_round_trip_with_mail_fanout() {
+        let (_tmp, sh) = shared();
+        let alice = mailbox_agent(&sh, "ws1", "alice").await;
+        let bob = mailbox_agent(&sh, "ws1", "bob").await;
+
+        let chat = dispatch(
+            &sh,
+            "chat.create",
+            json!({"workspace": "ws1", "title": "Design review", "participants": [alice, bob]}),
+        )
+        .await
+        .unwrap();
+        let id = chat["chat"]["id"].as_str().unwrap().to_string();
+        assert!(id.starts_with("ch-"), "{id}");
+        assert_eq!(chat["chat"]["status"], "open");
+
+        // A user post fans out as mail to every participant.
+        let msg = dispatch(&sh, "chat.post", json!({"id": id, "body": "thoughts?"}))
+            .await
+            .unwrap();
+        assert_eq!(msg["message"]["from"], "user");
+        for agent in [&alice, &bob] {
+            let mail = dispatch(
+                &sh,
+                "mail.list",
+                json!({"mailbox": agent, "unread_only": true}),
+            )
+            .await
+            .unwrap();
+            let messages = mail["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1, "{agent} should have chat mail");
+            let body = messages[0]["body"].as_str().unwrap();
+            assert!(body.contains(&id), "{body}");
+            assert!(body.contains("thoughts?"), "{body}");
+        }
+
+        // An agent reply fans out to the other participants only.
+        dispatch(
+            &sh,
+            "chat.post",
+            json!({"id": id, "body": "looks good", "from": alice}),
+        )
+        .await
+        .unwrap();
+        let alice_mail = dispatch(
+            &sh,
+            "mail.list",
+            json!({"mailbox": alice, "unread_only": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alice_mail["messages"].as_array().unwrap().len(), 1);
+        let bob_mail = dispatch(
+            &sh,
+            "mail.list",
+            json!({"mailbox": bob, "unread_only": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bob_mail["messages"].as_array().unwrap().len(), 2);
+
+        // Non-participants cannot post.
+        let err = dispatch(
+            &sh,
+            "chat.post",
+            json!({"id": id, "body": "hi", "from": "a-nobody"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("not a participant"), "{}", err.message);
+
+        // chat.get returns the thread in order.
+        let got = dispatch(&sh, "chat.get", json!({"id": id})).await.unwrap();
+        let messages = got["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["body"], "thoughts?");
+        assert_eq!(messages[1]["from"], alice.as_str());
+
+        // Close: the chat's undelivered fan-out mail is acked (nobody should
+        // be woken for a closed chat), further posts are refused, and
+        // open_only listing hides it.
+        dispatch(&sh, "chat.close", json!({"id": id}))
+            .await
+            .unwrap();
+        for agent in [&alice, &bob] {
+            let mail = dispatch(
+                &sh,
+                "mail.list",
+                json!({"mailbox": agent, "unread_only": true}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                mail["messages"].as_array().unwrap().len(),
+                0,
+                "{agent} should have no unread chat mail after close"
+            );
+        }
+        let err = dispatch(&sh, "chat.post", json!({"id": id, "body": "late"}))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("closed"), "{}", err.message);
+        let err = dispatch(&sh, "chat.close", json!({"id": id}))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("already closed"), "{}", err.message);
+        let open = dispatch(
+            &sh,
+            "chat.list",
+            json!({"workspace": "ws1", "open_only": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(open["chats"].as_array().unwrap().len(), 0);
+        let all = dispatch(&sh, "chat.list", json!({"workspace": "ws1"}))
+            .await
+            .unwrap();
+        assert_eq!(all["chats"].as_array().unwrap().len(), 1);
+        assert_eq!(all["chats"][0]["status"], "closed");
+    }
+
+    #[tokio::test]
+    async fn chat_create_requires_active_mailboxes() {
+        let (_tmp, sh) = shared();
+        // A plain registered agent has no definition mailbox.
+        let reg = dispatch(
+            &sh,
+            "agent.register",
+            json!({"name": "adhoc", "workspace": "ws1"}),
+        )
+        .await
+        .unwrap();
+        let adhoc = reg["agent"]["id"].as_str().unwrap().to_string();
+        let err = dispatch(
+            &sh,
+            "chat.create",
+            json!({"workspace": "ws1", "title": "t", "participants": [adhoc]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.message.contains("no active definition mailbox"),
+            "{}",
+            err.message
+        );
+        let err = dispatch(
+            &sh,
+            "chat.create",
+            json!({"workspace": "ws1", "title": "t", "participants": []}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.message.contains("at least one participant"),
+            "{}",
+            err.message
+        );
     }
 
     #[tokio::test]

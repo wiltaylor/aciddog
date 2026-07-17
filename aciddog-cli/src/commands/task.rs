@@ -2,8 +2,8 @@ use anyhow::Result;
 use serde_json::{Map, Value, json};
 
 use crate::cli::{
-    MailCmd, TaskAgentCmd, TaskAttachCmd, TaskBoardCmd, TaskCmd, TaskColumnCmd, TaskDefaultsCmd,
-    TaskTagCmd,
+    ChatCmd, MailCmd, TaskAgentCmd, TaskAttachCmd, TaskBoardCmd, TaskCmd, TaskColumnCmd,
+    TaskDefaultsCmd, TaskTagCmd,
 };
 use crate::client::Ctx;
 use crate::commands::{arg_content, emit, file_base64, resolve_ws, write_base64, ws_id};
@@ -626,6 +626,92 @@ pub async fn mail(ctx: &Ctx, cmd: MailCmd) -> Result<()> {
             let v = ctx
                 .client
                 .post("/api/task/mailbox/ack", json!({"ids": ids}))
+                .await?;
+            emit(ctx, &v);
+        }
+    }
+    Ok(())
+}
+
+pub async fn chat(ctx: &Ctx, cmd: ChatCmd) -> Result<()> {
+    match cmd {
+        ChatCmd::List { ws } => {
+            let id = ws_id(ctx, &ws).await?;
+            let v = ctx
+                .client
+                .get("/api/task/chats", &[("workspace", id)])
+                .await?;
+            if ctx.json {
+                emit(ctx, &v);
+            } else {
+                let empty = Vec::new();
+                let chats = v.get("chats").and_then(|c| c.as_array()).unwrap_or(&empty);
+                let rows: Vec<Vec<String>> = chats
+                    .iter()
+                    .map(|c| {
+                        vec![
+                            str_field(c, "id"),
+                            str_field(c, "status"),
+                            c.get("participants")
+                                .and_then(|p| p.as_array())
+                                .map(|p| p.len().to_string())
+                                .unwrap_or_default(),
+                            str_field(c, "title"),
+                        ]
+                    })
+                    .collect();
+                print_table(&["ID", "STATUS", "AGENTS", "TITLE"], &rows);
+            }
+        }
+        ChatCmd::Create { title, agents, ws } => {
+            let id = ws_id(ctx, &ws).await?;
+            let v = ctx
+                .client
+                .post(
+                    "/api/task/chat/create",
+                    json!({"workspace": id, "title": title, "participants": agents}),
+                )
+                .await?;
+            emit(ctx, &v);
+        }
+        ChatCmd::Show { id } => {
+            let v = ctx.client.get("/api/task/chat", &[("id", id)]).await?;
+            if ctx.json {
+                emit(ctx, &v);
+            } else {
+                let chat = v.get("chat").cloned().unwrap_or_default();
+                println!(
+                    "{}  {} ({})",
+                    str_field(&chat, "id"),
+                    str_field(&chat, "title"),
+                    str_field(&chat, "status"),
+                );
+                let empty = Vec::new();
+                for m in v
+                    .get("messages")
+                    .and_then(|m| m.as_array())
+                    .unwrap_or(&empty)
+                {
+                    println!(
+                        "[{}] {}: {}",
+                        str_field(m, "sent_at"),
+                        str_field(m, "from"),
+                        str_field(m, "body"),
+                    );
+                }
+            }
+        }
+        ChatCmd::Post { id, body } => {
+            let v = ctx
+                .client
+                .post("/api/task/chat/post", json!({"id": id, "body": body}))
+                .await?;
+            emit(ctx, &v);
+        }
+        ChatCmd::Close { id } => {
+            let v = ctx
+                .client
+                .post("/api/task/chat/close", json!({"id": id}))
                 .await?;
             emit(ctx, &v);
         }

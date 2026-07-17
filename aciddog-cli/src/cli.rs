@@ -150,6 +150,9 @@ pub enum Command {
     /// Task-daemon mailboxes (user <-> agent mail)
     #[command(subcommand)]
     Mail(MailCmd),
+    /// Workspace chat sessions (multi-agent conversations)
+    #[command(subcommand)]
+    Chat(ChatCmd),
     /// Memory vaults (aciddog-memory)
     #[command(subcommand)]
     Memory(MemoryCmd),
@@ -922,6 +925,30 @@ pub enum MailCmd {
         #[arg(required = true)]
         ids: Vec<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ChatCmd {
+    /// List a workspace's chat sessions
+    List {
+        #[command(flatten)]
+        ws: WsOpt,
+    },
+    /// Create a chat with participating agent definitions
+    Create {
+        title: String,
+        /// Participating agent definition name; repeat per agent
+        #[arg(long = "agent", required = true)]
+        agents: Vec<String>,
+        #[command(flatten)]
+        ws: WsOpt,
+    },
+    /// Show a chat's participants and thread
+    Show { id: String },
+    /// Post a message to a chat (as the user; fans out to all participants)
+    Post { id: String, body: String },
+    /// Close a chat — participants spun up for it are stopped
+    Close { id: String },
 }
 
 #[derive(Subcommand, Debug)]

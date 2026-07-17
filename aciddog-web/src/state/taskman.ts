@@ -12,6 +12,8 @@ import {
   taskAgents,
   taskBoard,
   taskBoards,
+  taskChatGet,
+  taskChats,
   taskGet,
   taskInfo,
   taskMailAck,
@@ -22,6 +24,8 @@ import {
 import type {
   TaskAgent,
   TaskBoardMeta,
+  TaskChat,
+  TaskChatMessage,
   TaskColumn,
   TaskItem,
   TaskMessage,
@@ -83,6 +87,11 @@ export interface TaskmanState {
   // The mailbox open in the Mail page and its messages.
   selectedBox: string | null;
   thread: TaskMessage[];
+  // The workspace's chat sessions, the one open in the Chats page, and its
+  // messages.
+  chats: TaskChat[];
+  chatId: string | null;
+  chatThread: TaskChatMessage[];
   // The task open in the detail drawer.
   detailId: string | null;
   detail: { task: TaskItem; children: TaskItem[] } | null;
@@ -128,6 +137,9 @@ export function createTaskmanStore() {
     userInbox: [],
     selectedBox: null,
     thread: [],
+    chats: [],
+    chatId: null,
+    chatThread: [],
     detailId: null,
     detail: null,
   });
@@ -213,6 +225,26 @@ export function createTaskmanStore() {
     if (messages && state.selectedBox === box) setState('thread', messages);
   }
 
+  async function loadChats() {
+    const ws = state.workspace;
+    if (!ws) return;
+    const chats = await guard(() => taskChats(ws));
+    if (chats && state.workspace === ws) {
+      setState('chats', chats);
+      // The open chat may have been deleted with the daemon's state.
+      if (state.chatId && !chats.some((c) => c.id === state.chatId)) {
+        setState({ chatId: null, chatThread: [] });
+      }
+    }
+  }
+
+  async function loadChatThread() {
+    const id = state.chatId;
+    if (!id) return;
+    const got = await guard(() => taskChatGet(id));
+    if (got && state.chatId === id) setState('chatThread', got.messages ?? []);
+  }
+
   async function loadDetail() {
     const id = state.detailId;
     if (!id) return;
@@ -226,7 +258,7 @@ export function createTaskmanStore() {
 
   async function loadAll() {
     await Promise.all([loadBoard(), loadBoards(), loadAgents(), loadUnread(), loadUserInbox()]);
-    await Promise.all([loadThread(), loadDetail()]);
+    await Promise.all([loadThread(), loadDetail(), loadChats(), loadChatThread()]);
   }
 
   // Point the store at a workspace. Called from App.tsx whenever the active
@@ -247,8 +279,11 @@ export function createTaskmanStore() {
       detail: null,
       selectedBox: null,
       thread: [],
+      chats: [],
+      chatId: null,
+      chatThread: [],
     });
-    if (id && state.available) void Promise.all([loadBoard(), loadBoards()]);
+    if (id && state.available) void Promise.all([loadBoard(), loadBoards(), loadChats()]);
   }
 
   // Switch to another board of the current workspace (null = default board).
@@ -315,6 +350,7 @@ export function createTaskmanStore() {
       if (wants('board.')) jobs.push(loadBoards());
       if (wants('agent.')) jobs.push(loadAgents());
       if (wants('message.')) jobs.push(loadUnread(), loadUserInbox(), loadThread());
+      if (wants('chat.')) jobs.push(loadChats(), loadChatThread());
       if (wants('task.')) jobs.push(loadDetail());
       void Promise.all(jobs);
     }, 500);
@@ -339,6 +375,12 @@ export function createTaskmanStore() {
   async function openBox(box: string | null) {
     setState({ selectedBox: box, thread: [] });
     if (box) await loadThread();
+  }
+
+  // Open a chat session in the Chats page (null closes the thread pane).
+  async function openChat(id: string | null) {
+    setState({ chatId: id, chatThread: [] });
+    if (id) await loadChatThread();
   }
 
   // Acknowledge specific user-inbox messages (the Mail page passes the ids
@@ -389,6 +431,7 @@ export function createTaskmanStore() {
     notifyTaskChanged,
     openTask,
     openBox,
+    openChat,
     ackUser,
     clearError,
     guard,

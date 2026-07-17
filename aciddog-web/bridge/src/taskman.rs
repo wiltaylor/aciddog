@@ -156,10 +156,11 @@ pub async fn subscriber(
         let mut lines = BufReader::new(read_half).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(event) = notification_event(&line) {
-                if event["kind"]
-                    .as_str()
-                    .is_some_and(|kind| kind.starts_with("message."))
-                {
+                if event["kind"].as_str().is_some_and(|kind| {
+                    // Mail may need a worker spawned; chat lifecycle changes
+                    // may need participant instances spawned or reaped.
+                    kind.starts_with("message.") || kind.starts_with("chat.")
+                }) {
                     agent_supervisor.notify_one();
                 }
                 if let Some(req) = dispatch_request(&line) {
@@ -1133,6 +1134,126 @@ pub async fn mail_send_handler(
     let mut params = pick(&body, &["to", "body", "task"]);
     params["from"] = json!("user");
     proxy(&state, "mail.send", params).await
+}
+
+/* ------------------------------- chat ----------------------------------- */
+
+/// A workspace's chat sessions (open and closed; the UI splits them).
+pub async fn chats_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    proxy(&state, "chat.list", json!({"workspace": q.workspace})).await
+}
+
+pub async fn chat_get_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<IdQuery>,
+) -> Result<Json<Value>, ApiError> {
+    proxy(&state, "chat.get", json!({"id": q.id})).await
+}
+
+/// Create a chat session. Body: `{workspace, title, participants}` where
+/// participants are agent *definition names* — the browser talks defs, the
+/// daemon wants their mailbox agent ids. Only `mailbox`-enabled definitions
+/// can participate (chat delivery rides the mailbox path).
+pub async fn chat_create_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let workspace = body
+        .get("workspace")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("missing workspace"))?;
+    let names: Vec<String> = body
+        .get("participants")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let defs = crate::routes::agent_defs(&state, workspace)?;
+    for name in &names {
+        let def = defs.iter().find(|def| def.name == *name).ok_or_else(|| {
+            ApiError::bad_request(format!("no agent definition '{name}' in this workspace"))
+        })?;
+        if !def.mailbox {
+            return Err(ApiError::bad_request(format!(
+                "agent definition '{name}' has its mailbox disabled and cannot join chats"
+            )));
+        }
+    }
+    // Ensure the definition mailboxes exist before resolving names to ids —
+    // a fresh workspace may not have had a supervisor pass yet.
+    let mailbox_names = defs
+        .iter()
+        .filter(|def| def.mailbox)
+        .map(|def| def.name.clone())
+        .collect::<Vec<_>>();
+    let mailboxes = call(
+        &state.cfg.taskd_sock,
+        "agent.definitions.reconcile",
+        json!({"workspace": workspace, "definitions": mailbox_names}),
+    )
+    .await?;
+    let participants = names
+        .iter()
+        .map(|name| {
+            mailboxes["agents"]
+                .as_array()
+                .and_then(|agents| {
+                    agents.iter().find(|agent| {
+                        agent["name"].as_str() == Some(name)
+                            && agent["mailbox_status"].as_str() == Some("active")
+                    })
+                })
+                .and_then(|agent| agent["id"].as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| ApiError::internal(format!("no mailbox for definition '{name}'")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let result = proxy(
+        &state,
+        "chat.create",
+        json!({
+            "workspace": workspace,
+            "title": body.get("title").cloned().unwrap_or_default(),
+            "participants": participants,
+        }),
+    )
+    .await?;
+    // Spawn participant instances promptly (the chat.created event notifies
+    // the supervisor too; this just skips the round-trip).
+    state.agent_supervisor_notify.notify_one();
+    Ok(result)
+}
+
+/// Post to a chat. The browser always speaks as the human.
+pub async fn chat_post_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let mut params = pick(&body, &["id", "body"]);
+    params["from"] = json!("user");
+    proxy(&state, "chat.post", params).await
+}
+
+pub async fn chat_close_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let result = proxy(&state, "chat.close", pick(&body, &["id"])).await?;
+    // Reap chat-purpose instances promptly.
+    state.agent_supervisor_notify.notify_one();
+    Ok(result)
 }
 
 #[cfg(test)]

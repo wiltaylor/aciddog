@@ -53,6 +53,8 @@ import type {
   TaskDefaultColumn,
   TaskDefaultTag,
   TaskAttachment,
+  TaskChat,
+  TaskChatMessage,
   TaskItem,
   TaskMessage,
   TaskTag,
@@ -1141,6 +1143,23 @@ export const taskMailSend = (to: string, body: string, task?: string) =>
 
 export const taskMailAck = (ids: string[]) =>
   post<{ acked: number }>('/api/task/mailbox/ack', { ids });
+
+// A workspace's chat sessions (open and closed).
+export const taskChats = (workspace: string) =>
+  apiGet<{ chats: TaskChat[] }>('/api/task/chats', { workspace }).then((r) => r.chats ?? []);
+
+export const taskChatGet = (id: string) =>
+  apiGet<{ chat: TaskChat; messages: TaskChatMessage[] }>('/api/task/chat', { id });
+
+// Participants are agent definition names; the bridge maps them to mailbox ids.
+export const taskChatCreate = (workspace: string, title: string, participants: string[]) =>
+  post<{ chat: TaskChat }>('/api/task/chat/create', { workspace, title, participants });
+
+export const taskChatPost = (id: string, body: string) =>
+  post<{ message: TaskChatMessage }>('/api/task/chat/post', { id, body });
+
+export const taskChatClose = (id: string) =>
+  post<{ chat: TaskChat }>('/api/task/chat/close', { id });
 
 function blobToDataUrl(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {

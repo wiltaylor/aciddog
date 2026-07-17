@@ -13,6 +13,7 @@ import {
   GitBranch,
   SquareKanban,
   Inbox,
+  MessagesSquare,
   ScrollText,
   FlaskConical,
 } from 'lucide-solid';
@@ -33,6 +34,7 @@ export type WorkspaceView =
   | 'repo'
   | 'board'
   | 'mail'
+  | 'chats'
   | 'chatlogs'
   | 'settings';
 
@@ -227,6 +229,18 @@ export default function Sidebar(props: {
                   <span>Mail</span>
                   <Show when={taskman.unreadForWorkspace(w.id) > 0}>
                     <span class="side-unread">{taskman.unreadForWorkspace(w.id)}</span>
+                  </Show>
+                </button>
+                <button
+                  classList={{ 'is-active': props.activeView === 'chats' }}
+                  onClick={() => goView('chats')}
+                >
+                  <MessagesSquare size={13} strokeWidth={1.5} />
+                  <span>Chats</span>
+                  <Show when={taskman.state.chats.some((c) => c.status === 'open')}>
+                    <span class="side-count">
+                      {taskman.state.chats.filter((c) => c.status === 'open').length}
+                    </span>
                   </Show>
                 </button>
                 <button

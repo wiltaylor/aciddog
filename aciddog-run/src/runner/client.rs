@@ -77,6 +77,7 @@ pub fn list_sessions(dirs: &Dirs, json_output: bool) -> Result<()> {
                     "agent_name": s.agent_name,
                     "pinned": s.pinned,
                     "mail_worker": s.mail_worker,
+                    "chat": s.chat,
                     "state": info.as_ref().and_then(|v| v["state"].as_str()),
                     "attachments": info.as_ref().and_then(|v| v["attachments"].as_u64()),
                 })

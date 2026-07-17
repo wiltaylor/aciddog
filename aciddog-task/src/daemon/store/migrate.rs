@@ -4,12 +4,14 @@ use crate::model::DEFAULT_BOARD_NAME;
 /// Bump when the persisted shape changes incompatibly. Versions with a
 /// `migrate` arm below upgrade in place; anything else is renamed to
 /// `state.json.bak` and the daemon starts fresh.
-pub(super) const STATE_VERSION: u32 = 4;
+pub(super) const STATE_VERSION: u32 = 5;
 
 /// v2 → v3: boards gained `workspace` + `name`. Every v2 board was its
 /// workspace's only board with id == workspace id.
 /// v3 → v4: columns lost `status` (the rightmost column is the done column);
 /// serde drops the stale keys on the next save, so only the version moves.
+/// v4 → v5: chats and chat messages were added compatibly (serde defaults),
+/// so only the version moves.
 pub(super) fn migrate(mut state: State) -> State {
     if state.version == 2 {
         for b in &mut state.boards {
@@ -20,6 +22,9 @@ pub(super) fn migrate(mut state: State) -> State {
     }
     if state.version == 3 {
         state.version = 4;
+    }
+    if state.version == 4 {
+        state.version = 5;
     }
     // `worktree` was added compatibly in v4. Existing repository cards use
     // their already-stable task id, matching newly created cards.

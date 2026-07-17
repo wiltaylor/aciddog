@@ -294,6 +294,48 @@ pub struct Task {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatStatus {
+    Open,
+    Closed,
+}
+
+/// A multi-agent conversation on a workspace. Posting a message fans it out
+/// as mail to every participant except the author, so agents receive chat
+/// traffic through their ordinary mailbox delivery.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSession {
+    pub id: String,
+    /// The web workspace this chat belongs to.
+    pub workspace: String,
+    pub title: String,
+    /// Agent ids of the definition mailboxes participating in this chat.
+    pub participants: Vec<String>,
+    pub status: ChatStatus,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    /// The chat session this message belongs to.
+    pub chat: String,
+    /// `"user"` or a participant agent id.
+    pub from: String,
+    pub body: String,
+    pub sent_at: String,
+}
+
+pub fn validate_chat_title(title: &str) -> Result<(), String> {
+    if title.trim().is_empty() || title.len() > 128 {
+        return Err("chat title must be 1-128 chars".into());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
@@ -315,7 +357,8 @@ pub fn now_iso() -> String {
 }
 
 /// `<prefix>-<12 hex chars>` from /dev/urandom: `t-` task, `a-` agent,
-/// `b-` board, `c-` column, `m-` message, `f-` attachment.
+/// `b-` board, `c-` column, `m-` message, `f-` attachment, `ch-` chat,
+/// `cm-` chat message.
 pub fn gen_id(prefix: &str) -> String {
     use std::io::Read;
     let mut buf = [0u8; 6];
