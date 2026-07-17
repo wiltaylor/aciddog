@@ -109,6 +109,7 @@ export interface AgentDef {
   vaults: VaultGrant[];
   // Harness tool ids disabled for instances (from the harness's catalog).
   disabled_tools?: string[];
+  remotes?: RemoteGrant[];
   pinned: boolean;
   // Task launches default to the task worktree; false starts in repo main.
   task_worktree?: boolean;
@@ -117,6 +118,27 @@ export interface AgentDef {
   mailbox?: boolean;
   // Leader agents get a workspace sidebar entry that opens their instance.
   leader?: boolean;
+}
+
+export interface RemoteGrant {
+  machine: string;
+  elevation: boolean;
+  interactive: boolean;
+  blocked_commands: string[];
+}
+
+export interface RemoteMachine {
+  id: string;
+  name: string;
+  display_name: string;
+  kind: 'native' | 'ssh';
+  approved: boolean;
+  online: boolean;
+  elevation_online: boolean;
+  public_key?: string | null;
+  blocked_commands: string[];
+  created_at: string;
+  last_seen_at?: string | null;
 }
 
 export interface ScriptDef {

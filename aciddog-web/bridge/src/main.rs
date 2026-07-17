@@ -22,6 +22,7 @@ mod pkg_sync;
 mod pkgcred;
 mod pkgdraft;
 mod preview;
+mod remote_control;
 mod routes;
 mod runner_defaults;
 mod sessions;

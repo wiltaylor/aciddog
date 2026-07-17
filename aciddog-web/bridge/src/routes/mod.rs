@@ -78,6 +78,14 @@ pub fn router(state: AppState) -> Router {
         // forge-server owns `/api/health` (liveness + auth_enabled); this is the
         // bridge's own info surface (features, preview default, tunnel URL).
         .route("/api/bridge/info", get(misc::bridge_info))
+        .route(
+            "/api/remote-control/call",
+            post(crate::remote_control::admin_call),
+        )
+        .route(
+            "/api/remote-control/connect",
+            get(crate::remote_control::reverse_ws),
+        )
         // Session state + mutations (the bridge owns the model).
         .route("/api/state", get(workspace::state_snapshot))
         .route("/api/workspace/create", post(workspace::workspace_create))

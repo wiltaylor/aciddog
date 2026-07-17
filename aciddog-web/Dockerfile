@@ -48,6 +48,7 @@ COPY aciddog-pkg/ ./aciddog-pkg/
 COPY aciddog-subman/ ./aciddog-subman/
 COPY aciddog-task/ ./aciddog-task/
 COPY aciddog-memory/ ./aciddog-memory/
+COPY aciddog-remote-control/ ./aciddog-remote-control/
 COPY aciddog-web/bridge/ ./aciddog-web/bridge/
 COPY --from=web /work/aciddog/aciddog-web/dist ./aciddog-web/dist
 # aciddog-run (agent PTY runner), aciddog-pkg (package/harness manager),
@@ -60,7 +61,8 @@ RUN cargo build --release -p aciddog-bridge --bin aciddog-bridge --bin webui \
     && cargo build --release -p aciddog-pkg --bin aciddog-pkg \
     && cargo build --release -p aciddog-subman --bin aciddog-subman \
     && cargo build --release -p aciddog-task --bin aciddog-task \
-    && cargo build --release -p aciddog-memory --bin aciddog-memory
+    && cargo build --release -p aciddog-memory --bin aciddog-memory \
+    && cargo build --release -p aciddog-remote-control --bin aciddog-remote-control
 
 # ---- runtime ----
 # Pinned by release (not :latest) so rebuilds are reproducible-ish. The
@@ -73,7 +75,7 @@ FROM fedora:42 AS runtime
 RUN dnf -y install \
       tigervnc-server-minimal icewm xterm wmctrl xsetroot \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
-      git gh ripgrep sqlite nodejs npm golang rust cargo fastfetch \
+      git gh ripgrep sqlite nodejs npm golang rust cargo fastfetch openssh-clients sudo \
       gawk tar gzip xz findutils \
       moby-engine containerd runc fuse-overlayfs iptables-nft \
     && dnf clean all
@@ -138,6 +140,7 @@ COPY --from=bridge /work/aciddog/target/release/aciddog-pkg /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-subman /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-task /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-memory /usr/local/bin/
+COPY --from=bridge /work/aciddog/target/release/aciddog-remote-control /usr/local/bin/
 
 # Make `webui open` the default browser: anything that shells out to xdg-open /
 # $BROWSER / www-browser to open a URL lands in a web tab. /usr/local/bin is
@@ -178,3 +181,27 @@ RUN printf '\n# per-workspace isolated desktop\nif [ -n "$HERDR_WORKSPACE_ID" ] 
 EXPOSE 8080
 # Docker's built-in init (compose `init: true`) reaps zombies (replaces tini).
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+
+# ---- native Linux test endpoint ----
+# A deliberately small runtime for the Compose demo machine. It contains the
+# same statically self-contained remote-control binary, a normal shell, sudo,
+# and jq for the one-shot registration helper.
+FROM fedora:42 AS remote-endpoint
+RUN dnf -y install bash coreutils ca-certificates jq procps-ng iproute hostname sudo util-linux \
+    && dnf clean all \
+    && useradd --uid 1000 --create-home --shell /bin/bash remote \
+    && printf 'remote ALL=(ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/aciddog-remote-test \
+    && chmod 0440 /etc/sudoers.d/aciddog-remote-test \
+    && mkdir -p /state \
+    && chown remote:remote /state
+COPY --from=bridge /work/aciddog/target/release/aciddog-remote-control /usr/local/bin/
+COPY aciddog-web/docker/remote-endpoint-entrypoint.sh /usr/local/bin/
+COPY aciddog-web/docker/remote-test-bootstrap.sh /usr/local/bin/remote-test-bootstrap
+RUN chmod +x /usr/local/bin/remote-endpoint-entrypoint.sh \
+      /usr/local/bin/remote-test-bootstrap
+ENV HOME=/home/remote SHELL=/bin/bash
+ENTRYPOINT ["/usr/local/bin/remote-endpoint-entrypoint.sh"]
+CMD ["aciddog-remote-control", "endpoint", "connect"]
+
+# Keep an un-targeted `docker build` producing the main web image.
+FROM runtime AS final

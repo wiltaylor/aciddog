@@ -43,6 +43,9 @@ pub struct AgentDef {
     /// would silently widen permissions).
     #[serde(default)]
     pub disabled_tools: Vec<String>,
+    /// Stable registered remote-machine grants for this definition.
+    #[serde(default)]
+    pub remotes: Vec<RemoteGrant>,
     /// Keep one workspace-scoped instance running continuously.
     #[serde(default)]
     pub pinned: bool,
@@ -59,6 +62,17 @@ pub struct AgentDef {
     /// that opens/focuses its running instance.
     #[serde(default)]
     pub leader: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteGrant {
+    pub machine: String,
+    #[serde(default)]
+    pub elevation: bool,
+    #[serde(default)]
+    pub interactive: bool,
+    #[serde(default)]
+    pub blocked_commands: Vec<String>,
 }
 
 pub const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 600;
@@ -441,6 +455,47 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
                 tools.retain(|t| seen.insert(t.clone()));
                 tools
             },
+            remotes: block
+                .blocks()
+                .filter(|b| b.kind() == "remote")
+                .filter_map(|grant| {
+                    let machine = grant
+                        .labels()
+                        .ok()?
+                        .into_iter()
+                        .next()
+                        .as_ref()
+                        .and_then(as_string)?;
+                    if !valid_slug(&machine) {
+                        tracing::warn!(path = %config.display(), agent = %name, remote = %machine, "skipping invalid remote grant");
+                        return None;
+                    }
+                    let bool_value = |key: &str| {
+                        grant
+                            .field(key)
+                            .and_then(|f| f.value().ok())
+                            .and_then(|value| match value {
+                                Value::Bool(value) => Some(*value),
+                                _ => None,
+                            })
+                            .unwrap_or(false)
+                    };
+                    let blocked_commands = grant
+                        .field("blocked_commands")
+                        .and_then(|f| f.value().ok())
+                        .map(|value| match value {
+                            Value::List(items) => items.iter().filter_map(as_string).collect(),
+                            _ => Vec::new(),
+                        })
+                        .unwrap_or_default();
+                    Some(RemoteGrant {
+                        machine,
+                        elevation: bool_value("elevation"),
+                        interactive: bool_value("interactive"),
+                        blocked_commands,
+                    })
+                })
+                .collect(),
             pinned: bool_field("pinned").unwrap_or(false),
             task_worktree: bool_field("task_worktree").unwrap_or(true),
             mailbox: bool_field("mailbox").unwrap_or(true),
@@ -689,6 +744,27 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
+        }
+        for grant in &agent.remotes {
+            content.push_str(&format!("  remote {} {{\n", quote(&grant.machine)));
+            if grant.elevation {
+                content.push_str("    elevation = true\n");
+            }
+            if grant.interactive {
+                content.push_str("    interactive = true\n");
+            }
+            if !grant.blocked_commands.is_empty() {
+                content.push_str(&format!(
+                    "    blocked_commands = [{}]\n",
+                    grant
+                        .blocked_commands
+                        .iter()
+                        .map(|pattern| quote(pattern))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            content.push_str("  }\n");
         }
         if agent.pinned {
             content.push_str("  pinned = true\n");
@@ -1027,6 +1103,12 @@ mod tests {
                     access: "read".into(),
                 }],
                 disabled_tools: vec!["WebSearch".into(), "Bash".into()],
+                remotes: vec![RemoteGrant {
+                    machine: "build-host".into(),
+                    elevation: true,
+                    interactive: false,
+                    blocked_commands: vec!["rm\\s+-rf".into()],
+                }],
                 pinned: true,
                 task_worktree: false,
                 mailbox: false,
@@ -1042,6 +1124,7 @@ mod tests {
                 subscription: None,
                 vaults: Vec::new(),
                 disabled_tools: Vec::new(),
+                remotes: Vec::new(),
                 pinned: false,
                 task_worktree: true,
                 mailbox: true,
@@ -1091,6 +1174,7 @@ mod tests {
             subscription: None,
             vaults: Vec::new(),
             disabled_tools: Vec::new(),
+            remotes: Vec::new(),
             pinned: false,
             task_worktree: true,
             mailbox: true,

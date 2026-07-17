@@ -3,6 +3,7 @@ services:
     build:
       context: ..
       dockerfile: aciddog-web/Dockerfile
+      target: runtime
       # The forge framework is a sibling repo, wired in as a BuildKit named
       # context (the bridge's Cargo path deps and the SPA's pnpm link: deps
       # both point at it).
@@ -34,6 +35,15 @@ services:
       HERDR_WEB_PREVIEW: "1"
       # No bundled site — the web tab starts blank; type any URL you run inside.
       HERDR_WEB_PREVIEW_DEFAULT_URL: ""
+      # Remote-control secrets and native daemon identity are encrypted with a
+      # dedicated 32-byte key. Set a base64 value or mount a secret file and
+      # set ACIDDOG_REMOTE_MASTER_KEY_FILE. When absent, Remote Control remains
+      # visible but locked and cannot pair endpoints or store SSH credentials.
+      # This fixed key is intentionally development-only. Replace it anywhere
+      # this Compose stack is exposed or contains credentials you care about.
+      ACIDDOG_REMOTE_MASTER_KEY: "YWNpZGRvZy1jb21wb3NlLXRlc3Qta2V5LTAwMDAwMDA="
+      ACIDDOG_REMOTE_NATIVE_LISTEN: "0.0.0.0:8791"
+      ACIDDOG_REMOTE_SOCKET: "/run/aciddog-remote/daemon.sock"
       # --- Docker inside the container -----------------------------------
       # dind | sysbox | dood | off. Match the stanza in the service body below
       # to this value (compose can't switch runtime/privileged/mounts by env).
@@ -75,6 +85,8 @@ services:
     volumes:
       # Persist the overseer user's home (your files/projects + agent configs).
       - overseer-home:/home/overseer
+      # Shared only with the one-shot test endpoint registration container.
+      - remote-runtime:/run/aciddog-remote
       # Docker images/containers for dind/sysbox (empty + unused in dood/off).
       - docker-data:/var/lib/docker
       # DOCKER_MODE=dood: share the host daemon — uncomment (set DOCKER_MODE=dood
@@ -97,6 +109,47 @@ services:
       retries: 3
       start_period: 30s
 
+  # One-shot trusted bootstrap: register/approve the persistent test endpoint
+  # through the daemon's local admin socket, then exit successfully.
+  remote-test-setup:
+    build:
+      context: ..
+      dockerfile: aciddog-web/Dockerfile
+      target: remote-endpoint
+      additional_contexts:
+        forge: ../../forge
+    image: aciddog-remote-endpoint
+    environment:
+      ACIDDOG_REMOTE_SOCKET: "/run/aciddog-remote/daemon.sock"
+      ACIDDOG_REMOTE_TEST_NAME: "compose-linux"
+      ACIDDOG_REMOTE_TEST_URL: "ws://aciddog-web:8791"
+    volumes:
+      - overseer-home:/admin-home
+      - remote-runtime:/run/aciddog-remote
+      - remote-test-state:/state
+    command: ["/usr/local/bin/remote-test-bootstrap"]
+    depends_on:
+      aciddog-web:
+        condition: service_started
+    restart: "no"
+
+  # A real second Linux container connected through the encrypted native
+  # endpoint protocol. Grant `compose-linux` to an agent in Workspace settings.
+  remote-test-linux:
+    image: aciddog-remote-endpoint
+    environment:
+      ACIDDOG_REMOTE_HOME_OVERRIDE: "/state"
+    volumes:
+      - remote-test-state:/state
+    command: ["aciddog-remote-control", "endpoint", "connect"]
+    depends_on:
+      remote-test-setup:
+        condition: service_completed_successfully
+    init: true
+    restart: unless-stopped
+
 volumes:
   overseer-home:
   docker-data:
+  remote-runtime:
+  remote-test-state:

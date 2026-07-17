@@ -172,12 +172,16 @@ export const saveAgentDef = (workspaceId: string, def: AgentDef, prevName?: stri
     ...(def.subscription ? { subscription: def.subscription } : {}),
     vaults: def.vaults,
     disabled_tools: def.disabled_tools ?? [],
+    remotes: def.remotes ?? [],
     pinned: def.pinned,
     task_worktree: def.task_worktree ?? true,
     mailbox: def.mailbox ?? true,
     leader: def.leader ?? false,
     ...(prevName ? { prev_name: prevName } : {}),
   }).then((r) => r.defs);
+
+export const remoteControlCall = <T = unknown>(method: string, params: unknown = {}) =>
+  post<T>('/api/remote-control/call', { method, params });
 
 export const memoryVaults = (workspaceId?: string) =>
   apiGet<{ vaults: MemoryVault[] }>(

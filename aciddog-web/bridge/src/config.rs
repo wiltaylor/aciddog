@@ -58,6 +58,11 @@ pub struct Config {
     /// aciddog-memory daemon socket and administrator credential.
     pub memory_sock: PathBuf,
     pub memory_admin_token: PathBuf,
+    /// aciddog-remote-control local RPC socket, administrator token, and the
+    /// loopback WebSocket listener used by the public reverse-connection proxy.
+    pub remote_sock: PathBuf,
+    pub remote_admin_token: PathBuf,
+    pub remote_native_url: String,
     /// Parent directory containing filesystem-backed workspaces.
     pub workspaces_dir: PathBuf,
     /// Git credential store (0700 dir; secrets 0600). Override:
@@ -195,10 +200,33 @@ impl Config {
                     .unwrap_or_else(|| home.join(".config"))
                     .join("aciddog-memory/admin.token"),
             },
+            remote_sock: remote_socket_path(),
+            remote_admin_token: match std::env::var("ACIDDOG_REMOTE_ADMIN_TOKEN_FILE") {
+                Ok(path) if !path.trim().is_empty() => PathBuf::from(path),
+                _ => std::env::var_os("XDG_CONFIG_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".config"))
+                    .join("aciddog-remote-control/admin.token"),
+            },
+            remote_native_url: env_or("ACIDDOG_REMOTE_NATIVE_URL", "ws://127.0.0.1:8791"),
             workspaces_dir,
             gitcred_dir,
             pkg_drafts_dir,
         })
+    }
+}
+
+fn remote_socket_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("ACIDDOG_REMOTE_SOCKET").filter(|v| !v.is_empty()) {
+        return PathBuf::from(path);
+    }
+    match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join("aciddog-remote-control/daemon.sock"),
+        None => PathBuf::from(format!(
+            "/tmp/aciddog-remote-{}/aciddog-remote-control/daemon.sock",
+            unsafe { libc::getuid() }
+        )),
     }
 }
 

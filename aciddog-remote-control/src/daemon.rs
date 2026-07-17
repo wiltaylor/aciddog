@@ -1,0 +1,1189 @@
+#![cfg_attr(windows, allow(dead_code))]
+
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::OpenOptions,
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use anyhow::{Context, Result, bail};
+use base64::Engine;
+use chrono::Utc;
+use regex::Regex;
+use serde_json::{Value, json};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, mpsc},
+};
+use tokio_tungstenite::accept_async;
+
+use crate::{
+    cli::DaemonArgs,
+    crypto::{self, MasterKey},
+    dirs::Dirs,
+    endpoint,
+    model::{Capability, Grant, MachineKind, ShellSnapshot, SshConfig},
+    protocol::{Message, PairCode},
+    pty,
+    store::Store,
+};
+
+pub struct Shared {
+    pub store: Mutex<Store>,
+    pub dirs: Dirs,
+    pub admin_token: String,
+    daemon_private: Vec<u8>,
+    daemon_public: Vec<u8>,
+    public_url: String,
+    active: Mutex<HashMap<String, mpsc::UnboundedSender<Message>>>,
+    elevated_active: Mutex<HashMap<String, mpsc::UnboundedSender<Message>>>,
+    active_platform: Mutex<HashMap<String, String>>,
+    outbound: Mutex<HashMap<String, String>>,
+    shells: Mutex<HashMap<String, ShellState>>,
+    local_ptys: pty::Ptys,
+    changed: Notify,
+}
+
+struct ShellState {
+    snapshot: ShellSnapshot,
+    owner: String,
+    buffer: VecDeque<u8>,
+    base_cursor: u64,
+    transcript: PathBuf,
+    privilege_secret_sent: bool,
+}
+
+pub fn run(dirs: Dirs, args: DaemonArgs) -> Result<()> {
+    dirs.ensure()?;
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "aciddog_remote_control=info".into()),
+        )
+        .init();
+    let master = MasterKey::from_env()?;
+    let mut store = Store::open(&dirs.database(), master)?;
+    let (private, public) = daemon_keys(&mut store)?;
+    let admin_token = ensure_admin_token(&dirs)?;
+    let shared = Arc::new(Shared {
+        store: Mutex::new(store),
+        dirs: dirs.clone(),
+        admin_token,
+        daemon_private: private,
+        daemon_public: public,
+        public_url: args.public_url,
+        active: Mutex::new(HashMap::new()),
+        elevated_active: Mutex::new(HashMap::new()),
+        active_platform: Mutex::new(HashMap::new()),
+        outbound: Mutex::new(HashMap::new()),
+        shells: Mutex::new(HashMap::new()),
+        local_ptys: pty::map(),
+        changed: Notify::new(),
+    });
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        tokio::spawn(pty_events(shared.clone(), events_rx));
+        let local = crate::local::serve(shared.clone(), events_tx.clone());
+        let native = serve_native(shared.clone(), args.native_listen);
+        tokio::select! {r=local=>r,r=native=>r}
+    })
+}
+
+fn daemon_keys(store: &mut Store) -> Result<(Vec<u8>, Vec<u8>)> {
+    if store.locked() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if let Some(bytes) = store.encrypted_setting("daemon_noise_key")?
+        && bytes.len() == 64
+    {
+        return Ok((bytes[..32].to_vec(), bytes[32..].to_vec()));
+    }
+    let pair = snow::Builder::new(crate::protocol::NOISE.parse()?).generate_keypair()?;
+    let mut all = pair.private.clone();
+    all.extend(&pair.public);
+    store.set_encrypted_setting("daemon_noise_key", &all)?;
+    Ok((pair.private, pair.public))
+}
+fn ensure_admin_token(dirs: &Dirs) -> Result<String> {
+    if let Ok(v) = std::fs::read_to_string(dirs.admin_token())
+        && !v.trim().is_empty()
+    {
+        return Ok(v.trim().into());
+    }
+    let token = crypto::random_token();
+    crypto::write_private(&dirs.admin_token(), format!("{token}\n").as_bytes())?;
+    Ok(token)
+}
+
+async fn serve_native(shared: Arc<Shared>, addr: String) -> Result<()> {
+    let listener = TcpListener::bind(&addr).await?;
+    tracing::info!(%addr,"native endpoint listener");
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            if let Err(e) = native_connection(shared, stream).await {
+                tracing::warn!(%peer,"native endpoint: {e:#}")
+            }
+        });
+    }
+}
+async fn native_connection(shared: Arc<Shared>, stream: tokio::net::TcpStream) -> Result<()> {
+    if shared.daemon_private.is_empty() {
+        bail!("daemon is locked")
+    }
+    let mut ws = accept_async(stream).await?;
+    let (mut noise, remote) =
+        endpoint::responder_handshake(&mut ws, &shared.daemon_private).await?;
+    let remote_b64 = base64::engine::general_purpose::STANDARD.encode(&remote);
+    match endpoint::recv_encrypted(&mut ws, &mut noise).await? {
+        Message::Pair { token, name, .. } => {
+            let machine = {
+                let store = shared.store.lock().unwrap();
+                store.consume_pairing(&token)?;
+                store.upsert_native(&name, &remote_b64)?
+            };
+            endpoint::send_encrypted(&mut ws, &mut noise, &Message::Accepted).await?;
+            tracing::info!(machine=%machine.name,fingerprint=%crypto::fingerprint(&remote),"endpoint awaiting approval");
+            Ok(())
+        }
+        Message::Connect {
+            name,
+            platform,
+            elevation_helper,
+            ..
+        } => {
+            let machine = {
+                let store = shared.store.lock().unwrap();
+                let machine = store
+                    .machine_by_key(&remote_b64)?
+                    .context("unregistered endpoint key")?;
+                if machine.name != name || !machine.approved {
+                    bail!("endpoint is not approved")
+                };
+                store.touch(&name)?;
+                machine
+            };
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let selected = if elevation_helper {
+                &shared.elevated_active
+            } else {
+                &shared.active
+            };
+            {
+                let mut active = selected.lock().unwrap();
+                if active.contains_key(&name) {
+                    bail!("endpoint already connected")
+                }
+                active.insert(name.clone(), tx);
+            }
+            if !elevation_helper {
+                shared
+                    .active_platform
+                    .lock()
+                    .unwrap()
+                    .insert(name.clone(), platform);
+            }
+            endpoint::send_encrypted(&mut ws, &mut noise, &Message::Accepted).await?;
+            shared.changed.notify_waiters();
+            let result=async{loop{tokio::select!{Some(out)=rx.recv()=>endpoint::send_encrypted(&mut ws,&mut noise,&out).await?,incoming=endpoint::recv_encrypted(&mut ws,&mut noise)=>handle_native_event(&shared,&machine.name,incoming?).await?}}#[allow(unreachable_code)]Ok::<(),anyhow::Error>(())}.await;
+            selected.lock().unwrap().remove(&name);
+            if !elevation_helper {
+                shared.active_platform.lock().unwrap().remove(&name);
+            }
+            shared.changed.notify_waiters();
+            result
+        }
+        _ => bail!("expected pair or connect hello"),
+    }
+}
+async fn outbound_connection(shared: Arc<Shared>, name: &str, url: &str) -> Result<()> {
+    let machine = shared
+        .store
+        .lock()
+        .unwrap()
+        .machine(name)?
+        .context("unknown machine")?;
+    if machine.kind != MachineKind::Native || !machine.approved {
+        bail!("machine is not an approved native endpoint")
+    }
+    let remote = base64::engine::general_purpose::STANDARD.decode(
+        machine
+            .public_key
+            .as_deref()
+            .context("native machine has no public key")?,
+    )?;
+    let (ws, _) = tokio_tungstenite::connect_async(url).await?;
+    let (mut ws, mut noise) =
+        endpoint::initiator_handshake(ws, &shared.daemon_private, &remote).await?;
+    let (platform, elevation_helper) = match endpoint::recv_encrypted(&mut ws, &mut noise).await? {
+        Message::Connect {
+            name: hello,
+            platform,
+            elevation_helper,
+            ..
+        } if hello == name => (platform, elevation_helper),
+        _ => bail!("unexpected endpoint identity"),
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let selected = if elevation_helper {
+        &shared.elevated_active
+    } else {
+        &shared.active
+    };
+    {
+        let mut active = selected.lock().unwrap();
+        if active.contains_key(name) {
+            bail!("endpoint already connected")
+        }
+        active.insert(name.into(), tx);
+    }
+    if !elevation_helper {
+        shared
+            .active_platform
+            .lock()
+            .unwrap()
+            .insert(name.into(), platform);
+    }
+    endpoint::send_encrypted(&mut ws, &mut noise, &Message::Accepted).await?;
+    shared.changed.notify_waiters();
+    let result=async{loop{tokio::select!{Some(out)=rx.recv()=>endpoint::send_encrypted(&mut ws,&mut noise,&out).await?,incoming=endpoint::recv_encrypted(&mut ws,&mut noise)=>handle_native_event(&shared,name,incoming?).await?}}#[allow(unreachable_code)]Ok::<(),anyhow::Error>(())}.await;
+    selected.lock().unwrap().remove(name);
+    if !elevation_helper {
+        shared.active_platform.lock().unwrap().remove(name);
+    }
+    shared.changed.notify_waiters();
+    result
+}
+async fn handle_native_event(shared: &Arc<Shared>, machine: &str, message: Message) -> Result<()> {
+    match message {
+        Message::Output { shell, data } => append_output(shared, &shell, &data)?,
+        Message::Exit { shell, code } => mark_exit(shared, &shell, code)?,
+        Message::Error { message } => tracing::warn!(%machine,%message),
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn pty_events(shared: Arc<Shared>, mut events: mpsc::UnboundedReceiver<pty::PtyEvent>) {
+    while let Some(event) = events.recv().await {
+        match event {
+            pty::PtyEvent::Output { shell, data } => {
+                let _ = maybe_inject_privilege_secret(&shared, &shell, &data);
+                let data = match redact_output(&shared, &shell, &data) {
+                    Ok(redacted) => redacted,
+                    Err(error) => {
+                        tracing::warn!(%shell, "could not redact shell output: {error:#}");
+                        data
+                    }
+                };
+                let _ = append_output(&shared, &shell, &data);
+            }
+            pty::PtyEvent::Exit { shell, code } => {
+                shared.local_ptys.lock().unwrap().remove(&shell);
+                let _ = mark_exit(&shared, &shell, code);
+                prune_transcripts(&shared);
+            }
+        }
+    }
+}
+fn redact_output(shared: &Shared, shell: &str, input: &[u8]) -> Result<Vec<u8>> {
+    let mut data = input.to_vec();
+    let machine_name = match shared.shells.lock().unwrap().get(shell) {
+        Some(state) => state.snapshot.machine.clone(),
+        None => return Ok(data),
+    };
+    let machine = shared
+        .store
+        .lock()
+        .unwrap()
+        .machine(&machine_name)?
+        .context("machine removed")?;
+    if machine.kind != MachineKind::Ssh {
+        return Ok(data);
+    }
+    for name in ["password", "passphrase", "elevation_secret"] {
+        if let Some(secret) = shared.store.lock().unwrap().secret(&machine.id, name)?
+            && !secret.is_empty()
+        {
+            data = replace_bytes(&data, &secret, b"[REDACTED]");
+        }
+    }
+    Ok(data)
+}
+fn replace_bytes(input: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let mut output = Vec::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        if input[cursor..].starts_with(needle) {
+            output.extend_from_slice(replacement);
+            cursor += needle.len();
+        } else {
+            output.push(input[cursor]);
+            cursor += 1;
+        }
+    }
+    output
+}
+fn maybe_inject_privilege_secret(shared: &Shared, shell: &str, data: &[u8]) -> Result<()> {
+    let (machine_name, elevated, already) = {
+        let shells = shared.shells.lock().unwrap();
+        let Some(s) = shells.get(shell) else {
+            return Ok(());
+        };
+        (
+            s.snapshot.machine.clone(),
+            s.snapshot.elevated,
+            s.privilege_secret_sent,
+        )
+    };
+    if !elevated || already {
+        return Ok(());
+    }
+    let machine = shared
+        .store
+        .lock()
+        .unwrap()
+        .machine(&machine_name)?
+        .context("machine removed")?;
+    let Some(cfg) = machine.ssh.as_ref() else {
+        return Ok(());
+    };
+    let text = String::from_utf8_lossy(data);
+    let prompt = match cfg.elevation_profile.as_deref() {
+        Some("sudo") => "[aciddog-sudo]".to_string(),
+        Some("enable") => cfg
+            .enable_prompt
+            .clone()
+            .unwrap_or_else(|| "(?i)password[: ]".into()),
+        _ => return Ok(()),
+    };
+    let matched = if cfg.elevation_profile.as_deref() == Some("sudo") {
+        text.contains(&prompt)
+    } else {
+        Regex::new(&prompt)?.is_match(&text)
+    };
+    if !matched {
+        return Ok(());
+    }
+    let secret = shared
+        .store
+        .lock()
+        .unwrap()
+        .secret(&machine.id, "elevation_secret")?
+        .context("elevation secret missing")?;
+    if let Some(handle) = shared.local_ptys.lock().unwrap().get(shell) {
+        let mut line = secret;
+        line.push(b'\n');
+        handle.input(&line)?;
+        shared
+            .shells
+            .lock()
+            .unwrap()
+            .get_mut(shell)
+            .unwrap()
+            .privilege_secret_sent = true;
+    }
+    Ok(())
+}
+fn append_output(shared: &Shared, shell: &str, data: &[u8]) -> Result<()> {
+    let mut shells = shared.shells.lock().unwrap();
+    let Some(state) = shells.get_mut(shell) else {
+        return Ok(());
+    };
+    append_transcript(&state.transcript, "output", data)?;
+    state.buffer.extend(data);
+    while state.buffer.len() > 1024 * 1024 {
+        state.buffer.pop_front();
+        state.base_cursor += 1;
+    }
+    state.snapshot.cursor = state.base_cursor + state.buffer.len() as u64;
+    shared.changed.notify_waiters();
+    Ok(())
+}
+fn mark_exit(shared: &Shared, shell: &str, code: Option<i32>) -> Result<()> {
+    let mut shells = shared.shells.lock().unwrap();
+    if let Some(state) = shells.get_mut(shell) {
+        state.snapshot.exited = true;
+        state.snapshot.exit_code = code;
+        append_transcript(
+            &state.transcript,
+            "exit",
+            serde_json::to_string(&code)?.as_bytes(),
+        )?;
+    }
+    shared.changed.notify_waiters();
+    Ok(())
+}
+fn append_transcript(path: &PathBuf, kind: &str, data: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(
+        file,
+        "{}",
+        json!({"at":Utc::now().to_rfc3339(),"kind":kind,"data":base64::engine::general_purpose::STANDARD.encode(data)})
+    )?;
+    Ok(())
+}
+
+impl Shared {
+    pub fn dispatch(
+        self: &Arc<Self>,
+        auth: &str,
+        method: &str,
+        p: &Value,
+        events: &mpsc::UnboundedSender<pty::PtyEvent>,
+    ) -> Result<Value> {
+        let admin = crypto::token_hash(auth) == crypto::token_hash(&self.admin_token);
+        if method == "info" {
+            return Ok(
+                json!({"version":env!("CARGO_PKG_VERSION"),"locked":self.store.lock().unwrap().locked(),"fingerprint":if self.daemon_public.is_empty(){None}else{Some(crypto::fingerprint(&self.daemon_public))},"public_key":base64::engine::general_purpose::STANDARD.encode(&self.daemon_public)}),
+            );
+        }
+        if admin {
+            return self.admin_dispatch(method, p);
+        }
+        let cap = self.store.lock().unwrap().capability(auth)?;
+        self.agent_dispatch(auth, &cap, method, p, events)
+    }
+    fn admin_dispatch(self: &Arc<Self>, method: &str, p: &Value) -> Result<Value> {
+        Ok(match method {
+            "pair.create" => {
+                let (token, expires_at) = self.store.lock().unwrap().create_pairing()?;
+                let url = p
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.public_url);
+                let parsed = url::Url::parse(url)?;
+                if !matches!(parsed.scheme(), "ws" | "wss") {
+                    bail!("pairing URL must use ws or wss")
+                };
+                let code = PairCode {
+                    url: url.into(),
+                    public_key: base64::engine::general_purpose::STANDARD
+                        .encode(&self.daemon_public),
+                    token,
+                    expires_at,
+                };
+                json!({"code":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code)?),"expires_at":expires_at,"fingerprint":crypto::fingerprint(&self.daemon_public)})
+            }
+            "pair.approve" => {
+                self.store.lock().unwrap().approve(strp(p, "machine")?)?;
+                json!({"approved":true})
+            }
+            "machine.list" => json!({"machines":self.machine_list()?}),
+            "machine.delete" => {
+                let machine = strp(p, "machine")?;
+                self.outbound.lock().unwrap().remove(machine);
+                self.active.lock().unwrap().remove(machine);
+                self.elevated_active.lock().unwrap().remove(machine);
+                self.active_platform.lock().unwrap().remove(machine);
+                let shells = self
+                    .shells
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, state)| state.snapshot.machine == machine)
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>();
+                for shell in shells {
+                    self.close_shell(&shell);
+                }
+                self.store.lock().unwrap().delete_machine(machine)?;
+                json!({"deleted":true})
+            }
+            "machine.connect" => {
+                let name = strp(p, "machine")?.to_string();
+                let url = strp(p, "url")?.to_string();
+                let already_connecting = self
+                    .outbound
+                    .lock()
+                    .unwrap()
+                    .insert(name.clone(), url.clone())
+                    .as_ref()
+                    == Some(&url);
+                if already_connecting {
+                    return Ok(json!({"connecting":true,"already_connecting":true}));
+                }
+                let shared = self.clone();
+                tokio::spawn(async move {
+                    loop {
+                        if shared.outbound.lock().unwrap().get(&name) != Some(&url) {
+                            break;
+                        }
+                        let registered = shared
+                            .store
+                            .lock()
+                            .unwrap()
+                            .machine(&name)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|machine| {
+                                machine.kind == MachineKind::Native && machine.approved
+                            });
+                        if !registered {
+                            break;
+                        }
+                        if let Err(error) = outbound_connection(shared.clone(), &name, &url).await {
+                            tracing::warn!(machine=%name,"outbound endpoint: {error:#}")
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    }
+                    if shared.outbound.lock().unwrap().get(&name) == Some(&url) {
+                        shared.outbound.lock().unwrap().remove(&name);
+                    }
+                });
+                json!({"connecting":true})
+            }
+            "machine.probe_ssh" => probe_ssh(
+                strp(p, "host")?,
+                p.get("port").and_then(Value::as_u64).unwrap_or(22) as u16,
+            )?,
+            "machine.add_ssh" => {
+                let cfg: SshConfig =
+                    serde_json::from_value(p.get("ssh").cloned().context("ssh is required")?)?;
+                validate_host_key(&cfg.host_key)?;
+                let blocked = strings(p, "blocked_commands")?;
+                for pattern in &blocked {
+                    Regex::new(pattern)?;
+                }
+                let mut secrets = Vec::new();
+                for k in ["password", "private_key", "passphrase", "elevation_secret"] {
+                    if let Some(v) = p.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                        secrets.push((k.to_string(), v.to_string()));
+                    }
+                }
+                let machine = self.store.lock().unwrap().add_ssh(
+                    strp(p, "name")?,
+                    p.get("display_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(strp(p, "name")?),
+                    &cfg,
+                    &secrets,
+                    &blocked,
+                )?;
+                serde_json::to_value(machine)?
+            }
+            "session.issue" => {
+                let grants: Vec<Grant> =
+                    serde_json::from_value(p.get("grants").cloned().unwrap_or_else(|| json!([])))?;
+                let token = self.store.lock().unwrap().issue(
+                    strp(p, "workspace")?,
+                    strp(p, "agent")?,
+                    p.get("instance").and_then(Value::as_str).map(str::to_owned),
+                    grants,
+                )?;
+                json!({"token":token})
+            }
+            "session.revoke_agent" => {
+                let hashes = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .revoke_agent_tokens(strp(p, "workspace")?, strp(p, "agent")?)?;
+                let shells = self
+                    .shells
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, state)| hashes.contains(&state.owner))
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>();
+                for shell in shells {
+                    self.close_shell(&shell);
+                }
+                json!({"revoked":hashes.len()})
+            }
+            "session.revoke" => {
+                json!({"revoked":self.store.lock().unwrap().revoke_token(strp(p,"token")?)?})
+            }
+            "transcript.list" => json!({"transcripts":self.transcript_list()?}),
+            "transcript.read" => {
+                let id = strp(p, "id")?;
+                uuid::Uuid::parse_str(id).context("invalid transcript id")?;
+                let path = self.dirs.transcripts().join(format!("{id}.jsonl"));
+                json!({"id":id,"content":std::fs::read_to_string(path)?})
+            }
+            "transcript.delete" => {
+                let id = strp(p, "id")?;
+                uuid::Uuid::parse_str(id).context("invalid transcript id")?;
+                if self
+                    .shells
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .is_some_and(|state| !state.snapshot.exited)
+                {
+                    bail!("active shell transcripts cannot be deleted")
+                }
+                let removed =
+                    match std::fs::remove_file(self.dirs.transcripts().join(format!("{id}.jsonl")))
+                    {
+                        Ok(()) => true,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(error) => return Err(error.into()),
+                    };
+                json!({"deleted":removed})
+            }
+            _ => bail!("unknown administrator method {method}"),
+        })
+    }
+    fn agent_dispatch(
+        &self,
+        auth: &str,
+        cap: &Capability,
+        method: &str,
+        p: &Value,
+        events: &mpsc::UnboundedSender<pty::PtyEvent>,
+    ) -> Result<Value> {
+        Ok(match method {
+            "machine.list" => {
+                let allowed = cap
+                    .grants
+                    .iter()
+                    .map(|g| g.machine.as_str())
+                    .collect::<std::collections::HashSet<_>>();
+                json!({"machines":self.machine_list()?.into_iter().filter(|m|allowed.contains(m["name"].as_str().unwrap_or(""))).collect::<Vec<_>>()})
+            }
+            "shell.open" => self.open_shell(auth, cap, p, events)?,
+            "shell.exec" => {
+                let shell = strp(p, "shell")?;
+                let command = strp(p, "command")?;
+                self.authorize_shell(auth, shell)?;
+                let (machine, grant) = self.shell_grant(cap, shell)?;
+                if let Err(error) = self.check_command(&machine, &grant, command) {
+                    self.audit_input(shell, command.as_bytes(), "blocked")?;
+                    return Err(error);
+                }
+                let input = if p.get("close").and_then(Value::as_bool).unwrap_or(false) {
+                    format!(
+                        "{command}; __rc=$?; printf '\\n[aciddog-exit:%s]\\n' \"$__rc\"; exit \"$__rc\"\n"
+                    )
+                } else {
+                    format!("{command}\n")
+                };
+                self.send_input(shell, input.as_bytes())?;
+                self.audit_input(shell, command.as_bytes(), "command")?;
+                json!({"accepted":true})
+            }
+            "shell.send" => {
+                let shell = strp(p, "shell")?;
+                self.authorize_shell(auth, shell)?;
+                let (_, grant) = self.shell_grant(cap, shell)?;
+                if p.get("raw").and_then(Value::as_bool).unwrap_or(false) && !grant.interactive {
+                    bail!("raw interactive PTY access is not granted")
+                };
+                let data = base64::engine::general_purpose::STANDARD.decode(strp(p, "data")?)?;
+                if !p.get("raw").and_then(Value::as_bool).unwrap_or(false) {
+                    let machine = self
+                        .shells
+                        .lock()
+                        .unwrap()
+                        .get(shell)
+                        .context("unknown shell")?
+                        .snapshot
+                        .machine
+                        .clone();
+                    let m = self
+                        .store
+                        .lock()
+                        .unwrap()
+                        .machine(&machine)?
+                        .context("machine removed")?;
+                    let text = String::from_utf8_lossy(&data);
+                    if let Err(error) = self.check_command(&m, &grant, text.trim_end()) {
+                        self.audit_input(shell, &data, "blocked")?;
+                        return Err(error);
+                    }
+                }
+                self.send_input(shell, &data)?;
+                self.audit_input(shell, &data, "input")?;
+                json!({"accepted":true})
+            }
+            "shell.read" => self.read_shell(
+                auth,
+                strp(p, "shell")?,
+                p.get("cursor").and_then(Value::as_u64).unwrap_or(0),
+            )?,
+            "shell.resize" => {
+                let shell = strp(p, "shell")?;
+                self.authorize_shell(auth, shell)?;
+                let cols = u16p(p, "cols")?;
+                let rows = u16p(p, "rows")?;
+                self.resize(shell, cols, rows)?;
+                self.audit_input(shell, format!("{cols}x{rows}").as_bytes(), "resize")?;
+                json!({"resized":true})
+            }
+            "shell.close" => {
+                let shell = strp(p, "shell")?;
+                self.authorize_shell(auth, shell)?;
+                self.audit_input(shell, b"", "close")?;
+                self.close_shell(shell);
+                json!({"closed":true})
+            }
+            _ => bail!("unknown agent method {method}"),
+        })
+    }
+    fn machine_list(&self) -> Result<Vec<Value>> {
+        let online = self
+            .active
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        let elevation_online = self
+            .elevated_active
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
+        Ok(self
+            .store
+            .lock()
+            .unwrap()
+            .machines()?
+            .into_iter()
+            .map(|mut m| {
+                m.online = online.contains(&m.name) || m.kind == MachineKind::Ssh;
+                let elevated = elevation_online.contains(&m.name);
+                let mut value = serde_json::to_value(m).unwrap_or(Value::Null);
+                value["elevation_online"] = json!(elevated);
+                value
+            })
+            .collect())
+    }
+    fn open_shell(
+        &self,
+        auth: &str,
+        cap: &Capability,
+        p: &Value,
+        events: &mpsc::UnboundedSender<pty::PtyEvent>,
+    ) -> Result<Value> {
+        let machine_name = strp(p, "machine")?;
+        let grant = cap
+            .grants
+            .iter()
+            .find(|g| g.machine == machine_name)
+            .cloned()
+            .context("machine is not granted to this agent")?;
+        let elevated = p.get("elevated").and_then(Value::as_bool).unwrap_or(false);
+        if elevated && !grant.elevation {
+            bail!("elevation is not granted")
+        };
+        let machine = self
+            .store
+            .lock()
+            .unwrap()
+            .machine(machine_name)?
+            .context("machine not found")?;
+        let shell = uuid::Uuid::new_v4().to_string();
+        let transcript = self.dirs.transcripts().join(format!("{shell}.jsonl"));
+        let snapshot = ShellSnapshot {
+            id: shell.clone(),
+            machine: machine.name.clone(),
+            agent: cap.agent.clone(),
+            elevated,
+            interactive: grant.interactive,
+            cursor: 0,
+            exited: false,
+            exit_code: None,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        append_transcript(
+            &transcript,
+            "open",
+            serde_json::to_string(&snapshot)?.as_bytes(),
+        )?;
+        self.shells.lock().unwrap().insert(
+            shell.clone(),
+            ShellState {
+                snapshot: snapshot.clone(),
+                owner: crypto::token_hash(auth),
+                buffer: VecDeque::new(),
+                base_cursor: 0,
+                transcript,
+                privilege_secret_sent: false,
+            },
+        );
+        let cols = p.get("cols").and_then(Value::as_u64).unwrap_or(120) as u16;
+        let rows = p.get("rows").and_then(Value::as_u64).unwrap_or(40) as u16;
+        let spawn = match machine.kind {
+            MachineKind::Native => {
+                let sender = self.native_sender(&machine.name, elevated)?;
+                sender
+                    .send(Message::Open {
+                        shell: shell.clone(),
+                        cols,
+                        rows,
+                        elevated,
+                    })
+                    .map_err(|_| anyhow::anyhow!("machine disconnected"))
+            }
+            MachineKind::Ssh => self.spawn_ssh(&machine, &shell, cols, rows, elevated, events),
+        };
+        if let Err(e) = spawn {
+            self.shells.lock().unwrap().remove(&shell);
+            return Err(e);
+        }
+        Ok(json!({"shell":snapshot}))
+    }
+    fn spawn_ssh(
+        &self,
+        machine: &crate::model::Machine,
+        shell: &str,
+        cols: u16,
+        rows: u16,
+        elevated: bool,
+        events: &mpsc::UnboundedSender<pty::PtyEvent>,
+    ) -> Result<()> {
+        let cfg = machine.ssh.as_ref().context("missing SSH configuration")?;
+        let dir = self.dirs.runtime.join(format!("ssh-{shell}"));
+        std::fs::create_dir_all(&dir)?;
+        let known = dir.join("known_hosts");
+        let host = if cfg.port == 22 {
+            cfg.host.clone()
+        } else {
+            format!("[{}]:{}", cfg.host, cfg.port)
+        };
+        crypto::write_private(&known, format!("{host} {}\n", cfg.host_key).as_bytes())?;
+        let mut args = vec![
+            "-tt".into(),
+            "-p".into(),
+            cfg.port.to_string(),
+            "-o".into(),
+            format!("UserKnownHostsFile={}", known.display()),
+            "-o".into(),
+            "StrictHostKeyChecking=yes".into(),
+        ];
+        let mut env = Vec::new();
+        if cfg.auth_kind == "key" {
+            let key = dir.join("identity");
+            let secret = self
+                .store
+                .lock()
+                .unwrap()
+                .secret(&machine.id, "private_key")?
+                .context("SSH private key missing")?;
+            crypto::write_private(&key, &secret)?;
+            args.extend(["-i".into(), key.display().to_string()]);
+            if let Some(pass) = self
+                .store
+                .lock()
+                .unwrap()
+                .secret(&machine.id, "passphrase")?
+            {
+                prepare_askpass(&dir, &mut env, &pass)?;
+            }
+        } else {
+            let pass = self
+                .store
+                .lock()
+                .unwrap()
+                .secret(&machine.id, "password")?
+                .context("SSH password missing")?;
+            prepare_askpass(&dir, &mut env, &pass)?;
+        }
+        args.push(format!("{}@{}", cfg.username, cfg.host));
+        if elevated && cfg.elevation_profile.as_deref() == Some("sudo") {
+            args.push("sudo -S -p '[aciddog-sudo]' -- sh -l".into())
+        }
+        let handle = pty::spawn(shell, "ssh", &args, None, &env, cols, rows, events.clone())?;
+        if elevated && cfg.elevation_profile.as_deref() == Some("enable") {
+            handle.input(
+                format!("{}\n", cfg.enable_command.as_deref().unwrap_or("enable")).as_bytes(),
+            )?;
+        }
+        self.local_ptys.lock().unwrap().insert(shell.into(), handle);
+        Ok(())
+    }
+    fn authorize_shell(&self, auth: &str, shell: &str) -> Result<()> {
+        let shells = self.shells.lock().unwrap();
+        let state = shells.get(shell).context("unknown shell")?;
+        if state.owner != crypto::token_hash(auth) {
+            bail!("shell is not owned by this agent instance")
+        }
+        Ok(())
+    }
+    fn shell_grant(&self, cap: &Capability, shell: &str) -> Result<(crate::model::Machine, Grant)> {
+        let name = self
+            .shells
+            .lock()
+            .unwrap()
+            .get(shell)
+            .context("unknown shell")?
+            .snapshot
+            .machine
+            .clone();
+        let machine = self
+            .store
+            .lock()
+            .unwrap()
+            .machine(&name)?
+            .context("machine removed")?;
+        let grant = cap
+            .grants
+            .iter()
+            .find(|g| g.machine == name)
+            .cloned()
+            .context("machine grant was revoked")?;
+        Ok((machine, grant))
+    }
+    fn check_command(&self, m: &crate::model::Machine, g: &Grant, command: &str) -> Result<()> {
+        for pattern in m.blocked_commands.iter().chain(&g.blocked_commands) {
+            if Regex::new(pattern)?.is_match(command) {
+                bail!("command blocked by policy pattern {pattern:?}")
+            }
+        }
+        Ok(())
+    }
+    fn send_input(&self, shell: &str, data: &[u8]) -> Result<()> {
+        let snapshot = self
+            .shells
+            .lock()
+            .unwrap()
+            .get(shell)
+            .context("unknown shell")?
+            .snapshot
+            .clone();
+        if let Some(p) = self.local_ptys.lock().unwrap().get(shell) {
+            return p.input(data);
+        }
+        let sender = self.native_sender(&snapshot.machine, snapshot.elevated)?;
+        sender
+            .send(Message::Input {
+                shell: shell.into(),
+                data: data.to_vec(),
+            })
+            .map_err(|_| anyhow::anyhow!("machine disconnected"))
+    }
+    fn audit_input(&self, shell: &str, data: &[u8], kind: &str) -> Result<()> {
+        let path = self
+            .shells
+            .lock()
+            .unwrap()
+            .get(shell)
+            .context("unknown shell")?
+            .transcript
+            .clone();
+        append_transcript(&path, kind, data)
+    }
+    fn read_shell(&self, auth: &str, shell: &str, cursor: u64) -> Result<Value> {
+        self.authorize_shell(auth, shell)?;
+        let shells = self.shells.lock().unwrap();
+        let s = shells.get(shell).unwrap();
+        let start = cursor.max(s.base_cursor);
+        let offset = (start - s.base_cursor) as usize;
+        let data = s.buffer.iter().skip(offset).copied().collect::<Vec<_>>();
+        Ok(
+            json!({"shell":s.snapshot,"cursor":s.snapshot.cursor,"data":base64::engine::general_purpose::STANDARD.encode(data)}),
+        )
+    }
+    fn resize(&self, shell: &str, cols: u16, rows: u16) -> Result<()> {
+        let snapshot = self
+            .shells
+            .lock()
+            .unwrap()
+            .get(shell)
+            .context("unknown shell")?
+            .snapshot
+            .clone();
+        if let Some(p) = self.local_ptys.lock().unwrap().get(shell) {
+            return p.resize(cols, rows);
+        }
+        self.native_sender(&snapshot.machine, snapshot.elevated)?
+            .send(Message::Resize {
+                shell: shell.into(),
+                cols,
+                rows,
+            })
+            .map_err(|_| anyhow::anyhow!("machine disconnected"))
+    }
+    fn close_shell(&self, shell: &str) {
+        if let Some(p) = self.local_ptys.lock().unwrap().remove(shell) {
+            p.close();
+            return;
+        }
+        if let Some(snapshot) = self
+            .shells
+            .lock()
+            .unwrap()
+            .get(shell)
+            .map(|s| s.snapshot.clone())
+            && let Ok(tx) = self.native_sender(&snapshot.machine, snapshot.elevated)
+        {
+            let _ = tx.send(Message::Close {
+                shell: shell.into(),
+            });
+        }
+    }
+    fn native_sender(
+        &self,
+        machine: &str,
+        elevated: bool,
+    ) -> Result<mpsc::UnboundedSender<Message>> {
+        if elevated {
+            if let Some(sender) = self.elevated_active.lock().unwrap().get(machine).cloned() {
+                return Ok(sender);
+            }
+            if self
+                .active_platform
+                .lock()
+                .unwrap()
+                .get(machine)
+                .is_some_and(|platform| platform == "windows")
+            {
+                bail!(
+                    "Windows elevation helper is offline; start endpoint connect --elevation-helper with UAC approval"
+                )
+            }
+        }
+        self.active
+            .lock()
+            .unwrap()
+            .get(machine)
+            .cloned()
+            .context("machine is offline")
+    }
+    fn transcript_list(&self) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(self.dirs.transcripts())?.flatten() {
+            if e.path().extension().and_then(|v| v.to_str()) == Some("jsonl") {
+                let meta = e.metadata()?;
+                out.push(json!({"id":e.path().file_stem().and_then(|v|v.to_str()),"bytes":meta.len(),"modified":meta.modified().ok().and_then(|t|chrono::DateTime::<Utc>::from(t).to_rfc3339().into())}));
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn prepare_askpass(
+    dir: &std::path::Path,
+    env: &mut Vec<(String, String)>,
+    secret: &[u8],
+) -> Result<()> {
+    let script = dir.join("askpass.sh");
+    crypto::write_private(
+        &script,
+        b"#!/bin/sh\nprintf '%s\\n' \"$ACIDDOG_SSH_SECRET\"\n",
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+    }
+    env.extend([
+        ("SSH_ASKPASS".into(), script.display().to_string()),
+        ("SSH_ASKPASS_REQUIRE".into(), "force".into()),
+        ("DISPLAY".into(), "aciddog:0".into()),
+        (
+            "ACIDDOG_SSH_SECRET".into(),
+            String::from_utf8(secret.to_vec())?,
+        ),
+    ]);
+    Ok(())
+}
+fn validate_host_key(value: &str) -> Result<()> {
+    let mut parts = value.split_whitespace();
+    let alg = parts.next().unwrap_or("");
+    let key = parts.next().unwrap_or("");
+    if !alg.starts_with("ssh-") && !alg.starts_with("ecdsa-") {
+        bail!("host_key must be '<algorithm> <base64-key>'")
+    };
+    base64::engine::general_purpose::STANDARD.decode(key)?;
+    Ok(())
+}
+fn probe_ssh(host: &str, port: u16) -> Result<Value> {
+    let output = std::process::Command::new("ssh-keyscan")
+        .args(["-T", "5", "-p", &port.to_string(), host])
+        .output()
+        .context("run ssh-keyscan")?;
+    if !output.status.success() && output.stdout.is_empty() {
+        bail!(
+            "ssh-keyscan failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+    let mut keys = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let parts = line.split_whitespace().collect::<Vec<_>>();
+        if parts.len() >= 3 {
+            let key = format!("{} {}", parts[1], parts[2]);
+            let decoded = base64::engine::general_purpose::STANDARD.decode(parts[2])?;
+            keys.push(json!({"key":key,"fingerprint":crypto::fingerprint(&decoded)}));
+        }
+    }
+    Ok(json!({"keys":keys}))
+}
+fn prune_transcripts(shared: &Shared) {
+    let Ok(entries) = std::fs::read_dir(shared.dirs.transcripts()) else {
+        return;
+    };
+    let active = shared
+        .shells
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, s)| !s.snapshot.exited)
+        .map(|(_, s)| s.transcript.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let now = std::time::SystemTime::now();
+    let mut files = entries
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            if active.contains(&e.path()) {
+                return None;
+            }
+            Some((e.path(), m.modified().ok()?, m.len()))
+        })
+        .collect::<Vec<_>>();
+    for (path, modified, _) in &files {
+        if now
+            .duration_since(*modified)
+            .is_ok_and(|age| age.as_secs() > 30 * 86400)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    files.retain(|(p, _, _)| p.exists());
+    files.sort_by_key(|(_, modified, _)| *modified);
+    let mut total: u64 = files.iter().map(|(_, _, size)| *size).sum();
+    for (path, _, size) in files {
+        if total <= 1024 * 1024 * 1024 {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(size);
+        }
+    }
+}
+fn strp<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
+    p.get(k)
+        .and_then(Value::as_str)
+        .with_context(|| format!("{k} is required"))
+}
+fn strings(p: &Value, k: &str) -> Result<Vec<String>> {
+    Ok(p.get(k)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+fn u16p(p: &Value, k: &str) -> Result<u16> {
+    u16::try_from(
+        p.get(k)
+            .and_then(Value::as_u64)
+            .context(format!("{k} is required"))?,
+    )
+    .context(format!("invalid {k}"))
+}

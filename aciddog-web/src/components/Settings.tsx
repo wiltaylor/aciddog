@@ -1,5 +1,14 @@
 import { createSignal, Show } from 'solid-js';
-import { ArrowLeft, Blocks, Brain, KeyRound, Lock, SquareKanban, Wrench } from 'lucide-solid';
+import {
+  ArrowLeft,
+  Blocks,
+  Brain,
+  KeyRound,
+  Lock,
+  RadioTower,
+  SquareKanban,
+  Wrench,
+} from 'lucide-solid';
 
 import type { createSessionStore } from '../state/session';
 import { createToast, ToastHost } from './taskman/notify';
@@ -9,11 +18,12 @@ import SubscriptionsPanel from './subman/SubscriptionsPanel';
 import GitCredentialsPanel from './gitcred/GitCredentialsPanel';
 import TaskDefaultsPanel from './taskman/TaskDefaultsPanel';
 import MemoryVaultsPanel from './memory/MemoryVaultsPanel';
+import RemoteControlPanel from './remote/RemoteControlPanel';
 
 type Session = ReturnType<typeof createSessionStore>;
 
 export type SettingsPage =
-  'packages' | 'harnesses' | 'subscriptions' | 'gitcreds' | 'taskdefaults' | 'memory';
+  'packages' | 'harnesses' | 'subscriptions' | 'gitcreds' | 'taskdefaults' | 'memory' | 'remote';
 
 // Full-screen Settings: left nav, content on the right. Backed by aciddog-pkg
 // and aciddog-subman through the bridge's /api/pkg/* and /api/subman/* routes.
@@ -72,6 +82,10 @@ export default function Settings(props: {
           >
             <SquareKanban size={14} strokeWidth={1.5} /> Task defaults
           </a>
+          <div class="eyebrow">Systems</div>
+          <a classList={{ 'is-active': page() === 'remote' }} onClick={() => setPage('remote')}>
+            <RadioTower size={14} strokeWidth={1.5} /> Remote control
+          </a>
           <div class="eyebrow">Memory</div>
           <a classList={{ 'is-active': page() === 'memory' }} onClick={() => setPage('memory')}>
             <Brain size={14} strokeWidth={1.5} /> Global vaults
@@ -96,6 +110,9 @@ export default function Settings(props: {
           </Show>
           <Show when={page() === 'memory'}>
             <MemoryVaultsPanel notify={notify} />
+          </Show>
+          <Show when={page() === 'remote'}>
+            <RemoteControlPanel notify={notify} />
           </Show>
         </div>
       </div>

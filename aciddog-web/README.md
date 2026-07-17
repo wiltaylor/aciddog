@@ -85,6 +85,16 @@ independent.
   workspace. It's also the default browser (`xdg-open`/`$BROWSER`), so anything
   opening a URL lands in a pane. Pasting an image over an active terminal sends
   it into that pane's agent (saved to `~/.webui/pastes/` and its path typed in).
+- **Remote control:** Settings → Remote control registers encrypted native
+  Linux/Windows endpoints or SSH-only systems, approves keys, and grants them
+  per agent definition. Granted agents use `aciddog-remote-control` for
+  persistent PTY shells without receiving connection credentials. The demo
+  Compose stack supplies a development-only master key and automatically
+  registers a second Fedora container named `compose-linux`; grant that
+  machine in Workspace settings to try commands immediately. Replace the test
+  key before exposing the stack or storing real credentials. Production setups
+  should use a 32-byte `ACIDDOG_REMOTE_MASTER_KEY_FILE` (or base64
+  `ACIDDOG_REMOTE_MASTER_KEY`); without one the feature remains visibly locked.
 - **Persistent home:** the `overseer` user's home (`/home/overseer`) is a named
   volume, so your files and agent configs survive restarts. (Pane layout is
   in-memory and resets with the container.)

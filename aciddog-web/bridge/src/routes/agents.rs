@@ -163,6 +163,8 @@ pub(super) struct AgentDefSaveReq {
     #[serde(default)]
     disabled_tools: Vec<String>,
     #[serde(default)]
+    remotes: Vec<crate::workspace_store::RemoteGrant>,
+    #[serde(default)]
     pinned: bool,
     #[serde(default = "default_task_worktree")]
     task_worktree: bool,
@@ -184,6 +186,9 @@ pub(super) async fn agent_def_save(
     State(state): State<AppState>,
     Json(req): Json<AgentDefSaveReq>,
 ) -> Result<Json<Value>, ApiError> {
+    crate::remote_control::validate_grants(&state.cfg, &req.remotes)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("invalid remote grants: {e:#}")))?;
     for grant in &req.vaults {
         if !matches!(grant.access.as_str(), "read" | "write")
             || !grant.vault.split_once('/').is_some_and(|(scope, name)| {
@@ -373,6 +378,7 @@ pub(super) async fn agent_def_save(
         subscription,
         vaults: req.vaults,
         disabled_tools,
+        remotes: req.remotes,
         pinned: req.pinned,
         task_worktree: req.task_worktree,
         mailbox: req.mailbox,
@@ -394,6 +400,16 @@ pub(super) async fn agent_def_save(
     {
         tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
             "revoke memory capabilities on agent save failed; stale tokens may remain until expiry");
+    }
+    if let Err(error) = crate::remote_control::revoke_agent(
+        &state.cfg,
+        &workspace_id,
+        previous_name.as_deref().unwrap_or(&agent_name),
+    )
+    .await
+    {
+        tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
+            "revoke remote-control capabilities on agent save failed");
     }
     state.sessions.refresh_workspace_agents(&workspace_id);
     state.agent_supervisor_notify.notify_one();
@@ -752,6 +768,12 @@ pub(super) async fn agent_def_delete(
         tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
             "revoke memory capabilities on agent delete failed; stale tokens may remain until expiry");
     }
+    if let Err(error) =
+        crate::remote_control::revoke_agent(&state.cfg, &workspace_id, &agent_name).await
+    {
+        tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
+            "revoke remote-control capabilities on agent delete failed");
+    }
     state.sessions.refresh_workspace_agents(&workspace_id);
     state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
@@ -963,6 +985,18 @@ pub(crate) async fn spawn_agent_definition(
         cmd.env("ACIDDOG_MEMORY_TOKEN", token)
             .env("ACIDDOG_MEMORY_SOCKET", &state.cfg.memory_sock);
     }
+    let remote_token = crate::remote_control::issue(
+        &state.cfg,
+        workspace_id,
+        def,
+        Some(registration_name.clone()),
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("issue remote-control capability: {e:#}")))?;
+    if let Some(token) = &remote_token {
+        cmd.env("ACIDDOG_REMOTE_TOKEN", token)
+            .env("ACIDDOG_REMOTE_SOCKET", &state.cfg.remote_sock);
+    }
     if let Some(task) = ticket {
         cmd.env("ACIDDOG_TASK_TASK", task);
     }
@@ -1006,8 +1040,12 @@ pub(crate) async fn spawn_agent_definition(
         cmd.args(["--resume-session", session]);
     }
     let base_prompt = memory_prompt(def.prompt.as_deref(), &def.vaults);
+    let base_prompt = remote_prompt(base_prompt.as_deref(), &def.remotes);
     let prompt = match (ticket, &resume) {
-        (Some(task), Some(_)) => Some(ticket_resume_prompt(task)),
+        (Some(task), Some(_)) => Some(append_prompt(
+            base_prompt.as_deref(),
+            &ticket_resume_prompt(task),
+        )),
         (Some(task), None) => Some(ticket_prompt(base_prompt.as_deref(), task)),
         (None, _) => base_prompt,
     };
@@ -1024,18 +1062,42 @@ pub(crate) async fn spawn_agent_definition(
     }
     cmd.arg(&def.harness);
 
-    let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
-        .await
-        .map_err(|_| ApiError::internal("agent spawn timed out"))?
-        .map_err(|e| ApiError::internal(format!("run aciddog-run: {e}")))?;
+    let output = match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await
+    {
+        Err(_) => {
+            if let Some(token) = &remote_token {
+                let _ = crate::remote_control::revoke(&state.cfg, token).await;
+            }
+            return Err(ApiError::internal("agent spawn timed out"));
+        }
+        Ok(Err(error)) => {
+            if let Some(token) = &remote_token {
+                let _ = crate::remote_control::revoke(&state.cfg, token).await;
+            }
+            return Err(ApiError::internal(format!("run aciddog-run: {error}")));
+        }
+        Ok(Ok(output)) => output,
+    };
     if !output.status.success() {
+        if let Some(token) = &remote_token {
+            let _ = crate::remote_control::revoke(&state.cfg, token).await;
+        }
         return Err(ApiError::internal(format!(
             "aciddog-run run --detach failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    let ready: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| ApiError::internal(format!("invalid detach output: {e}")))?;
+    let ready: Value = match serde_json::from_slice(&output.stdout) {
+        Ok(ready) => ready,
+        Err(error) => {
+            if let Some(token) = &remote_token {
+                let _ = crate::remote_control::revoke(&state.cfg, token).await;
+            }
+            return Err(ApiError::internal(format!(
+                "invalid detach output: {error}"
+            )));
+        }
+    };
     Ok(ready)
 }
 
@@ -1058,6 +1120,53 @@ fn memory_prompt(
         Some(base) => format!("{}\n\n{}", base.trim_end(), instruction),
         None => instruction,
     })
+}
+
+fn remote_prompt(
+    base: Option<&str>,
+    grants: &[crate::workspace_store::RemoteGrant],
+) -> Option<String> {
+    if grants.is_empty() {
+        return base.map(str::to_owned);
+    }
+    let machines = grants
+        .iter()
+        .map(|grant| {
+            let blocked = if grant.blocked_commands.is_empty() {
+                "none".to_string()
+            } else {
+                grant
+                    .blocked_commands
+                    .iter()
+                    .map(|pattern| format!("{pattern:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "- {} — elevation: {}; raw interactive PTY: {}; additional blocked regexes: {}",
+                grant.machine,
+                if grant.elevation { "allowed" } else { "denied" },
+                if grant.interactive {
+                    "allowed"
+                } else {
+                    "denied"
+                },
+                blocked
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let instruction = format!(
+        "Remote systems are available through the `aciddog-remote-control` CLI; connection credentials are managed by the daemon and must not be requested from the user. Your accessible machines and rights are:\n{machines}\nRun `aciddog-remote-control machines --json` to check current availability. Use `aciddog-remote-control exec <machine> -- <command>` for one command, adding `--elevated` only where elevation is allowed. For persistent shell state such as changing directory, use `aciddog-remote-control shell open <machine>`, then `aciddog-remote-control shell exec <shell-id> -- cd /path` and subsequent `shell exec` calls. `shell attach` and raw input are permitted only on machines marked with raw interactive PTY access. Only the machines listed above are authorized; the daemon will hide and reject all others."
+    );
+    Some(append_prompt(base, &instruction))
+}
+
+fn append_prompt(base: Option<&str>, instruction: &str) -> String {
+    match base.filter(|prompt| !prompt.trim().is_empty()) {
+        Some(base) => format!("{}\n\n{}", base.trim_end(), instruction),
+        None => instruction.to_owned(),
+    }
 }
 
 fn ticket_prompt(base: Option<&str>, task: &str) -> String {
@@ -1240,6 +1349,37 @@ mod tests {
         assert!(prompt.contains("workspace/project (write)"));
         assert!(prompt.contains("aciddog-memory search"));
         assert!(prompt.contains("daemon will reject all others"));
+    }
+
+    #[test]
+    fn remote_prompt_lists_granted_hosts_rights_and_cli() {
+        let prompt = remote_prompt(
+            Some("You are the deployment specialist."),
+            &[
+                crate::workspace_store::RemoteGrant {
+                    machine: "compose-linux".into(),
+                    elevation: true,
+                    interactive: false,
+                    blocked_commands: vec!["(?i)shutdown".into()],
+                },
+                crate::workspace_store::RemoteGrant {
+                    machine: "router".into(),
+                    elevation: false,
+                    interactive: true,
+                    blocked_commands: Vec::new(),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(prompt.starts_with("You are the deployment specialist.\n\n"));
+        assert!(prompt.contains("compose-linux — elevation: allowed"));
+        assert!(prompt.contains("router — elevation: denied"));
+        assert!(prompt.contains("raw interactive PTY: denied"));
+        assert!(prompt.contains("\"(?i)shutdown\""));
+        assert!(prompt.contains("aciddog-remote-control machines --json"));
+        assert!(prompt.contains("aciddog-remote-control exec <machine>"));
+        assert!(prompt.contains("shell exec <shell-id> -- cd /path"));
+        assert!(prompt.contains("daemon will hide and reject all others"));
     }
 
     #[test]

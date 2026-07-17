@@ -47,7 +47,15 @@ esac
 
 # web↔agent control channel + paste scratch dir (owned by overseer).
 mkdir -p /home/overseer/.webui/pastes || true
+mkdir -p /run/aciddog-remote || true
+mkdir -p /home/overseer/.config/aciddog-remote-control \
+    /home/overseer/.local/share/aciddog-remote-control \
+    /home/overseer/.local/state/aciddog-remote-control || true
 chown -R overseer:overseer /home/overseer/.webui || true
+chown overseer:overseer /run/aciddog-remote || true
+chown -R overseer:overseer /home/overseer/.config/aciddog-remote-control \
+    /home/overseer/.local/share/aciddog-remote-control \
+    /home/overseer/.local/state/aciddog-remote-control || true
 
 # Docker-outside-of-Docker: the bind-mounted host socket carries the host's
 # docker gid, which usually won't match the image's `docker` group. Make overseer

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["aciddog-run", "aciddog-pkg", "aciddog-subman", "aciddog-task", "aciddog-memory", "aciddog-merge", "aciddog-common", "aciddog-web/bridge"]
+members = ["aciddog-run", "aciddog-pkg", "aciddog-subman", "aciddog-task", "aciddog-memory", "aciddog-merge", "aciddog-common", "aciddog-remote-control", "aciddog-web/bridge"]
 
 [workspace.dependencies]
 # external crates, referenced by git (self-contained; lockfile pins the commit)
@@ -49,6 +49,9 @@ async-stream = "0.3"
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 base64 = "0.22"
+chacha20poly1305 = "0.10"
+snow = "0.10"
+tokio-tungstenite = "0.28"
 
 # NOTE: portable-pty is intentionally NOT hoisted — aicore needs 0.9, bridge 0.8.
 # A single workspace entry can't express both, and unifying would mean bumping the

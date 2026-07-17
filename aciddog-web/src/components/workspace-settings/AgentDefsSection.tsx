@@ -10,6 +10,7 @@ import {
   saveAgentDef,
   submanAccounts,
   workspaceAgents,
+  remoteControlCall,
 } from '../../api/client';
 import type {
   AgentDef,
@@ -18,6 +19,8 @@ import type {
   SubmanAccount,
   SystemPromptMode,
   VaultGrant,
+  RemoteGrant,
+  RemoteMachine,
 } from '../../api/types';
 import { PROVIDERS_FOR_HARNESS, TASK_HARNESSES } from '../../api/types';
 import {
@@ -43,6 +46,7 @@ interface DefEditor {
   subscription: string;
   vaults: VaultGrant[];
   disabledTools: string[];
+  remotes: RemoteGrant[];
   pinned: boolean;
   taskWorktree: boolean;
   mailbox: boolean;
@@ -64,6 +68,7 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
   const [saving, setSaving] = createSignal(false);
   const [harnessOptions, setHarnessOptions] = createSignal<string[]>(TASK_HARNESSES);
   const [availableVaults, setAvailableVaults] = createSignal<MemoryVault[]>([]);
+  const [availableRemotes, setAvailableRemotes] = createSignal<RemoteMachine[]>([]);
   // harness name → toggleable-tool catalog, from /api/pkg/harnesses.
   const [harnessTools, setHarnessTools] = createSignal<Record<string, HarnessTool[]>>({});
   // harness name → when its tool list was discovered (null = static table).
@@ -94,6 +99,9 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
           `Failed to load memory vaults: ${e instanceof Error ? e.message : String(e)}`,
         );
       });
+    void remoteControlCall<{ machines: RemoteMachine[] }>('machine.list')
+      .then((result) => setAvailableRemotes(result.machines.filter((machine) => machine.approved)))
+      .catch(() => setAvailableRemotes([]));
   });
   // Detected harnesses for the editor select; fall back to the static list.
   // Re-run after tool discovery so the checkboxes reflect the new catalog.
@@ -168,6 +176,7 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
             subscription: qualifySubscription(def.subscription ?? '', def.harness, accounts()),
             vaults: def.vaults ?? [],
             disabledTools: def.disabled_tools ?? [],
+            remotes: def.remotes ?? [],
             pinned: def.pinned,
             taskWorktree: def.task_worktree ?? true,
             mailbox: def.mailbox ?? true,
@@ -184,6 +193,7 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
             subscription: '',
             vaults: [],
             disabledTools: [],
+            remotes: [],
             pinned: false,
             taskWorktree: true,
             mailbox: true,
@@ -208,6 +218,7 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
           subscription: e.subscription || null,
           vaults: e.vaults,
           disabled_tools: e.disabledTools,
+          remotes: e.remotes,
           pinned: e.pinned,
           task_worktree: e.taskWorktree,
           mailbox: e.mailbox,
@@ -276,6 +287,9 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
             </Show>
             <Show when={def.disabled_tools?.length}>
               <Badge tone="warning">{def.disabled_tools!.length} tools off</Badge>
+            </Show>
+            <Show when={def.remotes?.length}>
+              <Badge tone="info">{def.remotes!.length} remote systems</Badge>
             </Show>
             <Show when={def.system_prompt}>
               <Badge tone={def.system_prompt_mode === 'replace' ? 'warning' : 'info'}>
@@ -535,6 +549,100 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
               </For>
             </fieldset>
             <fieldset class="agent-def-field">
+              <legend>Remote systems</legend>
+              <p class="ws-settings-hint">
+                Grants are scoped to this agent definition. Interactive PTY and elevation require
+                separate permission.
+              </p>
+              <Show
+                when={availableRemotes().length}
+                fallback={
+                  <p class="ws-settings-hint">No approved remote machines are registered.</p>
+                }
+              >
+                <For each={availableRemotes()}>
+                  {(machine) => {
+                    const grant = () => e().remotes.find((item) => item.machine === machine.name);
+                    const update = (change: Partial<RemoteGrant>) =>
+                      setEditor({
+                        ...e(),
+                        remotes: e().remotes.map((item) =>
+                          item.machine === machine.name ? { ...item, ...change } : item,
+                        ),
+                      });
+                    return (
+                      <div class="remote-grant-row">
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={!!grant()}
+                            disabled={saving()}
+                            onChange={(event) =>
+                              setEditor({
+                                ...e(),
+                                remotes: event.currentTarget.checked
+                                  ? [
+                                      ...e().remotes,
+                                      {
+                                        machine: machine.name,
+                                        elevation: false,
+                                        interactive: false,
+                                        blocked_commands: [],
+                                      },
+                                    ]
+                                  : e().remotes.filter((item) => item.machine !== machine.name),
+                              })
+                            }
+                          />
+                          <strong>{machine.display_name || machine.name}</strong>
+                          <Badge tone="neutral">{machine.kind}</Badge>
+                        </label>
+                        <Show when={grant()}>
+                          {(current) => (
+                            <div class="remote-grant-controls">
+                              <label>
+                                <input
+                                  type="checkbox"
+                                  checked={current().elevation}
+                                  onChange={(event) =>
+                                    update({ elevation: event.currentTarget.checked })
+                                  }
+                                />
+                                Elevation
+                              </label>
+                              <label>
+                                <input
+                                  type="checkbox"
+                                  checked={current().interactive}
+                                  onChange={(event) =>
+                                    update({ interactive: event.currentTarget.checked })
+                                  }
+                                />
+                                Raw interactive PTY
+                              </label>
+                              <textarea
+                                rows={2}
+                                placeholder="Additional blocked regexes, one per line"
+                                value={current().blocked_commands.join('\n')}
+                                onInput={(event) =>
+                                  update({
+                                    blocked_commands: event.currentTarget.value
+                                      .split('\n')
+                                      .map((value) => value.trim())
+                                      .filter(Boolean),
+                                  })
+                                }
+                              />
+                            </div>
+                          )}
+                        </Show>
+                      </div>
+                    );
+                  }}
+                </For>
+              </Show>
+            </fieldset>
+            <fieldset class="agent-def-field">
               <legend>
                 Tools
                 <Button
@@ -653,8 +761,8 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
               <span>
                 <strong>Give this agent a mailbox</strong>
                 <small>
-                  Mail can be addressed to it, and unread mail wakes an instance to read it.
-                  Without one it cannot be a column auto-assignment target.
+                  Mail can be addressed to it, and unread mail wakes an instance to read it. Without
+                  one it cannot be a column auto-assignment target.
                 </small>
               </span>
             </label>
@@ -669,8 +777,7 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
               <span>
                 <strong>Leader</strong>
                 <small>
-                  Show this agent in the workspace sidebar; clicking it opens its running
-                  instance.
+                  Show this agent in the workspace sidebar; clicking it opens its running instance.
                 </small>
               </span>
             </label>
