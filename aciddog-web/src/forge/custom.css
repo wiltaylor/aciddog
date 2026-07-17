@@ -4480,3 +4480,284 @@ body.pane-dragging .pane-frame-head {
 .remote-machine-row .fbadge {
   flex: 0 0 auto;
 }
+
+/* --- Code review (RepoView): review bar, comment panel, line commenting --- */
+/* The bar sits under the repo header while a review is active. */
+.review-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-1);
+  box-shadow: inset 2px 0 0 var(--accent);
+  font-size: 12px;
+}
+.review-bar-target {
+  color: var(--fg-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.review-bar-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-1);
+  font: inherit;
+  cursor: pointer;
+}
+.review-bar-count:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.review-bar-hint {
+  color: var(--warning-fg);
+}
+.review-bar-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 8px;
+}
+
+/* Collapsible comment list at the bottom of the repo view. */
+.review-panel {
+  flex: 0 0 auto;
+  max-height: 240px;
+  overflow: auto;
+  border-top: 1px solid var(--border);
+  background: var(--bg-0);
+}
+.review-panel-head {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+}
+.review-panel-close {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 4px;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+.review-panel-close:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.review-comment {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+  font-size: 12px;
+}
+.review-comment-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.review-comment-loc {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg-0);
+  font-size: 12px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.review-comment-loc:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.review-comment-actions {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 4px;
+}
+.review-comment-actions button {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 4px;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+.review-comment-actions button:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.review-comment-snippet {
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--bg-1);
+  color: var(--fg-2);
+  font-size: 11px;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.review-comment-body {
+  color: var(--fg-1);
+  white-space: pre-wrap;
+}
+
+/* Shared save/cancel row under comment textareas. */
+.review-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Inline editor strip under CodeView for a gutter-picked line. */
+.review-inline-editor {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-1);
+}
+.review-inline-target {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--fg-1);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.review-inline-snippet {
+  color: var(--fg-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Diff line commenting: reviewing mode reserves a lane on the left for the
+   hover "+"; commented lines carry an accent rail. */
+.diff-view.is-reviewing .diff-line {
+  position: relative;
+  padding-left: 28px;
+}
+.diff-line.has-comment {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.diff-comment-btn {
+  position: absolute;
+  left: 6px;
+  top: 2px;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--bg-0);
+  cursor: pointer;
+}
+.diff-line:hover .diff-comment-btn {
+  display: inline-flex;
+}
+.diff-comment-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px 10px 28px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-1);
+  font-family: var(--font-sans);
+  white-space: normal;
+}
+
+/* CodeView review gutter: hover "+" per line, dot on commented lines. */
+.cm-review-gutter {
+  cursor: pointer;
+}
+.cm-review-gutter .cm-gutterElement {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+}
+.cm-review-gutter .cm-review-add {
+  opacity: 0;
+  color: var(--accent);
+  font-weight: 600;
+}
+.cm-review-gutter .cm-gutterElement:hover .cm-review-add {
+  opacity: 1;
+}
+.cm-review-gutter .cm-review-mark {
+  color: var(--accent);
+  font-size: 8px;
+}
+
+/* Finish-review modal (taskman modal shell). */
+.review-finish-modal {
+  width: min(560px, calc(100vw - 32px));
+}
+.review-finish-summary {
+  font-size: 11px;
+  color: var(--fg-2);
+}
+.review-finish-tabs {
+  align-self: flex-start;
+}
+.review-ticket-list {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.review-ticket-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+  background: transparent;
+  color: var(--fg-1);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.review-ticket-row:last-child {
+  border-bottom: 0;
+}
+.review-ticket-row:hover {
+  background: var(--bg-1);
+  color: var(--fg-0);
+}
+.review-ticket-row.is-selected {
+  background: var(--accent-bg);
+  color: var(--fg-0);
+}
+.review-ticket-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.review-ticket-id {
+  margin-left: auto;
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--fg-3);
+}

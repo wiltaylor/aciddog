@@ -1,7 +1,17 @@
-import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js';
-import { ChevronRight, Folder, File as FileIcon, PanelLeft } from 'lucide-solid';
+import {
+  createEffect,
+  createMemo,
+  createSignal,
+  For,
+  on,
+  onCleanup,
+  onMount,
+  Show,
+} from 'solid-js';
+import { ChevronRight, Folder, File as FileIcon, PanelLeft, Plus } from 'lucide-solid';
+import { Button } from '@forge/ui';
 import { EditorView, basicSetup } from 'codemirror';
-import { keymap } from '@codemirror/view';
+import { gutter, GutterMarker, keymap } from '@codemirror/view';
 import { indentWithTab } from '@codemirror/commands';
 import { Compartment, EditorState } from '@codemirror/state';
 import { LanguageDescription } from '@codemirror/language';
@@ -10,6 +20,8 @@ import { languages } from '@codemirror/language-data';
 import { forgeTheme } from './codemirror-theme';
 import { fsList, fsRead, gitDiff, gitStatus } from '../api/client';
 import type { FsRead, GitStatus } from '../api/types';
+import type { ReviewComment, ReviewSide } from '../state/review';
+import { annotateDiffLines, type AnnotatedDiffLine } from './diffLines';
 import { deviconClass, fallbackLanguageName } from './filetypes';
 
 // A Files tab: expandable tree + read-only code viewer, with an all-files mode
@@ -248,10 +260,52 @@ export function FileTypeIcon(props: { name: string }) {
 /* ----------------------------- code viewer ------------------------------ */
 // Exported for reuse by the workspace repo browser (RepoView).
 
-export function CodeView(props: { content: string; filename: string }) {
+// Optional review mode for CodeView: an extra clickable gutter. Clicking any
+// line calls `onPick` (the host opens its comment editor); lines in `lines()`
+// get a marker dot instead of the hover "+".
+export interface CodeReviewProps {
+  lines: () => Set<number>;
+  onPick: (line: number, text: string) => void;
+}
+
+class ReviewGutterMarker extends GutterMarker {
+  constructor(
+    readonly cls: string,
+    readonly glyph: string,
+  ) {
+    super();
+  }
+  override elementClass = '';
+  override toDOM(): Node {
+    const el = document.createElement('span');
+    el.className = this.cls;
+    el.textContent = this.glyph;
+    return el;
+  }
+}
+
+function reviewGutter(commented: Set<number>, onPick: (line: number, text: string) => void) {
+  const mark = new ReviewGutterMarker('cm-review-mark', '●');
+  const add = new ReviewGutterMarker('cm-review-add', '+');
+  return gutter({
+    class: 'cm-review-gutter',
+    lineMarker: (view, block) =>
+      commented.has(view.state.doc.lineAt(block.from).number) ? mark : add,
+    domEventHandlers: {
+      mousedown: (view, block) => {
+        const line = view.state.doc.lineAt(block.from);
+        onPick(line.number, line.text);
+        return true;
+      },
+    },
+  });
+}
+
+export function CodeView(props: { content: string; filename: string; review?: CodeReviewProps }) {
   let host: HTMLDivElement | undefined;
   let view: EditorView | undefined;
   const lang = new Compartment();
+  const review = new Compartment();
 
   onMount(() => {
     if (!host) return;
@@ -265,6 +319,7 @@ export function CodeView(props: { content: string; filename: string }) {
         EditorState.readOnly.of(true),
         EditorView.lineWrapping,
         lang.of([]),
+        review.of([]),
       ],
     });
   });
@@ -274,6 +329,20 @@ export function CodeView(props: { content: string; filename: string }) {
   createEffect(() => {
     const content = props.content;
     if (view) view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: content } });
+  });
+
+  // Mount/refresh the review gutter. Rebuilt whenever the commented-line set
+  // changes — reconfiguring the compartment forces the gutter to re-render
+  // its markers (comment mutations happen outside CodeMirror's own updates).
+  createEffect(() => {
+    const r = props.review;
+    const commented = r ? new Set(r.lines()) : null;
+    if (!view) return;
+    view.dispatch({
+      effects: review.reconfigure(
+        r && commented ? reviewGutter(commented, (line, text) => r.onPick(line, text)) : [],
+      ),
+    });
   });
 
   // Load + apply the language for the current filename (lazy, code-split).
@@ -396,33 +465,112 @@ export function GitList(props: {
   );
 }
 
-export function DiffView(props: { text: string; path: string | null }) {
-  const lines = () => (props.text ? props.text.split('\n') : []);
+// Optional review mode for DiffView: hovering a hunk line shows a "+" that
+// opens an inline comment editor under it; `comments()` marks already
+// commented lines.
+export interface DiffReviewProps {
+  comments: () => ReviewComment[];
+  onAdd: (comment: { line: number; side: ReviewSide; snippet: string; body: string }) => void;
+}
+
+// Where a comment on a rendered diff line anchors: added lines use the
+// post-change numbering, removed lines the pre-change numbering, context
+// lines the file itself. Hunk/meta lines aren't commentable.
+export function diffAnchor(l: AnnotatedDiffLine): { line: number; side: ReviewSide } | null {
+  if (l.kind === 'add' && l.newLine != null) return { line: l.newLine, side: 'add' };
+  if (l.kind === 'del' && l.oldLine != null) return { line: l.oldLine, side: 'del' };
+  if (l.kind === 'ctx' && l.newLine != null) return { line: l.newLine, side: 'file' };
+  return null;
+}
+
+export function DiffView(props: { text: string; path: string | null; review?: DiffReviewProps }) {
+  const lines = createMemo(() => annotateDiffLines(props.text));
+  const [editing, setEditing] = createSignal<number | null>(null);
+  const [draft, setDraft] = createSignal('');
+
+  // A new file (or reloaded diff) invalidates the open editor's line index.
+  createEffect(
+    on(
+      () => [props.path, props.text],
+      () => {
+        setEditing(null);
+        setDraft('');
+      },
+      { defer: true },
+    ),
+  );
+
+  const hasComment = (l: AnnotatedDiffLine): boolean => {
+    if (!props.review) return false;
+    const anchor = diffAnchor(l);
+    if (!anchor) return false;
+    return props.review.comments().some((c) => c.side === anchor.side && c.line === anchor.line);
+  };
+
+  const save = (l: AnnotatedDiffLine) => {
+    const anchor = diffAnchor(l);
+    const body = draft().trim();
+    if (!anchor || !body || !props.review) return;
+    // Strip the leading +/-/space diff marker — the snippet is the code line.
+    props.review.onAdd({ ...anchor, snippet: l.text.slice(1), body });
+    setEditing(null);
+    setDraft('');
+  };
+
   return (
     <Show when={props.path} fallback={<div class="files-empty">Select a changed file.</div>}>
-      <pre class="diff-view">
-        <For each={lines()}>{(l) => <div class={`diff-line ${diffClass(l)}`}>{l || ' '}</div>}</For>
+      <pre class="diff-view" classList={{ 'is-reviewing': !!props.review }}>
+        <For each={lines()}>
+          {(l, i) => (
+            <>
+              <div class={`diff-line ${l.kind}`} classList={{ 'has-comment': hasComment(l) }}>
+                {l.text || ' '}
+                <Show when={props.review && diffAnchor(l)}>
+                  <button
+                    type="button"
+                    class="diff-comment-btn"
+                    title="Comment on this line"
+                    onClick={() => {
+                      setEditing(i());
+                      setDraft('');
+                    }}
+                  >
+                    <Plus size={12} strokeWidth={2} />
+                  </button>
+                </Show>
+              </div>
+              <Show when={editing() === i()}>
+                <div class="diff-comment-editor">
+                  <textarea
+                    class="task-textarea"
+                    rows={3}
+                    placeholder={`Comment on line ${diffAnchor(l)?.line}…`}
+                    value={draft()}
+                    onInput={(e) => setDraft(e.currentTarget.value)}
+                    onKeyDown={(e) => e.key === 'Escape' && setEditing(null)}
+                    ref={(el) => setTimeout(() => el.focus())}
+                  />
+                  <div class="review-editor-actions">
+                    <Button size="sm" variant="ghost" onClick={() => setEditing(null)}>
+                      Cancel
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={!draft().trim()}
+                      onClick={() => save(l)}
+                    >
+                      Add comment
+                    </Button>
+                  </div>
+                </div>
+              </Show>
+            </>
+          )}
+        </For>
       </pre>
     </Show>
   );
-}
-
-function diffClass(l: string): string {
-  if (l.startsWith('@@')) return 'hunk';
-  if (l.startsWith('+++') || l.startsWith('---')) return 'meta';
-  if (l.startsWith('+')) return 'add';
-  if (l.startsWith('-')) return 'del';
-  if (
-    l.startsWith('diff ') ||
-    l.startsWith('index ') ||
-    l.startsWith('new file') ||
-    l.startsWith('deleted file') ||
-    l.startsWith('rename ') ||
-    l.startsWith('similarity ')
-  ) {
-    return 'meta';
-  }
-  return 'ctx';
 }
 
 /* -------------------------------- utils --------------------------------- */
