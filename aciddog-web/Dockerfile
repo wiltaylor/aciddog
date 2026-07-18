@@ -38,6 +38,12 @@ RUN pnpm build               # -> dist/ (embedded into the bridge below)
 # glibc provides them; Bookworm's does not, causing aciddog-memory to fail at
 # the final link step. The Fedora runtime is newer still and remains compatible.
 FROM rust:1-trixie AS bridge
+# cargo-zigbuild (pinned; the PyPI wheel bundles the zig toolchain) cross-builds
+# the static musl endpoint binaries for both x86_64 and aarch64 below.
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pip \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --break-system-packages cargo-zigbuild==0.23.0 \
+    && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 COPY --from=forge . /work/forge
 WORKDIR /work/aciddog
 COPY Cargo.toml Cargo.lock ./
@@ -71,6 +77,11 @@ RUN cargo build --release -p aciddog-bridge --bin aciddog-bridge --bin webui \
     && cargo build --release -p aciddog-env --bin aciddog-env \
     && cargo build --release -p aciddog-model --bin aciddog-model \
     && cargo build --release -p aciddog-cli --bin aciddog
+# Static musl endpoint binaries for both arches, served by the bridge's
+# pairing-code-gated download route (cross artifacts land in
+# target/<triple>/release/ — no clash with the native build above).
+RUN cargo zigbuild --release -p aciddog-remote-control --bin aciddog-remote-control \
+      --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
 
 # ---- runtime ----
 # Pinned by release (not :latest) so rebuilds are reproducible-ish. The
@@ -152,6 +163,13 @@ COPY --from=bridge /work/aciddog/target/release/aciddog-remote-control /usr/loca
 COPY --from=bridge /work/aciddog/target/release/aciddog-env /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-model /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog /usr/local/bin/
+
+# Per-arch static endpoint binaries for onboarding remote machines, served by
+# GET /api/remote-control/endpoint-binary/{arch} (HERDR_WEB_ENDPOINT_BIN_DIR).
+COPY --from=bridge /work/aciddog/target/x86_64-unknown-linux-musl/release/aciddog-remote-control \
+      /usr/local/share/aciddog/endpoint/x86_64/aciddog-remote-control
+COPY --from=bridge /work/aciddog/target/aarch64-unknown-linux-musl/release/aciddog-remote-control \
+      /usr/local/share/aciddog/endpoint/aarch64/aciddog-remote-control
 
 # Make `webui open` the default browser: anything that shells out to xdg-open /
 # $BROWSER / www-browser to open a URL lands in a web tab. /usr/local/bin is

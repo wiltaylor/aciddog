@@ -86,7 +86,12 @@ env prefix is a legacy naming choice).
     verified, filtered delivery becomes task-daemon mail (`from: "system"`) to
     the `to` mailbox — the definition name is resolved to its agent id via
     `agent.list {workspace}` at delivery time, and the existing mail
-    machinery (idle injection, mail-worker spawn, mailbox scripts) responds. Error responses use the forge envelope
+    machinery (idle injection, mail-worker spawn, mailbox scripts) responds.
+    `GET /api/remote-control/endpoint-binary/{arch}?code=` is the other
+    deliberate exception: it streams the per-arch static endpoint binary
+    (from `HERDR_WEB_ENDPOINT_BIN_DIR`, default
+    `/usr/local/share/aciddog/endpoint`) to machines being onboarded, gated
+    on a live pairing code (`pair.check`, non-consuming) instead of a JWT. Error responses use the forge envelope
     (`{ok:false, error}`); success bodies are plain JSON with no `ok` key
     (`@forge/client` returns them raw).
   - Config from env only (`.env.example`): forge's `FORGE_JWT_SECRET`/

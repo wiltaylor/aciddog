@@ -1287,6 +1287,7 @@ body.pane-dragging .pane-frame-head {
 .remote-grant-row { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-2) 0; border-top: 1px solid var(--border); }
 .remote-grant-controls { padding-left: 24px; align-items: flex-start; }
 .remote-grant-controls textarea { flex: 1; resize: vertical; }
+.remote-install-output { margin: 0; padding: var(--sp-2); background: var(--bg-0); border-radius: var(--r-sm); color: var(--text-2); font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow-y: auto; }
 
 /* Remote transcript viewer: a compact session recorder, not a raw file dump. */
 .remote-transcript-modal {

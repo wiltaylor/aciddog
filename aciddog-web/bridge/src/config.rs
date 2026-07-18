@@ -63,6 +63,10 @@ pub struct Config {
     pub remote_sock: PathBuf,
     pub remote_admin_token: PathBuf,
     pub remote_native_url: String,
+    /// Per-arch static endpoint binaries served by the pairing-code-gated
+    /// download route (`<dir>/{x86_64,aarch64}/aciddog-remote-control`).
+    /// Override: HERDR_WEB_ENDPOINT_BIN_DIR.
+    pub endpoint_bin_dir: PathBuf,
     /// aciddog-env (ephemeral environments) daemon socket and admin token.
     pub env_sock: PathBuf,
     pub env_admin_token: PathBuf,
@@ -240,6 +244,10 @@ impl Config {
                     .join("aciddog-remote-control/admin.token"),
             },
             remote_native_url: env_or("ACIDDOG_REMOTE_NATIVE_URL", "ws://127.0.0.1:8791"),
+            endpoint_bin_dir: PathBuf::from(env_or(
+                "HERDR_WEB_ENDPOINT_BIN_DIR",
+                "/usr/local/share/aciddog/endpoint",
+            )),
             env_sock: env_socket_path(),
             env_admin_token: match std::env::var("ACIDDOG_ENV_ADMIN_TOKEN_FILE") {
                 Ok(path) if !path.trim().is_empty() => PathBuf::from(path),

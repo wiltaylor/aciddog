@@ -41,6 +41,7 @@ pub fn run(dirs: Dirs, command: EndpointCommand) -> Result<()> {
             addr,
             elevation_helper,
         } => rt.block_on(listen(&dirs, &addr, elevation_helper)),
+        EndpointCommand::InstallService => install_service(),
         EndpointCommand::Info => {
             let (private, public) = endpoint_keys(&dirs)?;
             let _ = private;
@@ -76,6 +77,115 @@ fn load_config(dirs: &Dirs) -> Result<EndpointConfig> {
 }
 fn save_config(dirs: &Dirs, cfg: &EndpointConfig) -> Result<()> {
     crypto::write_private(&dirs.endpoint_config(), &serde_json::to_vec_pretty(cfg)?)
+}
+
+const SERVICE_NAME: &str = "aciddog-endpoint.service";
+
+/// Render the systemd unit for a persistent `endpoint connect`. Pure so the
+/// content is unit-testable. `run_as` adds a `User=` line: a system unit
+/// installed via sudo must still connect as the invoking user, whose home
+/// holds the pairing config.
+fn systemd_unit(exec: &str, run_as: Option<&str>, system_scope: bool) -> String {
+    let mut unit = String::from(
+        "[Unit]\nDescription=aciddog remote-control endpoint\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\n",
+    );
+    if let Some(user) = run_as {
+        unit.push_str(&format!("User={user}\n"));
+    }
+    unit.push_str(&format!(
+        "ExecStart={exec} endpoint connect\nRestart=always\nRestartSec=3\n\n[Install]\nWantedBy={}\n",
+        if system_scope {
+            "multi-user.target"
+        } else {
+            "default.target"
+        }
+    ));
+    unit
+}
+
+#[cfg(unix)]
+fn install_service() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let system_scope = unsafe { libc::geteuid() } == 0;
+    let exe = std::env::current_exe().context("resolve the current executable")?;
+    let (bin_dir, unit_path) = if system_scope {
+        (
+            std::path::PathBuf::from("/usr/local/bin"),
+            std::path::PathBuf::from("/etc/systemd/system").join(SERVICE_NAME),
+        )
+    } else {
+        let home = dirs::home_dir().context("no home directory")?;
+        (
+            home.join(".local/bin"),
+            home.join(".config/systemd/user").join(SERVICE_NAME),
+        )
+    };
+    std::fs::create_dir_all(&bin_dir).with_context(|| format!("create {}", bin_dir.display()))?;
+    let dest = bin_dir.join("aciddog-remote-control");
+    if std::fs::canonicalize(&exe).ok() != std::fs::canonicalize(&dest).ok() {
+        // Unlink first: copying over a running binary fails with ETXTBSY.
+        let _ = std::fs::remove_file(&dest);
+        std::fs::copy(&exe, &dest)
+            .with_context(|| format!("copy {} to {}", exe.display(), dest.display()))?;
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+    }
+    println!("installed binary at {}", dest.display());
+    if !std::path::Path::new("/run/systemd/system").exists() {
+        bail!(
+            "systemd is not running on this host; the binary is installed at {} — run `{} endpoint connect` under your own supervisor",
+            dest.display(),
+            dest.display()
+        )
+    }
+    let run_as = if system_scope {
+        std::env::var("SUDO_USER")
+            .ok()
+            .filter(|user| !user.is_empty() && user != "root")
+    } else {
+        None
+    };
+    let unit = systemd_unit(&dest.display().to_string(), run_as.as_deref(), system_scope);
+    if let Some(parent) = unit_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&unit_path, unit).with_context(|| format!("write {}", unit_path.display()))?;
+    let scope_args: &[&str] = if system_scope { &[] } else { &["--user"] };
+    systemctl(scope_args, &["daemon-reload"])?;
+    systemctl(scope_args, &["enable", "--now", SERVICE_NAME])?;
+    println!(
+        "enabled {SERVICE_NAME} ({} scope)",
+        if system_scope { "system" } else { "user" }
+    );
+    if !system_scope {
+        println!(
+            "hint: run `loginctl enable-linger $USER` so the user service starts at boot without a login session"
+        );
+    }
+    Ok(())
+}
+#[cfg(windows)]
+fn install_service() -> Result<()> {
+    bail!(
+        "endpoint install-service requires a systemd host; on Windows run `endpoint connect` under a service manager of your choice"
+    )
+}
+
+#[cfg(unix)]
+fn systemctl(scope: &[&str], args: &[&str]) -> Result<()> {
+    let output = std::process::Command::new("systemctl")
+        .args(scope)
+        .args(args)
+        .output()
+        .context("run systemctl (is systemd installed?)")?;
+    if !output.status.success() {
+        bail!(
+            "systemctl {} {} failed: {}",
+            scope.join(" "),
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+    }
+    Ok(())
 }
 
 async fn pair(dirs: &Dirs, encoded: &str, name: &str) -> Result<()> {
@@ -342,4 +452,30 @@ where
         }
     }
     bail!("connection ended")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::systemd_unit;
+
+    #[test]
+    fn systemd_unit_covers_system_and_user_scopes() {
+        let system = systemd_unit("/usr/local/bin/aciddog-remote-control", None, true);
+        assert!(
+            system.contains("ExecStart=/usr/local/bin/aciddog-remote-control endpoint connect")
+        );
+        assert!(system.contains("Restart=always"));
+        assert!(system.contains("After=network-online.target"));
+        assert!(system.contains("WantedBy=multi-user.target"));
+        assert!(!system.contains("User="));
+
+        let user = systemd_unit("/home/kim/.local/bin/aciddog-remote-control", None, false);
+        assert!(user.contains("WantedBy=default.target"));
+
+        let sudo = systemd_unit("/usr/local/bin/aciddog-remote-control", Some("kim"), true);
+        assert!(
+            sudo.contains("User=kim\n"),
+            "sudo installs must run the service as the invoking user"
+        );
+    }
 }

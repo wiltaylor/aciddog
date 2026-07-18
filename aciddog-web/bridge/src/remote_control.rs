@@ -1,12 +1,15 @@
 use anyhow::{Context, Result};
 use axum::{
+    body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        Path, Query, State,
     },
-    response::Response,
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
+use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -185,6 +188,176 @@ pub async fn admin_call(
         .map_err(|e| ApiError::internal(format!("remote control: {e:#}")))
 }
 
+/// The URL external machines can reach this bridge on: the public tunnel URL
+/// when one is running, else the bind address (fine on a LAN bind).
+async fn public_base_url(cfg: &Config) -> String {
+    if let Ok(url) = tokio::fs::read_to_string(&cfg.tunnel_url_file).await {
+        let url = url.trim();
+        if !url.is_empty() {
+            return url.trim_end_matches('/').to_string();
+        }
+    }
+    format!("http://{}", cfg.addr)
+}
+
+/// The pairing relay URL native endpoints dial, derived from the same base
+/// (mirrors how the UI builds it from `window.location.origin`).
+fn pairing_ws_url(base: &str) -> String {
+    if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}/api/remote-control/connect")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}/api/remote-control/connect")
+    } else {
+        format!("ws://{base}/api/remote-control/connect")
+    }
+}
+
+/// Canonical on-disk arch directory for a `uname -m`-style value.
+fn normalize_arch(value: &str) -> Option<&'static str> {
+    match value.trim() {
+        "x86_64" | "amd64" => Some("x86_64"),
+        "aarch64" | "arm64" => Some("aarch64"),
+        _ => None,
+    }
+}
+
+/// Decode a pairing code (base64url JSON, `aciddog-remote-control`'s
+/// `PairCode`) and return its single-use token after a local expiry check.
+fn pairing_code_token(code: &str) -> Result<String> {
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(code.trim())
+        .context("pairing code is not base64url")?;
+    let value: Value = serde_json::from_slice(&bytes).context("pairing code is not JSON")?;
+    let expires_at = value["expires_at"]
+        .as_i64()
+        .context("malformed pairing code")?;
+    if expires_at < chrono::Utc::now().timestamp() {
+        anyhow::bail!("pairing code expired")
+    }
+    value["token"]
+        .as_str()
+        .map(str::to_owned)
+        .context("malformed pairing code")
+}
+
+#[derive(Deserialize)]
+pub struct EndpointBinaryQuery {
+    #[serde(default)]
+    code: String,
+}
+
+/// `GET /api/remote-control/endpoint-binary/{arch}?code=<pairing-code>` —
+/// mounted OUTSIDE `AuthUser` (webhook precedent): the caller is `curl` on a
+/// machine being onboarded, which cannot hold a forge JWT. It is gated on a
+/// live pairing code instead — single-use, 10-minute, unguessable — validated
+/// without consuming it via the daemon's `pair.check` (the subsequent
+/// `endpoint pair` consumes it).
+pub async fn endpoint_binary(
+    Path(arch): Path<String>,
+    Query(query): Query<EndpointBinaryQuery>,
+    State(state): State<AppState>,
+) -> Response {
+    let Some(arch) = normalize_arch(&arch) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "unsupported architecture (expected x86_64/amd64 or aarch64/arm64)",
+        )
+            .into_response();
+    };
+    let token = match pairing_code_token(&query.code) {
+        Ok(token) => token,
+        Err(error) => {
+            tracing::warn!("endpoint-binary download rejected: {error:#}");
+            return (StatusCode::FORBIDDEN, "invalid pairing code").into_response();
+        }
+    };
+    if let Err(error) = call(&state.cfg, "pair.check", json!({"token": token})).await {
+        tracing::warn!("endpoint-binary download rejected: {error:#}");
+        return (StatusCode::FORBIDDEN, "invalid pairing code").into_response();
+    }
+    let path = state
+        .cfg
+        .endpoint_bin_dir
+        .join(arch)
+        .join("aciddog-remote-control");
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(_) => {
+            return (
+                StatusCode::NOT_FOUND,
+                "endpoint binaries not installed; build with `just aciddog-remote-control endpoint-cross-build`",
+            )
+                .into_response();
+        }
+    };
+    let size = file.metadata().await.ok().map(|meta| meta.len());
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"aciddog-remote-control\"",
+        );
+    if let Some(size) = size {
+        response = response.header(header::CONTENT_LENGTH, size);
+    }
+    response
+        .body(Body::from_stream(tokio_util::io::ReaderStream::new(file)))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Deserialize)]
+pub struct InstallSshReq {
+    host: String,
+    #[serde(default)]
+    port: Option<u16>,
+    username: String,
+    password: String,
+    host_key: String,
+    name: String,
+}
+
+/// `POST /api/remote-control/endpoint/install-ssh` — a dedicated
+/// authenticated route rather than a passthrough method: the SSH password
+/// must never transit the generic `/api/remote-control/call` surface. The
+/// bridge mints the pairing code itself (with its externally reachable relay
+/// URL), derives the download URL from the same base, and hands off to the
+/// daemon's `endpoint.install_ssh` (askpass keeps the password out of argv).
+pub async fn install_ssh(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<InstallSshReq>,
+) -> Result<Json<Value>, ApiError> {
+    let base = public_base_url(&state.cfg).await;
+    let pair = call(
+        &state.cfg,
+        "pair.create",
+        json!({"url": pairing_ws_url(&base)}),
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("remote control: {e:#}")))?;
+    let code = pair["code"]
+        .as_str()
+        .ok_or_else(|| ApiError::internal("pair.create returned no code"))?;
+    let result = call(
+        &state.cfg,
+        "endpoint.install_ssh",
+        json!({
+            "host": req.host,
+            "port": req.port.unwrap_or(22),
+            "username": req.username,
+            "password": req.password,
+            "host_key": req.host_key,
+            "name": req.name,
+            "download_url": format!("{base}/api/remote-control/endpoint-binary"),
+            "code": code,
+        }),
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("remote control: {e:#}")))?;
+    Ok(Json(result))
+}
+
 /// Public opaque WebSocket relay. Authentication happens inside the Noise
 /// handshake at the remote-control daemon; this route never interprets frames.
 pub async fn reverse_ws(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
@@ -230,4 +403,52 @@ async fn relay(browser: WebSocket, url: String) {
         }
     };
     tokio::select! {_=a=>{},_=b=>{}}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arch_normalization_accepts_uname_aliases() {
+        assert_eq!(normalize_arch("x86_64"), Some("x86_64"));
+        assert_eq!(normalize_arch("amd64"), Some("x86_64"));
+        assert_eq!(normalize_arch("aarch64"), Some("aarch64"));
+        assert_eq!(normalize_arch("arm64"), Some("aarch64"));
+        assert_eq!(normalize_arch(" aarch64\n"), Some("aarch64"));
+        assert_eq!(normalize_arch("riscv64"), None);
+        assert_eq!(normalize_arch(""), None);
+    }
+
+    #[test]
+    fn pairing_code_token_decodes_and_checks_expiry() {
+        let encode = |value: &Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(value).unwrap())
+        };
+        let now = chrono::Utc::now().timestamp();
+        let valid = encode(&json!({
+            "url": "ws://h/api/remote-control/connect",
+            "public_key": "pk",
+            "token": "the-token",
+            "expires_at": now + 600,
+        }));
+        assert_eq!(pairing_code_token(&valid).unwrap(), "the-token");
+        let expired = encode(&json!({"token": "t", "expires_at": now - 1}));
+        assert!(pairing_code_token(&expired).is_err());
+        assert!(pairing_code_token("not-base64-json!!").is_err());
+        assert!(pairing_code_token("").is_err());
+    }
+
+    #[test]
+    fn pairing_ws_url_follows_the_base_scheme() {
+        assert_eq!(
+            pairing_ws_url("https://forge.example"),
+            "wss://forge.example/api/remote-control/connect"
+        );
+        assert_eq!(
+            pairing_ws_url("http://127.0.0.1:8787"),
+            "ws://127.0.0.1:8787/api/remote-control/connect"
+        );
+    }
 }

@@ -31,6 +31,43 @@ For networks where aciddog must initiate the connection, pair once, then run
 `endpoint listen --addr 0.0.0.0:8791` remotely and use **Connect out** in the
 machine row.
 
+## Onboarding a new machine
+
+The bridge serves per-arch **static musl endpoint binaries** (x86_64 and
+aarch64 — e.g. a DGX Spark) at
+`GET /api/remote-control/endpoint-binary/{arch}?code=<pairing-code>`. The
+route is gated on a live pairing code (checked without consuming it), so the
+one-liner the UI shows next to a fresh pairing code works on a machine with
+nothing but `curl`:
+
+```sh
+sh -c 'curl -fsSL "https://<bridge>/api/remote-control/endpoint-binary/$(uname -m)?code=<CODE>" \
+  -o aciddog-remote-control && chmod +x aciddog-remote-control \
+  && ./aciddog-remote-control endpoint pair "<CODE>" --name "$(hostname)" \
+  && sudo ./aciddog-remote-control endpoint install-service'
+```
+
+`endpoint install-service` copies the running binary to a stable path
+(`/usr/local/bin` as root, else `~/.local/bin`), writes a systemd unit that
+runs `endpoint connect` with `Restart=always`, and enables it immediately.
+Run it under `sudo` for a system service (the unit still connects as the
+invoking user, whose home holds the pairing config), or without for a user
+service (then `loginctl enable-linger` keeps it running without a login
+session). Without systemd it leaves the copied binary in place and tells you
+to run `endpoint connect` under your own supervisor.
+
+The web UI can also **push-install over SSH**: given a host, username and
+password (plus a probed-and-confirmed host key), the daemon opens a one-shot
+SSH session, runs the same download → pair → install-service flow remotely,
+and auto-approves the endpoint. The password is passed via `SSH_ASKPASS`,
+never argv, and is not stored.
+
+The per-arch binaries are built with `cargo-zigbuild`
+(`just aciddog-remote-control endpoint-cross-build` in dev; the aciddog-web
+Docker build produces and ships them at
+`/usr/local/share/aciddog/endpoint/{x86_64,aarch64}/`, override the directory
+with `HERDR_WEB_ENDPOINT_BIN_DIR`).
+
 ## Agent CLI
 
 The bridge injects an opaque `ACIDDOG_REMOTE_TOKEN` only into agent definitions

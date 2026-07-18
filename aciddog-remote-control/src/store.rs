@@ -77,6 +77,24 @@ impl Store {
         )?;
         Ok((token, expires))
     }
+    /// Validate a pairing token without consuming it (the bridge's
+    /// endpoint-binary download route checks the code before serving bytes;
+    /// `endpoint pair` still consumes it afterwards).
+    pub fn check_pairing(&self, token: &str) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let found: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT expires_at FROM pairings WHERE token_hash=? AND expires_at>=?",
+                params![token_hash(token), now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.is_none() {
+            bail!("pairing code is invalid, expired, or already used")
+        }
+        Ok(())
+    }
     pub fn consume_pairing(&self, token: &str) -> Result<()> {
         let now = Utc::now().timestamp();
         let changed = self.db.execute(
@@ -376,6 +394,21 @@ mod tests {
         )
         .unwrap();
         (temp, store)
+    }
+
+    #[test]
+    fn check_pairing_validates_without_consuming() {
+        let (_temp, store) = store();
+        let (token, _) = store.create_pairing().unwrap();
+        // Checking is repeatable — it must not burn the single-use token.
+        store.check_pairing(&token).unwrap();
+        store.check_pairing(&token).unwrap();
+        assert!(store.check_pairing("garbage-token").is_err());
+        store.consume_pairing(&token).unwrap();
+        assert!(
+            store.check_pairing(&token).is_err(),
+            "a consumed token must no longer validate"
+        );
     }
 
     #[test]

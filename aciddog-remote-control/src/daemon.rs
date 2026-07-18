@@ -472,9 +472,47 @@ impl Shared {
                 };
                 json!({"code":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code)?),"expires_at":expires_at,"fingerprint":crypto::fingerprint(&self.daemon_public)})
             }
+            // Non-consuming validation for the bridge's endpoint-binary
+            // download route; `endpoint pair` still consumes the token.
+            "pair.check" => {
+                self.store
+                    .lock()
+                    .unwrap()
+                    .check_pairing(strp(p, "token")?)?;
+                json!({"ok":true})
+            }
             "pair.approve" => {
                 self.store.lock().unwrap().approve(strp(p, "machine")?)?;
                 json!({"approved":true})
+            }
+            // One-shot SSH push-install of a native endpoint: download the
+            // binary from the bridge, pair, install the systemd service, and
+            // auto-approve the endpoint on success. The password only ever
+            // reaches ssh through the askpass env — never argv, never logs.
+            "endpoint.install_ssh" => {
+                let request = SshInstallRequest {
+                    host: strp(p, "host")?.into(),
+                    port: p.get("port").and_then(Value::as_u64).unwrap_or(22) as u16,
+                    username: strp(p, "username")?.into(),
+                    password: strp(p, "password")?.into(),
+                    host_key: strp(p, "host_key")?.into(),
+                    name: strp(p, "name")?.into(),
+                    download_url: strp(p, "download_url")?.into(),
+                    code: strp(p, "code")?.into(),
+                    service: p.get("service").and_then(Value::as_bool).unwrap_or(true),
+                };
+                if !crate::model::valid_slug(&request.name) {
+                    bail!("machine name must be a kebab-case slug")
+                }
+                validate_host_key(&request.host_key)?;
+                let name = request.name.clone();
+                let outcome =
+                    tokio::task::block_in_place(|| run_ssh_install(&self.dirs, &request))?;
+                if outcome.paired {
+                    self.store.lock().unwrap().approve(&name)?;
+                    self.changed.notify_waiters();
+                }
+                json!({"paired":outcome.paired,"output_tail":outcome.tail})
             }
             "machine.list" => json!({"machines":self.machine_list()?}),
             "machine.delete" => {
@@ -1255,6 +1293,157 @@ fn prepare_askpass(
     ]);
     Ok(())
 }
+struct SshInstallRequest {
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    host_key: String,
+    name: String,
+    download_url: String,
+    code: String,
+    service: bool,
+}
+struct SshInstallOutcome {
+    paired: bool,
+    tail: String,
+}
+/// Printed by `endpoint pair` on success; the install run greps for it so a
+/// late `install-service` failure still reports (and approves) the pairing.
+const PAIRED_MARKER: &str = "paired endpoint";
+const SSH_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The script piped to `sh -s` on the target machine (stdin, so neither the
+/// pairing code nor anything else lands in the local ssh argv).
+fn install_script(download_url: &str, code: &str, name: &str, service: bool) -> String {
+    let url = format!(
+        "{}/$(uname -m)?code={}",
+        download_url.trim_end_matches('/'),
+        code
+    );
+    let mut script = format!(
+        "set -eu\ndir=$(mktemp -d)\ncd \"$dir\"\ncurl -fsSL \"{url}\" -o aciddog-remote-control\nchmod +x aciddog-remote-control\n./aciddog-remote-control endpoint pair {} --name {}\n",
+        shell_quote(code),
+        shell_quote(name),
+    );
+    if service {
+        // Prefer a system service (passwordless sudo); fall back to a user
+        // service otherwise. install-service prints which scope it used.
+        script.push_str(
+            "sudo -n ./aciddog-remote-control endpoint install-service || ./aciddog-remote-control endpoint install-service\n",
+        );
+    }
+    script
+}
+
+/// One-shot ssh run of the install script under a hard timeout. Blocking
+/// (call via the blocking pool). The combined output is captured, bounded,
+/// and password-redacted before it goes anywhere.
+fn run_ssh_install(dirs: &Dirs, request: &SshInstallRequest) -> Result<SshInstallOutcome> {
+    use std::io::Read as _;
+    let dir = dirs
+        .runtime
+        .join(format!("install-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    let result = (|| {
+        let known = dir.join("known_hosts");
+        let host_entry = if request.port == 22 {
+            request.host.clone()
+        } else {
+            format!("[{}]:{}", request.host, request.port)
+        };
+        crypto::write_private(
+            &known,
+            format!("{host_entry} {}\n", request.host_key).as_bytes(),
+        )?;
+        let mut env = Vec::new();
+        prepare_askpass(&dir, &mut env, request.password.as_bytes())?;
+        let mut command = std::process::Command::new("ssh");
+        command
+            .args([
+                "-T",
+                "-p",
+                &request.port.to_string(),
+                "-o",
+                &format!("UserKnownHostsFile={}", known.display()),
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "NumberOfPasswordPrompts=1",
+                &format!("{}@{}", request.username, request.host),
+                "sh -s",
+            ])
+            .envs(env)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().context("spawn ssh")?;
+        let script = install_script(
+            &request.download_url,
+            &request.code,
+            &request.name,
+            request.service,
+        );
+        {
+            let mut stdin = child.stdin.take().context("ssh stdin")?;
+            std::io::Write::write_all(&mut stdin, script.as_bytes())?;
+        } // drop closes stdin so `sh -s` sees EOF
+        let mut stdout = child.stdout.take().context("ssh stdout")?;
+        let mut stderr = child.stderr.take().context("ssh stderr")?;
+        let out_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let err_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        });
+        let deadline = std::time::Instant::now() + SSH_INSTALL_TIMEOUT;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        let mut output = out_reader.join().unwrap_or_default();
+        output.extend(err_reader.join().unwrap_or_default());
+        // Belt and braces: the password never goes to the remote command
+        // line, but redact it from the captured output regardless.
+        let output = replace_bytes(&output, request.password.as_bytes(), b"[REDACTED]");
+        let text = String::from_utf8_lossy(&output);
+        let tail = text
+            .chars()
+            .rev()
+            .take(4000)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect::<String>();
+        let paired = text.contains(PAIRED_MARKER);
+        let Some(status) = status else {
+            bail!(
+                "ssh install timed out after {}s: {tail}",
+                SSH_INSTALL_TIMEOUT.as_secs()
+            )
+        };
+        if !status.success() && !paired {
+            bail!("ssh install failed ({status}): {tail}")
+        }
+        Ok(SshInstallOutcome { paired, tail })
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
 fn validate_host_key(value: &str) -> Result<()> {
     let mut parts = value.split_whitespace();
     let alg = parts.next().unwrap_or("");
@@ -1433,4 +1622,26 @@ fn u16p(p: &Value, k: &str) -> Result<u16> {
             .context(format!("{k} is required"))?,
     )
     .context(format!("invalid {k}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::install_script;
+
+    #[test]
+    fn install_script_downloads_pairs_and_installs() {
+        let script = install_script(
+            "https://forge.example/api/remote-control/endpoint-binary/",
+            "abc-CODE_123",
+            "build-host",
+            true,
+        );
+        assert!(script.contains(
+            "curl -fsSL \"https://forge.example/api/remote-control/endpoint-binary/$(uname -m)?code=abc-CODE_123\""
+        ));
+        assert!(script.contains("endpoint pair abc-CODE_123 --name build-host"));
+        assert!(script.contains("sudo -n ./aciddog-remote-control endpoint install-service || ./aciddog-remote-control endpoint install-service"));
+        let no_service = install_script("http://h", "c", "n", false);
+        assert!(!no_service.contains("install-service"));
+    }
 }

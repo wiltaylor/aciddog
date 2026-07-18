@@ -87,6 +87,10 @@ pub enum EndpointCommand {
         #[arg(long)]
         elevation_helper: bool,
     },
+    /// Copy this binary to a stable path and install a systemd service
+    /// running `endpoint connect` (system scope as root, user scope
+    /// otherwise).
+    InstallService,
     /// Print the endpoint public key and daemon configuration.
     Info,
 }

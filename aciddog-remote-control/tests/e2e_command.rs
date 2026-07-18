@@ -22,6 +22,10 @@ struct Daemon {
 
 impl Daemon {
     fn start() -> Daemon {
+        Self::start_with(&[])
+    }
+
+    fn start_with(extra_env: &[(&str, &str)]) -> Daemon {
         let tmp = tempfile::TempDir::new().unwrap();
         let socket = tmp.path().join("daemon.sock");
         let admin_path = tmp
@@ -42,6 +46,9 @@ impl Daemon {
             .env_remove("XDG_STATE_HOME")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
         let child = cmd.spawn().expect("daemon spawns");
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
@@ -163,6 +170,30 @@ fn command_machine_shell_round_trip() {
     d.admin("machine.delete", json!({"machine": "env-sh"}));
     let resp = d.rpc_raw(&token, "shell.open", json!({"machine": "env-sh"}));
     assert!(resp.get("error").is_some(), "grant should be gone: {resp}");
+}
+
+#[test]
+fn pair_check_validates_codes_without_consuming_them() {
+    use base64::Engine;
+    // pair.create needs an unlocked daemon (a master key).
+    let key = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
+    let d = Daemon::start_with(&[("ACIDDOG_REMOTE_MASTER_KEY", key.as_str())]);
+    let created = d.admin("pair.create", json!({}));
+    let code = created["code"].as_str().unwrap();
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(code)
+        .unwrap();
+    let pair: Value = serde_json::from_slice(&decoded).unwrap();
+    let token = pair["token"].as_str().unwrap();
+    // Checking is non-consuming: it succeeds any number of times.
+    assert_eq!(d.admin("pair.check", json!({"token": token}))["ok"], true);
+    assert_eq!(d.admin("pair.check", json!({"token": token}))["ok"], true);
+    let bad = d.rpc_raw(
+        &d.admin_token.clone(),
+        "pair.check",
+        json!({"token": "nope"}),
+    );
+    assert!(bad.get("error").is_some(), "garbage tokens must fail");
 }
 
 #[test]

@@ -192,6 +192,18 @@ export const saveAgentDef = (workspaceId: string, def: AgentDef, prevName?: stri
 export const remoteControlCall = <T = unknown>(method: string, params: unknown = {}) =>
   post<T>('/api/remote-control/call', { method, params });
 
+// Dedicated route (not the generic passthrough): the SSH password must never
+// transit /api/remote-control/call.
+export const installEndpointSsh = (body: {
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  host_key: string;
+}) =>
+  post<{ paired: boolean; output_tail: string }>('/api/remote-control/endpoint/install-ssh', body);
+
 export const envCall = <T = unknown>(method: string, params: unknown = {}) =>
   post<T>('/api/env/call', { method, params });
 

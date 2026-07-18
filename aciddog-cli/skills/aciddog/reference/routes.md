@@ -160,5 +160,13 @@ Package target flags (install/rm/update/deploy/undeploy/list/status/promote):
   cookie machinery; a CLI can hit target URLs directly.
 - `GET /api/remote-control/connect` — binary Noise relay for native
   remote-control endpoints (not JSON).
+- `GET /api/remote-control/endpoint-binary/{arch}?code=<pairing-code>` —
+  static endpoint binary download (arch `x86_64|amd64|aarch64|arm64`),
+  authenticated by a live pairing code (checked without consuming), not the
+  JWT — it is `curl`ed from machines being onboarded.
+- `POST /api/remote-control/endpoint/install-ssh` — JWT-authenticated
+  SSH push-install of an endpoint (`{host, port?, username, password,
+  host_key, name}` → `{paired, output_tail}`); a dedicated route (never the
+  `call` passthrough) so the password stays out of the generic surface.
 - `GET /api/desktop/vnc` — binary VNC widget stream.
 - `pane open`'s `subman_login` field — interactive OAuth pane, web-UI only.

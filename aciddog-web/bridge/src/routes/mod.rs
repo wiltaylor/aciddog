@@ -92,6 +92,10 @@ pub fn router(state: AppState) -> Router {
             "/api/remote-control/connect",
             get(crate::remote_control::reverse_ws),
         )
+        .route(
+            "/api/remote-control/endpoint/install-ssh",
+            post(crate::remote_control::install_ssh),
+        )
         .route("/api/env/call", post(crate::env_control::admin_call))
         .route("/api/model/call", post(crate::model_control::admin_call))
         // Session state + mutations (the bridge owns the model).
@@ -231,6 +235,15 @@ pub fn router(state: AppState) -> Router {
             "/api/webhook/{workspace}/{hook}",
             post(crate::webhook::deliver_handler)
                 .layer(DefaultBodyLimit::max(crate::webhook::WEBHOOK_BODY_LIMIT)),
+        )
+        // Endpoint-binary download for machines being onboarded. Deliberately
+        // no AuthUser (webhook precedent): the caller is `curl` on a fresh
+        // machine that can't hold a forge JWT. Access is gated on a valid,
+        // unexpired pairing code instead, checked (without consuming it)
+        // against the remote-control daemon (see remote_control.rs).
+        .route(
+            "/api/remote-control/endpoint-binary/{arch}",
+            get(crate::remote_control::endpoint_binary),
         )
         .route("/api/fs/list", get(files::list_handler))
         .route("/api/fs/read", get(files::read_handler))

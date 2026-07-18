@@ -2,7 +2,7 @@ import { createSignal, For, onMount, Show } from 'solid-js';
 import { Check, Copy, Download, Eye, Plus, RefreshCw, Trash2 } from 'lucide-solid';
 import { Badge, Button, Input } from '@forge/ui';
 
-import { remoteControlCall } from '../../api/client';
+import { installEndpointSsh, remoteControlCall } from '../../api/client';
 import type { RemoteMachine } from '../../api/types';
 import type { Notify } from '../taskman/notify';
 import TranscriptViewer, { type TranscriptListItem } from './TranscriptViewer';
@@ -41,6 +41,16 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
     enableSuccess: '',
     blocked: '',
   });
+  const [sshInstall, setSshInstall] = createSignal({
+    name: '',
+    host: '',
+    port: '22',
+    username: '',
+    password: '',
+    hostKey: '',
+  });
+  const [installBusy, setInstallBusy] = createSignal(false);
+  const [installOutput, setInstallOutput] = createSignal('');
 
   const refresh = async () => {
     try {
@@ -133,22 +143,62 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
       setBusy(false);
     }
   };
+  const probeHostKey = async (host: string, port: number): Promise<string | null> => {
+    const result = await remoteControlCall<{ keys: { key: string; fingerprint: string }[] }>(
+      'machine.probe_ssh',
+      { host, port },
+    );
+    if (!result.keys.length) throw new Error('The host returned no SSH host keys');
+    const selected = result.keys[0];
+    return window.confirm(`Trust SSH host key ${selected.fingerprint}?`) ? selected.key : null;
+  };
   const probeSsh = async () => {
     const value = ssh();
     try {
-      const result = await remoteControlCall<{ keys: { key: string; fingerprint: string }[] }>(
-        'machine.probe_ssh',
-        { host: value.host.trim(), port: Number(value.port) },
-      );
-      if (!result.keys.length) throw new Error('The host returned no SSH host keys');
-      const selected = result.keys[0];
-      if (window.confirm(`Trust SSH host key ${selected.fingerprint}?`)) {
-        setSsh({ ...ssh(), hostKey: selected.key });
-      }
+      const key = await probeHostKey(value.host.trim(), Number(value.port));
+      if (key) setSsh({ ...ssh(), hostKey: key });
     } catch (error) {
       props.notify('danger', error instanceof Error ? error.message : String(error));
     }
   };
+  const probeInstallSsh = async () => {
+    const value = sshInstall();
+    try {
+      const key = await probeHostKey(value.host.trim(), Number(value.port));
+      if (key) setSshInstall({ ...sshInstall(), hostKey: key });
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    }
+  };
+  const runInstall = async () => {
+    const value = sshInstall();
+    setInstallBusy(true);
+    setInstallOutput('');
+    try {
+      const result = await installEndpointSsh({
+        name: value.name.trim(),
+        host: value.host.trim(),
+        port: Number(value.port),
+        username: value.username.trim(),
+        password: value.password,
+        host_key: value.hostKey.trim(),
+      });
+      setInstallOutput(result.output_tail);
+      if (result.paired) {
+        setSshInstall({ ...sshInstall(), password: '' });
+        await refresh();
+        props.notify('success', 'Endpoint installed and approved');
+      } else {
+        props.notify('danger', 'Install finished but the endpoint did not pair');
+      }
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    } finally {
+      setInstallBusy(false);
+    }
+  };
+  const installCommand = () =>
+    `sh -c 'curl -fsSL "${window.location.origin}/api/remote-control/endpoint-binary/$(uname -m)?code=${pairCode()}" -o aciddog-remote-control && chmod +x aciddog-remote-control && ./aciddog-remote-control endpoint pair "${pairCode()}" --name "$(hostname)" && sudo ./aciddog-remote-control endpoint install-service'`;
   const readTranscript = (id: string) =>
     remoteControlCall<{ content: string }>('transcript.read', { id });
   const saveTranscript = (item: TranscriptListItem, content: string) => {
@@ -244,6 +294,22 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
               Copy
             </Button>
           </div>
+          <div class="remote-pair-code">
+            <code>{installCommand()}</code>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={Copy}
+              onClick={() => void navigator.clipboard.writeText(installCommand())}
+            >
+              Copy
+            </Button>
+          </div>
+          <p class="ws-settings-hint">
+            Run on the new machine: downloads the endpoint for its architecture, pairs it, and
+            installs a systemd service that reconnects on boot. Drop the `sudo` for a user-scope
+            service.
+          </p>
         </Show>
       </section>
 
@@ -458,6 +524,88 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
         >
           Save SSH machine
         </Button>
+      </section>
+
+      <section class="remote-card">
+        <h3>Install endpoint over SSH</h3>
+        <p class="ws-settings-hint">
+          Push-install a native endpoint onto a Linux machine (x86_64 or aarch64) you can reach over
+          SSH with a password: it downloads the binary, pairs, installs the systemd service, and
+          approves the machine. The password is used once and never stored.
+        </p>
+        <div class="remote-form-grid">
+          <Input
+            label="Machine slug"
+            value={sshInstall().name}
+            onInput={(e: InputEvent & { currentTarget: HTMLInputElement }) =>
+              setSshInstall({ ...sshInstall(), name: e.currentTarget.value })
+            }
+          />
+          <Input
+            label="Host"
+            value={sshInstall().host}
+            onInput={(e: InputEvent & { currentTarget: HTMLInputElement }) =>
+              setSshInstall({ ...sshInstall(), host: e.currentTarget.value })
+            }
+          />
+          <Input
+            label="Port"
+            value={sshInstall().port}
+            onInput={(e: InputEvent & { currentTarget: HTMLInputElement }) =>
+              setSshInstall({ ...sshInstall(), port: e.currentTarget.value })
+            }
+          />
+          <Input
+            label="Username"
+            value={sshInstall().username}
+            onInput={(e: InputEvent & { currentTarget: HTMLInputElement }) =>
+              setSshInstall({ ...sshInstall(), username: e.currentTarget.value })
+            }
+          />
+          <Input
+            label="SSH password"
+            type="password"
+            value={sshInstall().password}
+            onInput={(e: InputEvent & { currentTarget: HTMLInputElement }) =>
+              setSshInstall({ ...sshInstall(), password: e.currentTarget.value })
+            }
+          />
+        </div>
+        <div class="remote-actions">
+          <label class="agent-def-field">
+            <span>Approved host key (`algorithm base64-key`)</span>
+            <textarea
+              rows={2}
+              value={sshInstall().hostKey}
+              onInput={(e) => setSshInstall({ ...sshInstall(), hostKey: e.currentTarget.value })}
+            />
+          </label>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={!sshInstall().host}
+            onClick={() => void probeInstallSsh()}
+          >
+            Probe & approve fingerprint
+          </Button>
+        </div>
+        <Button
+          disabled={
+            installBusy() ||
+            info()?.locked ||
+            !sshInstall().name ||
+            !sshInstall().host ||
+            !sshInstall().username ||
+            !sshInstall().password ||
+            !sshInstall().hostKey
+          }
+          onClick={() => void runInstall()}
+        >
+          {installBusy() ? 'Installing…' : 'Install endpoint'}
+        </Button>
+        <Show when={installOutput()}>
+          <pre class="remote-install-output">{installOutput()}</pre>
+        </Show>
       </section>
 
       <section class="remote-card">

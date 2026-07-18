@@ -23,6 +23,7 @@ rust-embed = "8"
 axum = { version = "0.8", features = ["ws"] }
 bytes.workspace = true
 tokio = { workspace = true, features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] } # ReaderStream for the endpoint-binary download
 serde.workspace = true
 serde_json.workspace = true
 jsonwebtoken.workspace = true
