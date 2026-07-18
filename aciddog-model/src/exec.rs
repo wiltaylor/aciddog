@@ -93,6 +93,55 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<ExecOutput> {
     })
 }
 
+/// Strip ANSI terminal escape sequences (CSI, OSC, charset selectors) from
+/// PTY output. Remote shells emit these around command output — bash's
+/// bracketed-paste toggle glues `ESC[?2004l` onto the first output line,
+/// which breaks whole-line marker matching (probe sections, ps JSON lines).
+pub fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1; // consume ESC
+        match bytes.get(i) {
+            // CSI: parameters/intermediates until a final byte in @..~.
+            Some(b'[') => {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                i += 1; // final byte
+            }
+            // OSC: until BEL or ST (ESC \).
+            Some(b']') => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            // Charset selectors take one following byte.
+            Some(b'(') | Some(b')') => i += 2,
+            // Any other two-byte escape.
+            Some(_) => i += 1,
+            None => {}
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Quote a value for a POSIX shell command line.
 pub fn shell_quote(value: &str) -> String {
     if !value.is_empty()
@@ -108,6 +157,21 @@ pub fn shell_quote(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ansi_sequences_are_stripped() {
+        use super::strip_ansi;
+        // bash bracketed-paste toggle glued to output (the real probe bug).
+        assert_eq!(strip_ansi("\x1b[?2004l@@ARCH\r\n"), "@@ARCH\r\n");
+        // OSC window title (BEL-terminated) + colored prompt.
+        assert_eq!(
+            strip_ansi("\x1b]0;user@host: ~\x07\x1b[01;32muser\x1b[00m$ hi"),
+            "user$ hi"
+        );
+        assert_eq!(strip_ansi("plain text"), "plain text");
+        // Truncated escape at end of chunk does not panic.
+        assert_eq!(strip_ansi("x\x1b["), "x");
+    }
+
     use super::*;
 
     #[test]

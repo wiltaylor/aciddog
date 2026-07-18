@@ -176,7 +176,10 @@ impl LineScanner {
         let mut lines = Vec::new();
         while let Some(pos) = self.pending.find('\n') {
             let line: String = self.pending.drain(..=pos).collect();
-            lines.push(line.trim_end_matches(['\n', '\r']).trim().to_string());
+            // PTY escapes (e.g. bash's bracketed-paste toggle) glue onto
+            // output lines and would hide sentinels.
+            let clean = crate::exec::strip_ansi(&line);
+            lines.push(clean.trim_end_matches(['\n', '\r']).trim().to_string());
         }
         lines
     }

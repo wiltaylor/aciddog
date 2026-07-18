@@ -144,7 +144,9 @@ impl RemoteControl {
         self.session_revoke(&token);
         Ok(ExecOutput {
             exit,
-            stdout: out,
+            // PTY output carries terminal escapes (bracketed paste, titles,
+            // colors) that break whole-line parsers downstream.
+            stdout: crate::exec::strip_ansi(&out),
             stderr: String::new(),
         })
     }
