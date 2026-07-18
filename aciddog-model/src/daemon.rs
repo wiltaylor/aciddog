@@ -307,14 +307,7 @@ impl Shared {
             }
             // --- pulls -------------------------------------------------------
             "pull.start" => {
-                let job = crate::pull::start(
-                    self,
-                    strp(p, "target")?,
-                    strp(p, "model")?,
-                    p.get("blob_base_url")
-                        .and_then(Value::as_str)
-                        .map(String::from),
-                )?;
+                let job = crate::pull::start(self, strp(p, "target")?, strp(p, "model")?)?;
                 json!({"pull": job})
             }
             "pull.list" => {
@@ -338,13 +331,7 @@ impl Shared {
                 json!({"canceled": crate::pull::cancel(self, strp(p, "pull")?)?})
             }
             "pull.retry" => {
-                let job = crate::pull::retry(
-                    self,
-                    strp(p, "pull")?,
-                    p.get("blob_base_url")
-                        .and_then(Value::as_str)
-                        .map(String::from),
-                )?;
+                let job = crate::pull::retry(self, strp(p, "pull")?)?;
                 json!({"pull": job})
             }
             // --- installed models + gc ----------------------------------------
@@ -357,24 +344,6 @@ impl Shared {
                 json!({"installed": models})
             }
             "model.gc" => self.gc(p)?,
-            // --- blob authorization (bridge blob endpoint) ---------------------
-            "blob.authorize" => {
-                let digest = strp(p, "digest")?;
-                let token = strp(p, "token")?;
-                let authorized =
-                    self.store
-                        .lock()
-                        .unwrap()
-                        .authorize_blob(token, digest, 24 * 3600)?;
-                if !authorized {
-                    bail!("blob token rejected")
-                }
-                let path = self.cache.path(digest);
-                let size = std::fs::metadata(&path)
-                    .with_context(|| format!("blob {digest} is not cached"))?
-                    .len();
-                json!({"path": path.display().to_string(), "size": size})
-            }
             // --- deployments -----------------------------------------------------
             "deploy.create" => self.deploy_create(p)?,
             "deploy.list" => {
@@ -505,13 +474,9 @@ impl Shared {
         };
         self.store.lock().unwrap().insert_deploy(&deploy)?;
         let shared = self.clone();
-        let blob_base_url = p
-            .get("blob_base_url")
-            .and_then(Value::as_str)
-            .map(String::from);
         let deploy_clone = deploy.clone();
         tokio::task::spawn_blocking(move || {
-            if let Err(error) = shared.run_deploy(&deploy_clone, input, blob_base_url) {
+            if let Err(error) = shared.run_deploy(&deploy_clone, input) {
                 tracing::warn!(deploy=%deploy_clone.id, "deployment failed: {error:#}");
                 let _ = shared.mark_deploy_error(&deploy_clone.id, &format!("{error:#}"));
             }
@@ -525,7 +490,6 @@ impl Shared {
         self: &Arc<Self>,
         deploy: &Deployment,
         input: crate::config::RenderInput,
-        blob_base_url: Option<String>,
     ) -> Result<()> {
         let config = self.config()?;
         // Weights first (may take hours; status stays `pulling`).
@@ -538,7 +502,7 @@ impl Shared {
         let model_path = match installed {
             Some(m) => m.dest_dir,
             None => {
-                let job = crate::pull::start(self, &deploy.target, &deploy.model, blob_base_url)?;
+                let job = crate::pull::start(self, &deploy.target, &deploy.model)?;
                 loop {
                     std::thread::sleep(Duration::from_secs(2));
                     let job = self

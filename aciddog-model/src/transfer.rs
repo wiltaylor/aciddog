@@ -1,7 +1,9 @@
 //! Weight transfer to remote targets over the remote-control shell channel.
 //! Remote-control has no file-transfer RPC and streaming gigabytes through a
 //! PTY is not viable, so the target pulls each blob itself with `curl`
-//! against the bridge blob endpoint, authenticated by a job-scoped token.
+//! straight from the OCI registry, authenticated by a daemon-minted
+//! Authorization header (short-lived pull-scoped Bearer token where the
+//! registry has a token service; nothing at all for anonymous registries).
 //!
 //! The pipeline runs in ONE long-lived shell (variables persist between
 //! `exec`s) and self-reports through single-line sentinels the daemon parses
@@ -13,10 +15,10 @@
 //! commands themselves (which contains the sentinel text inline) never
 //! matches.
 //!
-//! Secrets: the job token reaches the target via `read` on the PTY with tty
-//! echo disabled — never argv (visible in `ps`) and never a registry
-//! credential (the token only grants reads of the blobs this target is being
-//! sent, and is revoked when the job ends).
+//! Secrets: the Authorization header value reaches the target via `read` on
+//! the PTY with tty echo disabled — never argv (visible in `ps`). It is a
+//! short-lived pull-scoped token whenever the registry offers one; only
+//! Basic-only registries (no token service) see the credential itself.
 
 use std::time::{Duration, Instant};
 
@@ -124,17 +126,14 @@ pub struct TransferPlan {
     /// Final dir name under base_dir: `<model>@sha256-<12hex>`.
     pub dest_name: String,
     pub resolved: ResolvedModel,
-    /// Base URL of the bridge, e.g. `https://host:8787` — blobs are fetched
-    /// from `<base>/api/model/blob/<digest>`.
-    pub blob_base_url: String,
+    /// Registry blob URL prefix (`Reference::blob_url_base()`) — blobs are
+    /// fetched from `<base>/<digest>`.
+    pub blob_url_base: String,
 }
 
 impl TransferPlan {
     fn blob_url(&self, digest: &str) -> String {
-        format!(
-            "{}/api/model/blob/{digest}",
-            self.blob_base_url.trim_end_matches('/')
-        )
+        format!("{}/{digest}", self.blob_url_base.trim_end_matches('/'))
     }
 }
 
@@ -265,18 +264,20 @@ pub fn parse_sentinel(line: &str) -> Option<Sentinel> {
 }
 
 impl ShellTransfer {
-    /// Run the full pipeline. `progress` receives cumulative bytes present on
-    /// the target; `cancel` is polled between reads.
+    /// Run the full pipeline. `auth_header` is the full `Authorization`
+    /// value for registry blob fetches (None for anonymous registries);
+    /// `progress` receives cumulative bytes present on the target; `cancel`
+    /// is polled between reads.
     pub fn run(
         &self,
         shell: &mut dyn ShellChannel,
         plan: &TransferPlan,
-        job_token: &str,
+        auth_header: Option<&str>,
         progress: &(dyn Fn(u64) + Send + Sync),
         cancel: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<TransferOutcome> {
         let mut scanner = LineScanner::new();
-        let result = self.run_inner(shell, plan, job_token, progress, cancel, &mut scanner);
+        let result = self.run_inner(shell, plan, auth_header, progress, cancel, &mut scanner);
         shell.close();
         result
     }
@@ -285,7 +286,7 @@ impl ShellTransfer {
         &self,
         shell: &mut dyn ShellChannel,
         plan: &TransferPlan,
-        job_token: &str,
+        auth_header: Option<&str>,
         progress: &(dyn Fn(u64) + Send + Sync),
         cancel: &(dyn Fn() -> bool + Send + Sync),
         scanner: &mut LineScanner,
@@ -325,17 +326,28 @@ impl ShellTransfer {
                 remaining / (1024 * 1024) + 512
             )
         }
-        // Step 2: token → curl config. `read` takes the token from the PTY
-        // with echo off; printf is a builtin so it never appears in argv.
-        shell.exec(
-            "umask 077; stty -echo 2>/dev/null; IFS= read -r T; stty echo 2>/dev/null; \
-             printf 'header = \"Authorization: Bearer %s\"\\nretry = 5\\nfail\\nlocation\\nsilent\\nshow-error\\n' \"$T\" > curl.cfg; \
-             unset T; echo TOKEN_OK",
-        )?;
-        shell.send_line(job_token)?;
+        // Step 2: curl config. When the registry needs auth, `read` takes
+        // the Authorization value from the PTY with echo off; printf is a
+        // builtin so it never appears in argv.
+        match auth_header {
+            Some(header) => {
+                shell.exec(
+                    "umask 077; stty -echo 2>/dev/null; IFS= read -r T; stty echo 2>/dev/null; \
+                     printf 'header = \"Authorization: %s\"\\nretry = 5\\nfail\\nlocation\\nsilent\\nshow-error\\n' \"$T\" > curl.cfg; \
+                     unset T; echo TOKEN_OK",
+                )?;
+                shell.send_line(header)?;
+            }
+            None => {
+                shell.exec(
+                    "umask 077; printf 'retry = 5\\nfail\\nlocation\\nsilent\\nshow-error\\n' > curl.cfg && \
+                     echo TOKEN_OK || echo STEP_FAIL",
+                )?;
+            }
+        }
         self.wait(shell, scanner, cancel, self.step_timeout, |s| match s {
             Sentinel::TokenOk => Some(Ok(())),
-            Sentinel::StepFail => Some(Err(anyhow::anyhow!("token install failed"))),
+            Sentinel::StepFail => Some(Err(anyhow::anyhow!("curl config install failed"))),
             _ => None,
         })?;
         // Step 3: files, sequentially.
@@ -792,7 +804,10 @@ mod tests {
             base_dir: base_dir.display().to_string(),
             dest_name: dest_name("qwen", &resolved.manifest_digest),
             resolved,
-            blob_base_url: format!("file://{}", temp.path().join("serve").display()),
+            blob_url_base: format!(
+                "file://{}",
+                temp.path().join("serve/api/model/blob").display()
+            ),
         };
         let transfer = ShellTransfer {
             poll_interval: Duration::from_millis(50),
@@ -806,7 +821,7 @@ mod tests {
             .run(
                 &mut shell,
                 &plan,
-                "job-token-value",
+                Some("Bearer short-lived-token"),
                 &move |n| *seen_cb.lock().unwrap() = n,
                 &|| false,
             )
@@ -861,7 +876,10 @@ mod tests {
             base_dir: base_dir.display().to_string(),
             dest_name: dest_name("bad", &resolved.manifest_digest),
             resolved,
-            blob_base_url: format!("file://{}", temp.path().join("serve").display()),
+            blob_url_base: format!(
+                "file://{}",
+                temp.path().join("serve/api/model/blob").display()
+            ),
         };
         let transfer = ShellTransfer {
             poll_interval: Duration::from_millis(50),
@@ -869,8 +887,9 @@ mod tests {
             stall_timeout: Duration::from_secs(30),
         };
         let mut shell = LocalShell::spawn();
+        // Anonymous-registry path: no Authorization header at all.
         let error = transfer
-            .run(&mut shell, &plan, "tok", &|_| {}, &|| false)
+            .run(&mut shell, &plan, None, &|_| {}, &|| false)
             .unwrap_err();
         assert!(
             error.to_string().contains("failed verification"),

@@ -759,9 +759,6 @@ impl BenchRuns {
                 }
                 params["options"] = Value::Object(options);
             }
-            if let Some(url) = crate::model_control::blob_base_url(&state.cfg).await {
-                params["blob_base_url"] = json!(url);
-            }
             let created =
                 match crate::model_control::call(&state.cfg, "deploy.create", params).await {
                     Ok(created) => created,

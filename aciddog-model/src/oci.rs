@@ -28,6 +28,9 @@ pub struct Reference {
     /// Tag or digest ("latest" when omitted).
     pub selector: String,
     pub is_digest: bool,
+    /// Plain-HTTP registry. `parse` sets it for loopback hosts; callers
+    /// override it from the registered-registries store.
+    pub insecure: bool,
 }
 
 impl Reference {
@@ -73,24 +76,21 @@ impl Reference {
         if repository.is_empty() {
             bail!("OCI reference {reference:?} has no repository")
         }
+        // Loopback registries commonly run without TLS.
+        let insecure = host.starts_with("localhost")
+            || host.starts_with("127.0.0.1")
+            || host.starts_with("[::1]");
         Ok(Reference {
             host,
             repository,
             selector,
             is_digest,
+            insecure,
         })
     }
 
     fn base(&self) -> String {
-        // Local registries commonly run without TLS.
-        let scheme = if self.host.starts_with("localhost")
-            || self.host.starts_with("127.0.0.1")
-            || self.host.starts_with("[::1]")
-        {
-            "http"
-        } else {
-            "https"
-        };
+        let scheme = if self.insecure { "http" } else { "https" };
         format!("{scheme}://{}", self.host)
     }
 
@@ -109,6 +109,11 @@ impl Reference {
 
     pub fn blob_url(&self, digest: &str) -> String {
         format!("{}/v2/{}/blobs/{digest}", self.base(), self.repository)
+    }
+
+    /// Blob URL prefix for target-side fetches: `<base>/v2/<repo>/blobs`.
+    pub fn blob_url_base(&self) -> String {
+        format!("{}/v2/{}/blobs", self.base(), self.repository)
     }
 }
 
@@ -161,11 +166,63 @@ impl RegistryClient {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
             .context("registry returned 401 without a WWW-Authenticate challenge")?;
-        let token = self.fetch_token(&challenge, auth).await?;
+        let token = self.fetch_token(&challenge, auth, None).await?;
         Ok(build(Some(&token)).send().await?)
     }
 
-    async fn fetch_token(&self, challenge: &str, auth: Option<&RegistryAuth>) -> Result<String> {
+    /// An `Authorization` header value a target can use to fetch this
+    /// reference's blobs directly from the registry. Anonymous registries
+    /// need none; token-service registries get a short-lived pull-scoped
+    /// Bearer token (the stored credential never leaves the daemon); plain
+    /// Basic registries (no token service, e.g. htpasswd `registry:2`) fall
+    /// back to Basic — the only case where the credential itself is sent.
+    pub async fn blob_auth_header(
+        &self,
+        reference: &Reference,
+        auth: Option<&RegistryAuth>,
+    ) -> Result<Option<String>> {
+        let ping = format!("{}/v2/", reference.base());
+        let response = self
+            .http
+            .get(&ping)
+            .send()
+            .await
+            .with_context(|| format!("registry ping failed for {}", reference.host))?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(None);
+        }
+        let Some(challenge) = response
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+        else {
+            return Ok(None);
+        };
+        if challenge
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("basic")
+        {
+            let auth = auth.with_context(|| {
+                format!(
+                    "registry {} requires Basic credentials; assign one with regcred",
+                    reference.host
+                )
+            })?;
+            return Ok(Some(format!("Basic {}", basic_credentials(auth))));
+        }
+        let scope = format!("repository:{}:pull", reference.repository);
+        let token = self.fetch_token(&challenge, auth, Some(&scope)).await?;
+        Ok(Some(format!("Bearer {token}")))
+    }
+
+    async fn fetch_token(
+        &self,
+        challenge: &str,
+        auth: Option<&RegistryAuth>,
+        fallback_scope: Option<&str>,
+    ) -> Result<String> {
         let params = parse_challenge(challenge);
         let realm = params
             .get("realm")
@@ -175,7 +232,8 @@ impl RegistryClient {
         if let Some(service) = params.get("service") {
             query.push(("service", service));
         }
-        if let Some(scope) = params.get("scope") {
+        // Ping challenges (`GET /v2/`) carry no scope — use the caller's.
+        if let Some(scope) = params.get("scope").map(String::as_str).or(fallback_scope) {
             query.push(("scope", scope));
         }
         req = req.query(&query);
@@ -396,6 +454,12 @@ fn dedupe_filenames(files: &mut [ModelFile]) {
     }
 }
 
+/// `user:pass` base64 for a Basic Authorization header.
+fn basic_credentials(auth: &RegistryAuth) -> String {
+    use base64::prelude::*;
+    BASE64_STANDARD.encode(format!("{}:{}", auth.username, auth.password))
+}
+
 /// Parse `Bearer realm="https://...",service="...",scope="..."`.
 fn parse_challenge(header: &str) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
@@ -467,6 +531,25 @@ mod tests {
 
         assert!(Reference::parse("").is_err());
         assert!(Reference::parse("x@md5:abc").is_err());
+    }
+
+    #[test]
+    fn insecure_flag_switches_scheme() {
+        let mut r = Reference::parse("registry.example.com/m:1").unwrap();
+        assert!(!r.insecure);
+        assert!(r.manifest_url().starts_with("https://"));
+        r.insecure = true;
+        assert!(r.manifest_url().starts_with("http://registry.example.com/"));
+        assert_eq!(r.blob_url_base(), "http://registry.example.com/v2/m/blobs");
+    }
+
+    #[test]
+    fn basic_credentials_encode() {
+        let auth = RegistryAuth {
+            username: "u".into(),
+            password: "p".into(),
+        };
+        assert_eq!(basic_credentials(&auth), "dTpw");
     }
 
     #[test]

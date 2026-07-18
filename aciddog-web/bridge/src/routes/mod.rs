@@ -94,13 +94,6 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/env/call", post(crate::env_control::admin_call))
         .route("/api/model/call", post(crate::model_control::admin_call))
-        // Weight-blob downloads for model targets: authenticated by a
-        // job-scoped bearer token (validated by the model daemon), not a
-        // forge JWT — the caller is `curl` on a remote machine.
-        .route(
-            "/api/model/blob/{digest}",
-            get(crate::model_control::blob_handler),
-        )
         // Session state + mutations (the bridge owns the model).
         .route("/api/state", get(workspace::state_snapshot))
         .route("/api/workspace/create", post(workspace::workspace_create))

@@ -50,9 +50,6 @@ pub struct Config {
     pub docker_bin: String,
     pub compose_timeout_secs: u64,
     pub health_interval_secs: u64,
-    /// Base URL targets can reach the bridge on for blob downloads; the
-    /// bridge usually passes this per pull.start call instead.
-    pub blob_base_url: Option<String>,
     pub targets: HashMap<String, TargetConfig>,
     pub runners: HashMap<String, RunnerPreset>,
     pub models: HashMap<String, ModelPreset>,
@@ -64,7 +61,6 @@ impl Default for Config {
             docker_bin: "docker".into(),
             compose_timeout_secs: 600,
             health_interval_secs: 60,
-            blob_base_url: None,
             targets: HashMap::new(),
             runners: HashMap::new(),
             models: HashMap::new(),
@@ -162,9 +158,6 @@ impl Config {
             && let Some(s) = value_as_string(&v)
         {
             cfg.docker_bin = s;
-        }
-        if let Some(v) = models.child("blob_base_url").and_then(|r| r.value().ok()) {
-            cfg.blob_base_url = value_as_string(&v);
         }
         for (key, slot) in [
             ("compose_timeout_secs", &mut cfg.compose_timeout_secs),

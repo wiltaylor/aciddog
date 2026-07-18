@@ -19,16 +19,8 @@ use crate::model::{PullJob, PullStatus, ResolvedModel, TargetModel};
 use crate::oci::{Reference, RegistryClient};
 use crate::transfer::{RcShell, ShellTransfer, TransferPlan, dest_name};
 
-/// TTL slack on blob tokens beyond the live job (seconds).
-const BLOB_TOKEN_TTL: i64 = 24 * 3600;
-
 /// Start (or return the existing active) pull of a model preset to a target.
-pub fn start(
-    shared: &Arc<Shared>,
-    target: &str,
-    model: &str,
-    blob_base_url: Option<String>,
-) -> Result<PullJob> {
+pub fn start(shared: &Arc<Shared>, target: &str, model: &str) -> Result<PullJob> {
     let config = shared.config()?;
     let target_cfg = config
         .targets
@@ -77,12 +69,12 @@ pub fn start(
         finished_at: None,
     };
     shared.store.lock().unwrap().insert_pull(&job)?;
-    spawn(shared, job.id.clone(), target_cfg, blob_base_url);
+    spawn(shared, job.id.clone(), target_cfg);
     Ok(job)
 }
 
 /// Re-run a failed job (same row, fresh attempt).
-pub fn retry(shared: &Arc<Shared>, id: &str, blob_base_url: Option<String>) -> Result<PullJob> {
+pub fn retry(shared: &Arc<Shared>, id: &str) -> Result<PullJob> {
     let mut job = shared
         .store
         .lock()
@@ -105,7 +97,7 @@ pub fn retry(shared: &Arc<Shared>, id: &str, blob_base_url: Option<String>) -> R
     job.error = None;
     job.finished_at = None;
     shared.store.lock().unwrap().update_pull(&job)?;
-    spawn(shared, job.id.clone(), target_cfg, blob_base_url);
+    spawn(shared, job.id.clone(), target_cfg);
     Ok(job)
 }
 
@@ -125,12 +117,7 @@ pub fn cancel(shared: &Arc<Shared>, id: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn spawn(
-    shared: &Arc<Shared>,
-    job_id: String,
-    target: TargetConfig,
-    blob_base_url: Option<String>,
-) {
+fn spawn(shared: &Arc<Shared>, job_id: String, target: TargetConfig) {
     let cancel = Arc::new(AtomicBool::new(false));
     shared
         .cancels
@@ -139,15 +126,13 @@ fn spawn(
         .insert(job_id.clone(), cancel.clone());
     let shared = shared.clone();
     shared.clone().rt.spawn(async move {
-        let result = run_pull(&shared, &job_id, &target, blob_base_url, &cancel).await;
+        let result = run_pull(&shared, &job_id, &target, &cancel).await;
         shared.cancels.lock().unwrap().remove(&job_id);
         match result {
             Ok(dest) => {
-                shared.store.lock().unwrap().revoke_job_tokens(&job_id).ok();
                 finish(&shared, &job_id, PullStatus::Ready, Some(dest), false);
             }
             Err(error) => {
-                shared.store.lock().unwrap().revoke_job_tokens(&job_id).ok();
                 if cancel.load(Ordering::SeqCst) {
                     finish(&shared, &job_id, PullStatus::Canceled, None, false);
                 } else {
@@ -204,7 +189,6 @@ async fn run_pull(
     shared: &Arc<Shared>,
     job_id: &str,
     target: &TargetConfig,
-    blob_base_url: Option<String>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String> {
     let canceled = || cancel.load(Ordering::SeqCst);
@@ -217,7 +201,17 @@ async fn run_pull(
 
     // --- resolving --------------------------------------------------------
     update(shared, job_id, |j| j.status = PullStatus::Resolving);
-    let reference = Reference::parse(&job.reference)?;
+    let mut reference = Reference::parse(&job.reference)?;
+    // A registered registry may allow plain HTTP (self-hosted LAN registry).
+    if let Some(registry) = shared
+        .store
+        .lock()
+        .unwrap()
+        .registry_for_host(&reference.host)?
+        && registry.insecure
+    {
+        reference.insecure = true;
+    }
     let auth = shared.creds.auth_for(&reference.host)?;
     let client = RegistryClient::new()?;
     let resolved = client.resolve(&reference, auth.as_ref()).await?;
@@ -243,34 +237,21 @@ async fn run_pull(
         return Ok(installed.dest_dir);
     }
 
-    // --- fetching_cache ----------------------------------------------------
-    update(shared, job_id, |j| j.status = PullStatus::FetchingCache);
-    for (index, file) in resolved.files.iter().enumerate() {
-        if canceled() {
-            bail!("canceled")
-        }
-        update(shared, job_id, |j| {
-            j.current_layer = Some(file.digest.clone());
-            j.layers_done = index as u32;
-        });
-        let done_base: u64 = resolved.files[..index].iter().map(|f| f.size).sum();
-        let progress = progress_writer(shared.clone(), job_id.to_string(), done_base);
-        shared
-            .cache
-            .ensure(
-                &client,
-                &reference,
-                &file.digest,
-                file.size,
-                auth.as_ref(),
-                &progress,
-            )
-            .await?;
-        shared
-            .store
-            .lock()
-            .unwrap()
-            .set_blob(&file.digest, file.size, true)?;
+    // --- fetching_cache (local targets only) --------------------------------
+    // Remote targets download straight from the registry; only a local
+    // target stages blobs in the on-disk cache (which IS the target host).
+    if target.machine == "local" {
+        update(shared, job_id, |j| j.status = PullStatus::FetchingCache);
+        fetch_cache(
+            shared,
+            job_id,
+            &client,
+            &reference,
+            &resolved,
+            auth.as_ref(),
+            cancel,
+        )
+        .await?;
     }
     if canceled() {
         bail!("canceled")
@@ -291,21 +272,16 @@ async fn run_pull(
         tokio::task::spawn_blocking(move || install_local(&cache, &resolved, &model_dir, &dest))
             .await??
     } else {
-        let digests: Vec<String> = resolved.files.iter().map(|f| f.digest.clone()).collect();
-        let token =
-            shared
-                .store
-                .lock()
-                .unwrap()
-                .issue_blob_token(job_id, &digests, BLOB_TOKEN_TTL)?;
-        let base_url = blob_base_url
-            .or(shared.config()?.blob_base_url)
-            .context("no blob_base_url configured; the bridge normally supplies one")?;
+        // Remote targets fetch blobs straight from the registry — nothing
+        // is staged on the daemon host. The daemon mints the Authorization
+        // header (short-lived pull-scoped token where the registry has a
+        // token service).
+        let auth_header = client.blob_auth_header(&reference, auth.as_ref()).await?;
         let plan = TransferPlan {
             base_dir: target.model_dir.clone(),
             dest_name: dest.clone(),
             resolved: resolved.clone(),
-            blob_base_url: base_url,
+            blob_url_base: reference.blob_url_base(),
         };
         let machine = target.machine.clone();
         let progress = progress_writer(shared.clone(), job_id.to_string(), 0);
@@ -316,7 +292,7 @@ async fn run_pull(
             let outcome = ShellTransfer::default().run(
                 &mut shell,
                 &plan,
-                &plan_token(&token),
+                auth_header.as_deref(),
                 &progress,
                 &move || cancel_flag.load(Ordering::SeqCst),
             )?;
@@ -341,12 +317,6 @@ async fn run_pull(
     Ok(dest_dir)
 }
 
-// Kept trivially separate so tests can cover token pass-through if the
-// wire format ever grows (e.g. prefixing).
-fn plan_token(token: &str) -> String {
-    token.to_string()
-}
-
 /// Throttled done_bytes writer (at most one SQLite write per second).
 fn progress_writer(
     shared: Arc<Shared>,
@@ -362,6 +332,39 @@ fn progress_writer(
         *last = std::time::Instant::now();
         update(&shared, &job_id, |j| j.done_bytes = done_base + bytes);
     })
+}
+
+/// Stage every blob of a resolved model in the local cache (local targets).
+async fn fetch_cache(
+    shared: &Arc<Shared>,
+    job_id: &str,
+    client: &RegistryClient,
+    reference: &Reference,
+    resolved: &crate::model::ResolvedModel,
+    auth: Option<&crate::creds::RegistryAuth>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<()> {
+    for (index, file) in resolved.files.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            bail!("canceled")
+        }
+        update(shared, job_id, |j| {
+            j.current_layer = Some(file.digest.clone());
+            j.layers_done = index as u32;
+        });
+        let done_base: u64 = resolved.files[..index].iter().map(|f| f.size).sum();
+        let progress = progress_writer(shared.clone(), job_id.to_string(), done_base);
+        shared
+            .cache
+            .ensure(client, reference, &file.digest, file.size, auth, &progress)
+            .await?;
+        shared
+            .store
+            .lock()
+            .unwrap()
+            .set_blob(&file.digest, file.size, true)?;
+    }
+    Ok(())
 }
 
 /// Local-target install: copy complete cache blobs into the model dir with

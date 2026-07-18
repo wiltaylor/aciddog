@@ -7,7 +7,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::model::{
     DeployStatus, Deployment, HardwareInfo, PullJob, PullStatus, Registry, TargetModel,
 };
-use crate::token::{random_token, token_hash};
 
 pub struct Store {
     db: Connection,
@@ -52,10 +51,6 @@ impl Store {
                reference TEXT NOT NULL, dest_dir TEXT NOT NULL,
                installed_at TEXT NOT NULL,
                PRIMARY KEY(target, manifest_digest));
-             CREATE TABLE IF NOT EXISTS blob_tokens(
-               token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL,
-               digests_json TEXT NOT NULL, expires_at INTEGER NOT NULL,
-               revoked INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS registries(
                name TEXT PRIMARY KEY, host TEXT NOT NULL,
                insecure INTEGER NOT NULL DEFAULT 0,
@@ -350,6 +345,17 @@ impl Store {
         Ok(q.query_row([name], row_registry)?)
     }
 
+    pub fn registry_for_host(&self, host: &str) -> Result<Option<Registry>> {
+        self.db
+            .query_row(
+                "SELECT name,host,insecure,created_at FROM registries WHERE host=?",
+                [host],
+                row_registry,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn registries(&self) -> Result<Vec<Registry>> {
         let mut q = self
             .db
@@ -364,61 +370,6 @@ impl Store {
             .db
             .execute("DELETE FROM registries WHERE name=?", params![name])?;
         Ok(n > 0)
-    }
-
-    // --- blob tokens (job-scoped read access for targets) --------------------
-
-    pub fn issue_blob_token(
-        &self,
-        job_id: &str,
-        digests: &[String],
-        ttl_secs: i64,
-    ) -> Result<String> {
-        let token = random_token();
-        self.db.execute(
-            "INSERT INTO blob_tokens(token_hash,job_id,digests_json,expires_at) VALUES(?,?,?,?)",
-            params![
-                token_hash(&token),
-                job_id,
-                serde_json::to_string(digests)?,
-                Utc::now().timestamp() + ttl_secs,
-            ],
-        )?;
-        Ok(token)
-    }
-
-    /// Validate a blob token for a digest; slides expiry while the job runs.
-    pub fn authorize_blob(&self, token: &str, digest: &str, ttl_secs: i64) -> Result<bool> {
-        let hash = token_hash(token);
-        let row: Option<(String, i64, bool)> = self
-            .db
-            .query_row(
-                "SELECT digests_json,expires_at,revoked FROM blob_tokens WHERE token_hash=?",
-                [&hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((digests_json, expires_at, false)) = row else {
-            return Ok(false);
-        };
-        if expires_at < Utc::now().timestamp() {
-            return Ok(false);
-        }
-        let digests: Vec<String> = serde_json::from_str(&digests_json)?;
-        if !digests.iter().any(|d| d == digest) {
-            return Ok(false);
-        }
-        self.db.execute(
-            "UPDATE blob_tokens SET expires_at=? WHERE token_hash=?",
-            params![Utc::now().timestamp() + ttl_secs, hash],
-        )?;
-        Ok(true)
-    }
-
-    pub fn revoke_job_tokens(&self, job_id: &str) -> Result<()> {
-        self.db
-            .execute("UPDATE blob_tokens SET revoked=1 WHERE job_id=?", [job_id])?;
-        Ok(())
     }
 }
 
@@ -638,19 +589,6 @@ mod tests {
     }
 
     #[test]
-    fn blob_tokens_authorize_and_revoke() {
-        let (_t, s) = store();
-        let token = s
-            .issue_blob_token("j1", &["sha256:aaa".into(), "sha256:bbb".into()], 3600)
-            .unwrap();
-        assert!(s.authorize_blob(&token, "sha256:aaa", 3600).unwrap());
-        assert!(!s.authorize_blob(&token, "sha256:ccc", 3600).unwrap());
-        assert!(!s.authorize_blob("wrong", "sha256:aaa", 3600).unwrap());
-        s.revoke_job_tokens("j1").unwrap();
-        assert!(!s.authorize_blob(&token, "sha256:aaa", 3600).unwrap());
-    }
-
-    #[test]
     fn registries_upsert_list_delete() {
         let (_t, s) = store();
         let saved = s.save_registry("lan", "registry.local:5000", true).unwrap();
@@ -669,6 +607,14 @@ mod tests {
             all.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
             vec!["hub", "lan"]
         );
+        assert_eq!(
+            s.registry_for_host("registry.local:5001")
+                .unwrap()
+                .unwrap()
+                .name,
+            "lan"
+        );
+        assert!(s.registry_for_host("nowhere.example").unwrap().is_none());
         assert!(s.delete_registry("lan").unwrap());
         assert!(!s.delete_registry("lan").unwrap());
         assert_eq!(s.registries().unwrap().len(), 1);

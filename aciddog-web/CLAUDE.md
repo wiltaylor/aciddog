@@ -455,18 +455,22 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   socket/token via `ACIDDOG_MODEL_SOCKET`/`ACIDDOG_MODEL_ADMIN_TOKEN_FILE`).
   The daemon tracks **targets** (remote-control machines + probed hardware:
   arch x86_64/aarch64, RAM, GPUs, unified memory, disk), pulls **model
-  weights** from OCI registries with a pure-Rust client into a local blob
-  cache, and runs **model runners** as docker-compose projects on targets
-  (OpenAI-compatible API port, MODEL volume, tunable options) — presets live
-  in the daemon's WCL config. Weight transfer to remote targets: the target
-  `curl`s `GET /api/model/blob/{digest}` (mounted WITHOUT `AuthUser`, webhook
-  precedent — auth is a job-scoped bearer token validated by the daemon over
-  the socket; Range/resume supported; the bridge injects `blob_base_url` —
-  `ACIDDOG_MODEL_BLOB_URL` override, else tunnel URL, else bind addr — into
-  pull.start/retry/deploy.create calls). UI:
-  `src/components/model/LocalModelsPanel.tsx` (targets + probe, deploy modal,
-  pull progress, deployments with logs/destroy, registry credentials), polls
-  every 3 s while anything is transitional. CLI: `aciddog model …`
+  weights** from OCI registries (pure-Rust client for manifest resolution;
+  named **registries** live in the daemon's SQLite via `registry.save|list|
+  delete`, with an `insecure` flag switching plain-HTTP for self-hosted LAN
+  registries), and runs **model runners** as docker-compose projects on
+  targets (OpenAI-compatible API port, MODEL volume, tunable options) —
+  model/runner presets live in the daemon's WCL config. Weight transfer:
+  remote targets `curl` blobs **straight from the registry** over a
+  remote-control shell (nothing is staged on the daemon host) — the daemon
+  resolves the manifest and mints the Authorization header (short-lived
+  pull-scoped Bearer token when the registry has a token service, Basic only
+  for token-less registries, nothing for anonymous ones; the value crosses
+  the PTY with echo off, never argv). Local targets install via the daemon's
+  blob cache (which is the target host). UI: Settings → Local models group —
+  `src/components/model/LocalModelsPanel.tsx` paged as Targets / Deployments
+  (+pulls) / Models & runners / Registries (local registries + credentials),
+  polls every 3 s while anything is transitional. CLI: `aciddog model …`
   (`aciddog-cli` passthrough).
 - **web↔agent channel** (bridge is the daemon): `bridge/src/agent.rs` listens
   on `~/.webui/agent.sock`; the **`webui` CLI** (`bridge/src/bin/webui.rs`)
