@@ -654,7 +654,7 @@ impl Daemon {
             );
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for {want}, at {status}"
+                "timed out waiting for {key} to reach {want}, at {status}: {v}"
             );
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -851,6 +851,53 @@ fn probe_deploy_pull_logs_destroy_lifecycle() {
         "compose project not torn down: {state}"
     );
     assert!(!compose_path.exists(), "deploy dir not cleaned up");
+
+    // --- deployment definitions: save → activate → deactivate → delete ------
+    // Distinct name from earlier deployments: status lookups are by id OR
+    // name, so reusing "tiny-llama" would match the destroyed row.
+    let saved = d.admin(
+        "deploydef.save",
+        json!({"name": "tiny-def", "target": "localbox", "model": "tiny",
+               "runner": "llama", "options": {"ctx": "2048"}, "port": 9101}),
+    );
+    assert_eq!(saved["def"]["options"]["ctx"], "2048");
+    let err = d.admin_err(
+        "deploydef.save",
+        json!({"name": "bad", "target": "localbox", "model": "tiny",
+               "runner": "llama", "options": {"bogus": "1"}}),
+    );
+    assert!(
+        err.contains("bogus") || err.contains("unknown option"),
+        "{err}"
+    );
+    let defs = d.admin("deploydef.list", json!({}))["defs"].clone();
+    assert_eq!(defs.as_array().unwrap().len(), 1);
+    assert!(
+        defs[0]["active"].is_null(),
+        "inactive def has no active info"
+    );
+    let activated = d.admin("deploydef.activate", json!({"name": "tiny-def"}));
+    let def_deploy_id = activated["deployment"]["id"].as_str().unwrap().to_string();
+    let err = d.admin_err("deploydef.activate", json!({"name": "tiny-def"}));
+    assert!(err.contains("already active"), "{err}");
+    d.wait_deploy(&def_deploy_id, "running");
+    let defs = d.admin("deploydef.list", json!({}))["defs"].clone();
+    assert_eq!(defs[0]["active"]["status"], "running");
+    assert_eq!(defs[0]["active"]["api_port"], 9101);
+    let err = d.admin_err("deploydef.delete", json!({"name": "tiny-def"}));
+    assert!(err.contains("active"), "{err}");
+    d.admin("deploydef.deactivate", json!({"name": "tiny-def"}));
+    d.wait_deploy(&def_deploy_id, "stopped");
+    let err = d.admin_err("deploydef.deactivate", json!({"name": "tiny-def"}));
+    assert!(err.contains("not active"), "{err}");
+    d.admin("deploydef.delete", json!({"name": "tiny-def"}));
+    assert_eq!(
+        d.admin("deploydef.list", json!({}))["defs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
     let _ = d.tmp.path();
 }
 

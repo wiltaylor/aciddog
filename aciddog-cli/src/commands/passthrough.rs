@@ -44,6 +44,11 @@ const MODEL_METHODS: &[&str] = &[
     "pull.get",
     "pull.cancel",
     "pull.retry",
+    "deploydef.save",
+    "deploydef.list",
+    "deploydef.delete",
+    "deploydef.activate",
+    "deploydef.deactivate",
     "deploy.create",
     "deploy.list",
     "deploy.status",
@@ -203,6 +208,34 @@ pub async fn model(ctx: &Ctx, cmd: ModelCmd) -> Result<()> {
         ModelCmd::PullCancel { pull } => c("pull.cancel", json!({"pull": pull})).await?,
         ModelCmd::PullRetry { pull } => c("pull.retry", json!({"pull": pull})).await?,
         ModelCmd::Deploys => c("deploy.list", json!({})).await?,
+        ModelCmd::DeployDefs => c("deploydef.list", json!({})).await?,
+        ModelCmd::DeployDefSave {
+            name,
+            target,
+            model,
+            runner,
+            options,
+            port,
+        } => {
+            let mut opts = serde_json::Map::new();
+            for pair in options {
+                let (key, value) = pair
+                    .split_once('=')
+                    .ok_or_else(|| anyhow::anyhow!("--set takes key=value pairs, got {pair:?}"))?;
+                opts.insert(key.to_string(), json!(value));
+            }
+            let mut params = json!({
+                "name": name, "target": target, "model": model, "runner": runner,
+                "options": Value::Object(opts),
+            });
+            if let Some(port) = port {
+                params["port"] = json!(port);
+            }
+            c("deploydef.save", params).await?
+        }
+        ModelCmd::DeployDefRm { name } => c("deploydef.delete", json!({"name": name})).await?,
+        ModelCmd::Activate { name } => c("deploydef.activate", json!({"name": name})).await?,
+        ModelCmd::Deactivate { name } => c("deploydef.deactivate", json!({"name": name})).await?,
         ModelCmd::Deploy {
             target,
             model,

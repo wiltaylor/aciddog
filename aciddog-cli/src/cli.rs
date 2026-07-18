@@ -1735,6 +1735,31 @@ pub enum ModelCmd {
     PullRetry { pull: String },
     /// List deployments
     Deploys,
+    /// List saved deployment definitions (target + model + runner combos)
+    DeployDefs,
+    /// Save a deployment definition
+    DeployDefSave {
+        /// Definition name (kebab-case slug; the live deployment carries it)
+        name: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        model: String,
+        #[arg(long)]
+        runner: String,
+        /// Runner option overrides, key=value (repeatable)
+        #[arg(long = "set")]
+        options: Vec<String>,
+        /// Host port for the OpenAI-compatible API (default: runner preset)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Delete a deployment definition (must be inactive)
+    DeployDefRm { name: String },
+    /// Activate a definition: pull weights if needed and start the compose
+    Activate { name: String },
+    /// Deactivate a definition: stop and remove its docker compose
+    Deactivate { name: String },
     /// Deploy a model + runner onto a target
     Deploy {
         target: String,

@@ -308,18 +308,13 @@ impl Config {
     /// overrides. `arch` is the target's probed arch (None until probed).
     pub fn resolve_deploy(
         &self,
-        target: &str,
+        target: TargetConfig,
         model: &str,
         runner: &str,
         overrides: &serde_json::Value,
         port: Option<u16>,
         arch: Option<Arch>,
     ) -> Result<RenderInput> {
-        let target = self
-            .targets
-            .get(target)
-            .with_context(|| format!("unknown target {target:?}"))?
-            .clone();
         let model = self
             .models
             .get(model)
@@ -482,7 +477,7 @@ mod tests {
         let cfg = sample();
         let input = cfg
             .resolve_deploy(
-                "spark",
+                cfg.targets["spark"].clone(),
                 "qwen",
                 "llama",
                 &json!({"temp": "0.7", "ctx": 4096}),
@@ -496,7 +491,7 @@ mod tests {
         assert_eq!(input.options["temp"], "0.7");
         let x86 = cfg
             .resolve_deploy(
-                "spark",
+                cfg.targets["spark"].clone(),
                 "qwen",
                 "llama",
                 &json!({}),
@@ -516,18 +511,7 @@ mod tests {
         let cfg = sample();
         assert!(
             cfg.resolve_deploy(
-                "nope",
-                "qwen",
-                "llama",
-                &json!({}),
-                None,
-                Some(Arch::X86_64)
-            )
-            .is_err()
-        );
-        assert!(
-            cfg.resolve_deploy(
-                "spark",
+                cfg.targets["spark"].clone(),
                 "nope",
                 "llama",
                 &json!({}),
@@ -538,7 +522,7 @@ mod tests {
         );
         assert!(
             cfg.resolve_deploy(
-                "spark",
+                cfg.targets["spark"].clone(),
                 "qwen",
                 "nope",
                 &json!({}),
@@ -550,7 +534,7 @@ mod tests {
         // Unknown option key.
         assert!(
             cfg.resolve_deploy(
-                "spark",
+                cfg.targets["spark"].clone(),
                 "qwen",
                 "llama",
                 &json!({"bogus": "1"}),
@@ -561,13 +545,27 @@ mod tests {
         );
         // Arch-specific runner with unprobed target.
         assert!(
-            cfg.resolve_deploy("spark", "qwen", "llama", &json!({}), None, None)
-                .is_err()
+            cfg.resolve_deploy(
+                cfg.targets["spark"].clone(),
+                "qwen",
+                "llama",
+                &json!({}),
+                None,
+                None
+            )
+            .is_err()
         );
         // Arch-agnostic runner is fine without a probe.
         assert!(
-            cfg.resolve_deploy("spark", "qwen", "generic", &json!({}), None, None)
-                .is_ok()
+            cfg.resolve_deploy(
+                cfg.targets["spark"].clone(),
+                "qwen",
+                "generic",
+                &json!({}),
+                None,
+                None
+            )
+            .is_ok()
         );
     }
 }

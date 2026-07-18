@@ -1,13 +1,13 @@
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::config::TargetConfig;
 use crate::model::{
-    DeployStatus, Deployment, HardwareInfo, ImportJob, ImportStatus, PullJob, PullStatus, Registry,
-    TargetModel,
+    DeployDef, DeployStatus, Deployment, HardwareInfo, ImportJob, ImportStatus, PullJob,
+    PullStatus, Registry, TargetModel,
 };
 
 pub struct Store {
@@ -69,6 +69,11 @@ impl Store {
                name TEXT PRIMARY KEY, machine TEXT NOT NULL,
                model_dir TEXT NOT NULL, deploy_dir TEXT NOT NULL,
                unified_memory INTEGER,
+               created_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS deploy_defs(
+               name TEXT PRIMARY KEY, target TEXT NOT NULL,
+               model TEXT NOT NULL, runner TEXT NOT NULL,
+               options_json TEXT NOT NULL, api_port INTEGER,
                created_at TEXT NOT NULL);",
         )?;
         Ok(Self { db })
@@ -449,6 +454,53 @@ impl Store {
         Ok(n > 0)
     }
 
+    // --- deployment definitions ---------------------------------------------
+
+    pub fn save_deploy_def(&self, d: &DeployDef) -> Result<DeployDef> {
+        self.db.execute(
+            "INSERT INTO deploy_defs(name,target,model,runner,options_json,api_port,created_at)
+             VALUES(?,?,?,?,?,?,?)
+             ON CONFLICT(name) DO UPDATE SET
+               target=excluded.target, model=excluded.model, runner=excluded.runner,
+               options_json=excluded.options_json, api_port=excluded.api_port",
+            params![
+                d.name,
+                d.target,
+                d.model,
+                d.runner,
+                d.options_json,
+                d.api_port,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        self.deploy_def(&d.name)?.context("deploy def write failed")
+    }
+
+    pub fn deploy_defs(&self) -> Result<Vec<DeployDef>> {
+        let mut q = self
+            .db
+            .prepare(&format!("{SELECT_DEPLOY_DEF} ORDER BY name"))?;
+        Ok(q.query_map([], row_deploy_def)?
+            .filter_map(Result::ok)
+            .collect())
+    }
+
+    pub fn deploy_def(&self, name: &str) -> Result<Option<DeployDef>> {
+        let mut q = self
+            .db
+            .prepare(&format!("{SELECT_DEPLOY_DEF} WHERE name=?"))?;
+        q.query_row([name], row_deploy_def)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_deploy_def(&self, name: &str) -> Result<bool> {
+        let n = self
+            .db
+            .execute("DELETE FROM deploy_defs WHERE name=?", params![name])?;
+        Ok(n > 0)
+    }
+
     // --- registries ----------------------------------------------------------
 
     pub fn save_registry(&self, name: &str, host: &str, insecure: bool) -> Result<Registry> {
@@ -568,6 +620,21 @@ fn row_import(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImportJob> {
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
         finished_at: row.get(12)?,
+    })
+}
+
+const SELECT_DEPLOY_DEF: &str =
+    "SELECT name,target,model,runner,options_json,api_port,created_at FROM deploy_defs";
+
+fn row_deploy_def(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeployDef> {
+    Ok(DeployDef {
+        name: row.get(0)?,
+        target: row.get(1)?,
+        model: row.get(2)?,
+        runner: row.get(3)?,
+        options_json: row.get(4)?,
+        api_port: row.get(5)?,
+        created_at: row.get(6)?,
     })
 }
 
@@ -855,6 +922,37 @@ mod tests {
         assert_eq!(all[0].id, "live"); // newest first
         assert!(s.import("i1").unwrap().is_none(), "old terminal row kept");
         assert!(s.import("t059").unwrap().is_some(), "recent row pruned");
+    }
+
+    #[test]
+    fn deploy_defs_round_trip() {
+        let (_t, s) = store();
+        let def = DeployDef {
+            name: "qwen-vllm-spark".into(),
+            target: "spark".into(),
+            model: "qwen3".into(),
+            runner: "vllm".into(),
+            options_json: "{\"ctx\":\"8192\"}".into(),
+            api_port: Some(9000),
+            created_at: String::new(),
+        };
+        let saved = s.save_deploy_def(&def).unwrap();
+        assert_eq!(saved.api_port, Some(9000));
+        assert!(!saved.created_at.is_empty());
+        // Upsert updates in place, preserving created_at.
+        let updated = s
+            .save_deploy_def(&DeployDef {
+                api_port: None,
+                runner: "llama".into(),
+                ..def.clone()
+            })
+            .unwrap();
+        assert_eq!(updated.runner, "llama");
+        assert_eq!(updated.api_port, None);
+        assert_eq!(updated.created_at, saved.created_at);
+        assert_eq!(s.deploy_defs().unwrap().len(), 1);
+        assert!(s.delete_deploy_def("qwen-vllm-spark").unwrap());
+        assert!(!s.delete_deploy_def("qwen-vllm-spark").unwrap());
     }
 
     #[test]

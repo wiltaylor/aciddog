@@ -1,5 +1,5 @@
 import { createSignal, For, onCleanup, onMount, Show } from 'solid-js';
-import { ArrowLeft, Cpu, Play, RefreshCw, ScrollText, Search, Trash2 } from 'lucide-solid';
+import { ArrowLeft, Cpu, Pencil, Play, RefreshCw, ScrollText, Search, Trash2 } from 'lucide-solid';
 import { Badge, Button } from '@forge/ui';
 
 import { modelCall, remoteControlCall } from '../../api/client';
@@ -95,6 +95,16 @@ interface RegAssignment {
   host: string;
   credential: string;
 }
+interface DeployDefEntry {
+  name: string;
+  target: string;
+  model: string;
+  runner: string;
+  options: Record<string, string> | null;
+  api_port?: number | null;
+  // Live deployment info attached by deploydef.list (absent when inactive).
+  active?: { id: string; status: string; api_port: number } | null;
+}
 interface ModelRegistry {
   name: string;
   host: string;
@@ -178,13 +188,14 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
   const [assignments, setAssignments] = createSignal<RegAssignment[]>([]);
   const [registries, setRegistries] = createSignal<ModelRegistry[]>([]);
   const [imports, setImports] = createSignal<ImportJob[]>([]);
-  const [deployOpen, setDeployOpen] = createSignal(false);
+  const [deployDefs, setDeployDefs] = createSignal<DeployDefEntry[]>([]);
+  const [defModal, setDefModal] = createSignal<{ def: DeployDefEntry | null } | null>(null);
   const [logsFor, setLogsFor] = createSignal<Deployment | null>(null);
   const [logs, setLogs] = createSignal('');
 
   const refresh = async () => {
     try {
-      const [t, r, m, p, d, c, reg, imp] = await Promise.all([
+      const [t, r, m, p, d, c, reg, imp, defs] = await Promise.all([
         modelCall<{ targets: ModelTarget[] }>('target.list'),
         modelCall<{ runners: RunnerPreset[] }>('runner.list'),
         modelCall<{ models: ModelPreset[] }>('model.list'),
@@ -193,6 +204,7 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
         modelCall<{ credentials: RegCred[]; assignments: RegAssignment[] }>('regcred.list'),
         modelCall<{ registries: ModelRegistry[] }>('registry.list'),
         modelCall<{ imports: ImportJob[] }>('import.list'),
+        modelCall<{ defs: DeployDefEntry[] }>('deploydef.list'),
       ]);
       setTargets(t.targets ?? []);
       setRunners(r.runners ?? []);
@@ -203,6 +215,7 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
       setAssignments(c.assignments ?? []);
       setRegistries(reg.registries ?? []);
       setImports(imp.imports ?? []);
+      setDeployDefs(defs.defs ?? []);
       setAvailable(true);
     } catch (error) {
       setAvailable(false);
@@ -251,6 +264,24 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
     await act(`Stopping ${deploy.name}`, 'deploy.destroy', { deploy: deploy.id });
   };
 
+  // Live deployment carrying a definition's name (activation names match).
+  const liveFor = (def: DeployDefEntry) =>
+    deployments().find(
+      (d) => d.name === def.name && d.status !== 'stopped' && d.status !== 'error',
+    );
+  const activateDef = async (def: DeployDefEntry) => {
+    await act(`Activating ${def.name}`, 'deploydef.activate', { name: def.name });
+  };
+  const deactivateDef = async (def: DeployDefEntry) => {
+    if (!window.confirm(`Deactivate ${def.name}? Its docker compose is stopped and removed.`))
+      return;
+    await act(`Deactivating ${def.name}`, 'deploydef.deactivate', { name: def.name });
+  };
+  const removeDef = async (def: DeployDefEntry) => {
+    if (!window.confirm(`Delete deployment ${def.name}?`)) return;
+    await act(`Deleted ${def.name}`, 'deploydef.delete', { name: def.name });
+  };
+
   const removeTarget = async (target: ModelTarget) => {
     if (!window.confirm(`Remove target ${target.name}? Installed weights stay on the machine.`))
       return;
@@ -273,10 +304,10 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
               size="sm"
               variant="primary"
               icon={Play}
-              onClick={() => setDeployOpen(true)}
+              onClick={() => setDefModal({ def: null })}
               disabled={!targets().length || !models().length || !runners().length}
             >
-              Deploy model
+              Add deployment
             </Button>
           </Show>
         </div>
@@ -368,6 +399,92 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
         <Show when={props.page === 'deployments'}>
           <section class="remote-card">
             <h3>Deployments</h3>
+            <p class="ws-settings-hint">
+              Saved target + model + runner combos. Activate one to pull the weights, write the
+              compose file and start the container; deactivate to stop and remove it.
+            </p>
+            <Show
+              when={deployDefs().length}
+              fallback={<p class="ws-settings-hint">No deployments yet — add one above.</p>}
+            >
+              <For each={deployDefs()}>
+                {(def) => {
+                  const live = () => liveFor(def);
+                  return (
+                    <div class="remote-machine-row">
+                      <Badge tone={live() ? deployTone(live()!.status) : 'neutral'} dot>
+                        {live()?.status ?? 'inactive'}
+                      </Badge>
+                      <strong>{def.name}</strong>
+                      <span>
+                        {def.model} · {def.runner} → {def.target}
+                      </span>
+                      <span class="col-mono">
+                        :{live()?.api_port ?? def.api_port ?? 'auto'}
+                        <Show when={def.options && Object.keys(def.options).length}>
+                          {' '}
+                          ·{' '}
+                          {Object.entries(def.options ?? {})
+                            .map(([k, v]) => `${k}=${v}`)
+                            .join(' ')}
+                        </Show>
+                      </span>
+                      <Show
+                        when={live()}
+                        fallback={
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            icon={Play}
+                            onClick={() => void activateDef(def)}
+                          >
+                            Activate
+                          </Button>
+                        }
+                      >
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={ScrollText}
+                          onClick={() => void openLogs(live()!)}
+                        >
+                          Logs
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => void deactivateDef(def)}
+                        >
+                          Deactivate
+                        </Button>
+                      </Show>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={Pencil}
+                        disabled={!!live()}
+                        onClick={() => setDefModal({ def })}
+                      />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={Trash2}
+                        disabled={!!live()}
+                        onClick={() => void removeDef(def)}
+                      />
+                    </div>
+                  );
+                }}
+              </For>
+            </Show>
+          </section>
+
+          <section class="remote-card">
+            <h3>Running containers</h3>
+            <p class="ws-settings-hint">
+              Every live compose deployment on the targets — activated deployments, ad-hoc API
+              deploys and benchmark cases.
+            </p>
             <Show
               when={deployments().length}
               fallback={<p class="ws-settings-hint">Nothing deployed.</p>}
@@ -558,18 +675,21 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
         </Show>
       </Show>
 
-      <Show when={deployOpen()}>
-        <DeployModal
-          targets={targets()}
-          models={models()}
-          runners={runners()}
-          notify={props.notify}
-          onClose={() => setDeployOpen(false)}
-          onDeployed={() => {
-            setDeployOpen(false);
-            void refresh();
-          }}
-        />
+      <Show when={defModal()}>
+        {(m) => (
+          <DeployDefModal
+            targets={targets()}
+            models={models()}
+            runners={runners()}
+            def={m().def}
+            notify={props.notify}
+            onClose={() => setDefModal(null)}
+            onSaved={() => {
+              setDefModal(null);
+              void refresh();
+            }}
+          />
+        )}
       </Show>
 
       <Show when={logsFor()}>
@@ -594,20 +714,26 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
   );
 }
 
-function DeployModal(props: {
+function DeployDefModal(props: {
   targets: ModelTarget[];
   models: ModelPreset[];
   runners: RunnerPreset[];
+  // Existing definition when editing; null = new.
+  def: DeployDefEntry | null;
   notify: Notify;
   onClose: () => void;
-  onDeployed: () => void;
+  onSaved: () => void;
 }) {
-  const [target, setTarget] = createSignal(props.targets[0]?.name ?? '');
-  const [model, setModel] = createSignal(props.models[0]?.name ?? '');
-  const [runnerName, setRunnerName] = createSignal(props.runners[0]?.name ?? '');
-  const [name, setName] = createSignal('');
-  const [port, setPort] = createSignal('');
-  const [options, setOptions] = createSignal<Record<string, string>>({});
+  const [target, setTarget] = createSignal(props.def?.target ?? props.targets[0]?.name ?? '');
+  const [model, setModel] = createSignal(props.def?.model ?? props.models[0]?.name ?? '');
+  const [runnerName, setRunnerName] = createSignal(
+    props.def?.runner ?? props.runners[0]?.name ?? '',
+  );
+  const [name, setName] = createSignal(props.def?.name ?? '');
+  const [port, setPort] = createSignal(props.def?.api_port ? String(props.def.api_port) : '');
+  const [options, setOptions] = createSignal<Record<string, string>>({
+    ...(props.def?.options ?? {}),
+  });
   const [busy, setBusy] = createSignal(false);
 
   const runner = () => props.runners.find((r) => r.name === runnerName());
@@ -625,16 +751,16 @@ function DeployModal(props: {
         }
       }
       const params: Record<string, unknown> = {
+        name: name().trim(),
         target: target(),
         model: model(),
         runner: runnerName(),
         options: set,
       };
-      if (name().trim()) params.name = name().trim();
       if (port().trim()) params.port = Number(port().trim());
-      await modelCall('deploy.create', params);
-      props.notify('success', `Deploying ${model()} on ${target()}`);
-      props.onDeployed();
+      await modelCall('deploydef.save', params);
+      props.notify('success', `Saved deployment ${name().trim()}`);
+      props.onSaved();
     } catch (error) {
       props.notify('danger', error instanceof Error ? error.message : String(error));
     } finally {
@@ -645,8 +771,11 @@ function DeployModal(props: {
   return (
     <div class="taskman-modal-backdrop" onClick={() => !busy() && props.onClose()}>
       <div class="taskman-modal" onClick={(e) => e.stopPropagation()}>
-        <h2>Deploy model</h2>
-        <p class="sub">Pulls the weights to the target if needed, then starts the runner.</p>
+        <h2>{props.def ? 'Edit deployment' : 'Add deployment'}</h2>
+        <p class="sub">
+          A saved target + model + runner combo. Activating it pulls the weights if needed and
+          starts the runner in docker compose.
+        </p>
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -706,9 +835,9 @@ function DeployModal(props: {
             )}
           </Show>
           <label class="pkg-promote-field">
-            Name <span class="pkg-field-optional">optional</span>
+            Name
             <input
-              placeholder="qwen3-llama-auto"
+              placeholder="qwen3-spark"
               value={name()}
               onInput={(e) => setName(e.currentTarget.value)}
             />
@@ -735,8 +864,8 @@ function DeployModal(props: {
             <Button size="sm" variant="ghost" onClick={() => props.onClose()} disabled={busy()}>
               Cancel
             </Button>
-            <Button size="sm" variant="primary" type="submit" disabled={busy()}>
-              {busy() ? 'Deploying…' : 'Deploy'}
+            <Button size="sm" variant="primary" type="submit" disabled={busy() || !name().trim()}>
+              {busy() ? 'Saving…' : 'Save deployment'}
             </Button>
           </div>
         </form>

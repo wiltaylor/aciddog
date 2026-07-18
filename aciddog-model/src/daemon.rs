@@ -15,7 +15,7 @@ use crate::{
     creds::CredStore,
     dirs::Dirs,
     exec::{HostExec, LocalExec},
-    model::{DeployStatus, Deployment, PullStatus, trim_slug, valid_slug},
+    model::{DeployDef, DeployStatus, Deployment, PullStatus, trim_slug, valid_slug},
     rc::{RemoteControl, RemoteExec},
     store::Store,
     token,
@@ -582,6 +582,119 @@ impl Shared {
                 self.spawn_destroy(deploy)?;
                 json!({"destroying": true})
             }
+            // --- deployment definitions (target + model + runner combos) ----
+            "deploydef.save" => {
+                let name = strp(p, "name")?;
+                if !valid_slug(name) {
+                    bail!("deployment name must be a kebab-case slug");
+                }
+                let config = self.config()?;
+                let target = strp(p, "target")?;
+                let model = strp(p, "model")?;
+                let runner = strp(p, "runner")?;
+                let overrides = p.get("options").cloned().unwrap_or(Value::Null);
+                let port = p.get("port").and_then(Value::as_u64).map(|n| n as u16);
+                // Full validation now: unknown target/model/runner/option
+                // keys fail at save, not at activation. An arch-specific
+                // runner on an unprobed target is fine to SAVE — activation
+                // resolves against the real probed arch.
+                let target_cfg = self.target(&config, target)?;
+                if let Err(error) =
+                    config.resolve_deploy(target_cfg, model, runner, &overrides, port, None)
+                    && !error.to_string().contains("probe the target first")
+                {
+                    return Err(error);
+                }
+                let options_json = match &overrides {
+                    Value::Null => "{}".to_string(),
+                    v => serde_json::to_string(v)?,
+                };
+                let def = self.store.lock().unwrap().save_deploy_def(&DeployDef {
+                    name: name.to_string(),
+                    target: target.to_string(),
+                    model: model.to_string(),
+                    runner: runner.to_string(),
+                    options_json,
+                    api_port: port,
+                    created_at: String::new(),
+                })?;
+                json!({"def": deploy_def_json(&def)})
+            }
+            "deploydef.list" => {
+                let store = self.store.lock().unwrap();
+                let live = store.live_deploys()?;
+                let defs: Vec<Value> = store
+                    .deploy_defs()?
+                    .iter()
+                    .map(|def| {
+                        let mut v = deploy_def_json(def);
+                        if let Some(active) = live.iter().find(|d| d.name == def.name) {
+                            v["active"] = json!({
+                                "id": active.id,
+                                "status": active.status.as_str(),
+                                "api_port": active.api_port,
+                            });
+                        }
+                        v
+                    })
+                    .collect();
+                json!({"defs": defs})
+            }
+            "deploydef.delete" => {
+                let name = strp(p, "name")?;
+                let store = self.store.lock().unwrap();
+                if store.live_deploys()?.iter().any(|d| d.name == name) {
+                    bail!("deployment {name:?} is active; deactivate it first");
+                }
+                if !store.delete_deploy_def(name)? {
+                    bail!("no such deployment definition");
+                }
+                json!({"deleted": true})
+            }
+            "deploydef.activate" => {
+                let name = strp(p, "name")?;
+                let def = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .deploy_def(name)?
+                    .with_context(|| format!("unknown deployment definition {name:?}"))?;
+                if self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .live_deploys()?
+                    .iter()
+                    .any(|d| d.name == def.name)
+                {
+                    bail!("deployment {name:?} is already active");
+                }
+                let mut params = json!({
+                    "name": def.name,
+                    "target": def.target,
+                    "model": def.model,
+                    "runner": def.runner,
+                    "options": serde_json::from_str::<Value>(&def.options_json)
+                        .unwrap_or(Value::Null),
+                });
+                if let Some(port) = def.api_port {
+                    params["port"] = json!(port);
+                }
+                self.deploy_create(&params)?
+            }
+            "deploydef.deactivate" => {
+                let name = strp(p, "name")?;
+                let deploy = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .live_deploys()?
+                    .into_iter()
+                    .find(|d| d.name == name)
+                    .with_context(|| format!("deployment {name:?} is not active"))?;
+                self.spawn_destroy(deploy)?;
+                json!({"deactivating": true})
+            }
             _ => bail!("unknown administrator method {method}"),
         })
     }
@@ -599,8 +712,10 @@ impl Shared {
             .map(|hw| hw.arch);
         let port = p.get("port").and_then(Value::as_u64).map(|n| n as u16);
         let overrides = p.get("options").cloned().unwrap_or(Value::Null);
+        // Merged lookup so API-managed targets deploy like config ones.
+        let target_cfg = self.target(&config, target_name)?;
         let input =
-            config.resolve_deploy(target_name, model_name, runner_name, &overrides, port, arch)?;
+            config.resolve_deploy(target_cfg, model_name, runner_name, &overrides, port, arch)?;
         // One live deployment per (target, host port).
         {
             let store = self.store.lock().unwrap();
@@ -1015,6 +1130,18 @@ async fn health_loop(shared: Arc<Shared>) {
             .await;
         }
     }
+}
+
+fn deploy_def_json(def: &crate::model::DeployDef) -> Value {
+    json!({
+        "name": def.name,
+        "target": def.target,
+        "model": def.model,
+        "runner": def.runner,
+        "options": serde_json::from_str::<Value>(&def.options_json).unwrap_or(Value::Null),
+        "api_port": def.api_port,
+        "created_at": def.created_at,
+    })
 }
 
 fn strp<'a>(p: &'a Value, k: &str) -> Result<&'a str> {

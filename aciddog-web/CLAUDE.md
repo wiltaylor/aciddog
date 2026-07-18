@@ -474,7 +474,10 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   the PTY with echo off, never argv). Local targets install via the daemon's
   blob cache (which is the target host). UI: Settings → Local models group —
   `src/components/model/LocalModelsPanel.tsx` paged as Targets / Deployments
-  (+pulls) / Models & runners / Registries (local registries + credentials),
+  (saved target+model+runner **definitions** via `deploydef.save|list|delete|
+  activate|deactivate` — activate pulls weights + starts the compose,
+  deactivate stops it; plus live containers + pulls) / Models & runners /
+  Registries (local registries + credentials),
   polls every 3 s while anything is transitional. CLI: `aciddog model …`
   (`aciddog-cli` passthrough).
 - **web↔agent channel** (bridge is the daemon): `bridge/src/agent.rs` listens

@@ -320,6 +320,23 @@ pub fn valid_oci_tag(tag: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// A saved deployment definition: one target + model + runner combo with
+/// its configuration (runner option overrides, API port). Activating it
+/// creates the docker-compose deployment; deactivating destroys it. The
+/// live deployment carries the definition's name.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployDef {
+    pub name: String,
+    pub target: String,
+    pub model: String,
+    pub runner: String,
+    /// JSON object of runner option overrides.
+    pub options_json: String,
+    /// Host API port override (None = runner preset default).
+    pub api_port: Option<u16>,
+    pub created_at: String,
+}
+
 /// A named OCI registry runner images and model weights live in. Credentials
 /// attach per-host through the regcred assignment store.
 #[derive(Debug, Clone, Serialize, Deserialize)]
