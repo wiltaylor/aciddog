@@ -4703,6 +4703,17 @@ body.pane-dragging .pane-frame-head {
   white-space: nowrap;
 }
 
+/* Runner preset modal: option rows (name/flag/env/default + remove). */
+.model-runner-modal {
+  width: min(640px, calc(100vw - 32px));
+}
+.model-option-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr 1fr auto;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
 /* Per-registry credential assignment select on the registry row. */
 .model-row-cred {
   background: var(--bg-2);

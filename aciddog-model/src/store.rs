@@ -70,6 +70,10 @@ impl Store {
                model_dir TEXT NOT NULL, deploy_dir TEXT NOT NULL,
                unified_memory INTEGER,
                created_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS model_presets(
+               name TEXT PRIMARY KEY, json TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS runner_presets(
+               name TEXT PRIMARY KEY, json TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS deploy_defs(
                name TEXT PRIMARY KEY, target TEXT NOT NULL,
                model TEXT NOT NULL, runner TEXT NOT NULL,
@@ -452,6 +456,60 @@ impl Store {
         self.db
             .execute("DELETE FROM target_hardware WHERE target=?", params![name])?;
         Ok(n > 0)
+    }
+
+    // --- API-managed model/runner presets (JSON rows, merged over config) ----
+
+    pub fn save_model_preset(&self, preset: &crate::config::ModelPreset) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO model_presets(name,json) VALUES(?,?)
+             ON CONFLICT(name) DO UPDATE SET json=excluded.json",
+            params![preset.name, serde_json::to_string(preset)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn model_presets(&self) -> Result<Vec<crate::config::ModelPreset>> {
+        let mut q = self
+            .db
+            .prepare("SELECT json FROM model_presets ORDER BY name")?;
+        Ok(q.query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .filter_map(|j| serde_json::from_str(&j).ok())
+            .collect())
+    }
+
+    pub fn delete_model_preset(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .execute("DELETE FROM model_presets WHERE name=?", params![name])?
+            > 0)
+    }
+
+    pub fn save_runner_preset(&self, preset: &crate::config::RunnerPreset) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO runner_presets(name,json) VALUES(?,?)
+             ON CONFLICT(name) DO UPDATE SET json=excluded.json",
+            params![preset.name, serde_json::to_string(preset)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn runner_presets(&self) -> Result<Vec<crate::config::RunnerPreset>> {
+        let mut q = self
+            .db
+            .prepare("SELECT json FROM runner_presets ORDER BY name")?;
+        Ok(q.query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .filter_map(|j| serde_json::from_str(&j).ok())
+            .collect())
+    }
+
+    pub fn delete_runner_preset(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .execute("DELETE FROM runner_presets WHERE name=?", params![name])?
+            > 0)
     }
 
     // --- deployment definitions ---------------------------------------------

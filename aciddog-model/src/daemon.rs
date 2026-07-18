@@ -104,7 +104,23 @@ fn acquire_lock(_dirs: &Dirs) -> Result<std::fs::File> {
 }
 
 impl Shared {
+    /// Effective config: the WCL file plus API-managed model/runner presets
+    /// (file wins on a name collision, matching targets). Never call while
+    /// holding the store lock.
     pub fn config(&self) -> Result<Config> {
+        let mut config = Config::load(&self.dirs.config_file())?;
+        let store = self.store.lock().unwrap();
+        for preset in store.model_presets()? {
+            config.models.entry(preset.name.clone()).or_insert(preset);
+        }
+        for preset in store.runner_presets()? {
+            config.runners.entry(preset.name.clone()).or_insert(preset);
+        }
+        Ok(config)
+    }
+
+    /// The raw WCL file config, for source attribution.
+    fn file_config(&self) -> Result<Config> {
         Config::load(&self.dirs.config_file())
     }
 
@@ -271,6 +287,7 @@ impl Shared {
             // --- presets ---------------------------------------------------
             "runner.list" => {
                 let config = self.config()?;
+                let file = self.file_config()?;
                 let mut runners: Vec<Value> = config
                     .runners
                     .values()
@@ -281,6 +298,10 @@ impl Shared {
                             "image_aarch64": r.image_aarch64,
                             "port": r.port,
                             "gpus": r.gpus,
+                            "args": r.args,
+                            "env": r.env,
+                            "shm_size": r.shm_size,
+                            "source": if file.runners.contains_key(&r.name) { "config" } else { "api" },
                             "options": r.options.iter().map(|o| json!({
                                 "name": o.name, "flag": o.flag, "env": o.env, "default": o.default,
                             })).collect::<Vec<_>>(),
@@ -290,8 +311,53 @@ impl Shared {
                 runners.sort_by_key(|r| r["name"].as_str().unwrap_or("").to_string());
                 json!({"runners": runners})
             }
+            "runner.save" => {
+                let preset: crate::config::RunnerPreset =
+                    serde_json::from_value(p.clone()).context("invalid runner preset")?;
+                if !valid_slug(&preset.name) {
+                    bail!("runner name must be a kebab-case slug");
+                }
+                if self.file_config()?.runners.contains_key(&preset.name) {
+                    bail!(
+                        "runner {:?} is defined in the daemon config; edit it there",
+                        preset.name
+                    );
+                }
+                if preset.image.trim().is_empty() {
+                    bail!("runner image is required");
+                }
+                if preset.port == 0 {
+                    bail!("runner port is required");
+                }
+                let mut seen = std::collections::HashSet::new();
+                for option in &preset.options {
+                    if option.name.trim().is_empty() || !seen.insert(option.name.clone()) {
+                        bail!("runner option names must be non-empty and unique");
+                    }
+                    if option.flag.is_none() && option.env.is_none() {
+                        bail!("runner option {:?} needs a flag or an env var", option.name);
+                    }
+                }
+                self.store.lock().unwrap().save_runner_preset(&preset)?;
+                json!({"saved": true})
+            }
+            "runner.delete" => {
+                let name = strp(p, "name")?;
+                if self.file_config()?.runners.contains_key(name) {
+                    bail!("runner {name:?} is defined in the daemon config; remove it there");
+                }
+                let store = self.store.lock().unwrap();
+                if let Some(def) = store.deploy_defs()?.iter().find(|d| d.runner == name) {
+                    bail!("runner {name:?} is used by deployment {:?}", def.name);
+                }
+                if !store.delete_runner_preset(name)? {
+                    bail!("no such runner preset");
+                }
+                json!({"deleted": true})
+            }
             "model.list" => {
                 let config = self.config()?;
+                let file_config = self.file_config()?;
                 let installed = self.store.lock().unwrap().target_models(None)?;
                 let mut models: Vec<Value> = config
                     .models
@@ -304,6 +370,7 @@ impl Shared {
                             "context": m.context,
                             "quant": m.quant,
                             "family": m.family,
+                            "source": if file_config.models.contains_key(&m.name) { "config" } else { "api" },
                             "installed_on": installed
                                 .iter()
                                 .filter(|i| i.reference == m.reference)
@@ -314,6 +381,39 @@ impl Shared {
                     .collect();
                 models.sort_by_key(|m| m["name"].as_str().unwrap_or("").to_string());
                 json!({"models": models})
+            }
+            "model.save" => {
+                let preset: crate::config::ModelPreset =
+                    serde_json::from_value(p.clone()).context("invalid model preset")?;
+                if !valid_slug(&preset.name) {
+                    bail!("model name must be a kebab-case slug");
+                }
+                if self.file_config()?.models.contains_key(&preset.name) {
+                    bail!(
+                        "model {:?} is defined in the daemon config; edit it there",
+                        preset.name
+                    );
+                }
+                crate::oci::Reference::parse(&preset.reference)?;
+                if preset.file.trim().is_empty() {
+                    bail!("model file is required (the entry file inside the artifact)");
+                }
+                self.store.lock().unwrap().save_model_preset(&preset)?;
+                json!({"saved": true})
+            }
+            "model.delete" => {
+                let name = strp(p, "name")?;
+                if self.file_config()?.models.contains_key(name) {
+                    bail!("model {name:?} is defined in the daemon config; remove it there");
+                }
+                let store = self.store.lock().unwrap();
+                if let Some(def) = store.deploy_defs()?.iter().find(|d| d.model == name) {
+                    bail!("model {name:?} is used by deployment {:?}", def.name);
+                }
+                if !store.delete_model_preset(name)? {
+                    bail!("no such model preset");
+                }
+                json!({"deleted": true})
             }
             // --- registry credentials ---------------------------------------
             "regcred.save" => {

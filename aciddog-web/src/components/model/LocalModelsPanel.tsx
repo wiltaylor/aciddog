@@ -52,6 +52,10 @@ interface RunnerPreset {
   image_aarch64?: string | null;
   port: number;
   gpus: boolean;
+  args?: string[];
+  env?: string[];
+  shm_size?: string | null;
+  source?: 'config' | 'api';
   options: RunnerOption[];
 }
 interface ModelPreset {
@@ -61,6 +65,7 @@ interface ModelPreset {
   context?: number | null;
   quant?: string | null;
   family?: string | null;
+  source?: 'config' | 'api';
   installed_on: string[];
 }
 interface PullJob {
@@ -190,6 +195,8 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
   const [imports, setImports] = createSignal<ImportJob[]>([]);
   const [deployDefs, setDeployDefs] = createSignal<DeployDefEntry[]>([]);
   const [defModal, setDefModal] = createSignal<{ def: DeployDefEntry | null } | null>(null);
+  const [modelModalOpen, setModelModalOpen] = createSignal(false);
+  const [runnerModalOpen, setRunnerModalOpen] = createSignal(false);
   const [logsFor, setLogsFor] = createSignal<Deployment | null>(null);
   const [logs, setLogs] = createSignal('');
 
@@ -282,6 +289,15 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
     await act(`Deleted ${def.name}`, 'deploydef.delete', { name: def.name });
   };
 
+  const removeModelPreset = async (preset: ModelPreset) => {
+    if (!window.confirm(`Remove model preset ${preset.name}?`)) return;
+    await act(`Removed ${preset.name}`, 'model.delete', { name: preset.name });
+  };
+  const removeRunnerPreset = async (preset: RunnerPreset) => {
+    if (!window.confirm(`Remove runner preset ${preset.name}?`)) return;
+    await act(`Removed ${preset.name}`, 'runner.delete', { name: preset.name });
+  };
+
   const removeTarget = async (target: ModelTarget) => {
     if (!window.confirm(`Remove target ${target.name}? Installed weights stay on the machine.`))
       return;
@@ -304,6 +320,11 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
               size="sm"
               variant="primary"
               icon={Play}
+              title={
+                !targets().length || !models().length || !runners().length
+                  ? 'Needs at least one target, one model and one runner (see the Targets and Models & runners pages)'
+                  : undefined
+              }
               onClick={() => setDefModal({ def: null })}
               disabled={!targets().length || !models().length || !runners().length}
             >
@@ -585,12 +606,18 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
 
         <Show when={props.page === 'catalog'}>
           <section class="remote-card">
-            <h3>Models</h3>
+            <div class="model-registry-head">
+              <h3>Models</h3>
+              <Button size="sm" variant="secondary" onClick={() => setModelModalOpen(true)}>
+                Add model
+              </Button>
+            </div>
             <Show
               when={models().length}
               fallback={
                 <p class="ws-settings-hint">
-                  No model presets configured. Add model blocks to the aciddog-model config.
+                  No models yet — add one (paste a reference from the registry browser below, or
+                  import from Hugging Face first).
                 </p>
               }
             >
@@ -608,6 +635,17 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
                     <Show when={m.installed_on.length}>
                       <span>on: {m.installed_on.join(', ')}</span>
                     </Show>
+                    <Show when={m.source === 'config'}>
+                      <Badge tone="neutral">config</Badge>
+                    </Show>
+                    <Show when={m.source === 'api'}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={Trash2}
+                        onClick={() => void removeModelPreset(m)}
+                      />
+                    </Show>
                   </div>
                 )}
               </For>
@@ -615,12 +653,18 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
           </section>
 
           <section class="remote-card">
-            <h3>Runners</h3>
+            <div class="model-registry-head">
+              <h3>Runners</h3>
+              <Button size="sm" variant="secondary" onClick={() => setRunnerModalOpen(true)}>
+                Add runner
+              </Button>
+            </div>
             <Show
               when={runners().length}
               fallback={
                 <p class="ws-settings-hint">
-                  No runner presets configured. Add runner blocks to the aciddog-model config.
+                  No runners yet — add one pointing at a runner image (e.g. from the registry
+                  browser's runners/ namespace below).
                 </p>
               }
             >
@@ -635,6 +679,17 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
                     </Show>
                     <Show when={r.options.length}>
                       <span>{r.options.map((o) => o.name).join(', ')}</span>
+                    </Show>
+                    <Show when={r.source === 'config'}>
+                      <Badge tone="neutral">config</Badge>
+                    </Show>
+                    <Show when={r.source === 'api'}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={Trash2}
+                        onClick={() => void removeRunnerPreset(r)}
+                      />
                     </Show>
                   </div>
                 )}
@@ -675,6 +730,26 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
         </Show>
       </Show>
 
+      <Show when={modelModalOpen()}>
+        <ModelPresetModal
+          notify={props.notify}
+          onClose={() => setModelModalOpen(false)}
+          onSaved={() => {
+            setModelModalOpen(false);
+            void refresh();
+          }}
+        />
+      </Show>
+      <Show when={runnerModalOpen()}>
+        <RunnerPresetModal
+          notify={props.notify}
+          onClose={() => setRunnerModalOpen(false)}
+          onSaved={() => {
+            setRunnerModalOpen(false);
+            void refresh();
+          }}
+        />
+      </Show>
       <Show when={defModal()}>
         {(m) => (
           <DeployDefModal
@@ -710,6 +785,347 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
           </div>
         )}
       </Show>
+    </div>
+  );
+}
+
+/// Add an API-managed model preset (a registry reference + entry file).
+function ModelPresetModal(props: { notify: Notify; onClose: () => void; onSaved: () => void }) {
+  const [name, setName] = createSignal('');
+  const [reference, setReference] = createSignal('');
+  const [file, setFile] = createSignal('');
+  const [context, setContext] = createSignal('');
+  const [quant, setQuant] = createSignal('');
+  const [busy, setBusy] = createSignal(false);
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      const params: Record<string, unknown> = {
+        name: name().trim(),
+        reference: reference().trim(),
+        file: file().trim(),
+      };
+      if (context().trim()) params.context = Number(context().trim());
+      if (quant().trim()) params.quant = quant().trim();
+      await modelCall('model.save', params);
+      props.notify('success', `Saved model ${name().trim()}`);
+      props.onSaved();
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div class="taskman-modal-backdrop" onClick={() => !busy() && props.onClose()}>
+      <div class="taskman-modal" onClick={(e) => e.stopPropagation()}>
+        <h2>Add model</h2>
+        <p class="sub">
+          A model the daemon can pull: an OCI reference (copy one from the registry browser) and the
+          entry file inside the artifact.
+        </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void save();
+          }}
+        >
+          <div class="pkg-form-grid">
+            <label class="pkg-promote-field">
+              Name
+              <input
+                placeholder="qwen3-q4"
+                value={name()}
+                onInput={(e) => setName(e.currentTarget.value)}
+              />
+            </label>
+            <label class="pkg-promote-field">
+              Entry file
+              <input
+                placeholder="model.gguf"
+                value={file()}
+                onInput={(e) => setFile(e.currentTarget.value)}
+              />
+            </label>
+          </div>
+          <label class="pkg-promote-field">
+            Reference
+            <input
+              placeholder="registry.local:5000/models/qwen3:q4"
+              value={reference()}
+              onInput={(e) => setReference(e.currentTarget.value)}
+            />
+          </label>
+          <div class="pkg-form-grid">
+            <label class="pkg-promote-field">
+              Context <span class="pkg-field-optional">optional</span>
+              <input
+                inputmode="numeric"
+                placeholder="32768"
+                value={context()}
+                onInput={(e) => setContext(e.currentTarget.value)}
+              />
+            </label>
+            <label class="pkg-promote-field">
+              Quant <span class="pkg-field-optional">optional</span>
+              <input
+                placeholder="Q4_K_M"
+                value={quant()}
+                onInput={(e) => setQuant(e.currentTarget.value)}
+              />
+            </label>
+          </div>
+          <div class="taskman-modal-actions">
+            <Button
+              size="sm"
+              variant="ghost"
+              type="button"
+              onClick={() => props.onClose()}
+              disabled={busy()}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              type="submit"
+              disabled={busy() || !name().trim() || !reference().trim() || !file().trim()}
+            >
+              {busy() ? 'Saving…' : 'Save model'}
+            </Button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+/// Add an API-managed runner preset: the container image serving an
+/// OpenAI-compatible API, plus its launch args and tunable options.
+function RunnerPresetModal(props: { notify: Notify; onClose: () => void; onSaved: () => void }) {
+  const [name, setName] = createSignal('');
+  const [image, setImage] = createSignal('');
+  const [imageArm, setImageArm] = createSignal('');
+  const [port, setPort] = createSignal('8080');
+  const [gpus, setGpus] = createSignal(true);
+  const [shm, setShm] = createSignal('');
+  const [args, setArgs] = createSignal('');
+  const [env, setEnv] = createSignal('');
+  const [options, setOptions] = createSignal<
+    { name: string; flag: string; env: string; default: string }[]
+  >([]);
+  const [busy, setBusy] = createSignal(false);
+
+  const lines = (value: string) =>
+    value
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      await modelCall('runner.save', {
+        name: name().trim(),
+        image: image().trim(),
+        image_aarch64: imageArm().trim() || null,
+        port: Number(port().trim() || '8080'),
+        args: lines(args()),
+        env: lines(env()),
+        gpus: gpus(),
+        shm_size: shm().trim() || null,
+        options: options()
+          .filter((o) => o.name.trim())
+          .map((o) => ({
+            name: o.name.trim(),
+            flag: o.flag.trim() || null,
+            env: o.env.trim() || null,
+            default: o.default.trim() || null,
+          })),
+      });
+      props.notify('success', `Saved runner ${name().trim()}`);
+      props.onSaved();
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div class="taskman-modal-backdrop" onClick={() => !busy() && props.onClose()}>
+      <div class="taskman-modal model-runner-modal" onClick={(e) => e.stopPropagation()}>
+        <h2>Add runner</h2>
+        <p class="sub">
+          The container image that serves a model behind an OpenAI-compatible API. Args support
+          {' {port}'}, {'{model_path}'} and {'{model_file}'} templates.
+        </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void save();
+          }}
+        >
+          <div class="pkg-form-grid">
+            <label class="pkg-promote-field">
+              Name
+              <input
+                placeholder="llama-server"
+                value={name()}
+                onInput={(e) => setName(e.currentTarget.value)}
+              />
+            </label>
+            <label class="pkg-promote-field">
+              API port (in container)
+              <input
+                inputmode="numeric"
+                value={port()}
+                onInput={(e) => setPort(e.currentTarget.value)}
+              />
+            </label>
+            <label class="pkg-promote-field">
+              Image
+              <input
+                placeholder="ghcr.io/ggml-org/llama.cpp:server-cuda"
+                value={image()}
+                onInput={(e) => setImage(e.currentTarget.value)}
+              />
+            </label>
+            <label class="pkg-promote-field">
+              aarch64 image <span class="pkg-field-optional">optional</span>
+              <input
+                placeholder="defaults to Image"
+                value={imageArm()}
+                onInput={(e) => setImageArm(e.currentTarget.value)}
+              />
+            </label>
+            <label class="pkg-promote-field">
+              Shared memory <span class="pkg-field-optional">optional</span>
+              <input
+                placeholder="16g"
+                value={shm()}
+                onInput={(e) => setShm(e.currentTarget.value)}
+              />
+            </label>
+            <label class="model-insecure-toggle">
+              <input
+                type="checkbox"
+                checked={gpus()}
+                onInput={(e) => setGpus(e.currentTarget.checked)}
+              />
+              GPUs
+            </label>
+          </div>
+          <label class="pkg-promote-field">
+            Args <span class="pkg-field-optional">one per line</span>
+            <textarea
+              class="task-textarea model-key-input"
+              rows={4}
+              placeholder={'--port\n{port}\n-m\n{model_path}/{model_file}'}
+              value={args()}
+              onInput={(e) => setArgs(e.currentTarget.value)}
+            />
+          </label>
+          <label class="pkg-promote-field">
+            Env <span class="pkg-field-optional">KEY=VALUE, one per line</span>
+            <textarea
+              class="task-textarea model-key-input"
+              rows={2}
+              value={env()}
+              onInput={(e) => setEnv(e.currentTarget.value)}
+            />
+          </label>
+          <label class="pkg-promote-field">
+            Options <span class="pkg-field-optional">tunables surfaced in deployments</span>
+          </label>
+          <For each={options()}>
+            {(o, i) => (
+              <div class="model-option-row">
+                <input
+                  placeholder="name (ctx)"
+                  value={o.name}
+                  onInput={(e) =>
+                    setOptions(
+                      options().map((x, j) =>
+                        j === i() ? { ...x, name: e.currentTarget.value } : x,
+                      ),
+                    )
+                  }
+                />
+                <input
+                  placeholder="flag (--ctx-size)"
+                  value={o.flag}
+                  onInput={(e) =>
+                    setOptions(
+                      options().map((x, j) =>
+                        j === i() ? { ...x, flag: e.currentTarget.value } : x,
+                      ),
+                    )
+                  }
+                />
+                <input
+                  placeholder="env var"
+                  value={o.env}
+                  onInput={(e) =>
+                    setOptions(
+                      options().map((x, j) =>
+                        j === i() ? { ...x, env: e.currentTarget.value } : x,
+                      ),
+                    )
+                  }
+                />
+                <input
+                  placeholder="default"
+                  value={o.default}
+                  onInput={(e) =>
+                    setOptions(
+                      options().map((x, j) =>
+                        j === i() ? { ...x, default: e.currentTarget.value } : x,
+                      ),
+                    )
+                  }
+                />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  type="button"
+                  icon={Trash2}
+                  onClick={() => setOptions(options().filter((_, j) => j !== i()))}
+                />
+              </div>
+            )}
+          </For>
+          <Button
+            size="sm"
+            variant="ghost"
+            type="button"
+            onClick={() => setOptions([...options(), { name: '', flag: '', env: '', default: '' }])}
+          >
+            Add option
+          </Button>
+          <div class="taskman-modal-actions">
+            <Button
+              size="sm"
+              variant="ghost"
+              type="button"
+              onClick={() => props.onClose()}
+              disabled={busy()}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              type="submit"
+              disabled={busy() || !name().trim() || !image().trim()}
+            >
+              {busy() ? 'Saving…' : 'Save runner'}
+            </Button>
+          </div>
+        </form>
+      </div>
     </div>
   );
 }

@@ -1717,6 +1717,52 @@ pub enum ModelCmd {
     Runners,
     /// List model presets
     Models,
+    /// Save an API-managed model preset
+    ModelSave {
+        /// Preset name (kebab-case slug)
+        name: String,
+        /// OCI reference of the weight artifact (e.g. host/models/qwen:q4)
+        #[arg(long)]
+        reference: String,
+        /// Entry file inside the artifact (e.g. model.gguf)
+        #[arg(long)]
+        file: String,
+        #[arg(long)]
+        context: Option<u64>,
+        #[arg(long)]
+        quant: Option<String>,
+        #[arg(long)]
+        family: Option<String>,
+    },
+    /// Remove an API-managed model preset
+    ModelRm { name: String },
+    /// Save an API-managed runner preset (options via --options-json)
+    RunnerSave {
+        /// Preset name (kebab-case slug)
+        name: String,
+        #[arg(long)]
+        image: String,
+        #[arg(long)]
+        image_aarch64: Option<String>,
+        /// Container-side port of the OpenAI-compatible API
+        #[arg(long)]
+        port: u16,
+        /// Command args, repeatable ({port}/{model_path}/{model_file} templates)
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        /// Environment entries KEY=VALUE, repeatable
+        #[arg(long = "env")]
+        env: Vec<String>,
+        #[arg(long)]
+        gpus: bool,
+        #[arg(long)]
+        shm_size: Option<String>,
+        /// JSON array of options: [{"name","flag"?,"env"?,"default"?}]
+        #[arg(long)]
+        options_json: Option<String>,
+    },
+    /// Remove an API-managed runner preset
+    RunnerRm { name: String },
     /// List models installed on targets
     Installed {
         #[arg(long)]

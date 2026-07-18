@@ -78,7 +78,7 @@ pub struct TargetConfig {
     pub unified_memory: Option<bool>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RunnerOption {
     pub name: String,
     /// Command-line flag the value is appended after (e.g. "--ctx-size").
@@ -89,7 +89,7 @@ pub struct RunnerOption {
     pub default: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RunnerPreset {
     pub name: String,
     pub image: String,
@@ -112,7 +112,7 @@ impl RunnerPreset {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModelPreset {
     pub name: String,
     /// OCI reference of the weight artifact.

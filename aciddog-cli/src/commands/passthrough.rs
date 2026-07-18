@@ -22,7 +22,11 @@ const MODEL_METHODS: &[&str] = &[
     "target.save",
     "target.delete",
     "runner.list",
+    "runner.save",
+    "runner.delete",
     "model.list",
+    "model.save",
+    "model.delete",
     "model.installed",
     "model.gc",
     "regcred.save",
@@ -200,6 +204,47 @@ pub async fn model(ctx: &Ctx, cmd: ModelCmd) -> Result<()> {
         ModelCmd::TargetRm { name } => c("target.delete", json!({"name": name})).await?,
         ModelCmd::Runners => c("runner.list", json!({})).await?,
         ModelCmd::Models => c("model.list", json!({})).await?,
+        ModelCmd::ModelSave {
+            name,
+            reference,
+            file,
+            context,
+            quant,
+            family,
+        } => {
+            c(
+                "model.save",
+                json!({"name": name, "reference": reference, "file": file,
+                       "context": context, "quant": quant, "family": family}),
+            )
+            .await?
+        }
+        ModelCmd::ModelRm { name } => c("model.delete", json!({"name": name})).await?,
+        ModelCmd::RunnerSave {
+            name,
+            image,
+            image_aarch64,
+            port,
+            args,
+            env,
+            gpus,
+            shm_size,
+            options_json,
+        } => {
+            let options: Value = match options_json {
+                Some(json) => serde_json::from_str(&json)
+                    .map_err(|e| anyhow::anyhow!("--options-json: {e}"))?,
+                None => json!([]),
+            };
+            c(
+                "runner.save",
+                json!({"name": name, "image": image, "image_aarch64": image_aarch64,
+                       "port": port, "args": args, "env": env, "gpus": gpus,
+                       "shm_size": shm_size, "options": options}),
+            )
+            .await?
+        }
+        ModelCmd::RunnerRm { name } => c("runner.delete", json!({"name": name})).await?,
         ModelCmd::Installed { target } => c("model.installed", json!({"target": target})).await?,
         ModelCmd::Pulls { target } => c("pull.list", json!({"target": target})).await?,
         ModelCmd::Pull { target, model } => {

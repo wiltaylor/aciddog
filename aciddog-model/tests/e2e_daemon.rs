@@ -898,6 +898,52 @@ fn probe_deploy_pull_logs_destroy_lifecycle() {
             .len(),
         0
     );
+
+    // --- API-managed model/runner presets feed deployments too ---------------
+    d.admin(
+        "model.save",
+        json!({"name": "tiny-api", "reference": registry.reference(), "file": "model.gguf",
+               "quant": "Q4_K_M"}),
+    );
+    d.admin(
+        "runner.save",
+        json!({"name": "api-runner", "image": "ghcr.io/test/api:1", "port": 8080,
+               "args": ["--port", "{port}", "-m", "{model_path}/{model_file}"],
+               "env": [], "gpus": false,
+               "options": [{"name": "ctx", "flag": "--ctx-size", "default": "4096"}]}),
+    );
+    let models = d.admin("model.list", json!({}))["models"].clone();
+    let api_model = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "tiny-api")
+        .unwrap()
+        .clone();
+    assert_eq!(api_model["source"], "api");
+    let err = d.admin_err(
+        "model.save",
+        json!({"name": "tiny", "reference": "x.example/y:1", "file": "f"}),
+    );
+    assert!(err.contains("defined in the daemon config"), "{err}");
+    d.admin(
+        "deploydef.save",
+        json!({"name": "api-def", "target": "localbox", "model": "tiny-api",
+               "runner": "api-runner", "port": 9102}),
+    );
+    let activated = d.admin("deploydef.activate", json!({"name": "api-def"}));
+    let api_deploy_id = activated["deployment"]["id"].as_str().unwrap().to_string();
+    d.wait_deploy(&api_deploy_id, "running");
+    // Presets in use by a definition cannot be deleted.
+    let err = d.admin_err("model.delete", json!({"name": "tiny-api"}));
+    assert!(err.contains("used by deployment"), "{err}");
+    let err = d.admin_err("runner.delete", json!({"name": "api-runner"}));
+    assert!(err.contains("used by deployment"), "{err}");
+    d.admin("deploydef.deactivate", json!({"name": "api-def"}));
+    d.wait_deploy(&api_deploy_id, "stopped");
+    d.admin("deploydef.delete", json!({"name": "api-def"}));
+    d.admin("model.delete", json!({"name": "tiny-api"}));
+    d.admin("runner.delete", json!({"name": "api-runner"}));
     let _ = d.tmp.path();
 }
 
