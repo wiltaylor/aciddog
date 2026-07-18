@@ -4568,7 +4568,9 @@ body.pane-dragging .pane-frame-head {
 .review-panel-close {
   display: inline-flex;
   padding: 2px;
+  border: 0;
   border-radius: 4px;
+  background: transparent;
   color: var(--fg-2);
   cursor: pointer;
 }
@@ -4612,7 +4614,9 @@ body.pane-dragging .pane-frame-head {
 .review-comment-actions button {
   display: inline-flex;
   padding: 3px;
+  border: 0;
   border-radius: 4px;
+  background: transparent;
   color: var(--fg-2);
   cursor: pointer;
 }
