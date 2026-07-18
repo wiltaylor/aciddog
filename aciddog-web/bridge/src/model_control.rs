@@ -72,6 +72,7 @@ const ADMIN_METHODS: &[&str] = &[
     "registry.catalog",
     "registry.tags",
     "registry.files",
+    "registry.runner_manifest",
     "import.hf_search",
     "import.hf_files",
     "import.start",

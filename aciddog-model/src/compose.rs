@@ -60,6 +60,15 @@ pub fn render_compose(
     if let Some(shm) = &input.runner.shm_size {
         service["shm_size"] = json!(shm);
     }
+    if !input.runner.devices.is_empty() {
+        service["devices"] = json!(input.runner.devices);
+    }
+    if let Some(ipc) = &input.runner.ipc {
+        service["ipc"] = json!(ipc);
+    }
+    if !input.runner.security_opt.is_empty() {
+        service["security_opt"] = json!(input.runner.security_opt);
+    }
     if input.runner.gpus {
         service["deploy"] = json!({
             "resources": {"reservations": {"devices": [
@@ -302,14 +311,20 @@ mod tests {
                     flag: Some("--ctx-size".into()),
                     env: None,
                     default: Some("8192".into()),
+                    description: None,
                 },
                 RunnerOption {
                     name: "parallel".into(),
                     flag: None,
                     env: Some("N_PARALLEL".into()),
                     default: None,
+                    description: None,
                 },
             ],
+            description: None,
+            devices: vec![],
+            ipc: None,
+            security_opt: vec![],
         };
         let arch = if aarch64 { Arch::Aarch64 } else { Arch::X86_64 };
         let mut options = BTreeMap::new();
@@ -371,6 +386,25 @@ mod tests {
         let yaml = render_compose(&input(false, false), "m1", "p", "/m").unwrap();
         assert!(yaml.contains("image: \"ghcr.io/x/llama:cuda\""));
         assert!(!yaml.contains("nvidia"));
+        // No devices/ipc/security_opt on a plain preset.
+        assert!(!yaml.contains("devices:"));
+        assert!(!yaml.contains("ipc:"));
+        assert!(!yaml.contains("security_opt:"));
+    }
+
+    #[test]
+    fn devices_ipc_security_opt_render_for_rocm_style_runners() {
+        let mut rocm = input(false, false);
+        rocm.runner.devices = vec!["/dev/kfd".into(), "/dev/dri".into()];
+        rocm.runner.ipc = Some("host".into());
+        rocm.runner.security_opt = vec!["seccomp:unconfined".into()];
+        let yaml = render_compose(&rocm, "m1", "p", "/m").unwrap();
+        assert!(yaml.contains("devices:\n"), "{yaml}");
+        assert!(yaml.contains("- \"/dev/kfd\""), "{yaml}");
+        assert!(yaml.contains("- \"/dev/dri\""), "{yaml}");
+        assert!(yaml.contains("ipc: \"host\""), "{yaml}");
+        assert!(yaml.contains("security_opt:\n"), "{yaml}");
+        assert!(yaml.contains("- \"seccomp:unconfined\""), "{yaml}");
     }
 
     #[test]

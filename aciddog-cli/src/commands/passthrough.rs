@@ -39,6 +39,7 @@ const MODEL_METHODS: &[&str] = &[
     "registry.catalog",
     "registry.tags",
     "registry.files",
+    "registry.runner_manifest",
     "import.hf_search",
     "import.hf_files",
     "import.start",
@@ -172,6 +173,17 @@ pub async fn model(ctx: &Ctx, cmd: ModelCmd) -> Result<()> {
         } => {
             c(
                 "registry.files",
+                json!({"registry": registry, "repository": repository, "tag": tag}),
+            )
+            .await?
+        }
+        ModelCmd::RunnerManifest {
+            registry,
+            repository,
+            tag,
+        } => {
+            c(
+                "registry.runner_manifest",
                 json!({"registry": registry, "repository": repository, "tag": tag}),
             )
             .await?

@@ -1695,6 +1695,12 @@ pub enum ModelCmd {
         repository: String,
         tag: String,
     },
+    /// Read a runner image's dev.aciddog.runner manifest label
+    RunnerManifest {
+        registry: String,
+        repository: String,
+        tag: String,
+    },
     /// Search Hugging Face models (sorted by downloads)
     HfSearch { q: String },
     /// List a Hugging Face repo's files with sizes

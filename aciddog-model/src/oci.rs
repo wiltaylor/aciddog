@@ -19,6 +19,9 @@ const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json, \
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LAYERS: usize = 64;
 const TITLE_ANNOTATION: &str = "org.opencontainers.image.title";
+/// Image-config label carrying a runner's self-describing manifest (JSON).
+const RUNNER_LABEL: &str = "dev.aciddog.runner";
+const MAX_CONFIG_BLOB_BYTES: usize = 1024 * 1024;
 
 /// A parsed OCI reference: `host[/...]/repo[:tag|@sha256:...]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,6 +441,49 @@ impl RegistryClient {
         Ok((serde_json::from_slice(&body)?, digest))
     }
 
+    /// Read a runner image's `dev.aciddog.runner` label: resolve the manifest
+    /// (following one level of index indirection like `resolve`), fetch the
+    /// image config blob (size-capped) and pull the label out of its Labels.
+    /// `Ok(None)` when the image carries no such label.
+    pub async fn runner_manifest(
+        &self,
+        reference: &Reference,
+        auth: Option<&RegistryAuth>,
+    ) -> Result<Option<Value>> {
+        let (mut manifest, _) = self
+            .fetch_manifest(&reference.manifest_url(), reference, auth)
+            .await?;
+        if let Some(entry) = index_entry(&manifest) {
+            let child = entry.context("index manifest has no entries")?;
+            let (m, _) = self
+                .fetch_manifest(&reference.manifest_url_for(&child), reference, auth)
+                .await?;
+            manifest = m;
+        }
+        let Some(config_digest) = manifest["config"]["digest"].as_str() else {
+            // ORAS-style artifacts and bare manifests have no image config.
+            return Ok(None);
+        };
+        if let Some(size) = manifest["config"]["size"].as_u64()
+            && size > MAX_CONFIG_BLOB_BYTES as u64
+        {
+            bail!("image config blob exceeds {MAX_CONFIG_BLOB_BYTES} bytes")
+        }
+        let response = self.blob(reference, config_digest, 0, auth).await?;
+        let body = response.bytes().await?;
+        if body.len() > MAX_CONFIG_BLOB_BYTES {
+            bail!("image config blob exceeds {MAX_CONFIG_BLOB_BYTES} bytes")
+        }
+        let config: Value = serde_json::from_slice(&body)
+            .with_context(|| format!("image config {config_digest} is not JSON"))?;
+        let Some(label) = labels_from_config(&config) else {
+            return Ok(None);
+        };
+        let parsed: Value = serde_json::from_str(label)
+            .with_context(|| format!("{RUNNER_LABEL} label is not valid JSON"))?;
+        Ok(Some(parsed))
+    }
+
     /// Stream a blob from `offset`. Returns the response; the caller consumes
     /// `bytes_stream()`.
     pub async fn blob(
@@ -460,6 +506,15 @@ impl RegistryClient {
         }
         Ok(response)
     }
+}
+
+/// The `dev.aciddog.runner` label value from an image config: docker-style
+/// configs nest labels under `.config.Labels`, some tools emit top-level
+/// `.Labels`.
+fn labels_from_config(config: &Value) -> Option<&str> {
+    config["config"]["Labels"][RUNNER_LABEL]
+        .as_str()
+        .or_else(|| config["Labels"][RUNNER_LABEL].as_str())
 }
 
 /// If `manifest` is an index/manifest-list, pick the child digest:
@@ -727,6 +782,35 @@ mod tests {
             "layers": []
         });
         assert!(index_entry(&manifest).is_none());
+    }
+
+    #[test]
+    fn runner_label_extracts_from_docker_and_flat_configs() {
+        // Docker/OCI image config: labels under .config.Labels.
+        let docker = json!({
+            "architecture": "amd64",
+            "config": {"Labels": {
+                "dev.aciddog.runner": "{\"schema\":1,\"port\":8080}",
+                "other": "x",
+            }},
+        });
+        assert_eq!(
+            labels_from_config(&docker),
+            Some("{\"schema\":1,\"port\":8080}")
+        );
+        // Flat .Labels fallback.
+        let flat = json!({"Labels": {"dev.aciddog.runner": "{}"}});
+        assert_eq!(labels_from_config(&flat), Some("{}"));
+        // Absent label / labels → None.
+        assert_eq!(labels_from_config(&json!({"config": {"Labels": {}}})), None);
+        assert_eq!(
+            labels_from_config(&json!({"config": {"Labels": null}})),
+            None
+        );
+        assert_eq!(labels_from_config(&json!({})), None);
+        // Non-string label values are ignored.
+        let non_string = json!({"config": {"Labels": {"dev.aciddog.runner": 1}}});
+        assert_eq!(labels_from_config(&non_string), None);
     }
 
     #[test]

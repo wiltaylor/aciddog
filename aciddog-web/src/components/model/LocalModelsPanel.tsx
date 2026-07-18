@@ -48,6 +48,25 @@ interface RunnerOption {
   flag?: string | null;
   env?: string | null;
   default?: string | null;
+  description?: string | null;
+}
+// registry.runner_manifest response: the dev.aciddog.runner label parsed into
+// RunnerPreset-shaped fields (schema 1).
+interface RunnerManifestInfo {
+  schema: number;
+  name?: string | null;
+  description?: string | null;
+  port: number;
+  args?: string[];
+  env?: string[];
+  gpus?: boolean;
+  shm_size?: string | null;
+  devices?: string[];
+  ipc?: string | null;
+  security_opt?: string[];
+  options?: RunnerOption[];
+  model_input?: string | null;
+  model_formats?: string[];
 }
 interface RunnerPreset {
   name: string;
@@ -982,8 +1001,16 @@ function RunnerPresetModal(props: {
   const [args, setArgs] = createSignal('');
   const [env, setEnv] = createSignal('');
   const [options, setOptions] = createSignal<
-    { name: string; flag: string; env: string; default: string }[]
+    { name: string; flag: string; env: string; default: string; description: string }[]
   >([]);
+  // Manifest-only fields carried through to runner.save (no form inputs).
+  const [manifestExtras, setManifestExtras] = createSignal<{
+    description: string | null;
+    devices: string[];
+    ipc: string | null;
+    security_opt: string[];
+  } | null>(null);
+  const [manifestState, setManifestState] = createSignal<'loaded' | 'missing' | null>(null);
   const [busy, setBusy] = createSignal(false);
 
   const lines = (value: string) =>
@@ -992,10 +1019,58 @@ function RunnerPresetModal(props: {
       .map((l) => l.trim())
       .filter(Boolean);
 
+  // A complete runners/ ref may carry a dev.aciddog.runner manifest label:
+  // read it and prefill the form (everything stays editable).
+  const onImagePicked = async (ref: PickedRef | null) => {
+    setImage(ref);
+    setManifestState(null);
+    setManifestExtras(null);
+    if (!ref) return;
+    if (!nameTouched()) setName(presetNameFor(ref.repository, ref.tag));
+    const registryName = props.registries.find((r) => r.host === ref.host)?.name ?? '';
+    try {
+      const v = await modelCall<{ manifest: RunnerManifestInfo }>('registry.runner_manifest', {
+        registry: registryName,
+        repository: ref.repository,
+        tag: ref.tag,
+      });
+      const m = v.manifest;
+      if (!nameTouched() && m.name) setName(m.name);
+      setPort(String(m.port));
+      setArgs((m.args ?? []).join('\n'));
+      setEnv((m.env ?? []).join('\n'));
+      setGpus(!!m.gpus);
+      setShm(m.shm_size ?? '');
+      setOptions(
+        (m.options ?? []).map((o) => ({
+          name: o.name ?? '',
+          flag: o.flag ?? '',
+          env: o.env ?? '',
+          default: o.default ?? '',
+          description: o.description ?? '',
+        })),
+      );
+      setManifestExtras({
+        description: m.description ?? null,
+        devices: m.devices ?? [],
+        ipc: m.ipc ?? null,
+        security_opt: m.security_opt ?? [],
+      });
+      setManifestState('loaded');
+    } catch (error) {
+      // No label: the manual fields keep working. Other failures (network,
+      // schema) also fall back to manual entry, but are worth a toast.
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.includes('dev.aciddog.runner')) props.notify('danger', message);
+      setManifestState('missing');
+    }
+  };
+
   const save = async () => {
     setBusy(true);
     try {
       const refString = (ref: PickedRef) => `${ref.host}/${ref.repository}:${ref.tag}`;
+      const extras = manifestExtras();
       await modelCall('runner.save', {
         name: name().trim(),
         image: refString(image()!),
@@ -1008,6 +1083,10 @@ function RunnerPresetModal(props: {
         env: lines(env()),
         gpus: gpus(),
         shm_size: shm().trim() || null,
+        description: extras?.description ?? null,
+        devices: extras?.devices ?? [],
+        ipc: extras?.ipc ?? null,
+        security_opt: extras?.security_opt ?? [],
         options: options()
           .filter((o) => o.name.trim())
           .map((o) => ({
@@ -1015,6 +1094,7 @@ function RunnerPresetModal(props: {
             flag: o.flag.trim() || null,
             env: o.env.trim() || null,
             default: o.default.trim() || null,
+            description: o.description.trim() || null,
           })),
       });
       props.notify('success', `Saved runner ${name().trim()}`);
@@ -1044,11 +1124,27 @@ function RunnerPresetModal(props: {
             registries={props.registries}
             prefix="runners/"
             notify={props.notify}
-            onChange={(ref) => {
-              setImage(ref);
-              if (ref && !nameTouched()) setName(presetNameFor(ref.repository, ref.tag));
-            }}
+            onChange={(ref) => void onImagePicked(ref)}
           />
+          <Show when={manifestState() === 'loaded'}>
+            <p class="ws-settings-hint">
+              Manifest loaded from the image — fields prefilled, still editable.
+              <Show when={manifestExtras()?.devices.length || manifestExtras()?.ipc}>
+                {' '}
+                Device/ipc settings (
+                {[
+                  ...(manifestExtras()?.devices ?? []),
+                  ...(manifestExtras()?.ipc ? [`ipc: ${manifestExtras()!.ipc}`] : []),
+                ].join(', ')}
+                ) are saved with the preset.
+              </Show>
+            </p>
+          </Show>
+          <Show when={manifestState() === 'missing'}>
+            <p class="ws-settings-hint">
+              Image has no runner manifest — fill in the fields manually.
+            </p>
+          </Show>
           <div class="pkg-form-grid">
             <label class="pkg-promote-field">
               Name
@@ -1155,6 +1251,17 @@ function RunnerPresetModal(props: {
                     )
                   }
                 />
+                <input
+                  placeholder="description"
+                  value={o.description}
+                  onInput={(e) =>
+                    setOptions(
+                      options().map((x, j) =>
+                        j === i() ? { ...x, description: e.currentTarget.value } : x,
+                      ),
+                    )
+                  }
+                />
                 <Button
                   size="sm"
                   variant="ghost"
@@ -1169,7 +1276,12 @@ function RunnerPresetModal(props: {
             size="sm"
             variant="ghost"
             type="button"
-            onClick={() => setOptions([...options(), { name: '', flag: '', env: '', default: '' }])}
+            onClick={() =>
+              setOptions([
+                ...options(),
+                { name: '', flag: '', env: '', default: '', description: '' },
+              ])
+            }
           >
             Add option
           </Button>

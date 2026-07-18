@@ -296,14 +296,19 @@ impl Shared {
                             "name": r.name,
                             "image": r.image,
                             "image_aarch64": r.image_aarch64,
+                            "description": r.description,
                             "port": r.port,
                             "gpus": r.gpus,
                             "args": r.args,
                             "env": r.env,
                             "shm_size": r.shm_size,
+                            "devices": r.devices,
+                            "ipc": r.ipc,
+                            "security_opt": r.security_opt,
                             "source": if file.runners.contains_key(&r.name) { "config" } else { "api" },
                             "options": r.options.iter().map(|o| json!({
-                                "name": o.name, "flag": o.flag, "env": o.env, "default": o.default,
+                                "name": o.name, "flag": o.flag, "env": o.env,
+                                "default": o.default, "description": o.description,
                             })).collect::<Vec<_>>(),
                         })
                     })
@@ -587,6 +592,57 @@ impl Shared {
                         "filename": f.filename, "size": f.size,
                     })).collect::<Vec<_>>(),
                 })
+            }
+            "registry.runner_manifest" => {
+                let name = strp(p, "registry")?;
+                let registry = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .registry(name)?
+                    .with_context(|| format!("unknown registry {name:?}"))?;
+                let repository = strp(p, "repository")?.trim();
+                if repository.is_empty()
+                    || repository.contains(' ')
+                    || repository.starts_with('/')
+                    || repository.contains("..")
+                {
+                    bail!("invalid repository {repository:?}")
+                }
+                let tag = strp(p, "tag")?.trim();
+                if !crate::model::valid_oci_tag(tag) {
+                    bail!("invalid tag {tag:?}")
+                }
+                let mut reference =
+                    crate::oci::Reference::parse(&format!("{}/{repository}:{tag}", registry.host))?;
+                if registry.insecure {
+                    reference.insecure = true;
+                }
+                let auth = self.creds.auth_for(&registry.host)?;
+                let shared = self.clone();
+                let raw = tokio::task::block_in_place(|| {
+                    shared.rt.block_on(async {
+                        crate::oci::RegistryClient::new()?
+                            .runner_manifest(&reference, auth.as_ref())
+                            .await
+                    })
+                })?;
+                let Some(raw) = raw else {
+                    bail!(
+                        "image {}/{repository}:{tag} carries no dev.aciddog.runner label",
+                        registry.host
+                    )
+                };
+                match raw.get("schema").and_then(Value::as_u64) {
+                    Some(1) => {}
+                    other => bail!(
+                        "unsupported runner manifest schema {} (this daemon supports schema 1)",
+                        other.map_or_else(|| raw["schema"].to_string(), |n| n.to_string())
+                    ),
+                }
+                let manifest: crate::config::RunnerManifest = serde_json::from_value(raw)
+                    .context("invalid runner manifest (schema 1 requires port and args)")?;
+                json!({"manifest": manifest})
             }
             // --- Hugging Face imports ----------------------------------------
             "import.hf_search" => {

@@ -4714,13 +4714,13 @@ body.pane-dragging .pane-frame-head {
   text-decoration: underline;
 }
 
-/* Runner preset modal: option rows (name/flag/env/default + remove). */
+/* Runner preset modal: option rows (name/flag/env/default/description + remove). */
 .model-runner-modal {
-  width: min(640px, calc(100vw - 32px));
+  width: min(680px, calc(100vw - 32px));
 }
 .model-option-row {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr 1fr auto;
+  grid-template-columns: 1fr 1fr 1fr 1fr 1.5fr auto;
   gap: 6px;
   margin-bottom: 6px;
 }

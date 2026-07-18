@@ -87,6 +87,9 @@ pub struct RunnerOption {
     pub env: Option<String>,
     /// Default value; None means the option is only emitted when the user sets it.
     pub default: Option<String>,
+    /// Human-readable hint shown in the UI (runner manifests carry these).
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -101,6 +104,18 @@ pub struct RunnerPreset {
     pub gpus: bool,
     pub shm_size: Option<String>,
     pub options: Vec<RunnerOption>,
+    /// Human-readable summary (from the image's runner manifest).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Host devices passed through (ROCm runners: /dev/kfd, /dev/dri).
+    #[serde(default)]
+    pub devices: Vec<String>,
+    /// Compose `ipc:` mode (e.g. "host").
+    #[serde(default)]
+    pub ipc: Option<String>,
+    /// Compose `security_opt:` entries (e.g. "seccomp:unconfined").
+    #[serde(default)]
+    pub security_opt: Vec<String>,
 }
 
 impl RunnerPreset {
@@ -110,6 +125,35 @@ impl RunnerPreset {
             Arch::X86_64 => &self.image,
         }
     }
+}
+
+/// A runner image's self-describing manifest, read from its
+/// `dev.aciddog.runner` label (schema 1). Supersets the `RunnerPreset` field
+/// names so callers can feed it straight into `runner.save`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RunnerManifest {
+    pub schema: u64,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    /// Container-side port of the OpenAI-compatible API.
+    pub port: u16,
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub gpus: bool,
+    pub shm_size: Option<String>,
+    #[serde(default)]
+    pub devices: Vec<String>,
+    pub ipc: Option<String>,
+    #[serde(default)]
+    pub security_opt: Vec<String>,
+    #[serde(default)]
+    pub options: Vec<RunnerOption>,
+    /// "file" | "directory" — informational (what /model holds).
+    pub model_input: Option<String>,
+    #[serde(default)]
+    pub model_formats: Vec<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -219,6 +263,10 @@ impl Config {
                         gpus: false,
                         shm_size: None,
                         options: vec![],
+                        description: None,
+                        devices: vec![],
+                        ipc: None,
+                        security_opt: vec![],
                     };
                     for f in sub.fields() {
                         let Ok(v) = f.value() else { continue };
@@ -238,6 +286,10 @@ impl Config {
                             "env" => r.env = value_as_list(v),
                             "gpus" => r.gpus = value_as_bool(v).unwrap_or(false),
                             "shm_size" => r.shm_size = value_as_string(v),
+                            "description" => r.description = value_as_string(v),
+                            "devices" => r.devices = value_as_list(v),
+                            "ipc" => r.ipc = value_as_string(v),
+                            "security_opt" => r.security_opt = value_as_list(v),
                             _ => {}
                         }
                     }
@@ -253,6 +305,7 @@ impl Config {
                             flag: None,
                             env: None,
                             default: None,
+                            description: None,
                         };
                         for f in opt.fields() {
                             let Ok(v) = f.value() else { continue };
@@ -260,6 +313,7 @@ impl Config {
                                 "flag" => o.flag = value_as_string(v),
                                 "env" => o.env = value_as_string(v),
                                 "default" => o.default = value_as_string(v),
+                                "description" => o.description = value_as_string(v),
                                 _ => {}
                             }
                         }
@@ -418,12 +472,16 @@ mod tests {
               runner "llama" {
                 image = "ghcr.io/x/llama:cuda"
                 image_aarch64 = "ghcr.io/x/llama:arm"
+                description = "llama.cpp server"
                 port = 8080
                 args = ["--port", "8080", "-m", "{model_path}/{model_file}"]
                 env = ["A=1"]
                 gpus = true
                 shm_size = "8g"
-                option "ctx" { flag = "--ctx-size" default = "8192" }
+                devices = ["/dev/kfd", "/dev/dri"]
+                ipc = "host"
+                security_opt = ["seccomp:unconfined"]
+                option "ctx" { flag = "--ctx-size" default = "8192" description = "context window" }
                 option "temp" { flag = "--temp" }
               }
               runner "generic" {
@@ -462,11 +520,20 @@ mod tests {
         assert_eq!(r.port, 8080);
         assert!(r.gpus);
         assert_eq!(r.shm_size.as_deref(), Some("8g"));
+        assert_eq!(r.description.as_deref(), Some("llama.cpp server"));
+        assert_eq!(r.devices, vec!["/dev/kfd", "/dev/dri"]);
+        assert_eq!(r.ipc.as_deref(), Some("host"));
+        assert_eq!(r.security_opt, vec!["seccomp:unconfined"]);
         assert_eq!(r.options.len(), 2);
         assert_eq!(r.options[0].name, "ctx");
         assert_eq!(r.options[0].flag.as_deref(), Some("--ctx-size"));
         assert_eq!(r.options[0].default.as_deref(), Some("8192"));
+        assert_eq!(r.options[0].description.as_deref(), Some("context window"));
         assert_eq!(r.options[1].default, None);
+        assert_eq!(r.options[1].description, None);
+        // A runner without the new fields keeps empty defaults.
+        let g = &cfg.runners["generic"];
+        assert!(g.devices.is_empty() && g.ipc.is_none() && g.security_opt.is_empty());
         let m = &cfg.models["qwen"];
         assert_eq!(m.reference, "reg.example.com/m/qwen:q4");
         assert_eq!(m.context, Some(32768));

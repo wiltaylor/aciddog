@@ -465,7 +465,9 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   delete`, with an `insecure` flag switching plain-HTTP for self-hosted LAN
   registries), and runs **model runners** as docker-compose projects on
   targets (OpenAI-compatible API port, MODEL volume, tunable options) —
-  model/runner presets live in the daemon's WCL config. Weight transfer:
+  model/runner presets live in the daemon's WCL config. Runner images may
+  carry a `dev.aciddog.runner` JSON label (schema 1, RunnerPreset-shaped) read
+  via `registry.runner_manifest`; the Add-runner modal auto-fills from it. Weight transfer:
   remote targets `curl` blobs **straight from the registry** over a
   remote-control shell (nothing is staged on the daemon host) — the daemon
   resolves the manifest and mints the Authorization header (short-lived

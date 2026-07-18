@@ -81,6 +81,50 @@ impl StubRegistry {
                 payload.to_vec(),
             );
         }
+        // The weights artifact's (empty) config blob, so runner_manifest on it
+        // resolves to a label-less config instead of a missing blob.
+        state.blobs.insert(
+            ("weights".into(), format!("sha256:{}", sha256_hex(b"{}"))),
+            b"{}".to_vec(),
+        );
+        // A labeled runner IMAGE at runners/labeled:v1: an OCI index pointing
+        // at a child image manifest whose config blob carries the
+        // dev.aciddog.runner label.
+        let repo = "runners/labeled".to_string();
+        let config = runner_image_config();
+        let config_digest = format!("sha256:{}", sha256_hex(&config));
+        let child = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config_digest,
+                "size": config.len(),
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": format!("sha256:{}", sha256_hex(b"rootfs")),
+                "size": 6,
+            }],
+        })
+        .to_string()
+        .into_bytes();
+        let child_digest = format!("sha256:{}", sha256_hex(&child));
+        let index = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": child_digest,
+                "size": child.len(),
+                "platform": {"os": "linux", "architecture": "amd64"},
+            }],
+        })
+        .to_string()
+        .into_bytes();
+        state.blobs.insert((repo.clone(), config_digest), config);
+        state.manifests.insert((repo.clone(), child_digest), child);
+        state.manifests.insert((repo, "v1".into()), index);
         let state = Arc::new(Mutex::new(state));
         let shared = state.clone();
         std::thread::spawn(move || {
@@ -99,6 +143,39 @@ impl StubRegistry {
     fn reference(&self) -> String {
         format!("127.0.0.1:{}/weights:q4", self.port)
     }
+}
+
+/// The image config blob for runners/labeled:v1, carrying a ROCm-flavoured
+/// runner manifest in its dev.aciddog.runner label.
+fn runner_image_config() -> Vec<u8> {
+    let label = json!({
+        "schema": 1,
+        "name": "labeled",
+        "description": "llama.cpp server (ROCm)",
+        "port": 8080,
+        "model_input": "file",
+        "model_formats": ["gguf"],
+        "args": ["--host", "0.0.0.0", "--port", "{port}", "-m", "{model_path}/{model_file}"],
+        "env": ["HSA_OVERRIDE_GFX_VERSION=10.3.0"],
+        "gpus": false,
+        "shm_size": "2g",
+        "devices": ["/dev/kfd", "/dev/dri"],
+        "ipc": "host",
+        "security_opt": ["seccomp:unconfined"],
+        "options": [
+            {"name": "ctk", "flag": "-ctk", "description": "KV cache K quant type"},
+            {"name": "threads", "env": "OMP_NUM_THREADS", "default": "8", "description": "CPU threads"},
+        ],
+    })
+    .to_string();
+    json!({
+        "architecture": "amd64",
+        "os": "linux",
+        "config": {"Labels": {"dev.aciddog.runner": label}},
+        "rootfs": {"type": "layers", "diff_ids": []},
+    })
+    .to_string()
+    .into_bytes()
 }
 
 fn manifest_body() -> Vec<u8> {
@@ -944,6 +1021,45 @@ fn probe_deploy_pull_logs_destroy_lifecycle() {
     d.admin("deploydef.delete", json!({"name": "api-def"}));
     d.admin("model.delete", json!({"name": "tiny-api"}));
     d.admin("runner.delete", json!({"name": "api-runner"}));
+
+    // --- runner manifest → runner.save → deploy renders devices/ipc ----------
+    d.admin(
+        "registry.save",
+        json!({"name": "stub", "host": registry.host(), "insecure": true}),
+    );
+    let manifest = d.admin(
+        "registry.runner_manifest",
+        json!({"registry": "stub", "repository": "runners/labeled", "tag": "v1"}),
+    )["manifest"]
+        .clone();
+    assert_eq!(manifest["devices"], json!(["/dev/kfd", "/dev/dri"]));
+    let mut save = manifest.clone();
+    save["image"] = json!(format!("{}/runners/labeled:v1", registry.host()));
+    d.admin("runner.save", save);
+    d.admin(
+        "deploydef.save",
+        json!({"name": "labeled-def", "target": "localbox", "model": "tiny",
+               "runner": "labeled", "port": 9103}),
+    );
+    let activated = d.admin("deploydef.activate", json!({"name": "labeled-def"}));
+    let labeled_deploy_id = activated["deployment"]["id"].as_str().unwrap().to_string();
+    d.wait_deploy(&labeled_deploy_id, "running");
+    let compose =
+        std::fs::read_to_string(d.deploy_dir.join(&labeled_deploy_id).join("compose.yaml"))
+            .unwrap();
+    assert!(compose.contains("devices:"), "{compose}");
+    assert!(compose.contains("- \"/dev/kfd\""), "{compose}");
+    assert!(compose.contains("- \"/dev/dri\""), "{compose}");
+    assert!(compose.contains("ipc: \"host\""), "{compose}");
+    assert!(compose.contains("security_opt:"), "{compose}");
+    assert!(compose.contains("- \"seccomp:unconfined\""), "{compose}");
+    assert!(compose.contains("shm_size: \"2g\""), "{compose}");
+    // Option defaults from the manifest land too (threads env default 8).
+    assert!(compose.contains("- \"OMP_NUM_THREADS=8\""), "{compose}");
+    d.admin("deploydef.deactivate", json!({"name": "labeled-def"}));
+    d.wait_deploy(&labeled_deploy_id, "stopped");
+    d.admin("deploydef.delete", json!({"name": "labeled-def"}));
+    d.admin("runner.delete", json!({"name": "labeled"}));
     let _ = d.tmp.path();
 }
 
@@ -976,7 +1092,7 @@ fn registry_browse_and_hf_import() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(repos.len(), 1204, "pagination lost repos");
+    assert_eq!(repos.len(), 1205, "pagination lost repos");
     assert!(repos.contains(&"weights"));
     assert!(repos.contains(&"bulk-1199"));
     let filtered = d.admin(
@@ -1031,7 +1147,7 @@ fn registry_browse_and_hf_import() {
         json!({"registry": "stub", "prefix": "runners/"}),
     )["repositories"]
         .clone();
-    assert_eq!(runners, json!(["runners/vllm"]));
+    assert_eq!(runners, json!(["runners/labeled", "runners/vllm"]));
     // Prefix and q compose.
     let combo = d.admin(
         "registry.catalog",
@@ -1039,6 +1155,47 @@ fn registry_browse_and_hf_import() {
     )["repositories"]
         .clone();
     assert_eq!(combo, json!(["models/qwen3"]));
+
+    // --- runner manifests (dev.aciddog.runner image label) -------------------
+    let m = d.admin(
+        "registry.runner_manifest",
+        json!({"registry": "stub", "repository": "runners/labeled", "tag": "v1"}),
+    )["manifest"]
+        .clone();
+    assert_eq!(m["schema"], 1);
+    assert_eq!(m["name"], "labeled");
+    assert_eq!(m["description"], "llama.cpp server (ROCm)");
+    assert_eq!(m["port"], 8080);
+    assert_eq!(m["model_input"], "file");
+    assert_eq!(m["model_formats"], json!(["gguf"]));
+    assert_eq!(m["args"][0], "--host");
+    assert_eq!(m["env"], json!(["HSA_OVERRIDE_GFX_VERSION=10.3.0"]));
+    assert_eq!(m["gpus"], false);
+    assert_eq!(m["shm_size"], "2g");
+    assert_eq!(m["devices"], json!(["/dev/kfd", "/dev/dri"]));
+    assert_eq!(m["ipc"], "host");
+    assert_eq!(m["security_opt"], json!(["seccomp:unconfined"]));
+    assert_eq!(m["options"][0]["name"], "ctk");
+    assert_eq!(m["options"][0]["flag"], "-ctk");
+    assert_eq!(m["options"][0]["description"], "KV cache K quant type");
+    assert_eq!(m["options"][1]["env"], "OMP_NUM_THREADS");
+    assert_eq!(m["options"][1]["default"], "8");
+    // An image without the label errors clearly; validation mirrors files.
+    let err = d.admin_err(
+        "registry.runner_manifest",
+        json!({"registry": "stub", "repository": "weights", "tag": "q4"}),
+    );
+    assert!(err.contains("no dev.aciddog.runner label"), "{err}");
+    let err = d.admin_err(
+        "registry.runner_manifest",
+        json!({"registry": "stub", "repository": "runners/labeled", "tag": "no such tag"}),
+    );
+    assert!(err.contains("invalid tag"), "{err}");
+    let err = d.admin_err(
+        "registry.runner_manifest",
+        json!({"registry": "nope", "repository": "runners/labeled", "tag": "v1"}),
+    );
+    assert!(err.contains("unknown registry"), "{err}");
 
     // --- tags ----------------------------------------------------------------
     let tags = d.admin(
