@@ -4703,6 +4703,17 @@ body.pane-dragging .pane-frame-head {
   white-space: nowrap;
 }
 
+/* Registry picker: inline retry link on load failures. */
+.model-picker-retry {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
+  text-decoration: underline;
+}
+
 /* Runner preset modal: option rows (name/flag/env/default + remove). */
 .model-runner-modal {
   width: min(640px, calc(100vw - 32px));

@@ -28,6 +28,9 @@ export default function RegistryRefPicker(props: {
   const [repository, setRepository] = createSignal('');
   const [tags, setTags] = createSignal<string[] | null>(null);
   const [tag, setTag] = createSignal('');
+  // Load failures shown inline (a toast is easy to miss and leaves the
+  // select stuck on a misleading "no tags").
+  const [loadError, setLoadError] = createSignal<string | null>(null);
 
   const host = () => props.registries.find((r) => r.name === registryName())?.host ?? '';
 
@@ -42,6 +45,7 @@ export default function RegistryRefPicker(props: {
     setTag('');
     emit('', '');
     if (!registry) return;
+    setLoadError(null);
     try {
       const v = await modelCall<{ repositories: string[] }>('registry.catalog', {
         registry,
@@ -50,7 +54,7 @@ export default function RegistryRefPicker(props: {
       setRepos(v.repositories ?? []);
     } catch (error) {
       setRepos([]);
-      props.notify('danger', error instanceof Error ? error.message : String(error));
+      setLoadError(`repositories: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
 
@@ -60,6 +64,7 @@ export default function RegistryRefPicker(props: {
     setTag('');
     emit('', '');
     if (!repo) return;
+    setLoadError(null);
     try {
       const v = await modelCall<{ tags: string[] }>('registry.tags', {
         registry: registryName(),
@@ -74,7 +79,7 @@ export default function RegistryRefPicker(props: {
       }
     } catch (error) {
       setTags([]);
-      props.notify('danger', error instanceof Error ? error.message : String(error));
+      setLoadError(`tags: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
 
@@ -147,7 +152,22 @@ export default function RegistryRefPicker(props: {
           {host()}/{repository()}:{tag()}
         </p>
       </Show>
-      <Show when={repos()?.length === 0}>
+      <Show when={loadError()}>
+        <p class="ws-settings-hint model-error">
+          {loadError()}{' '}
+          <button
+            type="button"
+            class="model-picker-retry"
+            onClick={() => {
+              if (repository()) void loadTags(repository());
+              else void loadRepos(registryName());
+            }}
+          >
+            Retry
+          </button>
+        </p>
+      </Show>
+      <Show when={!loadError() && repos()?.length === 0}>
         <p class="ws-settings-hint">
           {props.prefix === 'models/'
             ? 'No models in this registry yet — import one from Hugging Face on the Models & runners page.'

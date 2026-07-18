@@ -976,8 +976,6 @@ function RunnerPresetModal(props: {
   const [name, setName] = createSignal('');
   const [nameTouched, setNameTouched] = createSignal(false);
   const [image, setImage] = createSignal<PickedRef | null>(null);
-  const [armSeparate, setArmSeparate] = createSignal(false);
-  const [imageArm, setImageArm] = createSignal<PickedRef | null>(null);
   const [port, setPort] = createSignal('8080');
   const [gpus, setGpus] = createSignal(true);
   const [shm, setShm] = createSignal('');
@@ -1001,7 +999,10 @@ function RunnerPresetModal(props: {
       await modelCall('runner.save', {
         name: name().trim(),
         image: refString(image()!),
-        image_aarch64: armSeparate() && imageArm() ? refString(imageArm()!) : null,
+        // Arch is resolved per deployment from the target's probed arch;
+        // multi-arch images cover both. Per-arch images remain available
+        // via WCL config or the CLI.
+        image_aarch64: null,
         port: Number(port().trim() || '8080'),
         args: lines(args()),
         env: lines(env()),
@@ -1048,22 +1049,6 @@ function RunnerPresetModal(props: {
               if (ref && !nameTouched()) setName(presetNameFor(ref.repository, ref.tag));
             }}
           />
-          <label class="model-insecure-toggle">
-            <input
-              type="checkbox"
-              checked={armSeparate()}
-              onInput={(e) => setArmSeparate(e.currentTarget.checked)}
-            />
-            separate aarch64 image
-          </label>
-          <Show when={armSeparate()}>
-            <RegistryRefPicker
-              registries={props.registries}
-              prefix="runners/"
-              notify={props.notify}
-              onChange={setImageArm}
-            />
-          </Show>
           <div class="pkg-form-grid">
             <label class="pkg-promote-field">
               Name
@@ -1202,7 +1187,7 @@ function RunnerPresetModal(props: {
               size="sm"
               variant="primary"
               type="submit"
-              disabled={busy() || !name().trim() || !image() || (armSeparate() && !imageArm())}
+              disabled={busy() || !name().trim() || !image()}
             >
               {busy() ? 'Saving…' : 'Save runner'}
             </Button>
