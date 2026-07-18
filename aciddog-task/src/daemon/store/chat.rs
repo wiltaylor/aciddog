@@ -13,10 +13,12 @@ fn chat_mail_body(chat: &ChatSession, author: &str, body: &str) -> String {
         "[chat {id}: \"{title}\"] New message from {author}:\n{body}\n\n\
          You are a participant in this chat. Reply ONLY if you have something \
          genuinely valuable to add — most messages need no reply from you, and \
-         staying silent is the correct default. To reply: \
-         `aciddog-task chat post {id} \"<message>\"`. To read the thread: \
-         `aciddog-task chat show {id}`. Do not use `mail send` to reply to \
-         chat messages.",
+         staying silent is the correct default. To reply, run this shell \
+         command: `aciddog-task chat post {id} \"<message>\"` (`aciddog-task` \
+         is a CLI tool installed on this machine, not a chat command or \
+         function — replies typed as plain text are not delivered). To read \
+         the thread: `aciddog-task chat show {id}`. Do not use `mail send` to \
+         reply to chat messages.",
         id = chat.id,
         title = chat.title,
     )

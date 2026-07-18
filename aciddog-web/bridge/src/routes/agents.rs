@@ -1316,8 +1316,11 @@ fn remote_prompt(
 const CHAT_PROMPT: &str = "You are a participant in one or more chat sessions on this workspace. \
 Chat messages are delivered to your mailbox and injected here automatically; each carries its \
 chat id. Reply ONLY when you have something genuinely valuable to add — most messages need no \
-reply from you, and staying silent is the correct default. To reply run \
-`aciddog-task chat post <chat-id> \"<message>\"`; read a thread with \
+reply from you, and staying silent is the correct default. `aciddog-task` is a command-line \
+tool installed on this machine: run it in your shell like any other terminal command — it is \
+not a chat command, a function, or an MCP tool. Text you write here is NOT delivered to the \
+chat; only messages posted through the CLI reach the other participants. To reply, run the \
+shell command `aciddog-task chat post <chat-id> \"<message>\"`; read a thread with \
 `aciddog-task chat show <chat-id>`. Do not use `aciddog-task mail send` to answer chat messages. \
 Between messages, wait idle — do not start unrelated work.";
 
