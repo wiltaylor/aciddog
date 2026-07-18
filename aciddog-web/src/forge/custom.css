@@ -3711,6 +3711,11 @@ body.pane-dragging .pane-frame-head {
   flex-direction: column;
   gap: var(--sp-5);
 }
+/* The sectioned settings grid fills the workspace index column (the forge
+   default caps .settings-layout at 960px, too narrow for the defs editors). */
+.ws-settings-layout {
+  max-width: none;
+}
 .ws-settings-section {
   display: flex;
   flex-direction: column;

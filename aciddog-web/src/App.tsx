@@ -36,6 +36,7 @@ import WorkspaceBoard from './components/taskman/WorkspaceBoard';
 import WorkspaceMail from './components/taskman/WorkspaceMail';
 import WorkspaceChats from './components/taskman/WorkspaceChats';
 import WorkspaceSettings from './components/WorkspaceSettings';
+import type { WorkspaceSettingsPage } from './components/WorkspaceSettings';
 import { taskman } from './state/taskman';
 import UsagePill from './components/subman/UsagePill';
 import Consoles from './components/Consoles';
@@ -85,9 +86,18 @@ function Dashboard() {
   // The repo shown when workspaceView is 'repo' (a name from workspace.repos).
   const [activeRepo, setActiveRepo] = createSignal<string | null>(null);
   const [activeChatLog, setActiveChatLog] = createSignal<string | null>(null);
+  // The section shown by the workspace settings view (deep-linkable).
+  const [wsSettingsPage, setWsSettingsPage] = createSignal<WorkspaceSettingsPage>('general');
   const selectView = (view: WorkspaceView, repo?: string) => {
     setActiveRepo(view === 'repo' ? (repo ?? null) : null);
+    // Navigating anywhere dismisses the global Settings overlay — it must
+    // never stay stacked above the view the user just selected.
+    setSettingsOpen(false);
     setWorkspaceView(view);
+  };
+  const openWsSettings = (page: WorkspaceSettingsPage) => {
+    setWsSettingsPage(page);
+    selectView('settings');
   };
   // A leader sidebar entry opens the agent's running instance: reuse the
   // existing instance when one is up, else spawn one, then attach it as a
@@ -390,7 +400,7 @@ function Dashboard() {
               <WorkspaceAgents
                 session={session}
                 onOpen={() => setWorkspaceView('workspace')}
-                onOpenSettings={() => setWorkspaceView('settings')}
+                onOpenSettings={() => openWsSettings('agents')}
               />
             </Show>
             <Show when={workspaceView() === 'board'}>
@@ -412,13 +422,13 @@ function Dashboard() {
             <Show when={workspaceView() === 'tests'}>
               <WorkspaceTests
                 session={session}
-                onOpenSettings={() => setWorkspaceView('settings')}
+                onOpenSettings={() => openWsSettings('tests')}
               />
             </Show>
             <Show when={workspaceView() === 'bench'}>
               <WorkspaceBenchmarks
                 session={session}
-                onOpenSettings={() => setWorkspaceView('settings')}
+                onOpenSettings={() => openWsSettings('benchmarks')}
               />
             </Show>
             <Show when={workspaceView() === 'mail'}>
@@ -428,7 +438,11 @@ function Dashboard() {
               <WorkspaceChats />
             </Show>
             <Show when={workspaceView() === 'settings'}>
-              <WorkspaceSettings session={session} />
+              <WorkspaceSettings
+                session={session}
+                page={wsSettingsPage()}
+                onPage={setWsSettingsPage}
+              />
             </Show>
             <Show when={workspaceView() === 'repo' && activeRepo()}>
               <RepoView
