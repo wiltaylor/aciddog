@@ -4,7 +4,9 @@ use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{DeployStatus, Deployment, HardwareInfo, PullJob, PullStatus, TargetModel};
+use crate::model::{
+    DeployStatus, Deployment, HardwareInfo, PullJob, PullStatus, Registry, TargetModel,
+};
 use crate::token::{random_token, token_hash};
 
 pub struct Store {
@@ -53,7 +55,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS blob_tokens(
                token_hash TEXT PRIMARY KEY, job_id TEXT NOT NULL,
                digests_json TEXT NOT NULL, expires_at INTEGER NOT NULL,
-               revoked INTEGER NOT NULL DEFAULT 0);",
+               revoked INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS registries(
+               name TEXT PRIMARY KEY, host TEXT NOT NULL,
+               insecure INTEGER NOT NULL DEFAULT 0,
+               created_at TEXT NOT NULL);",
         )?;
         Ok(Self { db })
     }
@@ -330,6 +336,36 @@ impl Store {
         Ok(())
     }
 
+    // --- registries ----------------------------------------------------------
+
+    pub fn save_registry(&self, name: &str, host: &str, insecure: bool) -> Result<Registry> {
+        self.db.execute(
+            "INSERT INTO registries(name,host,insecure,created_at) VALUES(?,?,?,?)
+             ON CONFLICT(name) DO UPDATE SET host=excluded.host, insecure=excluded.insecure",
+            params![name, host, insecure, Utc::now().to_rfc3339()],
+        )?;
+        let mut q = self
+            .db
+            .prepare("SELECT name,host,insecure,created_at FROM registries WHERE name=?")?;
+        Ok(q.query_row([name], row_registry)?)
+    }
+
+    pub fn registries(&self) -> Result<Vec<Registry>> {
+        let mut q = self
+            .db
+            .prepare("SELECT name,host,insecure,created_at FROM registries ORDER BY name")?;
+        Ok(q.query_map([], row_registry)?
+            .filter_map(Result::ok)
+            .collect())
+    }
+
+    pub fn delete_registry(&self, name: &str) -> Result<bool> {
+        let n = self
+            .db
+            .execute("DELETE FROM registries WHERE name=?", params![name])?;
+        Ok(n > 0)
+    }
+
     // --- blob tokens (job-scoped read access for targets) --------------------
 
     pub fn issue_blob_token(
@@ -430,6 +466,15 @@ fn row_pull(row: &rusqlite::Row<'_>) -> rusqlite::Result<PullJob> {
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
         finished_at: row.get(16)?,
+    })
+}
+
+fn row_registry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Registry> {
+    Ok(Registry {
+        name: row.get(0)?,
+        host: row.get(1)?,
+        insecure: row.get(2)?,
+        created_at: row.get(3)?,
     })
 }
 
@@ -603,5 +648,29 @@ mod tests {
         assert!(!s.authorize_blob("wrong", "sha256:aaa", 3600).unwrap());
         s.revoke_job_tokens("j1").unwrap();
         assert!(!s.authorize_blob(&token, "sha256:aaa", 3600).unwrap());
+    }
+
+    #[test]
+    fn registries_upsert_list_delete() {
+        let (_t, s) = store();
+        let saved = s.save_registry("lan", "registry.local:5000", true).unwrap();
+        assert_eq!(saved.host, "registry.local:5000");
+        assert!(saved.insecure);
+        // Upsert keeps the name unique and preserves created_at.
+        let updated = s
+            .save_registry("lan", "registry.local:5001", false)
+            .unwrap();
+        assert_eq!(updated.host, "registry.local:5001");
+        assert!(!updated.insecure);
+        assert_eq!(updated.created_at, saved.created_at);
+        s.save_registry("hub", "ghcr.io", false).unwrap();
+        let all = s.registries().unwrap();
+        assert_eq!(
+            all.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["hub", "lan"]
+        );
+        assert!(s.delete_registry("lan").unwrap());
+        assert!(!s.delete_registry("lan").unwrap());
+        assert_eq!(s.registries().unwrap().len(), 1);
     }
 }

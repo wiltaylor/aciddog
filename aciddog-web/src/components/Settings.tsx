@@ -5,9 +5,12 @@ import {
   Boxes,
   Brain,
   Cpu,
+  Database,
   KeyRound,
   Lock,
+  Package,
   RadioTower,
+  Rocket,
   SquareKanban,
   Wrench,
 } from 'lucide-solid';
@@ -35,7 +38,10 @@ export type SettingsPage =
   | 'memory'
   | 'remote'
   | 'environments'
-  | 'localmodels';
+  | 'lm-targets'
+  | 'lm-deployments'
+  | 'lm-catalog'
+  | 'lm-registries';
 
 // Full-screen Settings: left nav, content on the right. Backed by aciddog-pkg
 // and aciddog-subman through the bridge's /api/pkg/* and /api/subman/* routes.
@@ -104,11 +110,30 @@ export default function Settings(props: {
           >
             <Boxes size={14} strokeWidth={1.5} /> Environments
           </a>
+          <div class="eyebrow">Local models</div>
           <a
-            classList={{ 'is-active': page() === 'localmodels' }}
-            onClick={() => setPage('localmodels')}
+            classList={{ 'is-active': page() === 'lm-targets' }}
+            onClick={() => setPage('lm-targets')}
           >
-            <Cpu size={14} strokeWidth={1.5} /> Local models
+            <Cpu size={14} strokeWidth={1.5} /> Targets
+          </a>
+          <a
+            classList={{ 'is-active': page() === 'lm-deployments' }}
+            onClick={() => setPage('lm-deployments')}
+          >
+            <Rocket size={14} strokeWidth={1.5} /> Deployments
+          </a>
+          <a
+            classList={{ 'is-active': page() === 'lm-catalog' }}
+            onClick={() => setPage('lm-catalog')}
+          >
+            <Package size={14} strokeWidth={1.5} /> Models & runners
+          </a>
+          <a
+            classList={{ 'is-active': page() === 'lm-registries' }}
+            onClick={() => setPage('lm-registries')}
+          >
+            <Database size={14} strokeWidth={1.5} /> Registries
           </a>
           <div class="eyebrow">Memory</div>
           <a classList={{ 'is-active': page() === 'memory' }} onClick={() => setPage('memory')}>
@@ -141,8 +166,17 @@ export default function Settings(props: {
           <Show when={page() === 'environments'}>
             <EnvPanel notify={notify} />
           </Show>
-          <Show when={page() === 'localmodels'}>
-            <LocalModelsPanel notify={notify} />
+          <Show when={page() === 'lm-targets'}>
+            <LocalModelsPanel page="targets" notify={notify} />
+          </Show>
+          <Show when={page() === 'lm-deployments'}>
+            <LocalModelsPanel page="deployments" notify={notify} />
+          </Show>
+          <Show when={page() === 'lm-catalog'}>
+            <LocalModelsPanel page="catalog" notify={notify} />
+          </Show>
+          <Show when={page() === 'lm-registries'}>
+            <LocalModelsPanel page="registries" notify={notify} />
           </Show>
         </div>
       </div>

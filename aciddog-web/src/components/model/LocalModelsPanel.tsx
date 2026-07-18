@@ -84,6 +84,35 @@ interface RegAssignment {
   host: string;
   credential: string;
 }
+interface ModelRegistry {
+  name: string;
+  host: string;
+  insecure: boolean;
+  created_at: string;
+}
+
+// The Settings nav splits the panel into per-topic pages under one
+// "Local models" group; one component keeps the shared load/poll loop.
+export type LocalModelsPage = 'targets' | 'deployments' | 'catalog' | 'registries';
+
+const PAGE_HEADS: Record<LocalModelsPage, { title: string; hint: string }> = {
+  targets: {
+    title: 'Targets',
+    hint: 'Machines that run models, with their probed hardware.',
+  },
+  deployments: {
+    title: 'Deployments',
+    hint: 'Docker-compose model runners exposing OpenAI-compatible APIs, and weight pulls in flight.',
+  },
+  catalog: {
+    title: 'Models & runners',
+    hint: 'The model and runner presets deployments are built from.',
+  },
+  registries: {
+    title: 'Registries',
+    hint: 'OCI registries runner images and model weights are stored in, and the credentials used to reach them.',
+  },
+};
 
 const deployTone = (status: string): 'success' | 'warning' | 'danger' | 'neutral' => {
   if (status === 'running') return 'success';
@@ -108,7 +137,7 @@ const fmtBytes = (bytes: number) => {
   return `${(bytes / 1024).toFixed(1)} KiB`;
 };
 
-export default function LocalModelsPanel(props: { notify: Notify }) {
+export default function LocalModelsPanel(props: { notify: Notify; page: LocalModelsPage }) {
   const [available, setAvailable] = createSignal(true);
   const [targets, setTargets] = createSignal<ModelTarget[]>([]);
   const [runners, setRunners] = createSignal<RunnerPreset[]>([]);
@@ -117,19 +146,21 @@ export default function LocalModelsPanel(props: { notify: Notify }) {
   const [deployments, setDeployments] = createSignal<Deployment[]>([]);
   const [creds, setCreds] = createSignal<RegCred[]>([]);
   const [assignments, setAssignments] = createSignal<RegAssignment[]>([]);
+  const [registries, setRegistries] = createSignal<ModelRegistry[]>([]);
   const [deployOpen, setDeployOpen] = createSignal(false);
   const [logsFor, setLogsFor] = createSignal<Deployment | null>(null);
   const [logs, setLogs] = createSignal('');
 
   const refresh = async () => {
     try {
-      const [t, r, m, p, d, c] = await Promise.all([
+      const [t, r, m, p, d, c, reg] = await Promise.all([
         modelCall<{ targets: ModelTarget[] }>('target.list'),
         modelCall<{ runners: RunnerPreset[] }>('runner.list'),
         modelCall<{ models: ModelPreset[] }>('model.list'),
         modelCall<{ pulls: PullJob[] }>('pull.list'),
         modelCall<{ deployments: Deployment[] }>('deploy.list'),
         modelCall<{ credentials: RegCred[]; assignments: RegAssignment[] }>('regcred.list'),
+        modelCall<{ registries: ModelRegistry[] }>('registry.list'),
       ]);
       setTargets(t.targets ?? []);
       setRunners(r.runners ?? []);
@@ -138,6 +169,7 @@ export default function LocalModelsPanel(props: { notify: Notify }) {
       setDeployments(d.deployments ?? []);
       setCreds(c.credentials ?? []);
       setAssignments(c.assignments ?? []);
+      setRegistries(reg.registries ?? []);
       setAvailable(true);
     } catch (error) {
       setAvailable(false);
@@ -189,25 +221,24 @@ export default function LocalModelsPanel(props: { notify: Notify }) {
     <div class="remote-settings">
       <div class="ws-settings-section-head">
         <div>
-          <h2>Local models</h2>
-          <p class="ws-settings-hint">
-            Model targets, OCI weight pulls and docker-compose model runners exposing
-            OpenAI-compatible APIs.
-          </p>
+          <h2>{PAGE_HEADS[props.page].title}</h2>
+          <p class="ws-settings-hint">{PAGE_HEADS[props.page].hint}</p>
         </div>
         <div class="model-head-actions">
           <Button size="sm" variant="ghost" icon={RefreshCw} onClick={() => void refresh()}>
             Refresh
           </Button>
-          <Button
-            size="sm"
-            variant="primary"
-            icon={Play}
-            onClick={() => setDeployOpen(true)}
-            disabled={!targets().length || !models().length || !runners().length}
-          >
-            Deploy model
-          </Button>
+          <Show when={props.page === 'deployments'}>
+            <Button
+              size="sm"
+              variant="primary"
+              icon={Play}
+              onClick={() => setDeployOpen(true)}
+              disabled={!targets().length || !models().length || !runners().length}
+            >
+              Deploy model
+            </Button>
+          </Show>
         </div>
       </div>
 
@@ -215,238 +246,252 @@ export default function LocalModelsPanel(props: { notify: Notify }) {
         when={available()}
         fallback={<p class="ws-settings-hint">The model daemon is not running.</p>}
       >
-        <section class="remote-card">
-          <h3>Targets</h3>
-          <Show
-            when={targets().length}
-            fallback={
-              <p class="ws-settings-hint">
-                No targets configured. Add target blocks to the aciddog-model config.
-              </p>
-            }
-          >
-            <For each={targets()}>
-              {(t) => (
-                <div class="model-target-row">
-                  <div class="model-target-main">
-                    <strong>{t.name}</strong>
-                    <span>machine: {t.machine}</span>
-                    <Show when={t.hardware}>
-                      {(hw) => (
-                        <>
-                          <Badge tone="info">{hw().arch}</Badge>
-                          <Show when={hw().unified_memory}>
-                            <Badge tone="accent">unified memory</Badge>
-                          </Show>
-                          <span>
-                            {hw().cpus} cpus · {gib(hw().ram_mb)} ram
-                          </span>
-                          <span>
-                            disk {gib(hw().disk_free_mb)} free / {gib(hw().disk_total_mb)}
-                          </span>
-                        </>
-                      )}
-                    </Show>
-                    <Show when={t.probing}>
-                      <Badge tone="warning">probing…</Badge>
-                    </Show>
-                    <Show when={!t.probing && !t.hardware}>
-                      <span class="ws-settings-hint">not probed yet</span>
-                    </Show>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      icon={Cpu}
-                      disabled={t.probing}
-                      onClick={() => void act('', 'target.probe', { target: t.name })}
-                    >
-                      Probe
-                    </Button>
-                  </div>
-                  <Show when={t.hardware?.gpus.length}>
-                    <div class="model-gpu-chips">
-                      <For each={t.hardware?.gpus ?? []}>
-                        {(gpu) => (
-                          <span class="model-gpu-chip">
-                            {gpu.name}
-                            <Show when={gpu.vram_mb > 0}> · {gib(gpu.vram_mb)}</Show>
-                          </span>
-                        )}
-                      </For>
-                    </div>
-                  </Show>
-                  <Show when={t.probe_error}>
-                    <p class="ws-settings-hint model-error">{t.probe_error}</p>
-                  </Show>
-                </div>
-              )}
-            </For>
-          </Show>
-        </section>
-
-        <section class="remote-card">
-          <h3>Deployments</h3>
-          <Show
-            when={deployments().length}
-            fallback={<p class="ws-settings-hint">Nothing deployed.</p>}
-          >
-            <For each={deployments()}>
-              {(d) => (
-                <div class="remote-machine-row">
-                  <Badge tone={deployTone(d.status)} dot>
-                    {d.status}
-                  </Badge>
-                  <strong>{d.name}</strong>
-                  <span>
-                    {d.model} · {d.runner}
-                  </span>
-                  <span>
-                    {targets().find((t) => t.name === d.target)?.machine ?? d.target}:{d.api_port}
-                  </span>
-                  <Show when={d.error}>
-                    <span class="ws-settings-hint model-error">{d.error}</span>
-                  </Show>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    icon={ScrollText}
-                    onClick={() => void openLogs(d)}
-                  >
-                    Logs
-                  </Button>
-                  <Show when={d.status !== 'stopped'}>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      icon={Trash2}
-                      onClick={() => void destroy(d)}
-                    />
-                  </Show>
-                </div>
-              )}
-            </For>
-          </Show>
-        </section>
-
-        <Show when={pulls().length}>
+        <Show when={props.page === 'targets'}>
           <section class="remote-card">
-            <h3>Weight pulls</h3>
-            <For each={pulls()}>
-              {(p) => (
-                <div class="model-pull-row">
-                  <div class="remote-machine-row">
-                    <Badge tone={pullTone(p.status)} dot>
-                      {p.status}
-                    </Badge>
-                    <strong>{p.model}</strong>
-                    <span>→ {p.target}</span>
-                    <Show when={p.total_bytes > 0}>
-                      <span class="col-mono">
-                        {fmtBytes(p.done_bytes)} / {fmtBytes(p.total_bytes)}
-                      </span>
-                    </Show>
-                    <Show when={pullActive(p.status)}>
+            <h3>Targets</h3>
+            <Show
+              when={targets().length}
+              fallback={
+                <p class="ws-settings-hint">
+                  No targets configured. Add target blocks to the aciddog-model config.
+                </p>
+              }
+            >
+              <For each={targets()}>
+                {(t) => (
+                  <div class="model-target-row">
+                    <div class="model-target-main">
+                      <strong>{t.name}</strong>
+                      <span>machine: {t.machine}</span>
+                      <Show when={t.hardware}>
+                        {(hw) => (
+                          <>
+                            <Badge tone="info">{hw().arch}</Badge>
+                            <Show when={hw().unified_memory}>
+                              <Badge tone="accent">unified memory</Badge>
+                            </Show>
+                            <span>
+                              {hw().cpus} cpus · {gib(hw().ram_mb)} ram
+                            </span>
+                            <span>
+                              disk {gib(hw().disk_free_mb)} free / {gib(hw().disk_total_mb)}
+                            </span>
+                          </>
+                        )}
+                      </Show>
+                      <Show when={t.probing}>
+                        <Badge tone="warning">probing…</Badge>
+                      </Show>
+                      <Show when={!t.probing && !t.hardware}>
+                        <span class="ws-settings-hint">not probed yet</span>
+                      </Show>
                       <Button
                         size="sm"
                         variant="ghost"
-                        onClick={() => void act('Canceling pull', 'pull.cancel', { pull: p.id })}
+                        icon={Cpu}
+                        disabled={t.probing}
+                        onClick={() => void act('', 'target.probe', { target: t.name })}
                       >
-                        Cancel
+                        Probe
                       </Button>
+                    </div>
+                    <Show when={t.hardware?.gpus.length}>
+                      <div class="model-gpu-chips">
+                        <For each={t.hardware?.gpus ?? []}>
+                          {(gpu) => (
+                            <span class="model-gpu-chip">
+                              {gpu.name}
+                              <Show when={gpu.vram_mb > 0}> · {gib(gpu.vram_mb)}</Show>
+                            </span>
+                          )}
+                        </For>
+                      </div>
                     </Show>
-                    <Show when={p.status === 'error' && p.resumable}>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => void act('Resuming pull', 'pull.retry', { pull: p.id })}
-                      >
-                        Retry
-                      </Button>
+                    <Show when={t.probe_error}>
+                      <p class="ws-settings-hint model-error">{t.probe_error}</p>
                     </Show>
                   </div>
-                  <Show when={pullActive(p.status) && p.total_bytes > 0}>
-                    <div class="model-progress">
-                      <div
-                        class="model-progress-fill"
-                        style={{
-                          width: `${Math.min(100, (p.done_bytes / p.total_bytes) * 100).toFixed(1)}%`,
-                        }}
-                      />
-                    </div>
-                  </Show>
-                  <Show when={p.error}>
-                    <p class="ws-settings-hint model-error">{p.error}</p>
-                  </Show>
-                </div>
-              )}
-            </For>
+                )}
+              </For>
+            </Show>
           </section>
         </Show>
 
-        <section class="remote-card">
-          <h3>Models</h3>
-          <Show
-            when={models().length}
-            fallback={
-              <p class="ws-settings-hint">
-                No model presets configured. Add model blocks to the aciddog-model config.
-              </p>
-            }
-          >
-            <For each={models()}>
-              {(m) => (
-                <div class="remote-machine-row">
-                  <strong>{m.name}</strong>
-                  <span class="col-mono">{m.reference}</span>
-                  <Show when={m.quant}>
-                    <Badge tone="neutral">{m.quant}</Badge>
-                  </Show>
-                  <Show when={m.context}>
-                    <span>{m.context} ctx</span>
-                  </Show>
-                  <Show when={m.installed_on.length}>
-                    <span>on: {m.installed_on.join(', ')}</span>
-                  </Show>
-                </div>
-              )}
-            </For>
-          </Show>
-        </section>
+        <Show when={props.page === 'deployments'}>
+          <section class="remote-card">
+            <h3>Deployments</h3>
+            <Show
+              when={deployments().length}
+              fallback={<p class="ws-settings-hint">Nothing deployed.</p>}
+            >
+              <For each={deployments()}>
+                {(d) => (
+                  <div class="remote-machine-row">
+                    <Badge tone={deployTone(d.status)} dot>
+                      {d.status}
+                    </Badge>
+                    <strong>{d.name}</strong>
+                    <span>
+                      {d.model} · {d.runner}
+                    </span>
+                    <span>
+                      {targets().find((t) => t.name === d.target)?.machine ?? d.target}:{d.api_port}
+                    </span>
+                    <Show when={d.error}>
+                      <span class="ws-settings-hint model-error">{d.error}</span>
+                    </Show>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      icon={ScrollText}
+                      onClick={() => void openLogs(d)}
+                    >
+                      Logs
+                    </Button>
+                    <Show when={d.status !== 'stopped'}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={Trash2}
+                        onClick={() => void destroy(d)}
+                      />
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </Show>
+          </section>
 
-        <section class="remote-card">
-          <h3>Runners</h3>
-          <Show
-            when={runners().length}
-            fallback={
-              <p class="ws-settings-hint">
-                No runner presets configured. Add runner blocks to the aciddog-model config.
-              </p>
-            }
-          >
-            <For each={runners()}>
-              {(r) => (
-                <div class="remote-machine-row">
-                  <strong>{r.name}</strong>
-                  <span class="col-mono">{r.image}</span>
-                  <span>port {r.port}</span>
-                  <Show when={r.gpus}>
-                    <Badge tone="neutral">gpu</Badge>
-                  </Show>
-                  <Show when={r.options.length}>
-                    <span>{r.options.map((o) => o.name).join(', ')}</span>
-                  </Show>
-                </div>
-              )}
-            </For>
+          <Show when={pulls().length}>
+            <section class="remote-card">
+              <h3>Weight pulls</h3>
+              <For each={pulls()}>
+                {(p) => (
+                  <div class="model-pull-row">
+                    <div class="remote-machine-row">
+                      <Badge tone={pullTone(p.status)} dot>
+                        {p.status}
+                      </Badge>
+                      <strong>{p.model}</strong>
+                      <span>→ {p.target}</span>
+                      <Show when={p.total_bytes > 0}>
+                        <span class="col-mono">
+                          {fmtBytes(p.done_bytes)} / {fmtBytes(p.total_bytes)}
+                        </span>
+                      </Show>
+                      <Show when={pullActive(p.status)}>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => void act('Canceling pull', 'pull.cancel', { pull: p.id })}
+                        >
+                          Cancel
+                        </Button>
+                      </Show>
+                      <Show when={p.status === 'error' && p.resumable}>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => void act('Resuming pull', 'pull.retry', { pull: p.id })}
+                        >
+                          Retry
+                        </Button>
+                      </Show>
+                    </div>
+                    <Show when={pullActive(p.status) && p.total_bytes > 0}>
+                      <div class="model-progress">
+                        <div
+                          class="model-progress-fill"
+                          style={{
+                            width: `${Math.min(100, (p.done_bytes / p.total_bytes) * 100).toFixed(1)}%`,
+                          }}
+                        />
+                      </div>
+                    </Show>
+                    <Show when={p.error}>
+                      <p class="ws-settings-hint model-error">{p.error}</p>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </section>
           </Show>
-        </section>
+        </Show>
 
-        <RegistryCredsSection
-          creds={creds()}
-          assignments={assignments()}
-          notify={props.notify}
-          onChanged={() => void refresh()}
-        />
+        <Show when={props.page === 'catalog'}>
+          <section class="remote-card">
+            <h3>Models</h3>
+            <Show
+              when={models().length}
+              fallback={
+                <p class="ws-settings-hint">
+                  No model presets configured. Add model blocks to the aciddog-model config.
+                </p>
+              }
+            >
+              <For each={models()}>
+                {(m) => (
+                  <div class="remote-machine-row">
+                    <strong>{m.name}</strong>
+                    <span class="col-mono">{m.reference}</span>
+                    <Show when={m.quant}>
+                      <Badge tone="neutral">{m.quant}</Badge>
+                    </Show>
+                    <Show when={m.context}>
+                      <span>{m.context} ctx</span>
+                    </Show>
+                    <Show when={m.installed_on.length}>
+                      <span>on: {m.installed_on.join(', ')}</span>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </Show>
+          </section>
+
+          <section class="remote-card">
+            <h3>Runners</h3>
+            <Show
+              when={runners().length}
+              fallback={
+                <p class="ws-settings-hint">
+                  No runner presets configured. Add runner blocks to the aciddog-model config.
+                </p>
+              }
+            >
+              <For each={runners()}>
+                {(r) => (
+                  <div class="remote-machine-row">
+                    <strong>{r.name}</strong>
+                    <span class="col-mono">{r.image}</span>
+                    <span>port {r.port}</span>
+                    <Show when={r.gpus}>
+                      <Badge tone="neutral">gpu</Badge>
+                    </Show>
+                    <Show when={r.options.length}>
+                      <span>{r.options.map((o) => o.name).join(', ')}</span>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </Show>
+          </section>
+        </Show>
+
+        <Show when={props.page === 'registries'}>
+          <LocalRegistriesSection
+            registries={registries()}
+            assignments={assignments()}
+            notify={props.notify}
+            onChanged={() => void refresh()}
+          />
+          <RegistryCredsSection
+            creds={creds()}
+            assignments={assignments()}
+            notify={props.notify}
+            onChanged={() => void refresh()}
+          />
+        </Show>
       </Show>
 
       <Show when={deployOpen()}>
@@ -633,6 +678,119 @@ function DeployModal(props: {
         </form>
       </div>
     </div>
+  );
+}
+
+function LocalRegistriesSection(props: {
+  registries: ModelRegistry[];
+  assignments: RegAssignment[];
+  notify: Notify;
+  onChanged: () => void;
+}) {
+  const [name, setName] = createSignal('');
+  const [host, setHost] = createSignal('');
+  const [insecure, setInsecure] = createSignal(false);
+
+  const credFor = (host: string) =>
+    props.assignments.find((a) => a.host === host)?.credential ?? null;
+
+  const save = async () => {
+    try {
+      await modelCall('registry.save', {
+        name: name().trim(),
+        host: host().trim(),
+        insecure: insecure(),
+      });
+      props.notify('success', `Saved registry ${name().trim()}`);
+      setName('');
+      setHost('');
+      setInsecure(false);
+      props.onChanged();
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const remove = async (registry: ModelRegistry) => {
+    if (!window.confirm(`Remove registry ${registry.name}?`)) return;
+    try {
+      await modelCall('registry.delete', { name: registry.name });
+      props.onChanged();
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  return (
+    <section class="remote-card">
+      <h3>Local registries</h3>
+      <p class="ws-settings-hint">
+        Registered OCI registries where runner images and model weights are stored. Attach a
+        credential to a registry's host below to authenticate pulls.
+      </p>
+      <Show
+        when={props.registries.length}
+        fallback={<p class="ws-settings-hint">No registries registered yet.</p>}
+      >
+        <For each={props.registries}>
+          {(registry) => (
+            <div class="remote-machine-row">
+              <strong>{registry.name}</strong>
+              <span class="col-mono">{registry.host}</span>
+              <Show when={registry.insecure}>
+                <Badge tone="warning">plain http</Badge>
+              </Show>
+              <Show
+                when={credFor(registry.host)}
+                fallback={<span class="ws-settings-hint">anonymous</span>}
+              >
+                {(cred) => <span>credential: {cred()}</span>}
+              </Show>
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={Trash2}
+                onClick={() => void remove(registry)}
+              />
+            </div>
+          )}
+        </For>
+      </Show>
+      <form
+        class="model-cred-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        <input
+          placeholder="registry-name"
+          value={name()}
+          onInput={(e) => setName(e.currentTarget.value)}
+        />
+        <input
+          placeholder="host (registry.local:5000)"
+          value={host()}
+          onInput={(e) => setHost(e.currentTarget.value)}
+        />
+        <label class="model-insecure-toggle">
+          <input
+            type="checkbox"
+            checked={insecure()}
+            onInput={(e) => setInsecure(e.currentTarget.checked)}
+          />
+          plain http
+        </label>
+        <Button
+          size="sm"
+          variant="secondary"
+          type="submit"
+          disabled={!name().trim() || !host().trim()}
+        >
+          Save
+        </Button>
+      </form>
+    </section>
   );
 }
 

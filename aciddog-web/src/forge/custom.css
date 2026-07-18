@@ -4509,6 +4509,16 @@ body.pane-dragging .pane-frame-head {
   flex: 0 0 auto;
 }
 
+/* Local registries add form: the inline plain-http toggle. */
+.model-insecure-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--fg-1);
+  white-space: nowrap;
+}
+
 /* Topbar notification bell: badge count on the button, dropdown panel of
    everything currently waiting on the user (mail, blocked agents, cards). */
 .notif-bell {

@@ -273,6 +273,38 @@ impl Shared {
                 )?;
                 json!({"assigned": true})
             }
+            // --- registries (where runner images + model weights live) ------
+            "registry.save" => {
+                let name = strp(p, "name")?;
+                if !valid_slug(name) {
+                    bail!("registry name must be a kebab-case slug");
+                }
+                let host = strp(p, "host")?.trim().to_string();
+                if host.is_empty() || host.contains('/') || host.contains(' ') {
+                    bail!("registry host must be a bare host[:port]");
+                }
+                let insecure = p.get("insecure").and_then(Value::as_bool).unwrap_or(false);
+                let registry = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .save_registry(name, &host, insecure)?;
+                json!({"registry": registry})
+            }
+            "registry.list" => {
+                json!({"registries": self.store.lock().unwrap().registries()?})
+            }
+            "registry.delete" => {
+                let deleted = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .delete_registry(strp(p, "name")?)?;
+                if !deleted {
+                    bail!("no such registry");
+                }
+                json!({"deleted": true})
+            }
             // --- pulls -------------------------------------------------------
             "pull.start" => {
                 let job = crate::pull::start(

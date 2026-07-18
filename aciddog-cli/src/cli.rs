@@ -1641,6 +1641,20 @@ pub enum ModelCmd {
     Targets,
     /// Probe a target's hardware (arch, RAM, GPUs, unified memory, disk)
     Probe { target: String },
+    /// List registered OCI registries (runner images + model weights)
+    Registries,
+    /// Register or update a registry
+    RegistrySave {
+        /// Registry name (kebab-case slug)
+        name: String,
+        /// Registry host[:port]
+        host: String,
+        /// Allow plain-HTTP access (self-hosted LAN registries)
+        #[arg(long)]
+        insecure: bool,
+    },
+    /// Remove a registered registry
+    RegistryRm { name: String },
     /// List runner presets
     Runners,
     /// List model presets

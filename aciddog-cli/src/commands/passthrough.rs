@@ -27,6 +27,9 @@ const MODEL_METHODS: &[&str] = &[
     "regcred.list",
     "regcred.delete",
     "regcred.assign",
+    "registry.save",
+    "registry.list",
+    "registry.delete",
     "pull.start",
     "pull.list",
     "pull.get",
@@ -106,6 +109,19 @@ pub async fn model(ctx: &Ctx, cmd: ModelCmd) -> Result<()> {
             .await?
         }
         ModelCmd::Targets => c("target.list", json!({})).await?,
+        ModelCmd::Registries => c("registry.list", json!({})).await?,
+        ModelCmd::RegistrySave {
+            name,
+            host,
+            insecure,
+        } => {
+            c(
+                "registry.save",
+                json!({"name": name, "host": host, "insecure": insecure}),
+            )
+            .await?
+        }
+        ModelCmd::RegistryRm { name } => c("registry.delete", json!({"name": name})).await?,
         ModelCmd::Probe { target } => c("target.probe", json!({"target": target})).await?,
         ModelCmd::Runners => c("runner.list", json!({})).await?,
         ModelCmd::Models => c("model.list", json!({})).await?,

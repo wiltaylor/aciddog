@@ -216,6 +216,17 @@ pub struct TargetModel {
     pub installed_at: String,
 }
 
+/// A named OCI registry runner images and model weights live in. Credentials
+/// attach per-host through the regcred assignment store.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Registry {
+    pub name: String,
+    pub host: String,
+    /// Allow plain-HTTP access (self-hosted LAN registries without TLS).
+    pub insecure: bool,
+    pub created_at: String,
+}
+
 /// A slug for deployment names / compose projects: kebab-case, <=64.
 pub fn valid_slug(value: &str) -> bool {
     !value.is_empty()
