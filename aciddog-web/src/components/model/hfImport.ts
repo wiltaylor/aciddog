@@ -13,17 +13,19 @@ export interface HfSearchResult {
 }
 
 /**
- * Default OCI repository for a HF repo id: lowercased, `/` → `-`, other
- * unsupported characters folded to `-`, separator runs collapsed, and
- * leading/trailing separators trimmed.
- * `Qwen/Qwen2.5-7B-Instruct-GGUF` → `qwen-qwen2.5-7b-instruct-gguf`.
+ * Default OCI repository for a HF repo id, under the `models/` namespace the
+ * registry browser filters on: lowercased, `/` → `-`, other unsupported
+ * characters folded to `-`, separator runs collapsed, and leading/trailing
+ * separators trimmed.
+ * `Qwen/Qwen2.5-7B-Instruct-GGUF` → `models/qwen-qwen2.5-7b-instruct-gguf`.
  */
 export const defaultRepository = (hfRepo: string): string => {
   const lowered = hfRepo.toLowerCase().replace(/\//g, '-');
-  return lowered
+  const slug = lowered
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/[._-]{2,}/g, '-')
     .replace(/^[._-]+|[._-]+$/g, '');
+  return slug ? `models/${slug}` : '';
 };
 
 /** Sort files .gguf first, then alphabetically within each group. */

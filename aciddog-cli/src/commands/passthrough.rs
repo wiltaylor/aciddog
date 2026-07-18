@@ -131,10 +131,17 @@ pub async fn model(ctx: &Ctx, cmd: ModelCmd) -> Result<()> {
             .await?
         }
         ModelCmd::RegistryRm { name } => c("registry.delete", json!({"name": name})).await?,
-        ModelCmd::RegistryCatalog { registry, q } => {
+        ModelCmd::RegistryCatalog {
+            registry,
+            q,
+            prefix,
+        } => {
             let mut params = json!({"registry": registry});
             if let Some(q) = q {
                 params["q"] = json!(q);
+            }
+            if let Some(prefix) = prefix {
+                params["prefix"] = json!(prefix);
             }
             c("registry.catalog", params).await?
         }

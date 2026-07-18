@@ -1680,6 +1680,9 @@ pub enum ModelCmd {
         /// Case-insensitive substring filter
         #[arg(long)]
         q: Option<String>,
+        /// Repository namespace prefix (e.g. "models/" or "runners/")
+        #[arg(long)]
+        prefix: Option<String>,
     },
     /// List a repository's tags in a registered registry
     RegistryTags {

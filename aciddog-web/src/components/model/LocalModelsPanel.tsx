@@ -528,6 +528,14 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
           <RegistryModelsSection
             registries={registries()}
             imports={imports()}
+            kind="models"
+            notify={props.notify}
+            onChanged={() => void refresh()}
+          />
+          <RegistryModelsSection
+            registries={registries()}
+            imports={[]}
+            kind="runners"
             notify={props.notify}
             onChanged={() => void refresh()}
           />
@@ -742,6 +750,9 @@ function DeployModal(props: {
 function RegistryModelsSection(props: {
   registries: ModelRegistry[];
   imports: ImportJob[];
+  // Namespace convention: models live under models/, runner images under
+  // runners/ — each section browses one prefix.
+  kind: 'models' | 'runners';
   notify: Notify;
   onChanged: () => void;
 }) {
@@ -756,12 +767,13 @@ function RegistryModelsSection(props: {
 
   const selected = () => registryName() || props.registries[0]?.name || '';
   const selectedHost = () => props.registries.find((r) => r.name === selected())?.host ?? '';
+  const prefix = () => `${props.kind}/`;
 
   const search = async (all: boolean) => {
     setSearching(true);
     setExpandedRepo(null);
     try {
-      const params: Record<string, unknown> = { registry: selected() };
+      const params: Record<string, unknown> = { registry: selected(), prefix: prefix() };
       if (!all && q().trim()) params.q = q().trim();
       const v = await modelCall<{ repositories: string[] }>('registry.catalog', params);
       setRepos(v.repositories ?? []);
@@ -798,7 +810,12 @@ function RegistryModelsSection(props: {
     const reference = `${selectedHost()}/${repo}:${tag}`;
     try {
       await navigator.clipboard.writeText(reference);
-      props.notify('success', 'Reference copied — use it in a model preset');
+      props.notify(
+        'success',
+        props.kind === 'models'
+          ? 'Reference copied — use it in a model preset'
+          : 'Reference copied — use it as a runner image',
+      );
     } catch {
       props.notify('danger', `Could not copy ${reference}`);
     }
@@ -817,15 +834,17 @@ function RegistryModelsSection(props: {
   return (
     <section class="remote-card">
       <div class="model-registry-head">
-        <h3>Registry models</h3>
-        <Button
-          size="sm"
-          variant="primary"
-          onClick={() => setImportOpen(true)}
-          disabled={!selected()}
-        >
-          Import from Hugging Face
-        </Button>
+        <h3>{props.kind === 'models' ? 'Registry models' : 'Registry runners'}</h3>
+        <Show when={props.kind === 'models'}>
+          <Button
+            size="sm"
+            variant="primary"
+            onClick={() => setImportOpen(true)}
+            disabled={!selected()}
+          >
+            Import from Hugging Face
+          </Button>
+        </Show>
       </div>
       <Show
         when={props.registries.length}
@@ -850,7 +869,7 @@ function RegistryModelsSection(props: {
             </For>
           </select>
           <input
-            placeholder="search repositories"
+            placeholder={`search ${prefix()} repositories`}
             value={q()}
             onInput={(e) => setQ(e.currentTarget.value)}
           />

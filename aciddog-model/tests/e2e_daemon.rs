@@ -857,9 +857,14 @@ fn probe_deploy_pull_logs_destroy_lifecycle() {
 #[test]
 fn registry_browse_and_hf_import() {
     // 1200 seeded catalog repos force the daemon's n=1000 pagination loop
-    // across two pages.
-    let registry =
-        StubRegistry::start_with_seeded((0..1200).map(|i| format!("bulk-{i:04}")).collect());
+    // across two pages; a few namespaced entries exercise the prefix filter.
+    let mut seeded: Vec<String> = (0..1200).map(|i| format!("bulk-{i:04}")).collect();
+    seeded.extend([
+        "models/qwen3".to_string(),
+        "models/llama".to_string(),
+        "runners/vllm".to_string(),
+    ]);
+    let registry = StubRegistry::start_with_seeded(seeded);
     let hf = HfStub::start();
     let d = Daemon::start_env(
         "example.com/none:1",
@@ -878,7 +883,7 @@ fn registry_browse_and_hf_import() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(repos.len(), 1201, "pagination lost repos");
+    assert_eq!(repos.len(), 1204, "pagination lost repos");
     assert!(repos.contains(&"weights"));
     assert!(repos.contains(&"bulk-1199"));
     let filtered = d.admin(
@@ -895,6 +900,26 @@ fn registry_browse_and_hf_import() {
     assert_eq!(none.as_array().unwrap().len(), 0);
     let err = d.admin_err("registry.catalog", json!({"registry": "nope"}));
     assert!(err.contains("unknown registry"), "{err}");
+    // Namespace prefix filter: models/ vs runners/ browsing.
+    let models = d.admin(
+        "registry.catalog",
+        json!({"registry": "stub", "prefix": "models/"}),
+    )["repositories"]
+        .clone();
+    assert_eq!(models, json!(["models/llama", "models/qwen3"]));
+    let runners = d.admin(
+        "registry.catalog",
+        json!({"registry": "stub", "prefix": "runners/"}),
+    )["repositories"]
+        .clone();
+    assert_eq!(runners, json!(["runners/vllm"]));
+    // Prefix and q compose.
+    let combo = d.admin(
+        "registry.catalog",
+        json!({"registry": "stub", "prefix": "models/", "q": "qwen"}),
+    )["repositories"]
+        .clone();
+    assert_eq!(combo, json!(["models/qwen3"]));
 
     // --- tags ----------------------------------------------------------------
     let tags = d.admin(

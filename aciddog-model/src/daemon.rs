@@ -389,6 +389,14 @@ impl Shared {
                     .unwrap_or("")
                     .trim()
                     .to_lowercase();
+                // Namespace convention: models live under `models/`, runner
+                // images under `runners/` — the UI browses each via prefix.
+                let prefix = p
+                    .get("prefix")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 let auth = self.creds.auth_for(&registry.host)?;
                 let shared = self.clone();
                 let repositories = tokio::task::block_in_place(|| {
@@ -400,6 +408,7 @@ impl Shared {
                 })?;
                 let repositories: Vec<String> = repositories
                     .into_iter()
+                    .filter(|r| prefix.is_empty() || r.starts_with(&prefix))
                     .filter(|r| q.is_empty() || r.to_lowercase().contains(&q))
                     .collect();
                 json!({"repositories": repositories})
