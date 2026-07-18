@@ -93,6 +93,15 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
   };
   const addSsh = async () => {
     const value = ssh();
+    // No approved host key yet: probe and confirm the fingerprint inline
+    // so the form works without the separate probe step.
+    let hostKey = value.hostKey.trim();
+    if (!hostKey) {
+      const key = await probeHostKey(value.host.trim(), Number(value.port));
+      if (!key) return;
+      hostKey = key;
+      setSsh({ ...ssh(), hostKey: key });
+    }
     setBusy(true);
     try {
       await remoteControlCall('machine.add_ssh', {
@@ -102,7 +111,7 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
           host: value.host.trim(),
           port: Number(value.port),
           username: value.username.trim(),
-          host_key: value.hostKey.trim(),
+          host_key: hostKey,
           auth_kind: value.authKind,
           elevation_profile: value.elevationProfile || null,
           enable_command: value.enableCommand || null,
@@ -172,6 +181,13 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
   };
   const runInstall = async () => {
     const value = sshInstall();
+    let hostKey = value.hostKey.trim();
+    if (!hostKey) {
+      const key = await probeHostKey(value.host.trim(), Number(value.port));
+      if (!key) return;
+      hostKey = key;
+      setSshInstall({ ...sshInstall(), hostKey: key });
+    }
     setInstallBusy(true);
     setInstallOutput('');
     try {
@@ -181,7 +197,7 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
         port: Number(value.port),
         username: value.username.trim(),
         password: value.password,
-        host_key: value.hostKey.trim(),
+        host_key: hostKey,
       });
       setInstallOutput(result.output_tail);
       if (result.paired) {
@@ -431,7 +447,7 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
         </div>
         <div class="remote-actions">
           <label class="agent-def-field">
-            <span>Approved host key (`algorithm base64-key`)</span>
+            <span>Approved host key — leave empty to probe &amp; approve on save</span>
             <textarea
               rows={2}
               value={ssh().hostKey}
@@ -518,10 +534,7 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
             onInput={(e) => setSsh({ ...ssh(), blocked: e.currentTarget.value })}
           />
         </label>
-        <Button
-          disabled={busy() || !ssh().name || !ssh().host || !ssh().hostKey}
-          onClick={() => void addSsh()}
-        >
+        <Button disabled={busy() || !ssh().name || !ssh().host} onClick={() => void addSsh()}>
           Save SSH machine
         </Button>
       </section>
@@ -573,7 +586,7 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
         </div>
         <div class="remote-actions">
           <label class="agent-def-field">
-            <span>Approved host key (`algorithm base64-key`)</span>
+            <span>Approved host key — leave empty to probe &amp; approve on save</span>
             <textarea
               rows={2}
               value={sshInstall().hostKey}
@@ -596,8 +609,7 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
             !sshInstall().name ||
             !sshInstall().host ||
             !sshInstall().username ||
-            !sshInstall().password ||
-            !sshInstall().hostKey
+            !sshInstall().password
           }
           onClick={() => void runInstall()}
         >

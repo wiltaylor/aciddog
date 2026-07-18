@@ -1465,16 +1465,42 @@ fn probe_ssh(host: &str, port: u16) -> Result<Value> {
             String::from_utf8_lossy(&output.stderr)
         )
     }
-    let mut keys = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let parts = line.split_whitespace().collect::<Vec<_>>();
-        if parts.len() >= 3 {
-            let key = format!("{} {}", parts[1], parts[2]);
-            let decoded = base64::engine::general_purpose::STANDARD.decode(parts[2])?;
-            keys.push(json!({"key":key,"fingerprint":crypto::fingerprint(&decoded)}));
-        }
+    let keys = parse_keyscan(&String::from_utf8_lossy(&output.stdout));
+    if keys.is_empty() {
+        bail!("ssh-keyscan returned no host keys")
     }
-    Ok(json!({"keys":keys}))
+    Ok(json!({
+        "keys": keys
+            .into_iter()
+            .map(|(key, fingerprint)| json!({"key": key, "fingerprint": fingerprint}))
+            .collect::<Vec<_>>()
+    }))
+}
+
+/// Extract `(algorithm base64-key, fingerprint)` pairs from ssh-keyscan
+/// stdout. Some OpenSSH builds print `# host banner` comment lines to stdout
+/// — those (and anything else that isn't a decodable host key) are skipped
+/// rather than failing the whole probe.
+fn parse_keyscan(stdout: &str) -> Vec<(String, String)> {
+    let mut keys = Vec::new();
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts = line.split_whitespace().collect::<Vec<_>>();
+        if parts.len() < 3 || (!parts[1].starts_with("ssh-") && !parts[1].starts_with("ecdsa-")) {
+            continue;
+        }
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(parts[2]) else {
+            continue;
+        };
+        keys.push((
+            format!("{} {}", parts[1], parts[2]),
+            crypto::fingerprint(&decoded),
+        ));
+    }
+    keys
 }
 fn prune_transcripts(shared: &Shared) {
     let Ok(entries) = std::fs::read_dir(shared.dirs.transcripts()) else {
@@ -1626,7 +1652,21 @@ fn u16p(p: &Value, k: &str) -> Result<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::install_script;
+    use super::{install_script, parse_keyscan};
+
+    #[test]
+    fn keyscan_output_skips_comment_and_noise_lines() {
+        // Some OpenSSH builds emit the banner comments on stdout; they must
+        // not fail the probe (the real bug: base64-decoding "SSH-2.0-…").
+        let out = "# 127.0.0.1:2224 SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u10\n\
+                   [127.0.0.1]:2224 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGRl\n\
+                   [127.0.0.1]:2224 bogus-alg AAAA\n\
+                   [127.0.0.1]:2224 ssh-rsa not-base64!\n";
+        let keys = parse_keyscan(out);
+        assert_eq!(keys.len(), 1);
+        assert!(keys[0].0.starts_with("ssh-ed25519 AAAAC3"));
+        assert!(keys[0].1.starts_with("SHA256:"));
+    }
 
     #[test]
     fn install_script_downloads_pairs_and_installs() {
