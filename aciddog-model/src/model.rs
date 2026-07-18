@@ -216,6 +216,110 @@ pub struct TargetModel {
     pub installed_at: String,
 }
 
+/// Hugging Face → registry import lifecycle: files stream from HF to a temp
+/// dir on the daemon host, then push to the registry as an OCI artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportStatus {
+    Queued,
+    Downloading,
+    Pushing,
+    Ready,
+    Error,
+    Canceled,
+}
+
+impl ImportStatus {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            ImportStatus::Ready | ImportStatus::Error | ImportStatus::Canceled
+        )
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImportStatus::Queued => "queued",
+            ImportStatus::Downloading => "downloading",
+            ImportStatus::Pushing => "pushing",
+            ImportStatus::Ready => "ready",
+            ImportStatus::Error => "error",
+            ImportStatus::Canceled => "canceled",
+        }
+    }
+    pub fn parse(s: &str) -> ImportStatus {
+        match s {
+            "queued" => ImportStatus::Queued,
+            "downloading" => ImportStatus::Downloading,
+            "pushing" => ImportStatus::Pushing,
+            "ready" => ImportStatus::Ready,
+            "canceled" => ImportStatus::Canceled,
+            _ => ImportStatus::Error,
+        }
+    }
+}
+
+/// One Hugging Face → registry import job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportJob {
+    pub id: String,
+    /// Hugging Face repo id (e.g. `Qwen/Qwen2.5-7B-Instruct-GGUF`).
+    pub hf_repo: String,
+    /// Selected files (HF paths) that become the artifact's layers.
+    pub files: Vec<String>,
+    /// Registered registry name the artifact pushes to.
+    pub registry: String,
+    /// OCI repository + tag of the pushed artifact.
+    pub repository: String,
+    pub tag: String,
+    pub status: ImportStatus,
+    pub total_bytes: u64,
+    pub done_bytes: u64,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+
+/// An OCI repository name: lowercase path segments, each matching
+/// `[a-z0-9]+(?:[._-][a-z0-9]+)*`.
+pub fn valid_oci_repository(repo: &str) -> bool {
+    fn segment(seg: &str) -> bool {
+        let bytes = seg.as_bytes();
+        if bytes.is_empty() {
+            return false;
+        }
+        let alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        let mut prev_sep = true; // a separator may not start the segment
+        for &b in bytes {
+            if alnum(b) {
+                prev_sep = false;
+            } else if matches!(b, b'.' | b'_' | b'-') {
+                if prev_sep {
+                    return false; // leading or doubled separator
+                }
+                prev_sep = true;
+            } else {
+                return false;
+            }
+        }
+        !prev_sep // a separator may not end the segment
+    }
+    !repo.is_empty() && repo.len() <= 255 && repo.split('/').all(segment)
+}
+
+/// An OCI tag: `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`.
+pub fn valid_oci_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    bytes.len() <= 128
+        && (first.is_ascii_alphanumeric() || first == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// A named OCI registry runner images and model weights live in. Credentials
 /// attach per-host through the regcred assignment store.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,6 +402,54 @@ mod tests {
         assert!(!DeployStatus::Stopped.is_live());
         assert!(PullStatus::Ready.is_terminal());
         assert!(!PullStatus::Transferring.is_terminal());
+    }
+
+    #[test]
+    fn import_statuses_round_trip() {
+        for s in [
+            ImportStatus::Queued,
+            ImportStatus::Downloading,
+            ImportStatus::Pushing,
+            ImportStatus::Ready,
+            ImportStatus::Error,
+            ImportStatus::Canceled,
+        ] {
+            assert_eq!(ImportStatus::parse(s.as_str()), s);
+        }
+        assert!(ImportStatus::Ready.is_terminal());
+        assert!(ImportStatus::Canceled.is_terminal());
+        assert!(!ImportStatus::Downloading.is_terminal());
+    }
+
+    #[test]
+    fn oci_repositories_validate() {
+        assert!(valid_oci_repository("qwen-qwen2.5-7b-instruct-gguf"));
+        assert!(valid_oci_repository("a"));
+        assert!(valid_oci_repository("a/b/c"));
+        assert!(valid_oci_repository("weights_2.0"));
+        assert!(!valid_oci_repository(""));
+        assert!(!valid_oci_repository("/a"));
+        assert!(!valid_oci_repository("a/"));
+        assert!(!valid_oci_repository("Upper"));
+        assert!(!valid_oci_repository("a..b"));
+        assert!(!valid_oci_repository("-a"));
+        assert!(!valid_oci_repository("a-"));
+        assert!(!valid_oci_repository("a b"));
+        assert!(!valid_oci_repository(&"x".repeat(256)));
+    }
+
+    #[test]
+    fn oci_tags_validate() {
+        assert!(valid_oci_tag("latest"));
+        assert!(valid_oci_tag("v1.0-rc_2"));
+        assert!(valid_oci_tag("_hidden"));
+        assert!(valid_oci_tag("Q4_K_M"));
+        assert!(!valid_oci_tag(""));
+        assert!(!valid_oci_tag(".dot"));
+        assert!(!valid_oci_tag("-dash"));
+        assert!(!valid_oci_tag("has space"));
+        assert!(!valid_oci_tag(&"t".repeat(129)));
+        assert!(valid_oci_tag(&"t".repeat(128)));
     }
 
     #[test]

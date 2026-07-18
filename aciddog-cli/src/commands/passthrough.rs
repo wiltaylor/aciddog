@@ -32,6 +32,13 @@ const MODEL_METHODS: &[&str] = &[
     "registry.save",
     "registry.list",
     "registry.delete",
+    "registry.catalog",
+    "registry.tags",
+    "import.hf_search",
+    "import.hf_files",
+    "import.start",
+    "import.list",
+    "import.cancel",
     "pull.start",
     "pull.list",
     "pull.get",
@@ -124,6 +131,43 @@ pub async fn model(ctx: &Ctx, cmd: ModelCmd) -> Result<()> {
             .await?
         }
         ModelCmd::RegistryRm { name } => c("registry.delete", json!({"name": name})).await?,
+        ModelCmd::RegistryCatalog { registry, q } => {
+            let mut params = json!({"registry": registry});
+            if let Some(q) = q {
+                params["q"] = json!(q);
+            }
+            c("registry.catalog", params).await?
+        }
+        ModelCmd::RegistryTags {
+            registry,
+            repository,
+        } => {
+            c(
+                "registry.tags",
+                json!({"registry": registry, "repository": repository}),
+            )
+            .await?
+        }
+        ModelCmd::HfSearch { q } => c("import.hf_search", json!({"q": q})).await?,
+        ModelCmd::HfFiles { repo } => c("import.hf_files", json!({"repo": repo})).await?,
+        ModelCmd::HfImport {
+            registry,
+            hf_repo,
+            file,
+            repository,
+            tag,
+        } => {
+            c(
+                "import.start",
+                json!({
+                    "registry": registry, "hf_repo": hf_repo, "files": file,
+                    "repository": repository, "tag": tag,
+                }),
+            )
+            .await?
+        }
+        ModelCmd::Imports => c("import.list", json!({})).await?,
+        ModelCmd::ImportCancel { id } => c("import.cancel", json!({"import": id})).await?,
         ModelCmd::Probe { target } => c("target.probe", json!({"target": target})).await?,
         ModelCmd::TargetSave {
             name,

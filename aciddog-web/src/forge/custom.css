@@ -4535,6 +4535,173 @@ body.pane-dragging .pane-frame-head {
   font-size: 11px;
 }
 
+/* Registry models: browse a registered registry's catalog + tags, and the
+   Hugging Face import flow (section header, toolbar, repo rows, tag chips,
+   the two-step import modal and the imports job list). */
+.model-registry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.model-registry-toolbar {
+  display: flex;
+  gap: var(--sp-2);
+  align-items: center;
+  flex-wrap: wrap;
+  margin: var(--sp-2) 0;
+}
+.model-registry-toolbar input,
+.model-registry-toolbar select {
+  background: var(--bg-0);
+  color: var(--text-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 6px 9px;
+  min-width: 160px;
+}
+.model-repo-row {
+  border-top: 1px solid var(--border);
+  padding: var(--sp-1) 0;
+}
+.model-repo-name {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 0;
+  color: var(--text-1);
+  font-size: 13px;
+  padding: 6px var(--sp-2);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+}
+.model-repo-name:hover {
+  background: var(--bg-2);
+}
+.model-tag-chips {
+  display: flex;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  align-items: center;
+  padding: var(--sp-1) var(--sp-2) var(--sp-2);
+  font-size: 12px;
+  color: var(--text-2);
+}
+.model-tag-chip {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-1);
+  background: var(--bg-0);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  padding: 2px var(--sp-2);
+  cursor: pointer;
+}
+.model-tag-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.model-imports {
+  border-top: 1px solid var(--border);
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.model-imports h4 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-2);
+}
+.model-hf-modal {
+  width: min(680px, 92vw);
+}
+.model-hf-search-input {
+  flex: 1;
+  min-width: 0;
+}
+.model-hf-results {
+  display: flex;
+  flex-direction: column;
+  max-height: 40vh;
+  overflow: auto;
+}
+.model-hf-result {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  background: none;
+  border: 0;
+  border-top: 1px solid var(--border);
+  color: var(--text-1);
+  font-size: 13px;
+  text-align: left;
+  padding: 7px var(--sp-2);
+  cursor: pointer;
+}
+.model-hf-result:hover {
+  background: var(--bg-2);
+}
+.model-hf-result-stats {
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.model-hf-picked {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+}
+.model-hf-filter {
+  width: 100%;
+  background: var(--bg-0);
+  color: var(--text-1);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 6px 9px;
+  margin-bottom: var(--sp-2);
+}
+.model-hf-files {
+  max-height: 32vh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  margin-bottom: var(--sp-3);
+}
+.model-hf-file-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: 5px var(--sp-2);
+  font-size: 13px;
+  border-top: 1px solid var(--border);
+  cursor: pointer;
+}
+.model-hf-file-row:first-child {
+  border-top: 0;
+}
+.model-hf-file-row:hover {
+  background: var(--bg-2);
+}
+.model-hf-file-row .col-mono {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.model-hf-file-size {
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
 /* Local registries add form: the inline plain-http toggle. */
 .model-insecure-toggle {
   display: inline-flex;

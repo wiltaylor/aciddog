@@ -66,6 +66,7 @@ pub fn run(dirs: Dirs) -> Result<()> {
     });
     rt.block_on(async move {
         crate::pull::reconcile(&shared);
+        crate::import::reconcile(&shared);
         reconcile(&shared);
         tokio::spawn(health_loop(shared.clone()));
         crate::socket::serve(shared).await
@@ -372,6 +373,119 @@ impl Shared {
                     bail!("no such registry");
                 }
                 json!({"deleted": true})
+            }
+            // --- registry browsing -------------------------------------------
+            "registry.catalog" => {
+                let name = strp(p, "registry")?;
+                let registry = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .registry(name)?
+                    .with_context(|| format!("unknown registry {name:?}"))?;
+                let q = p
+                    .get("q")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                let auth = self.creds.auth_for(&registry.host)?;
+                let shared = self.clone();
+                let repositories = tokio::task::block_in_place(|| {
+                    shared.rt.block_on(async {
+                        crate::oci::RegistryClient::new()?
+                            .catalog(&registry.host, registry.insecure, auth.as_ref())
+                            .await
+                    })
+                })?;
+                let repositories: Vec<String> = repositories
+                    .into_iter()
+                    .filter(|r| q.is_empty() || r.to_lowercase().contains(&q))
+                    .collect();
+                json!({"repositories": repositories})
+            }
+            "registry.tags" => {
+                let name = strp(p, "registry")?;
+                let registry = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .registry(name)?
+                    .with_context(|| format!("unknown registry {name:?}"))?;
+                let repository = strp(p, "repository")?.trim();
+                if repository.is_empty()
+                    || repository.contains(' ')
+                    || repository.starts_with('/')
+                    || repository.contains("..")
+                {
+                    bail!("invalid repository {repository:?}")
+                }
+                let repository = repository.to_string();
+                let auth = self.creds.auth_for(&registry.host)?;
+                let shared = self.clone();
+                let tags = tokio::task::block_in_place(|| {
+                    shared.rt.block_on(async {
+                        crate::oci::RegistryClient::new()?
+                            .tags(
+                                &registry.host,
+                                registry.insecure,
+                                &repository,
+                                auth.as_ref(),
+                            )
+                            .await
+                    })
+                })?;
+                json!({"tags": tags})
+            }
+            // --- Hugging Face imports ----------------------------------------
+            "import.hf_search" => {
+                let q = strp(p, "q")?.trim().to_string();
+                let limit = p
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20)
+                    .clamp(1, 50);
+                let shared = self.clone();
+                let models = tokio::task::block_in_place(|| {
+                    shared
+                        .rt
+                        .block_on(async { crate::hf::search(&q, limit).await })
+                })?;
+                json!({"models": models})
+            }
+            "import.hf_files" => {
+                let repo = strp(p, "repo")?.trim().to_string();
+                let shared = self.clone();
+                let files = tokio::task::block_in_place(|| {
+                    shared.rt.block_on(async { crate::hf::files(&repo).await })
+                })?;
+                json!({"files": files})
+            }
+            "import.start" => {
+                let files: Vec<String> = p
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let job = crate::import::start(
+                    self,
+                    strp(p, "registry")?,
+                    strp(p, "hf_repo")?,
+                    files,
+                    strp(p, "repository")?,
+                    p.get("tag").and_then(Value::as_str).unwrap_or("latest"),
+                )?;
+                json!({"import": job})
+            }
+            "import.list" => {
+                json!({"imports": self.store.lock().unwrap().imports()?})
+            }
+            "import.cancel" => {
+                json!({"canceled": crate::import::cancel(self, strp(p, "import")?)?})
             }
             // --- pulls -------------------------------------------------------
             "pull.start" => {

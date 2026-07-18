@@ -1,15 +1,18 @@
 //! End-to-end tests: spawn the real model daemon against a temp tree with a
 //! fake `docker` and a minimal in-process OCI registry (including the 401 →
-//! Bearer-token dance), then drive probe → deploy (auto-pull) → logs →
-//! destroy through the socket.
+//! Bearer-token dance, catalog/tags browsing and ORAS-style pushes), then
+//! drive probe → deploy (auto-pull) → logs → destroy, plus Hugging Face
+//! search/import against an in-process HF stub, through the socket.
 
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Write};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -23,23 +26,74 @@ fn sha256_hex(data: &[u8]) -> String {
 const WEIGHTS: &[u8] = b"GGUF-fake-weights-payload-0123456789";
 const PARAMS: &[u8] = b"{\"context\": 4096}\n";
 
-/// A single-reference OCI registry over plain HTTP. Unauthenticated requests
-/// get a 401 + WWW-Authenticate challenge; the token endpoint hands out a
-/// fixed Bearer token.
+/// Shared registry state: seeded catalog entries plus everything pushed.
+#[derive(Default)]
+struct RegState {
+    /// Extra catalog-only repo names (pagination fodder).
+    seeded: Vec<String>,
+    /// (repo, digest) → blob bytes.
+    blobs: HashMap<(String, String), Vec<u8>>,
+    /// (repo, tag) → manifest bytes.
+    manifests: HashMap<(String, String), Vec<u8>>,
+    /// upload uuid → repo.
+    uploads: HashMap<String, String>,
+    upload_seq: u64,
+}
+
+impl RegState {
+    fn catalog(&self) -> Vec<String> {
+        let mut repos: Vec<String> = self.seeded.clone();
+        repos.extend(self.manifests.keys().map(|(repo, _)| repo.clone()));
+        repos.sort();
+        repos.dedup();
+        repos
+    }
+}
+
+/// An in-process OCI registry over plain HTTP (one request per connection).
+/// Unauthenticated requests get a 401 + WWW-Authenticate challenge; the
+/// token endpoint hands out a fixed Bearer token. Supports manifest/blob
+/// GET/HEAD, `_catalog` (n/last pagination), tags/list, and push uploads
+/// (sha256-verified).
 struct StubRegistry {
     port: u16,
+    state: Arc<Mutex<RegState>>,
 }
 
 impl StubRegistry {
     fn start() -> StubRegistry {
+        StubRegistry::start_with_seeded(Vec::new())
+    }
+
+    fn start_with_seeded(seeded: Vec<String>) -> StubRegistry {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let mut state = RegState {
+            seeded,
+            ..RegState::default()
+        };
+        state
+            .manifests
+            .insert(("weights".into(), "q4".into()), manifest_body());
+        for payload in [WEIGHTS, PARAMS] {
+            state.blobs.insert(
+                ("weights".into(), format!("sha256:{}", sha256_hex(payload))),
+                payload.to_vec(),
+            );
+        }
+        let state = Arc::new(Mutex::new(state));
+        let shared = state.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let _ = std::thread::spawn(move || handle_registry(stream, port));
+                let state = shared.clone();
+                let _ = std::thread::spawn(move || handle_registry(stream, port, state));
             }
         });
-        StubRegistry { port }
+        StubRegistry { port, state }
+    }
+
+    fn host(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
     }
 
     fn reference(&self) -> String {
@@ -75,18 +129,75 @@ fn manifest_body() -> Vec<u8> {
     .into_bytes()
 }
 
-fn handle_registry(mut stream: TcpStream, port: u16) {
+/// Read an HTTP request body framed by Content-Length or chunked encoding.
+fn read_http_body(
+    reader: &mut BufReader<TcpStream>,
+    content_length: Option<usize>,
+    chunked: bool,
+) -> Vec<u8> {
+    if chunked {
+        let mut body = Vec::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let size = usize::from_str_radix(line.trim(), 16).unwrap_or(0);
+            if size == 0 {
+                let mut trailer = String::new();
+                let _ = reader.read_line(&mut trailer);
+                break;
+            }
+            let mut chunk = vec![0u8; size];
+            if reader.read_exact(&mut chunk).is_err() {
+                break;
+            }
+            body.extend_from_slice(&chunk);
+            let mut crlf = String::new();
+            let _ = reader.read_line(&mut crlf);
+        }
+        body
+    } else if let Some(n) = content_length {
+        let mut body = vec![0u8; n];
+        let _ = reader.read_exact(&mut body);
+        body
+    } else {
+        Vec::new()
+    }
+}
+
+fn respond(stream: &mut TcpStream, status: &str, headers: &[String], body: &[u8]) {
+    let mut response = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+    for header in headers {
+        response.push_str(header);
+        response.push_str("\r\n");
+    }
+    response.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| v.to_string())
+    })
+}
+
+fn handle_registry(mut stream: TcpStream, port: u16, state: Arc<Mutex<RegState>>) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
         return;
     }
-    let path = request_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("/")
-        .to_string();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    let (path, query) = (path.to_string(), query.to_string());
     let mut authorized = false;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
     let mut line = String::new();
     loop {
         line.clear();
@@ -97,17 +208,13 @@ fn handle_registry(mut stream: TcpStream, port: u16) {
         if lower.starts_with("authorization:") && lower.contains("bearer sesame") {
             authorized = true;
         }
-    }
-    let respond = |stream: &mut TcpStream, status: &str, headers: &[String], body: &[u8]| {
-        let mut response = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
-        for header in headers {
-            response.push_str(header);
-            response.push_str("\r\n");
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            content_length = v.trim().parse().ok();
         }
-        response.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.write_all(body);
-    };
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            chunked = true;
+        }
+    }
     if path.starts_with("/token") {
         respond(
             &mut stream,
@@ -128,29 +235,266 @@ fn handle_registry(mut stream: TcpStream, port: u16) {
         );
         return;
     }
-    let manifest = manifest_body();
-    if path == "/v2/weights/manifests/q4" {
+    let body = if method == "PUT" || method == "POST" {
+        read_http_body(&mut reader, content_length, chunked)
+    } else {
+        Vec::new()
+    };
+
+    // --- catalog + tags ----------------------------------------------------
+    if method == "GET" && path == "/v2/_catalog" {
+        let n: usize = query_param(&query, "n")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
+        let last = query_param(&query, "last");
+        let all = state.lock().unwrap().catalog();
+        let start = match &last {
+            Some(last) => all.iter().position(|r| r == last).map_or(0, |i| i + 1),
+            None => 0,
+        };
+        let page: Vec<&String> = all.iter().skip(start).take(n).collect();
+        let body = json!({ "repositories": page }).to_string();
         respond(
             &mut stream,
             "200 OK",
-            &[
-                "Content-Type: application/vnd.oci.image.manifest.v1+json".into(),
-                format!("Docker-Content-Digest: sha256:{}", sha256_hex(&manifest)),
-            ],
-            &manifest,
+            &["Content-Type: application/json".into()],
+            body.as_bytes(),
         );
         return;
     }
-    for payload in [WEIGHTS, PARAMS] {
-        if path == format!("/v2/weights/blobs/sha256:{}", sha256_hex(payload)) {
-            respond(
+    if method == "GET"
+        && let Some(repo) = path
+            .strip_prefix("/v2/")
+            .and_then(|rest| rest.strip_suffix("/tags/list"))
+    {
+        let mut tags: Vec<String> = state
+            .lock()
+            .unwrap()
+            .manifests
+            .keys()
+            .filter(|(r, _)| r == repo)
+            .map(|(_, tag)| tag.clone())
+            .collect();
+        tags.sort();
+        let body = json!({ "name": repo, "tags": tags }).to_string();
+        respond(
+            &mut stream,
+            "200 OK",
+            &["Content-Type: application/json".into()],
+            body.as_bytes(),
+        );
+        return;
+    }
+
+    // --- manifests ----------------------------------------------------------
+    if let Some((repo, selector)) = path
+        .strip_prefix("/v2/")
+        .and_then(|rest| rest.rsplit_once("/manifests/"))
+    {
+        match method.as_str() {
+            "GET" => {
+                let manifest = state
+                    .lock()
+                    .unwrap()
+                    .manifests
+                    .get(&(repo.to_string(), selector.to_string()))
+                    .cloned();
+                match manifest {
+                    Some(manifest) => respond(
+                        &mut stream,
+                        "200 OK",
+                        &[
+                            "Content-Type: application/vnd.oci.image.manifest.v1+json".into(),
+                            format!("Docker-Content-Digest: sha256:{}", sha256_hex(&manifest)),
+                        ],
+                        &manifest,
+                    ),
+                    None => respond(&mut stream, "404 Not Found", &[], b"no manifest"),
+                }
+            }
+            "PUT" => {
+                state
+                    .lock()
+                    .unwrap()
+                    .manifests
+                    .insert((repo.to_string(), selector.to_string()), body);
+                respond(&mut stream, "201 Created", &[], b"");
+            }
+            _ => respond(&mut stream, "405 Method Not Allowed", &[], b""),
+        }
+        return;
+    }
+
+    // --- blob uploads --------------------------------------------------------
+    if method == "POST"
+        && let Some(repo) = path
+            .strip_prefix("/v2/")
+            .and_then(|rest| rest.strip_suffix("/blobs/uploads/"))
+    {
+        let uuid = {
+            let mut s = state.lock().unwrap();
+            s.upload_seq += 1;
+            let uuid = format!("upload-{}", s.upload_seq);
+            s.uploads.insert(uuid.clone(), repo.to_string());
+            uuid
+        };
+        respond(
+            &mut stream,
+            "202 Accepted",
+            &[format!("Location: /v2/{repo}/blobs/uploads/{uuid}")],
+            b"",
+        );
+        return;
+    }
+    if method == "PUT"
+        && let Some((_, uuid)) = path
+            .strip_prefix("/v2/")
+            .and_then(|rest| rest.rsplit_once("/blobs/uploads/"))
+    {
+        let Some(digest) = query_param(&query, "digest") else {
+            respond(&mut stream, "400 Bad Request", &[], b"missing digest");
+            return;
+        };
+        let mut s = state.lock().unwrap();
+        let Some(repo) = s.uploads.remove(uuid) else {
+            respond(&mut stream, "404 Not Found", &[], b"unknown upload");
+            return;
+        };
+        if digest != format!("sha256:{}", sha256_hex(&body)) {
+            respond(&mut stream, "400 Bad Request", &[], b"digest mismatch");
+            return;
+        }
+        s.blobs.insert((repo, digest), body);
+        respond(&mut stream, "201 Created", &[], b"");
+        return;
+    }
+
+    // --- blobs ---------------------------------------------------------------
+    if let Some((repo, digest)) = path
+        .strip_prefix("/v2/")
+        .and_then(|rest| rest.rsplit_once("/blobs/"))
+    {
+        let blob = state
+            .lock()
+            .unwrap()
+            .blobs
+            .get(&(repo.to_string(), digest.to_string()))
+            .cloned();
+        match (method.as_str(), blob) {
+            ("HEAD", Some(_)) => respond(&mut stream, "200 OK", &[], b""),
+            ("HEAD", None) => respond(&mut stream, "404 Not Found", &[], b""),
+            ("GET", Some(blob)) => respond(
                 &mut stream,
                 "200 OK",
                 &["Content-Type: application/octet-stream".into()],
-                payload,
-            );
-            return;
+                &blob,
+            ),
+            _ => respond(&mut stream, "404 Not Found", &[], b"no blob"),
         }
+        return;
+    }
+    if path == "/v2/" {
+        respond(&mut stream, "200 OK", &[], b"{}");
+        return;
+    }
+    respond(&mut stream, "404 Not Found", &[], b"not found");
+}
+
+const HF_WEIGHTS: &[u8] = b"fake-hf-gguf-weights-payload-abcdef";
+const HF_README: &[u8] = b"# tiny model\n";
+
+/// An in-process Hugging Face hub stub: model search, file listing with
+/// blob sizes, and raw file downloads at the main revision.
+struct HfStub {
+    port: u16,
+}
+
+impl HfStub {
+    fn start() -> HfStub {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = std::thread::spawn(move || handle_hf(stream));
+            }
+        });
+        HfStub { port }
+    }
+
+    fn base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+fn handle_hf(mut stream: TcpStream) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let target = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .to_string();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+            break;
+        }
+    }
+    let (path, _query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    if target.starts_with("/api/models?") {
+        let body = json!([
+            {"id": "acme/tiny-model", "downloads": 1234, "likes": 7,
+             "lastModified": "2026-01-01T00:00:00.000Z"},
+            {"id": "acme/other-model", "downloads": 5, "likes": 0},
+        ])
+        .to_string();
+        respond(
+            &mut stream,
+            "200 OK",
+            &["Content-Type: application/json".into()],
+            body.as_bytes(),
+        );
+        return;
+    }
+    if path == "/api/models/acme/tiny-model" {
+        let body = json!({
+            "id": "acme/tiny-model",
+            "siblings": [
+                {"rfilename": "model.q4.gguf", "size": HF_WEIGHTS.len()},
+                {"rfilename": "README.md", "size": HF_README.len()},
+                {"rfilename": "nosize.txt"},
+            ],
+        })
+        .to_string();
+        respond(
+            &mut stream,
+            "200 OK",
+            &["Content-Type: application/json".into()],
+            body.as_bytes(),
+        );
+        return;
+    }
+    if path == "/acme/tiny-model/resolve/main/model.q4.gguf" {
+        respond(
+            &mut stream,
+            "200 OK",
+            &["Content-Type: application/octet-stream".into()],
+            HF_WEIGHTS,
+        );
+        return;
+    }
+    if path == "/acme/tiny-model/resolve/main/README.md" {
+        respond(
+            &mut stream,
+            "200 OK",
+            &["Content-Type: text/markdown".into()],
+            HF_README,
+        );
+        return;
     }
     respond(&mut stream, "404 Not Found", &[], b"not found");
 }
@@ -168,6 +512,10 @@ struct Daemon {
 
 impl Daemon {
     fn start(registry_reference: &str) -> Daemon {
+        Daemon::start_env(registry_reference, &[])
+    }
+
+    fn start_env(registry_reference: &str, extra_env: &[(&str, String)]) -> Daemon {
         let tmp = tempfile::TempDir::new().unwrap();
         let socket = tmp.path().join("daemon.sock");
         let admin_path = tmp.path().join(".config/aciddog-model/admin.token");
@@ -224,8 +572,12 @@ impl Daemon {
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_STATE_HOME")
             .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("HF_TOKEN")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
 
         let child = cmd.spawn().expect("daemon spawns");
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -499,6 +851,196 @@ fn probe_deploy_pull_logs_destroy_lifecycle() {
         "compose project not torn down: {state}"
     );
     assert!(!compose_path.exists(), "deploy dir not cleaned up");
+    let _ = d.tmp.path();
+}
+
+#[test]
+fn registry_browse_and_hf_import() {
+    // 1200 seeded catalog repos force the daemon's n=1000 pagination loop
+    // across two pages.
+    let registry =
+        StubRegistry::start_with_seeded((0..1200).map(|i| format!("bulk-{i:04}")).collect());
+    let hf = HfStub::start();
+    let d = Daemon::start_env(
+        "example.com/none:1",
+        &[("ACIDDOG_MODEL_HF_BASE", hf.base())],
+    );
+    d.admin(
+        "registry.save",
+        json!({"name": "stub", "host": registry.host(), "insecure": true}),
+    );
+
+    // --- catalog (paginated) + q filter -------------------------------------
+    let repos = d.admin("registry.catalog", json!({"registry": "stub"}))["repositories"].clone();
+    let repos: Vec<&str> = repos
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(repos.len(), 1201, "pagination lost repos");
+    assert!(repos.contains(&"weights"));
+    assert!(repos.contains(&"bulk-1199"));
+    let filtered = d.admin(
+        "registry.catalog",
+        json!({"registry": "stub", "q": "WEIGH"}),
+    )["repositories"]
+        .clone();
+    assert_eq!(filtered, json!(["weights"]));
+    let none = d.admin(
+        "registry.catalog",
+        json!({"registry": "stub", "q": "no-such-repo"}),
+    )["repositories"]
+        .clone();
+    assert_eq!(none.as_array().unwrap().len(), 0);
+    let err = d.admin_err("registry.catalog", json!({"registry": "nope"}));
+    assert!(err.contains("unknown registry"), "{err}");
+
+    // --- tags ----------------------------------------------------------------
+    let tags = d.admin(
+        "registry.tags",
+        json!({"registry": "stub", "repository": "weights"}),
+    )["tags"]
+        .clone();
+    assert_eq!(tags, json!(["q4"]));
+    for bad in ["", "has space", "/leading", "a/../b"] {
+        let err = d.admin_err(
+            "registry.tags",
+            json!({"registry": "stub", "repository": bad}),
+        );
+        assert!(err.contains("invalid repository"), "{bad:?}: {err}");
+    }
+
+    // --- Hugging Face search + file listing ----------------------------------
+    let models = d.admin("import.hf_search", json!({"q": "tiny"}))["models"].clone();
+    assert_eq!(models[0]["id"], "acme/tiny-model");
+    assert_eq!(models[0]["downloads"], 1234);
+    assert_eq!(models[0]["likes"], 7);
+    assert_eq!(models[1]["id"], "acme/other-model");
+    let files = d.admin("import.hf_files", json!({"repo": "acme/tiny-model"}))["files"].clone();
+    let files = files.as_array().unwrap();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0]["path"], "model.q4.gguf");
+    assert_eq!(files[0]["size"].as_u64().unwrap(), HF_WEIGHTS.len() as u64);
+    assert_eq!(files[2]["size"], 0, "missing size defaults to 0");
+    let err = d.admin_err("import.hf_files", json!({"repo": "../evil"}));
+    assert!(err.contains("invalid"), "{err}");
+
+    // --- import validation ----------------------------------------------------
+    let base = json!({
+        "registry": "stub", "hf_repo": "acme/tiny-model",
+        "files": ["model.q4.gguf"], "repository": "acme-tiny", "tag": "v1",
+    });
+    let mut bad = base.clone();
+    bad["registry"] = json!("nope");
+    assert!(
+        d.admin_err("import.start", bad)
+            .contains("unknown registry")
+    );
+    let mut bad = base.clone();
+    bad["files"] = json!([]);
+    assert!(
+        d.admin_err("import.start", bad)
+            .contains("at least one file")
+    );
+    let mut bad = base.clone();
+    bad["repository"] = json!("Bad Repo");
+    assert!(d.admin_err("import.start", bad).contains("repository"));
+    let mut bad = base.clone();
+    bad["tag"] = json!("-bad");
+    assert!(d.admin_err("import.start", bad).contains("invalid tag"));
+
+    // --- the import itself ----------------------------------------------------
+    let started = d.admin(
+        "import.start",
+        json!({
+            "registry": "stub", "hf_repo": "acme/tiny-model",
+            "files": ["model.q4.gguf", "README.md"],
+            "repository": "acme-tiny", "tag": "v1",
+        }),
+    );
+    let id = started["import"]["id"].as_str().unwrap().to_string();
+    assert!(id.starts_with('i'), "import id {id:?}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let done = loop {
+        let imports = d.admin("import.list", json!({}))["imports"].clone();
+        let job = imports
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == json!(id))
+            .cloned()
+            .expect("import listed");
+        match job["status"].as_str().unwrap() {
+            "ready" => break job,
+            "error" | "canceled" => panic!("import failed: {}", job["error"]),
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "import never finished: {job}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let total = (HF_WEIGHTS.len() + HF_README.len()) as u64;
+    assert_eq!(done["total_bytes"].as_u64().unwrap(), total);
+    assert_eq!(done["done_bytes"].as_u64().unwrap(), total);
+    assert!(done["finished_at"].is_string());
+
+    // The registry received sha256-verified blobs + the manifest.
+    {
+        let state = registry.state.lock().unwrap();
+        for payload in [HF_WEIGHTS, HF_README, b"{}".as_slice()] {
+            let digest = format!("sha256:{}", sha256_hex(payload));
+            assert_eq!(
+                state.blobs.get(&("acme-tiny".to_string(), digest.clone())),
+                Some(&payload.to_vec()),
+                "blob {digest} missing or corrupt"
+            );
+        }
+        let manifest: Value = serde_json::from_slice(
+            state
+                .manifests
+                .get(&("acme-tiny".to_string(), "v1".to_string()))
+                .expect("manifest pushed"),
+        )
+        .unwrap();
+        assert_eq!(manifest["schemaVersion"], 2);
+        assert_eq!(
+            manifest["config"]["mediaType"],
+            "application/vnd.oci.empty.v1+json"
+        );
+        let layers = manifest["layers"].as_array().unwrap();
+        assert_eq!(layers.len(), 2);
+        assert_eq!(
+            layers[0]["annotations"]["org.opencontainers.image.title"],
+            "model.q4.gguf"
+        );
+        assert_eq!(
+            layers[0]["digest"],
+            json!(format!("sha256:{}", sha256_hex(HF_WEIGHTS)))
+        );
+        assert_eq!(layers[0]["size"].as_u64().unwrap(), HF_WEIGHTS.len() as u64);
+        assert_eq!(
+            layers[1]["annotations"]["org.opencontainers.image.title"],
+            "README.md"
+        );
+    }
+
+    // The pushed artifact is now browsable: tags + catalog list it.
+    let tags = d.admin(
+        "registry.tags",
+        json!({"registry": "stub", "repository": "acme-tiny"}),
+    )["tags"]
+        .clone();
+    assert_eq!(tags, json!(["v1"]));
+    let filtered =
+        d.admin("registry.catalog", json!({"registry": "stub", "q": "acme"}))["repositories"]
+            .clone();
+    assert_eq!(filtered, json!(["acme-tiny"]));
+
+    // Canceling a finished import is a no-op (false).
+    let canceled = d.admin("import.cancel", json!({"import": id}))["canceled"].clone();
+    assert_eq!(canceled, json!(false));
+    let err = d.admin_err("import.cancel", json!({"import": "i-nope"}));
+    assert!(err.contains("unknown import"), "{err}");
     let _ = d.tmp.path();
 }
 

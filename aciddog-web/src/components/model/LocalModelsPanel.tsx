@@ -1,10 +1,17 @@
 import { createSignal, For, onCleanup, onMount, Show } from 'solid-js';
-import { Cpu, Play, RefreshCw, ScrollText, Trash2 } from 'lucide-solid';
+import { ArrowLeft, Cpu, Play, RefreshCw, ScrollText, Search, Trash2 } from 'lucide-solid';
 import { Badge, Button } from '@forge/ui';
 
 import { modelCall, remoteControlCall } from '../../api/client';
 import type { RemoteMachine } from '../../api/types';
 import type { Notify } from '../taskman/notify';
+import {
+  defaultRepository,
+  fmtCount,
+  sortHfFiles,
+  type HfFileEntry,
+  type HfSearchResult,
+} from './hfImport';
 
 interface GpuInfo {
   index: number;
@@ -94,6 +101,18 @@ interface ModelRegistry {
   insecure: boolean;
   created_at: string;
 }
+interface ImportJob {
+  id: string;
+  hf_repo: string;
+  files: string[];
+  registry: string;
+  repository: string;
+  tag: string;
+  status: string;
+  total_bytes: number;
+  done_bytes: number;
+  error?: string | null;
+}
 
 // The Settings nav splits the panel into per-topic pages under one
 // "Local models" group; one component keeps the shared load/poll loop.
@@ -131,6 +150,13 @@ const pullTone = (status: string): 'success' | 'warning' | 'danger' | 'neutral' 
   return 'warning';
 };
 const pullActive = (status: string) => !['ready', 'error', 'canceled'].includes(status);
+const importTone = (status: string): 'success' | 'warning' | 'danger' | 'neutral' => {
+  if (status === 'ready') return 'success';
+  if (status === 'error') return 'danger';
+  if (status === 'canceled') return 'neutral';
+  return 'warning';
+};
+const importActive = (status: string) => !['ready', 'error', 'canceled'].includes(status);
 const deployBusy = (status: string) =>
   ['pending', 'pulling', 'starting', 'stopping'].includes(status);
 
@@ -151,13 +177,14 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
   const [creds, setCreds] = createSignal<RegCred[]>([]);
   const [assignments, setAssignments] = createSignal<RegAssignment[]>([]);
   const [registries, setRegistries] = createSignal<ModelRegistry[]>([]);
+  const [imports, setImports] = createSignal<ImportJob[]>([]);
   const [deployOpen, setDeployOpen] = createSignal(false);
   const [logsFor, setLogsFor] = createSignal<Deployment | null>(null);
   const [logs, setLogs] = createSignal('');
 
   const refresh = async () => {
     try {
-      const [t, r, m, p, d, c, reg] = await Promise.all([
+      const [t, r, m, p, d, c, reg, imp] = await Promise.all([
         modelCall<{ targets: ModelTarget[] }>('target.list'),
         modelCall<{ runners: RunnerPreset[] }>('runner.list'),
         modelCall<{ models: ModelPreset[] }>('model.list'),
@@ -165,6 +192,7 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
         modelCall<{ deployments: Deployment[] }>('deploy.list'),
         modelCall<{ credentials: RegCred[]; assignments: RegAssignment[] }>('regcred.list'),
         modelCall<{ registries: ModelRegistry[] }>('registry.list'),
+        modelCall<{ imports: ImportJob[] }>('import.list'),
       ]);
       setTargets(t.targets ?? []);
       setRunners(r.runners ?? []);
@@ -174,6 +202,7 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
       setCreds(c.credentials ?? []);
       setAssignments(c.assignments ?? []);
       setRegistries(reg.registries ?? []);
+      setImports(imp.imports ?? []);
       setAvailable(true);
     } catch (error) {
       setAvailable(false);
@@ -185,6 +214,7 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
   const busy = () =>
     targets().some((t) => t.probing) ||
     pulls().some((p) => pullActive(p.status)) ||
+    imports().some((i) => importActive(i.status)) ||
     deployments().some((d) => deployBusy(d.status));
   onMount(() => void refresh());
   const timer = setInterval(() => {
@@ -494,6 +524,13 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
               </For>
             </Show>
           </section>
+
+          <RegistryModelsSection
+            registries={registries()}
+            imports={imports()}
+            notify={props.notify}
+            onChanged={() => void refresh()}
+          />
         </Show>
 
         <Show when={props.page === 'registries'}>
@@ -694,6 +731,498 @@ function DeployModal(props: {
             </Button>
           </div>
         </form>
+      </div>
+    </div>
+  );
+}
+
+/// Browse registered registries (catalog + tags) and import models from
+/// Hugging Face into them.
+function RegistryModelsSection(props: {
+  registries: ModelRegistry[];
+  imports: ImportJob[];
+  notify: Notify;
+  onChanged: () => void;
+}) {
+  const [registryName, setRegistryName] = createSignal('');
+  const [q, setQ] = createSignal('');
+  const [repos, setRepos] = createSignal<string[] | null>(null);
+  const [searching, setSearching] = createSignal(false);
+  const [expandedRepo, setExpandedRepo] = createSignal<string | null>(null);
+  const [tags, setTags] = createSignal<string[]>([]);
+  const [tagsLoading, setTagsLoading] = createSignal(false);
+  const [importOpen, setImportOpen] = createSignal(false);
+
+  const selected = () => registryName() || props.registries[0]?.name || '';
+  const selectedHost = () => props.registries.find((r) => r.name === selected())?.host ?? '';
+
+  const search = async (all: boolean) => {
+    setSearching(true);
+    setExpandedRepo(null);
+    try {
+      const params: Record<string, unknown> = { registry: selected() };
+      if (!all && q().trim()) params.q = q().trim();
+      const v = await modelCall<{ repositories: string[] }>('registry.catalog', params);
+      setRepos(v.repositories ?? []);
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const loadTags = async (repo: string) => {
+    if (expandedRepo() === repo) {
+      setExpandedRepo(null);
+      return;
+    }
+    setExpandedRepo(repo);
+    setTags([]);
+    setTagsLoading(true);
+    try {
+      const v = await modelCall<{ tags: string[] }>('registry.tags', {
+        registry: selected(),
+        repository: repo,
+      });
+      setTags(v.tags ?? []);
+    } catch (error) {
+      setExpandedRepo(null);
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    } finally {
+      setTagsLoading(false);
+    }
+  };
+
+  const copyReference = async (repo: string, tag: string) => {
+    const reference = `${selectedHost()}/${repo}:${tag}`;
+    try {
+      await navigator.clipboard.writeText(reference);
+      props.notify('success', 'Reference copied — use it in a model preset');
+    } catch {
+      props.notify('danger', `Could not copy ${reference}`);
+    }
+  };
+
+  const cancelImport = async (job: ImportJob) => {
+    try {
+      await modelCall('import.cancel', { import: job.id });
+      props.notify('success', `Canceling import ${job.hf_repo}`);
+      props.onChanged();
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  return (
+    <section class="remote-card">
+      <div class="model-registry-head">
+        <h3>Registry models</h3>
+        <Button
+          size="sm"
+          variant="primary"
+          onClick={() => setImportOpen(true)}
+          disabled={!selected()}
+        >
+          Import from Hugging Face
+        </Button>
+      </div>
+      <Show
+        when={props.registries.length}
+        fallback={
+          <p class="ws-settings-hint">No registries registered — register one under Registries.</p>
+        }
+      >
+        <form
+          class="model-registry-toolbar"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void search(false);
+          }}
+        >
+          <select value={selected()} onInput={(e) => setRegistryName(e.currentTarget.value)}>
+            <For each={props.registries}>
+              {(r) => (
+                <option value={r.name}>
+                  {r.name} ({r.host})
+                </option>
+              )}
+            </For>
+          </select>
+          <input
+            placeholder="search repositories"
+            value={q()}
+            onInput={(e) => setQ(e.currentTarget.value)}
+          />
+          <Button size="sm" variant="secondary" icon={Search} type="submit" disabled={searching()}>
+            Search
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            type="button"
+            disabled={searching()}
+            onClick={() => void search(true)}
+          >
+            Show all
+          </Button>
+        </form>
+        <Show when={repos()}>
+          {(list) => (
+            <Show
+              when={list().length}
+              fallback={<p class="ws-settings-hint">No matching repositories.</p>}
+            >
+              <For each={list()}>
+                {(repo) => (
+                  <div class="model-repo-row">
+                    <button
+                      type="button"
+                      class="model-repo-name col-mono"
+                      onClick={() => void loadTags(repo)}
+                    >
+                      {repo}
+                    </button>
+                    <Show when={expandedRepo() === repo}>
+                      <div class="model-tag-chips">
+                        <Show when={!tagsLoading()} fallback={<span>loading tags…</span>}>
+                          <Show
+                            when={tags().length}
+                            fallback={<span class="ws-settings-hint">no tags</span>}
+                          >
+                            <For each={tags()}>
+                              {(tag) => (
+                                <button
+                                  type="button"
+                                  class="model-tag-chip"
+                                  title={`Copy ${selectedHost()}/${repo}:${tag}`}
+                                  onClick={() => void copyReference(repo, tag)}
+                                >
+                                  {tag}
+                                </button>
+                              )}
+                            </For>
+                          </Show>
+                        </Show>
+                      </div>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </Show>
+          )}
+        </Show>
+      </Show>
+
+      <Show when={props.imports.length}>
+        <div class="model-imports">
+          <h4>Imports</h4>
+          <For each={props.imports}>
+            {(job) => (
+              <div class="model-pull-row">
+                <div class="remote-machine-row">
+                  <Badge tone={importTone(job.status)} dot>
+                    {job.status}
+                  </Badge>
+                  <span class="col-mono">{job.hf_repo}</span>
+                  <span class="col-mono">
+                    → {props.registries.find((r) => r.name === job.registry)?.host ?? job.registry}/
+                    {job.repository}:{job.tag}
+                  </span>
+                  <Show when={job.total_bytes > 0}>
+                    <span class="col-mono">
+                      {fmtBytes(job.done_bytes)} / {fmtBytes(job.total_bytes)}
+                    </span>
+                  </Show>
+                  <Show when={importActive(job.status)}>
+                    <Button size="sm" variant="ghost" onClick={() => void cancelImport(job)}>
+                      Cancel
+                    </Button>
+                  </Show>
+                </div>
+                <Show when={['downloading', 'pushing'].includes(job.status) && job.total_bytes > 0}>
+                  <div class="model-progress">
+                    <div
+                      class="model-progress-fill"
+                      style={{
+                        width: `${Math.min(100, (job.done_bytes / job.total_bytes) * 100).toFixed(1)}%`,
+                      }}
+                    />
+                  </div>
+                </Show>
+                <Show when={job.error}>
+                  <p class="ws-settings-hint model-error">{job.error}</p>
+                </Show>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+
+      <Show when={importOpen()}>
+        <HfImportModal
+          registries={props.registries}
+          initialRegistry={selected()}
+          notify={props.notify}
+          onClose={() => setImportOpen(false)}
+          onStarted={() => {
+            setImportOpen(false);
+            props.onChanged();
+          }}
+        />
+      </Show>
+    </section>
+  );
+}
+
+/// Two-step Hugging Face import modal: search the hub (or enter a repo id
+/// directly), then pick files (the quant lives here) and the registry target.
+function HfImportModal(props: {
+  registries: ModelRegistry[];
+  initialRegistry: string;
+  notify: Notify;
+  onClose: () => void;
+  onStarted: () => void;
+}) {
+  const [step, setStep] = createSignal<'search' | 'files'>('search');
+  const [q, setQ] = createSignal('');
+  const [results, setResults] = createSignal<HfSearchResult[] | null>(null);
+  const [searching, setSearching] = createSignal(false);
+  const [hfRepo, setHfRepo] = createSignal('');
+  const [files, setFiles] = createSignal<HfFileEntry[]>([]);
+  const [filesLoading, setFilesLoading] = createSignal(false);
+  const [checked, setChecked] = createSignal<Record<string, boolean>>({});
+  const [filter, setFilter] = createSignal('');
+  const [registryName, setRegistryName] = createSignal(props.initialRegistry);
+  const [repository, setRepository] = createSignal('');
+  const [tag, setTag] = createSignal('latest');
+  const [busy, setBusy] = createSignal(false);
+
+  const doSearch = async () => {
+    if (!q().trim()) return;
+    setSearching(true);
+    try {
+      const v = await modelCall<{ models: HfSearchResult[] }>('import.hf_search', {
+        q: q().trim(),
+      });
+      setResults(v.models ?? []);
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const pickRepo = async (id: string) => {
+    setHfRepo(id);
+    setRepository(defaultRepository(id));
+    setChecked({});
+    setFilter('');
+    setFilesLoading(true);
+    setStep('files');
+    try {
+      const v = await modelCall<{ files: HfFileEntry[] }>('import.hf_files', { repo: id });
+      setFiles(sortHfFiles(v.files ?? []));
+    } catch (error) {
+      setStep('search');
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    } finally {
+      setFilesLoading(false);
+    }
+  };
+
+  const visibleFiles = () => {
+    const needle = filter().trim().toLowerCase();
+    if (!needle) return files();
+    return files().filter((f) => f.path.toLowerCase().includes(needle));
+  };
+  const selectedFiles = () =>
+    files()
+      .map((f) => f.path)
+      .filter((path) => checked()[path]);
+
+  const start = async () => {
+    setBusy(true);
+    try {
+      await modelCall('import.start', {
+        registry: registryName(),
+        hf_repo: hfRepo(),
+        files: selectedFiles(),
+        repository: repository().trim(),
+        tag: tag().trim() || 'latest',
+      });
+      props.notify('success', `Importing ${hfRepo()} into ${registryName()}`);
+      props.onStarted();
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div class="taskman-modal-backdrop" onClick={() => !busy() && props.onClose()}>
+      <div class="taskman-modal model-hf-modal" onClick={(e) => e.stopPropagation()}>
+        <h2>Import from Hugging Face</h2>
+        <Show when={step() === 'search'}>
+          <p class="sub">Search the hub, or enter a repo id directly.</p>
+          <form
+            class="model-registry-toolbar"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void doSearch();
+            }}
+          >
+            <input
+              class="model-hf-search-input"
+              placeholder="search models (e.g. qwen2.5 gguf) or org/repo"
+              value={q()}
+              onInput={(e) => setQ(e.currentTarget.value)}
+            />
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={Search}
+              type="submit"
+              disabled={searching() || !q().trim()}
+            >
+              Search
+            </Button>
+          </form>
+          <div class="model-hf-results">
+            <Show when={q().includes('/')}>
+              <button
+                type="button"
+                class="model-hf-result"
+                onClick={() => void pickRepo(q().trim())}
+              >
+                <span class="col-mono">{q().trim()}</span>
+                <span class="ws-settings-hint">use as repo id — load files</span>
+              </button>
+            </Show>
+            <Show when={results()}>
+              {(list) => (
+                <Show
+                  when={list().length}
+                  fallback={<p class="ws-settings-hint">No models found.</p>}
+                >
+                  <For each={list()}>
+                    {(m) => (
+                      <button
+                        type="button"
+                        class="model-hf-result"
+                        onClick={() => void pickRepo(m.id)}
+                      >
+                        <span class="col-mono">{m.id}</span>
+                        <span class="model-hf-result-stats">
+                          {fmtCount(m.downloads)} downloads · {fmtCount(m.likes)} likes
+                        </span>
+                      </button>
+                    )}
+                  </For>
+                </Show>
+              )}
+            </Show>
+          </div>
+          <div class="taskman-modal-actions">
+            <Button size="sm" variant="ghost" onClick={() => props.onClose()}>
+              Cancel
+            </Button>
+          </div>
+        </Show>
+
+        <Show when={step() === 'files'}>
+          <div class="model-hf-picked">
+            <span class="col-mono">{hfRepo()}</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              icon={ArrowLeft}
+              onClick={() => setStep('search')}
+              disabled={busy()}
+            >
+              Change
+            </Button>
+          </div>
+          <Show when={!filesLoading()} fallback={<p class="ws-settings-hint">Loading files…</p>}>
+            <input
+              class="model-hf-filter"
+              placeholder="filter files"
+              value={filter()}
+              onInput={(e) => setFilter(e.currentTarget.value)}
+            />
+            <div class="model-hf-files">
+              <Show
+                when={visibleFiles().length}
+                fallback={<p class="ws-settings-hint">No matching files.</p>}
+              >
+                <For each={visibleFiles()}>
+                  {(f) => (
+                    <label class="model-hf-file-row">
+                      <input
+                        type="checkbox"
+                        checked={!!checked()[f.path]}
+                        onInput={(e) =>
+                          setChecked({ ...checked(), [f.path]: e.currentTarget.checked })
+                        }
+                      />
+                      <span class="col-mono">{f.path}</span>
+                      <Show when={f.size > 0}>
+                        <span class="model-hf-file-size">{fmtBytes(f.size)}</span>
+                      </Show>
+                    </label>
+                  )}
+                </For>
+              </Show>
+            </div>
+          </Show>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void start();
+            }}
+          >
+            <div class="pkg-form-grid">
+              <label class="pkg-promote-field">
+                Registry
+                <select
+                  value={registryName()}
+                  onInput={(e) => setRegistryName(e.currentTarget.value)}
+                >
+                  <For each={props.registries}>
+                    {(r) => (
+                      <option value={r.name}>
+                        {r.name} ({r.host})
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </label>
+              <label class="pkg-promote-field">
+                Repository
+                <input value={repository()} onInput={(e) => setRepository(e.currentTarget.value)} />
+              </label>
+              <label class="pkg-promote-field">
+                Tag
+                <input value={tag()} onInput={(e) => setTag(e.currentTarget.value)} />
+              </label>
+            </div>
+            <div class="taskman-modal-actions">
+              <Button size="sm" variant="ghost" onClick={() => props.onClose()} disabled={busy()}>
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                type="submit"
+                disabled={
+                  busy() || !selectedFiles().length || !repository().trim() || !registryName()
+                }
+              >
+                {busy() ? 'Starting…' : `Start import (${selectedFiles().length})`}
+              </Button>
+            </div>
+          </form>
+        </Show>
       </div>
     </div>
   );

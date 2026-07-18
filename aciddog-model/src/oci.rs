@@ -89,7 +89,7 @@ impl Reference {
         })
     }
 
-    fn base(&self) -> String {
+    pub fn base(&self) -> String {
         let scheme = if self.insecure { "http" } else { "https" };
         format!("{scheme}://{}", self.host)
     }
@@ -133,7 +133,7 @@ impl RegistryClient {
     /// GET with the registry auth dance: on 401, parse WWW-Authenticate,
     /// fetch a Bearer token from the realm (with Basic credentials when
     /// configured) and retry once.
-    async fn get(
+    pub(crate) async fn get(
         &self,
         url: &str,
         accept: Option<&str>,
@@ -181,6 +181,19 @@ impl RegistryClient {
         reference: &Reference,
         auth: Option<&RegistryAuth>,
     ) -> Result<Option<String>> {
+        let scope = format!("repository:{}:pull", reference.repository);
+        self.auth_header_for(reference, auth, &scope).await
+    }
+
+    /// An `Authorization` header value scoped to `scope` (e.g.
+    /// `repository:<repo>:pull,push` for artifact pushes). Same dance as
+    /// `blob_auth_header`, which is the pull-scoped thin wrapper.
+    pub async fn auth_header_for(
+        &self,
+        reference: &Reference,
+        auth: Option<&RegistryAuth>,
+        scope: &str,
+    ) -> Result<Option<String>> {
         let ping = format!("{}/v2/", reference.base());
         let response = self
             .http
@@ -212,9 +225,78 @@ impl RegistryClient {
             })?;
             return Ok(Some(format!("Basic {}", basic_credentials(auth))));
         }
-        let scope = format!("repository:{}:pull", reference.repository);
-        let token = self.fetch_token(&challenge, auth, Some(&scope)).await?;
+        let token = self.fetch_token(&challenge, auth, Some(scope)).await?;
         Ok(Some(format!("Bearer {token}")))
+    }
+
+    /// List a registry's repositories via the paginated `/v2/_catalog`
+    /// endpoint (pages of 1000, capped at 5000 total).
+    pub async fn catalog(
+        &self,
+        host: &str,
+        insecure: bool,
+        auth: Option<&RegistryAuth>,
+    ) -> Result<Vec<String>> {
+        const PAGE: usize = 1000;
+        const CAP: usize = 5000;
+        let scheme = if insecure { "http" } else { "https" };
+        let mut repos: Vec<String> = Vec::new();
+        let mut last: Option<String> = None;
+        loop {
+            let mut url = format!("{scheme}://{host}/v2/_catalog?n={PAGE}");
+            if let Some(last) = &last {
+                url.push_str(&format!("&last={last}"));
+            }
+            let response = self.get(&url, None, 0, auth).await?;
+            if !response.status().is_success() {
+                bail!("catalog fetch failed ({}) for {host}", response.status())
+            }
+            let body: Value = response.json().await?;
+            let page: Vec<String> = body["repositories"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let full_page = page.len() >= PAGE;
+            last = page.last().cloned();
+            repos.extend(page);
+            if !full_page || repos.len() >= CAP || last.is_none() {
+                break;
+            }
+        }
+        repos.truncate(CAP);
+        Ok(repos)
+    }
+
+    /// List a repository's tags via `/v2/<repo>/tags/list`.
+    pub async fn tags(
+        &self,
+        host: &str,
+        insecure: bool,
+        repository: &str,
+        auth: Option<&RegistryAuth>,
+    ) -> Result<Vec<String>> {
+        let scheme = if insecure { "http" } else { "https" };
+        let url = format!("{scheme}://{host}/v2/{repository}/tags/list?n=1000");
+        let response = self.get(&url, None, 0, auth).await?;
+        if !response.status().is_success() {
+            bail!(
+                "tags fetch failed ({}) for {host}/{repository}",
+                response.status()
+            )
+        }
+        let body: Value = response.json().await?;
+        Ok(body["tags"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     async fn fetch_token(

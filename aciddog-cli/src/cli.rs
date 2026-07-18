@@ -1674,6 +1674,42 @@ pub enum ModelCmd {
     },
     /// Remove a registered registry
     RegistryRm { name: String },
+    /// List repositories in a registered registry
+    RegistryCatalog {
+        registry: String,
+        /// Case-insensitive substring filter
+        #[arg(long)]
+        q: Option<String>,
+    },
+    /// List a repository's tags in a registered registry
+    RegistryTags {
+        registry: String,
+        repository: String,
+    },
+    /// Search Hugging Face models (sorted by downloads)
+    HfSearch { q: String },
+    /// List a Hugging Face repo's files with sizes
+    HfFiles { repo: String },
+    /// Import Hugging Face files into a registered registry as an OCI artifact
+    HfImport {
+        /// Registered registry name
+        registry: String,
+        /// Hugging Face repo id (e.g. Qwen/Qwen2.5-7B-Instruct-GGUF)
+        hf_repo: String,
+        /// File to import (repeatable)
+        #[arg(long = "file", required = true)]
+        file: Vec<String>,
+        /// Target OCI repository (lowercase path segments)
+        #[arg(long)]
+        repository: String,
+        /// Target tag
+        #[arg(long, default_value = "latest")]
+        tag: String,
+    },
+    /// List Hugging Face import jobs (newest first)
+    Imports,
+    /// Cancel a running import
+    ImportCancel { id: String },
     /// List runner presets
     Runners,
     /// List model presets

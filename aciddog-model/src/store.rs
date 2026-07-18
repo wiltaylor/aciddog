@@ -6,7 +6,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::config::TargetConfig;
 use crate::model::{
-    DeployStatus, Deployment, HardwareInfo, PullJob, PullStatus, Registry, TargetModel,
+    DeployStatus, Deployment, HardwareInfo, ImportJob, ImportStatus, PullJob, PullStatus, Registry,
+    TargetModel,
 };
 
 pub struct Store {
@@ -56,6 +57,14 @@ impl Store {
                name TEXT PRIMARY KEY, host TEXT NOT NULL,
                insecure INTEGER NOT NULL DEFAULT 0,
                created_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS import_jobs(
+               id TEXT PRIMARY KEY, hf_repo TEXT NOT NULL, files_json TEXT NOT NULL,
+               registry TEXT NOT NULL, repository TEXT NOT NULL, tag TEXT NOT NULL,
+               status TEXT NOT NULL,
+               total_bytes INTEGER NOT NULL DEFAULT 0,
+               done_bytes INTEGER NOT NULL DEFAULT 0,
+               error TEXT,
+               created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT);
              CREATE TABLE IF NOT EXISTS targets(
                name TEXT PRIMARY KEY, machine TEXT NOT NULL,
                model_dir TEXT NOT NULL, deploy_dir TEXT NOT NULL,
@@ -276,6 +285,64 @@ impl Store {
             .collect())
     }
 
+    // --- import jobs --------------------------------------------------------
+
+    /// Insert an import job, pruning terminal history beyond the newest 50.
+    pub fn insert_import(&self, j: &ImportJob) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO import_jobs(id,hf_repo,files_json,registry,repository,tag,status,total_bytes,done_bytes,error,created_at,updated_at,finished_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                j.id, j.hf_repo, serde_json::to_string(&j.files)?, j.registry,
+                j.repository, j.tag, j.status.as_str(), j.total_bytes, j.done_bytes,
+                j.error, j.created_at, j.updated_at, j.finished_at,
+            ],
+        )?;
+        self.db.execute(
+            "DELETE FROM import_jobs
+             WHERE status IN ('ready','error','canceled')
+               AND id NOT IN (SELECT id FROM import_jobs ORDER BY created_at DESC, id DESC LIMIT 50)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_import(&self, j: &ImportJob) -> Result<()> {
+        self.db.execute(
+            "UPDATE import_jobs SET status=?,total_bytes=?,done_bytes=?,error=?,updated_at=?,finished_at=? WHERE id=?",
+            params![
+                j.status.as_str(), j.total_bytes, j.done_bytes, j.error,
+                Utc::now().to_rfc3339(), j.finished_at, j.id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn import(&self, id: &str) -> Result<Option<ImportJob>> {
+        self.db
+            .query_row(&format!("{SELECT_IMPORT} WHERE id=?"), [id], row_import)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// All import jobs, newest first.
+    pub fn imports(&self) -> Result<Vec<ImportJob>> {
+        let mut q = self.db.prepare(&format!(
+            "{SELECT_IMPORT} ORDER BY created_at DESC, id DESC"
+        ))?;
+        Ok(q.query_map([], row_import)?
+            .filter_map(Result::ok)
+            .collect())
+    }
+
+    pub fn live_imports(&self) -> Result<Vec<ImportJob>> {
+        Ok(self
+            .imports()?
+            .into_iter()
+            .filter(|j| !j.status.is_terminal())
+            .collect())
+    }
+
     // --- installed models ---------------------------------------------------
 
     pub fn set_target_model(&self, m: &TargetModel) -> Result<()> {
@@ -396,6 +463,17 @@ impl Store {
         Ok(q.query_row([name], row_registry)?)
     }
 
+    pub fn registry(&self, name: &str) -> Result<Option<Registry>> {
+        self.db
+            .query_row(
+                "SELECT name,host,insecure,created_at FROM registries WHERE name=?",
+                [name],
+                row_registry,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn registry_for_host(&self, host: &str) -> Result<Option<Registry>> {
         self.db
             .query_row(
@@ -468,6 +546,28 @@ fn row_pull(row: &rusqlite::Row<'_>) -> rusqlite::Result<PullJob> {
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
         finished_at: row.get(16)?,
+    })
+}
+
+const SELECT_IMPORT: &str = "SELECT id,hf_repo,files_json,registry,repository,tag,status,total_bytes,done_bytes,error,created_at,updated_at,finished_at FROM import_jobs";
+
+fn row_import(row: &rusqlite::Row<'_>) -> rusqlite::Result<ImportJob> {
+    let files_json: String = row.get(2)?;
+    let status: String = row.get(6)?;
+    Ok(ImportJob {
+        id: row.get(0)?,
+        hf_repo: row.get(1)?,
+        files: serde_json::from_str(&files_json).unwrap_or_default(),
+        registry: row.get(3)?,
+        repository: row.get(4)?,
+        tag: row.get(5)?,
+        status: ImportStatus::parse(&status),
+        total_bytes: row.get(7)?,
+        done_bytes: row.get(8)?,
+        error: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+        finished_at: row.get(12)?,
     })
 }
 
@@ -696,6 +796,65 @@ mod tests {
         assert!(s.delete_target("spark").unwrap());
         assert!(!s.delete_target("spark").unwrap());
         assert!(s.hardware("spark").unwrap().is_none());
+    }
+
+    fn import_job(id: &str, status: ImportStatus, created_at: &str) -> ImportJob {
+        ImportJob {
+            id: id.into(),
+            hf_repo: "acme/tiny".into(),
+            files: vec!["model.gguf".into()],
+            registry: "lan".into(),
+            repository: "acme-tiny".into(),
+            tag: "latest".into(),
+            status,
+            total_bytes: 0,
+            done_bytes: 0,
+            error: None,
+            created_at: created_at.into(),
+            updated_at: created_at.into(),
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn import_jobs_round_trip_and_prune() {
+        let (_t, s) = store();
+        s.insert_import(&import_job(
+            "i1",
+            ImportStatus::Queued,
+            "2026-01-01T00:00:00Z",
+        ))
+        .unwrap();
+        let mut j = s.import("i1").unwrap().unwrap();
+        assert_eq!(j.status, ImportStatus::Queued);
+        assert_eq!(j.files, vec!["model.gguf".to_string()]);
+        j.status = ImportStatus::Downloading;
+        j.done_bytes = 5;
+        s.update_import(&j).unwrap();
+        assert_eq!(s.live_imports().unwrap().len(), 1);
+        j.status = ImportStatus::Ready;
+        s.update_import(&j).unwrap();
+        assert!(s.live_imports().unwrap().is_empty());
+        // Prune: 60 terminal rows collapse to the newest 50 (live rows stay).
+        for n in 0..60 {
+            s.insert_import(&import_job(
+                &format!("t{n:03}"),
+                ImportStatus::Error,
+                &format!("2026-01-02T00:{n:02}:00Z"),
+            ))
+            .unwrap();
+        }
+        s.insert_import(&import_job(
+            "live",
+            ImportStatus::Queued,
+            "2026-01-03T00:00:00Z",
+        ))
+        .unwrap();
+        let all = s.imports().unwrap();
+        assert!(all.len() <= 51, "history not pruned: {}", all.len());
+        assert_eq!(all[0].id, "live"); // newest first
+        assert!(s.import("i1").unwrap().is_none(), "old terminal row kept");
+        assert!(s.import("t059").unwrap().is_some(), "recent row pruned");
     }
 
     #[test]

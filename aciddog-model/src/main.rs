@@ -7,6 +7,8 @@ mod creds;
 mod daemon;
 mod dirs;
 mod exec;
+mod hf;
+mod import;
 mod model;
 mod oci;
 mod probe;
