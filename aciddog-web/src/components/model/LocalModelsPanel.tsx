@@ -3,6 +3,9 @@ import { ArrowLeft, Cpu, Pencil, Play, RefreshCw, ScrollText, Search, Trash2 } f
 import { Badge, Button } from '@forge/ui';
 
 import { modelCall, remoteControlCall } from '../../api/client';
+import RegistryRefPicker from './RegistryRefPicker';
+import type { PickedRef } from './RegistryRefPicker';
+import { presetNameFor, quantFromTag } from './registryPick';
 import type { RemoteMachine } from '../../api/types';
 import type { Notify } from '../taskman/notify';
 import {
@@ -732,6 +735,7 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
 
       <Show when={modelModalOpen()}>
         <ModelPresetModal
+          registries={registries()}
           notify={props.notify}
           onClose={() => setModelModalOpen(false)}
           onSaved={() => {
@@ -742,6 +746,7 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
       </Show>
       <Show when={runnerModalOpen()}>
         <RunnerPresetModal
+          registries={registries()}
           notify={props.notify}
           onClose={() => setRunnerModalOpen(false)}
           onSaved={() => {
@@ -789,22 +794,63 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
   );
 }
 
-/// Add an API-managed model preset (a registry reference + entry file).
-function ModelPresetModal(props: { notify: Notify; onClose: () => void; onSaved: () => void }) {
-  const [name, setName] = createSignal('');
-  const [reference, setReference] = createSignal('');
+/// Add an API-managed model preset by picking an artifact from a registered
+/// registry's models/ namespace; the entry file comes from its manifest.
+function ModelPresetModal(props: {
+  registries: ModelRegistry[];
+  notify: Notify;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [picked, setPicked] = createSignal<PickedRef | null>(null);
+  const [files, setFiles] = createSignal<{ filename: string; size: number }[] | null>(null);
   const [file, setFile] = createSignal('');
+  const [name, setName] = createSignal('');
+  const [nameTouched, setNameTouched] = createSignal(false);
   const [context, setContext] = createSignal('');
   const [quant, setQuant] = createSignal('');
+  const [quantTouched, setQuantTouched] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
 
+  const onPicked = async (ref: PickedRef | null) => {
+    setPicked(ref);
+    setFiles(null);
+    setFile('');
+    if (!ref) return;
+    if (!nameTouched()) setName(presetNameFor(ref.repository, ref.tag));
+    if (!quantTouched()) setQuant(quantFromTag(ref.tag) ?? '');
+    try {
+      const v = await modelCall<{ files: { filename: string; size: number }[] }>('registry.files', {
+        registry: pickedRegistryName(ref),
+        repository: ref.repository,
+        tag: ref.tag,
+      });
+      const sorted = [...(v.files ?? [])].sort((a, b) => {
+        const aGguf = a.filename.toLowerCase().endsWith('.gguf') ? 0 : 1;
+        const bGguf = b.filename.toLowerCase().endsWith('.gguf') ? 0 : 1;
+        if (aGguf !== bGguf) return aGguf - bGguf;
+        return a.filename.localeCompare(b.filename);
+      });
+      setFiles(sorted);
+      if (sorted.length) setFile(sorted[0].filename);
+    } catch (error) {
+      setFiles([]);
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const pickedRegistryName = (ref: PickedRef) =>
+    props.registries.find((r) => r.host === ref.host)?.name ?? '';
+
   const save = async () => {
+    const ref = picked();
+    if (!ref) return;
     setBusy(true);
     try {
       const params: Record<string, unknown> = {
         name: name().trim(),
-        reference: reference().trim(),
-        file: file().trim(),
+        reference: `${ref.host}/${ref.repository}:${ref.tag}`,
+        file: file(),
       };
       if (context().trim()) params.context = Number(context().trim());
       if (quant().trim()) params.quant = quant().trim();
@@ -823,8 +869,8 @@ function ModelPresetModal(props: { notify: Notify; onClose: () => void; onSaved:
       <div class="taskman-modal" onClick={(e) => e.stopPropagation()}>
         <h2>Add model</h2>
         <p class="sub">
-          A model the daemon can pull: an OCI reference (copy one from the registry browser) and the
-          entry file inside the artifact.
+          Pick a model artifact from a registered registry's models/ namespace; the entry file is
+          read from its manifest.
         </p>
         <form
           onSubmit={(e) => {
@@ -832,33 +878,47 @@ function ModelPresetModal(props: { notify: Notify; onClose: () => void; onSaved:
             void save();
           }}
         >
+          <RegistryRefPicker
+            registries={props.registries}
+            prefix="models/"
+            notify={props.notify}
+            onChange={(ref) => void onPicked(ref)}
+          />
           <div class="pkg-form-grid">
+            <label class="pkg-promote-field">
+              Entry file
+              <select
+                value={file()}
+                disabled={!files()?.length}
+                onInput={(e) => setFile(e.currentTarget.value)}
+              >
+                <option value="">
+                  {!picked()
+                    ? 'pick an artifact first'
+                    : files() === null
+                      ? 'loading…'
+                      : 'no files'}
+                </option>
+                <For each={files() ?? []}>
+                  {(f) => (
+                    <option value={f.filename}>
+                      {f.filename} ({fmtBytes(f.size)})
+                    </option>
+                  )}
+                </For>
+              </select>
+            </label>
             <label class="pkg-promote-field">
               Name
               <input
                 placeholder="qwen3-q4"
                 value={name()}
-                onInput={(e) => setName(e.currentTarget.value)}
+                onInput={(e) => {
+                  setNameTouched(true);
+                  setName(e.currentTarget.value);
+                }}
               />
             </label>
-            <label class="pkg-promote-field">
-              Entry file
-              <input
-                placeholder="model.gguf"
-                value={file()}
-                onInput={(e) => setFile(e.currentTarget.value)}
-              />
-            </label>
-          </div>
-          <label class="pkg-promote-field">
-            Reference
-            <input
-              placeholder="registry.local:5000/models/qwen3:q4"
-              value={reference()}
-              onInput={(e) => setReference(e.currentTarget.value)}
-            />
-          </label>
-          <div class="pkg-form-grid">
             <label class="pkg-promote-field">
               Context <span class="pkg-field-optional">optional</span>
               <input
@@ -873,7 +933,10 @@ function ModelPresetModal(props: { notify: Notify; onClose: () => void; onSaved:
               <input
                 placeholder="Q4_K_M"
                 value={quant()}
-                onInput={(e) => setQuant(e.currentTarget.value)}
+                onInput={(e) => {
+                  setQuantTouched(true);
+                  setQuant(e.currentTarget.value);
+                }}
               />
             </label>
           </div>
@@ -891,7 +954,7 @@ function ModelPresetModal(props: { notify: Notify; onClose: () => void; onSaved:
               size="sm"
               variant="primary"
               type="submit"
-              disabled={busy() || !name().trim() || !reference().trim() || !file().trim()}
+              disabled={busy() || !picked() || !name().trim() || !file()}
             >
               {busy() ? 'Saving…' : 'Save model'}
             </Button>
@@ -904,10 +967,17 @@ function ModelPresetModal(props: { notify: Notify; onClose: () => void; onSaved:
 
 /// Add an API-managed runner preset: the container image serving an
 /// OpenAI-compatible API, plus its launch args and tunable options.
-function RunnerPresetModal(props: { notify: Notify; onClose: () => void; onSaved: () => void }) {
+function RunnerPresetModal(props: {
+  registries: ModelRegistry[];
+  notify: Notify;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
   const [name, setName] = createSignal('');
-  const [image, setImage] = createSignal('');
-  const [imageArm, setImageArm] = createSignal('');
+  const [nameTouched, setNameTouched] = createSignal(false);
+  const [image, setImage] = createSignal<PickedRef | null>(null);
+  const [armSeparate, setArmSeparate] = createSignal(false);
+  const [imageArm, setImageArm] = createSignal<PickedRef | null>(null);
   const [port, setPort] = createSignal('8080');
   const [gpus, setGpus] = createSignal(true);
   const [shm, setShm] = createSignal('');
@@ -927,10 +997,11 @@ function RunnerPresetModal(props: { notify: Notify; onClose: () => void; onSaved
   const save = async () => {
     setBusy(true);
     try {
+      const refString = (ref: PickedRef) => `${ref.host}/${ref.repository}:${ref.tag}`;
       await modelCall('runner.save', {
         name: name().trim(),
-        image: image().trim(),
-        image_aarch64: imageArm().trim() || null,
+        image: refString(image()!),
+        image_aarch64: armSeparate() && imageArm() ? refString(imageArm()!) : null,
         port: Number(port().trim() || '8080'),
         args: lines(args()),
         env: lines(env()),
@@ -959,7 +1030,7 @@ function RunnerPresetModal(props: { notify: Notify; onClose: () => void; onSaved
       <div class="taskman-modal model-runner-modal" onClick={(e) => e.stopPropagation()}>
         <h2>Add runner</h2>
         <p class="sub">
-          The container image that serves a model behind an OpenAI-compatible API. Args support
+          Pick the runner image from a registered registry's runners/ namespace. Args support
           {' {port}'}, {'{model_path}'} and {'{model_file}'} templates.
         </p>
         <form
@@ -968,13 +1039,41 @@ function RunnerPresetModal(props: { notify: Notify; onClose: () => void; onSaved
             void save();
           }}
         >
+          <RegistryRefPicker
+            registries={props.registries}
+            prefix="runners/"
+            notify={props.notify}
+            onChange={(ref) => {
+              setImage(ref);
+              if (ref && !nameTouched()) setName(presetNameFor(ref.repository, ref.tag));
+            }}
+          />
+          <label class="model-insecure-toggle">
+            <input
+              type="checkbox"
+              checked={armSeparate()}
+              onInput={(e) => setArmSeparate(e.currentTarget.checked)}
+            />
+            separate aarch64 image
+          </label>
+          <Show when={armSeparate()}>
+            <RegistryRefPicker
+              registries={props.registries}
+              prefix="runners/"
+              notify={props.notify}
+              onChange={setImageArm}
+            />
+          </Show>
           <div class="pkg-form-grid">
             <label class="pkg-promote-field">
               Name
               <input
                 placeholder="llama-server"
                 value={name()}
-                onInput={(e) => setName(e.currentTarget.value)}
+                onInput={(e) => {
+                  setNameTouched(true);
+                  setName(e.currentTarget.value);
+                }}
               />
             </label>
             <label class="pkg-promote-field">
@@ -983,22 +1082,6 @@ function RunnerPresetModal(props: { notify: Notify; onClose: () => void; onSaved
                 inputmode="numeric"
                 value={port()}
                 onInput={(e) => setPort(e.currentTarget.value)}
-              />
-            </label>
-            <label class="pkg-promote-field">
-              Image
-              <input
-                placeholder="ghcr.io/ggml-org/llama.cpp:server-cuda"
-                value={image()}
-                onInput={(e) => setImage(e.currentTarget.value)}
-              />
-            </label>
-            <label class="pkg-promote-field">
-              aarch64 image <span class="pkg-field-optional">optional</span>
-              <input
-                placeholder="defaults to Image"
-                value={imageArm()}
-                onInput={(e) => setImageArm(e.currentTarget.value)}
               />
             </label>
             <label class="pkg-promote-field">
@@ -1119,7 +1202,7 @@ function RunnerPresetModal(props: { notify: Notify; onClose: () => void; onSaved
               size="sm"
               variant="primary"
               type="submit"
-              disabled={busy() || !name().trim() || !image().trim()}
+              disabled={busy() || !name().trim() || !image() || (armSeparate() && !imageArm())}
             >
               {busy() ? 'Saving…' : 'Save runner'}
             </Button>

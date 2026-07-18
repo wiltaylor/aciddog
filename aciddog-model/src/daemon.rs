@@ -546,6 +546,48 @@ impl Shared {
                 })?;
                 json!({"tags": tags})
             }
+            "registry.files" => {
+                let name = strp(p, "registry")?;
+                let registry = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .registry(name)?
+                    .with_context(|| format!("unknown registry {name:?}"))?;
+                let repository = strp(p, "repository")?.trim();
+                if repository.is_empty()
+                    || repository.contains(' ')
+                    || repository.starts_with('/')
+                    || repository.contains("..")
+                {
+                    bail!("invalid repository {repository:?}")
+                }
+                let tag = strp(p, "tag")?.trim();
+                if !crate::model::valid_oci_tag(tag) {
+                    bail!("invalid tag {tag:?}")
+                }
+                let mut reference =
+                    crate::oci::Reference::parse(&format!("{}/{repository}:{tag}", registry.host))?;
+                if registry.insecure {
+                    reference.insecure = true;
+                }
+                let auth = self.creds.auth_for(&registry.host)?;
+                let shared = self.clone();
+                let resolved = tokio::task::block_in_place(|| {
+                    shared.rt.block_on(async {
+                        crate::oci::RegistryClient::new()?
+                            .resolve(&reference, auth.as_ref())
+                            .await
+                    })
+                })?;
+                json!({
+                    "reference": resolved.reference,
+                    "total_bytes": resolved.total_bytes,
+                    "files": resolved.files.iter().map(|f| json!({
+                        "filename": f.filename, "size": f.size,
+                    })).collect::<Vec<_>>(),
+                })
+            }
             // --- Hugging Face imports ----------------------------------------
             "import.hf_search" => {
                 let q = strp(p, "q")?.trim().to_string();

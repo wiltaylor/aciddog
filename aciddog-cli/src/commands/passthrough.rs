@@ -38,6 +38,7 @@ const MODEL_METHODS: &[&str] = &[
     "registry.delete",
     "registry.catalog",
     "registry.tags",
+    "registry.files",
     "import.hf_search",
     "import.hf_files",
     "import.start",
@@ -161,6 +162,17 @@ pub async fn model(ctx: &Ctx, cmd: ModelCmd) -> Result<()> {
             c(
                 "registry.tags",
                 json!({"registry": registry, "repository": repository}),
+            )
+            .await?
+        }
+        ModelCmd::RegistryFiles {
+            registry,
+            repository,
+            tag,
+        } => {
+            c(
+                "registry.files",
+                json!({"registry": registry, "repository": repository, "tag": tag}),
             )
             .await?
         }

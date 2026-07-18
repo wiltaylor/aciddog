@@ -71,6 +71,7 @@ const ADMIN_METHODS: &[&str] = &[
     "registry.delete",
     "registry.catalog",
     "registry.tags",
+    "registry.files",
     "import.hf_search",
     "import.hf_files",
     "import.start",

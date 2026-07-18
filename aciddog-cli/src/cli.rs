@@ -1689,6 +1689,12 @@ pub enum ModelCmd {
         registry: String,
         repository: String,
     },
+    /// List the files inside an artifact (resolves its manifest)
+    RegistryFiles {
+        registry: String,
+        repository: String,
+        tag: String,
+    },
     /// Search Hugging Face models (sorted by downloads)
     HfSearch { q: String },
     /// List a Hugging Face repo's files with sizes

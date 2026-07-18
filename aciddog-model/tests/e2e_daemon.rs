@@ -993,6 +993,32 @@ fn registry_browse_and_hf_import() {
     assert_eq!(none.as_array().unwrap().len(), 0);
     let err = d.admin_err("registry.catalog", json!({"registry": "nope"}));
     assert!(err.contains("unknown registry"), "{err}");
+    // registry.files resolves an artifact's manifest to its file list.
+    let files = d.admin(
+        "registry.files",
+        json!({"registry": "stub", "repository": "weights", "tag": "q4"}),
+    );
+    let names: Vec<&str> = files["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["filename"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["model.gguf", "params.json"]);
+    assert_eq!(
+        files["total_bytes"].as_u64().unwrap(),
+        (WEIGHTS.len() + PARAMS.len()) as u64
+    );
+    let err = d.admin_err(
+        "registry.files",
+        json!({"registry": "stub", "repository": "weights", "tag": "no such tag"}),
+    );
+    assert!(err.contains("invalid tag"), "{err}");
+    let err = d.admin_err(
+        "registry.files",
+        json!({"registry": "stub", "repository": "missing", "tag": "q4"}),
+    );
+    assert!(err.contains("manifest fetch failed"), "{err}");
     // Namespace prefix filter: models/ vs runners/ browsing.
     let models = d.admin(
         "registry.catalog",
