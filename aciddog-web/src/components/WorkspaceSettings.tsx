@@ -5,6 +5,7 @@ import WorkspacePackagesSection from './WorkspacePackagesSection';
 import AgentDefsSection from './workspace-settings/AgentDefsSection';
 import BenchmarkDefsSection from './workspace-settings/BenchmarkDefsSection';
 import BoardsSection from './workspace-settings/BoardsSection';
+import ChatLogsSection from './workspace-settings/ChatLogsSection';
 import ColumnsSection from './workspace-settings/ColumnsSection';
 import CronDefsSection from './workspace-settings/CronDefsSection';
 import GeneralSection from './workspace-settings/GeneralSection';
@@ -70,6 +71,7 @@ export default function WorkspaceSettings(props: { session: SessionStore }) {
               cronRuns={w().cron_runs ?? []}
               notify={notify}
             />
+            <ChatLogsSection workspaceId={w().id} />
           </>
         )}
       </Show>

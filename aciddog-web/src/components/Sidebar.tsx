@@ -14,7 +14,6 @@ import {
   SquareKanban,
   Inbox,
   MessagesSquare,
-  ScrollText,
   FlaskConical,
   Gauge,
 } from 'lucide-solid';
@@ -245,13 +244,6 @@ export default function Sidebar(props: {
                       {taskman.state.chats.filter((c) => c.status === 'open').length}
                     </span>
                   </Show>
-                </button>
-                <button
-                  classList={{ 'is-active': props.activeView === 'chatlogs' }}
-                  onClick={() => goView('chatlogs')}
-                >
-                  <ScrollText size={13} strokeWidth={1.5} />
-                  <span>Chat Logs</span>
                 </button>
                 <button
                   classList={{ 'is-active': props.activeView === 'consoles' }}

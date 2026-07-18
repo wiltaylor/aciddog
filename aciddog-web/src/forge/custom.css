@@ -4504,6 +4504,15 @@ body.pane-dragging .pane-frame-head {
   flex: 0 0 auto;
 }
 
+/* Chat-log archive embedded in workspace settings: the full two-pane browser
+   needs a bounded height inside the scrolling settings page. */
+.ws-chatlogs-embed {
+  height: min(480px, 60vh);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
 /* --- Code review (RepoView): review bar, comment panel, line commenting --- */
 /* The bar sits under the repo header while a review is active. */
 .review-bar {
