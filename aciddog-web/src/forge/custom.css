@@ -3711,6 +3711,12 @@ body.pane-dragging .pane-frame-head {
   flex-direction: column;
   gap: var(--sp-5);
 }
+/* Workspace settings fills the viewport like global Settings does, instead
+   of the centered .workspace-index reading column. */
+.workspace-index.workspace-settings {
+  width: 100%;
+  max-width: none;
+}
 /* The sectioned settings grid fills the workspace index column (the forge
    default caps .settings-layout at 960px, too narrow for the defs editors). */
 .ws-settings-layout {
