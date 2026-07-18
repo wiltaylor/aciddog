@@ -35,6 +35,7 @@ import type { SettingsPage } from './components/Settings';
 import WorkspaceBoard from './components/taskman/WorkspaceBoard';
 import WorkspaceMail from './components/taskman/WorkspaceMail';
 import WorkspaceChats from './components/taskman/WorkspaceChats';
+import NotificationBell from './components/NotificationBell';
 import WorkspaceSettings from './components/WorkspaceSettings';
 import type { WorkspaceSettingsPage } from './components/WorkspaceSettings';
 import { taskman } from './state/taskman';
@@ -306,6 +307,20 @@ function Dashboard() {
                 <Moon size={16} strokeWidth={1.5} />
               </Show>
             </button>
+            <NotificationBell
+              onOpenMail={(ws) => {
+                if (ws) session.selectWorkspace(ws);
+                selectView('mail');
+              }}
+              onOpenAgents={(ws) => {
+                if (ws) session.selectWorkspace(ws);
+                selectView('agents');
+              }}
+              onOpenTask={(taskId) => {
+                selectView('board');
+                void taskman.openTask(taskId);
+              }}
+            />
             <button
               class="ftopbar-icon-btn"
               onClick={logout}
@@ -420,10 +435,7 @@ function Dashboard() {
               />
             </Show>
             <Show when={workspaceView() === 'tests'}>
-              <WorkspaceTests
-                session={session}
-                onOpenSettings={() => openWsSettings('tests')}
-              />
+              <WorkspaceTests session={session} onOpenSettings={() => openWsSettings('tests')} />
             </Show>
             <Show when={workspaceView() === 'bench'}>
               <WorkspaceBenchmarks
