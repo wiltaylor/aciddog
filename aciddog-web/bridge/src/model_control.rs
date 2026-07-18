@@ -52,6 +52,8 @@ const ADMIN_METHODS: &[&str] = &[
     "info",
     "target.list",
     "target.probe",
+    "target.save",
+    "target.delete",
     "runner.list",
     "model.list",
     "model.installed",

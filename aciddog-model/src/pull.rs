@@ -22,11 +22,7 @@ use crate::transfer::{RcShell, ShellTransfer, TransferPlan, dest_name};
 /// Start (or return the existing active) pull of a model preset to a target.
 pub fn start(shared: &Arc<Shared>, target: &str, model: &str) -> Result<PullJob> {
     let config = shared.config()?;
-    let target_cfg = config
-        .targets
-        .get(target)
-        .with_context(|| format!("unknown target {target:?}"))?
-        .clone();
+    let target_cfg = shared.target(&config, target)?;
     let preset = config
         .models
         .get(model)
@@ -88,11 +84,9 @@ pub fn retry(shared: &Arc<Shared>, id: &str) -> Result<PullJob> {
         bail!("pull {id:?} already completed")
     }
     let config = shared.config()?;
-    let target_cfg = config
-        .targets
-        .get(&job.target)
-        .with_context(|| format!("target {:?} is no longer configured", job.target))?
-        .clone();
+    let target_cfg = shared
+        .target(&config, &job.target)
+        .with_context(|| format!("target {:?} is no longer configured", job.target))?;
     job.status = PullStatus::Queued;
     job.error = None;
     job.finished_at = None;

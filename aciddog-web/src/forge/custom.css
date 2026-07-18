@@ -4509,6 +4509,26 @@ body.pane-dragging .pane-frame-head {
   flex: 0 0 auto;
 }
 
+/* Add-target form: actions row spans the grid; host-key probe sits inline. */
+.model-target-form-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.model-hostkey-row {
+  display: flex;
+  gap: 6px;
+}
+.model-hostkey-row input {
+  flex: 1;
+  min-width: 0;
+}
+.model-key-input {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
 /* Local registries add form: the inline plain-http toggle. */
 .model-insecure-toggle {
   display: inline-flex;

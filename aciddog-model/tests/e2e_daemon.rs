@@ -278,6 +278,15 @@ impl Daemon {
         resp["result"].clone()
     }
 
+    /// Call expecting an error; returns its message.
+    fn admin_err(&self, method: &str, params: Value) -> String {
+        let resp = self.rpc_raw(method, params);
+        resp["error"]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("admin {method} unexpectedly succeeded: {resp}"))
+            .to_string()
+    }
+
     fn wait_deploy(&self, key: &str, want: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -333,6 +342,41 @@ fn probe_deploy_pull_logs_destroy_lifecycle() {
     assert!(arch == "x86_64" || arch == "aarch64", "arch={arch}");
     assert!(hardware["ram_mb"].as_u64().unwrap() > 0);
     assert!(hardware["cpus"].as_u64().unwrap() > 0);
+
+    // --- API-managed targets: save, merged listing, guarded delete ----------
+    let saved = d.admin(
+        "target.save",
+        json!({"name": "spark", "machine": "dgx", "model_dir": "/models", "deploy_dir": "/deploys", "unified_memory": true}),
+    );
+    assert_eq!(saved["target"]["source"], "api");
+    let targets = d.admin("target.list", json!({}))["targets"].clone();
+    let names: Vec<&str> = targets
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["localbox", "spark"]);
+    let spark = &targets.as_array().unwrap()[1];
+    assert_eq!(spark["source"], "api");
+    let localbox = &targets.as_array().unwrap()[0];
+    assert_eq!(localbox["source"], "config");
+    // Config-defined targets cannot be deleted or shadowed through the API.
+    let err = d.admin_err("target.delete", json!({"name": "localbox"}));
+    assert!(err.contains("defined in the daemon config"), "{err}");
+    let err = d.admin_err(
+        "target.save",
+        json!({"name": "localbox", "machine": "x", "model_dir": "/a", "deploy_dir": "/b"}),
+    );
+    assert!(err.contains("defined in the daemon config"), "{err}");
+    d.admin("target.delete", json!({"name": "spark"}));
+    assert_eq!(
+        d.admin("target.list", json!({}))["targets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     // --- presets are listed --------------------------------------------------
     let runners = d.admin("runner.list", json!({}))["runners"].clone();

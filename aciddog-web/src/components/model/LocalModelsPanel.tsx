@@ -2,7 +2,8 @@ import { createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { Cpu, Play, RefreshCw, ScrollText, Trash2 } from 'lucide-solid';
 import { Badge, Button } from '@forge/ui';
 
-import { modelCall } from '../../api/client';
+import { modelCall, remoteControlCall } from '../../api/client';
+import type { RemoteMachine } from '../../api/types';
 import type { Notify } from '../taskman/notify';
 
 interface GpuInfo {
@@ -25,6 +26,9 @@ interface ModelTarget {
   name: string;
   machine: string;
   model_dir: string;
+  deploy_dir: string;
+  // 'config' targets live in the daemon's WCL file; 'api' ones are managed here.
+  source?: 'config' | 'api';
   hardware?: HardwareInfo | null;
   probing: boolean;
   probe_error?: string | null;
@@ -217,6 +221,12 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
     await act(`Stopping ${deploy.name}`, 'deploy.destroy', { deploy: deploy.id });
   };
 
+  const removeTarget = async (target: ModelTarget) => {
+    if (!window.confirm(`Remove target ${target.name}? Installed weights stay on the machine.`))
+      return;
+    await act(`Removed ${target.name}`, 'target.delete', { name: target.name });
+  };
+
   return (
     <div class="remote-settings">
       <div class="ws-settings-section-head">
@@ -251,11 +261,7 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
             <h3>Targets</h3>
             <Show
               when={targets().length}
-              fallback={
-                <p class="ws-settings-hint">
-                  No targets configured. Add target blocks to the aciddog-model config.
-                </p>
-              }
+              fallback={<p class="ws-settings-hint">No targets yet — add one below.</p>}
             >
               <For each={targets()}>
                 {(t) => (
@@ -285,6 +291,9 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
                       <Show when={!t.probing && !t.hardware}>
                         <span class="ws-settings-hint">not probed yet</span>
                       </Show>
+                      <Show when={t.source === 'config'}>
+                        <Badge tone="neutral">config</Badge>
+                      </Show>
                       <Button
                         size="sm"
                         variant="ghost"
@@ -294,6 +303,14 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
                       >
                         Probe
                       </Button>
+                      <Show when={t.source === 'api'}>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={Trash2}
+                          onClick={() => void removeTarget(t)}
+                        />
+                      </Show>
                     </div>
                     <Show when={t.hardware?.gpus.length}>
                       <div class="model-gpu-chips">
@@ -315,6 +332,7 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
               </For>
             </Show>
           </section>
+          <TargetAddSection notify={props.notify} onChanged={() => void refresh()} />
         </Show>
 
         <Show when={props.page === 'deployments'}>
@@ -791,6 +809,331 @@ function LocalRegistriesSection(props: {
         </Button>
       </form>
     </section>
+  );
+}
+
+/// Add an API-managed target: pick (or create) the remote-control machine
+/// that hosts it, plus the on-target model/deploy dirs.
+function TargetAddSection(props: { notify: Notify; onChanged: () => void }) {
+  const [machines, setMachines] = createSignal<RemoteMachine[]>([]);
+  const [name, setName] = createSignal('');
+  const [machine, setMachine] = createSignal('local');
+  const [modelDir, setModelDir] = createSignal('');
+  const [deployDir, setDeployDir] = createSignal('');
+  const [unified, setUnified] = createSignal('auto');
+  const [sshOpen, setSshOpen] = createSignal(false);
+  const [busy, setBusy] = createSignal(false);
+
+  const loadMachines = async () => {
+    try {
+      const v = await remoteControlCall<{ machines: RemoteMachine[] }>('machine.list');
+      setMachines(v.machines ?? []);
+    } catch {
+      // Remote-control daemon down: "local" still works.
+      setMachines([]);
+    }
+  };
+  onMount(() => void loadMachines());
+
+  const save = async () => {
+    setBusy(true);
+    try {
+      const params: Record<string, unknown> = {
+        name: name().trim(),
+        machine: machine(),
+        model_dir: modelDir().trim(),
+        deploy_dir: deployDir().trim(),
+      };
+      if (unified() !== 'auto') params.unified_memory = unified() === 'yes';
+      await modelCall('target.save', params);
+      props.notify('success', `Saved target ${name().trim()}`);
+      setName('');
+      setModelDir('');
+      setDeployDir('');
+      setUnified('auto');
+      props.onChanged();
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section class="remote-card">
+      <h3>Add target</h3>
+      <p class="ws-settings-hint">
+        A machine that runs models: "local" or a remote-control machine (create one with SSH
+        credentials below). Paths are absolute, on the target.
+      </p>
+      <form
+        class="pkg-form-grid model-target-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        <label class="pkg-promote-field">
+          Name
+          <input
+            placeholder="spark"
+            value={name()}
+            onInput={(e) => setName(e.currentTarget.value)}
+          />
+        </label>
+        <label class="pkg-promote-field">
+          Machine
+          <select value={machine()} onInput={(e) => setMachine(e.currentTarget.value)}>
+            <option value="local">local</option>
+            <For each={machines()}>{(m) => <option value={m.name}>{m.name}</option>}</For>
+          </select>
+        </label>
+        <label class="pkg-promote-field">
+          Model dir
+          <input
+            placeholder="/srv/models"
+            value={modelDir()}
+            onInput={(e) => setModelDir(e.currentTarget.value)}
+          />
+        </label>
+        <label class="pkg-promote-field">
+          Deploy dir
+          <input
+            placeholder="/srv/aciddog-deploys"
+            value={deployDir()}
+            onInput={(e) => setDeployDir(e.currentTarget.value)}
+          />
+        </label>
+        <label class="pkg-promote-field">
+          Unified memory
+          <select value={unified()} onInput={(e) => setUnified(e.currentTarget.value)}>
+            <option value="auto">auto (probe)</option>
+            <option value="yes">yes</option>
+            <option value="no">no</option>
+          </select>
+        </label>
+        <div class="model-target-form-actions">
+          <Button size="sm" variant="ghost" type="button" onClick={() => setSshOpen(true)}>
+            New SSH machine…
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            type="submit"
+            disabled={busy() || !name().trim() || !modelDir().trim() || !deployDir().trim()}
+          >
+            Save target
+          </Button>
+        </div>
+      </form>
+      <Show when={sshOpen()}>
+        <SshMachineModal
+          notify={props.notify}
+          onClose={() => setSshOpen(false)}
+          onCreated={(created) => {
+            setSshOpen(false);
+            void loadMachines().then(() => setMachine(created));
+          }}
+        />
+      </Show>
+    </section>
+  );
+}
+
+/// Compact SSH machine registration (host-key probe + key/password
+/// credentials, stored by the remote-control daemon). Advanced options —
+/// elevation, blocked commands — live in Settings → Remote control.
+function SshMachineModal(props: {
+  notify: Notify;
+  onClose: () => void;
+  onCreated: (name: string) => void;
+}) {
+  const [name, setName] = createSignal('');
+  const [host, setHost] = createSignal('');
+  const [port, setPort] = createSignal('22');
+  const [username, setUsername] = createSignal('');
+  const [hostKey, setHostKey] = createSignal('');
+  const [authKind, setAuthKind] = createSignal<'key' | 'password'>('key');
+  const [privateKey, setPrivateKey] = createSignal('');
+  const [passphrase, setPassphrase] = createSignal('');
+  const [password, setPassword] = createSignal('');
+  const [busy, setBusy] = createSignal(false);
+
+  const probe = async () => {
+    try {
+      const result = await remoteControlCall<{ keys: { key: string; fingerprint: string }[] }>(
+        'machine.probe_ssh',
+        { host: host().trim(), port: Number(port()) },
+      );
+      if (!result.keys.length) throw new Error('The host returned no SSH host keys');
+      const selected = result.keys[0];
+      if (window.confirm(`Trust SSH host key ${selected.fingerprint}?`)) {
+        setHostKey(selected.key);
+      }
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const create = async () => {
+    setBusy(true);
+    try {
+      await remoteControlCall('machine.add_ssh', {
+        name: name().trim(),
+        display_name: name().trim(),
+        ssh: {
+          host: host().trim(),
+          port: Number(port()),
+          username: username().trim(),
+          host_key: hostKey().trim(),
+          auth_kind: authKind(),
+        },
+        private_key: authKind() === 'key' ? privateKey() : '',
+        passphrase: authKind() === 'key' ? passphrase() : '',
+        password: authKind() === 'password' ? password() : '',
+      });
+      props.notify('success', `SSH machine ${name().trim()} registered`);
+      props.onCreated(name().trim());
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const ready = () =>
+    name().trim() &&
+    host().trim() &&
+    username().trim() &&
+    hostKey().trim() &&
+    (authKind() === 'key' ? privateKey().trim() : password());
+
+  return (
+    <div class="taskman-modal-backdrop" onClick={() => !busy() && props.onClose()}>
+      <div class="taskman-modal" onClick={(e) => e.stopPropagation()}>
+        <h2>New SSH machine</h2>
+        <p class="sub">
+          Registered with the remote-control daemon; credentials are stored encrypted there and
+          never shown again.
+        </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void create();
+          }}
+        >
+          <div class="pkg-form-grid">
+            <label class="pkg-promote-field">
+              Name
+              <input
+                placeholder="dgx"
+                value={name()}
+                onInput={(e) => setName(e.currentTarget.value)}
+              />
+            </label>
+            <label class="pkg-promote-field">
+              Host
+              <input
+                placeholder="10.0.0.42"
+                value={host()}
+                onInput={(e) => setHost(e.currentTarget.value)}
+              />
+            </label>
+            <label class="pkg-promote-field">
+              Port
+              <input
+                inputmode="numeric"
+                value={port()}
+                onInput={(e) => setPort(e.currentTarget.value)}
+              />
+            </label>
+            <label class="pkg-promote-field">
+              Username
+              <input
+                placeholder="ubuntu"
+                value={username()}
+                onInput={(e) => setUsername(e.currentTarget.value)}
+              />
+            </label>
+          </div>
+          <label class="pkg-promote-field">
+            Host key
+            <div class="model-hostkey-row">
+              <input
+                placeholder="probe fills this in"
+                value={hostKey()}
+                onInput={(e) => setHostKey(e.currentTarget.value)}
+              />
+              <Button
+                size="sm"
+                variant="ghost"
+                type="button"
+                disabled={!host().trim()}
+                onClick={() => void probe()}
+              >
+                Probe
+              </Button>
+            </div>
+          </label>
+          <label class="pkg-promote-field">
+            Authentication
+            <select
+              value={authKind()}
+              onInput={(e) => setAuthKind(e.currentTarget.value as 'key' | 'password')}
+            >
+              <option value="key">Private key</option>
+              <option value="password">Password</option>
+            </select>
+          </label>
+          <Show
+            when={authKind() === 'key'}
+            fallback={
+              <label class="pkg-promote-field">
+                Password
+                <input
+                  type="password"
+                  value={password()}
+                  onInput={(e) => setPassword(e.currentTarget.value)}
+                />
+              </label>
+            }
+          >
+            <label class="pkg-promote-field">
+              Private key (PEM)
+              <textarea
+                class="task-textarea model-key-input"
+                rows={5}
+                placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                value={privateKey()}
+                onInput={(e) => setPrivateKey(e.currentTarget.value)}
+              />
+            </label>
+            <label class="pkg-promote-field">
+              Passphrase <span class="pkg-field-optional">optional</span>
+              <input
+                type="password"
+                value={passphrase()}
+                onInput={(e) => setPassphrase(e.currentTarget.value)}
+              />
+            </label>
+          </Show>
+          <div class="taskman-modal-actions">
+            <Button
+              size="sm"
+              variant="ghost"
+              type="button"
+              onClick={() => props.onClose()}
+              disabled={busy()}
+            >
+              Cancel
+            </Button>
+            <Button size="sm" variant="primary" type="submit" disabled={busy() || !ready()}>
+              {busy() ? 'Registering…' : 'Register machine'}
+            </Button>
+          </div>
+        </form>
+      </div>
+    </div>
   );
 }
 

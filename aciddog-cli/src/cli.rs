@@ -1641,6 +1641,25 @@ pub enum ModelCmd {
     Targets,
     /// Probe a target's hardware (arch, RAM, GPUs, unified memory, disk)
     Probe { target: String },
+    /// Add or update an API-managed target
+    TargetSave {
+        /// Target name (kebab-case slug)
+        name: String,
+        /// Remote-control machine name, or "local"
+        #[arg(long)]
+        machine: String,
+        /// Absolute model weights dir on the target
+        #[arg(long)]
+        model_dir: String,
+        /// Absolute compose deploy dir on the target
+        #[arg(long)]
+        deploy_dir: String,
+        /// Override the probe's unified-memory heuristic
+        #[arg(long)]
+        unified_memory: Option<bool>,
+    },
+    /// Remove an API-managed target
+    TargetRm { name: String },
     /// List registered OCI registries (runner images + model weights)
     Registries,
     /// Register or update a registry

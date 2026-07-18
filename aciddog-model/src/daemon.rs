@@ -121,11 +121,16 @@ impl Shared {
         ComposeRunner::new(config.docker_bin.clone(), config.compose_timeout_secs)
     }
 
-    fn target(&self, config: &Config, name: &str) -> Result<TargetConfig> {
-        config
-            .targets
-            .get(name)
-            .cloned()
+    /// Resolve a target: WCL-config targets first, then API-managed stored
+    /// targets (config wins on a name collision — target.save refuses those).
+    pub fn target(&self, config: &Config, name: &str) -> Result<TargetConfig> {
+        if let Some(t) = config.targets.get(name) {
+            return Ok(t.clone());
+        }
+        self.store
+            .lock()
+            .unwrap()
+            .stored_target(name)?
             .with_context(|| format!("unknown target {name:?}"))
     }
 
@@ -146,28 +151,91 @@ impl Shared {
                 let config = self.config()?;
                 let store = self.store.lock().unwrap();
                 let probes = self.probes.lock().unwrap();
-                let mut targets: Vec<Value> = Vec::new();
+                // Config targets first; API-managed ones fill in around them.
+                let mut merged: Vec<(TargetConfig, &str)> = Vec::new();
                 let mut names: Vec<&String> = config.targets.keys().collect();
                 names.sort();
                 for name in names {
-                    let t = &config.targets[name];
-                    let hardware = store.hardware(name).unwrap_or(None);
-                    let (probing, probe_error) = match probes.get(name) {
+                    merged.push((config.targets[name].clone(), "config"));
+                }
+                for t in store.stored_targets()? {
+                    if !config.targets.contains_key(&t.name) {
+                        merged.push((t, "api"));
+                    }
+                }
+                merged.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+                let mut targets: Vec<Value> = Vec::new();
+                for (t, source) in merged {
+                    let hardware = store.hardware(&t.name).unwrap_or(None);
+                    let (probing, probe_error) = match probes.get(&t.name) {
                         Some(ProbeState::Probing) => (true, None),
                         Some(ProbeState::Failed(e)) => (false, Some(e.clone())),
                         None => (false, None),
                     };
                     targets.push(json!({
-                        "name": name,
+                        "name": t.name,
                         "machine": t.machine,
                         "model_dir": t.model_dir,
                         "deploy_dir": t.deploy_dir,
+                        "source": source,
                         "hardware": hardware,
                         "probing": probing,
                         "probe_error": probe_error,
                     }));
                 }
                 json!({"targets": targets})
+            }
+            "target.save" => {
+                let name = strp(p, "name")?;
+                if !valid_slug(name) {
+                    bail!("target name must be a kebab-case slug");
+                }
+                if self.config()?.targets.contains_key(name) {
+                    bail!("target {name:?} is defined in the daemon config; edit it there");
+                }
+                let machine = strp(p, "machine")?.trim().to_string();
+                if machine.is_empty() {
+                    bail!("machine is required (a remote-control machine name, or \"local\")");
+                }
+                let model_dir = strp(p, "model_dir")?.trim().to_string();
+                let deploy_dir = strp(p, "deploy_dir")?.trim().to_string();
+                if !model_dir.starts_with('/') || !deploy_dir.starts_with('/') {
+                    bail!("model_dir and deploy_dir must be absolute paths");
+                }
+                let target = self.store.lock().unwrap().save_target(&TargetConfig {
+                    name: name.to_string(),
+                    machine,
+                    model_dir,
+                    deploy_dir,
+                    unified_memory: p.get("unified_memory").and_then(Value::as_bool),
+                })?;
+                json!({"target": {
+                    "name": target.name, "machine": target.machine,
+                    "model_dir": target.model_dir, "deploy_dir": target.deploy_dir,
+                    "unified_memory": target.unified_memory, "source": "api",
+                }})
+            }
+            "target.delete" => {
+                let name = strp(p, "name")?;
+                if self.config()?.targets.contains_key(name) {
+                    bail!("target {name:?} is defined in the daemon config; remove it there");
+                }
+                let live: Vec<String> = self
+                    .store
+                    .lock()
+                    .unwrap()
+                    .live_deploys()?
+                    .into_iter()
+                    .filter(|d| d.target == name)
+                    .map(|d| d.name)
+                    .collect();
+                if !live.is_empty() {
+                    bail!("target {name:?} has live deployments: {}", live.join(", "));
+                }
+                if !self.store.lock().unwrap().delete_target(name)? {
+                    bail!("no such target");
+                }
+                json!({"deleted": true})
             }
             "target.probe" => {
                 let name = strp(p, "target")?.to_string();

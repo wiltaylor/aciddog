@@ -19,6 +19,8 @@ const MODEL_METHODS: &[&str] = &[
     "info",
     "target.list",
     "target.probe",
+    "target.save",
+    "target.delete",
     "runner.list",
     "model.list",
     "model.installed",
@@ -123,6 +125,23 @@ pub async fn model(ctx: &Ctx, cmd: ModelCmd) -> Result<()> {
         }
         ModelCmd::RegistryRm { name } => c("registry.delete", json!({"name": name})).await?,
         ModelCmd::Probe { target } => c("target.probe", json!({"target": target})).await?,
+        ModelCmd::TargetSave {
+            name,
+            machine,
+            model_dir,
+            deploy_dir,
+            unified_memory,
+        } => {
+            let mut params = json!({
+                "name": name, "machine": machine,
+                "model_dir": model_dir, "deploy_dir": deploy_dir,
+            });
+            if let Some(v) = unified_memory {
+                params["unified_memory"] = json!(v);
+            }
+            c("target.save", params).await?
+        }
+        ModelCmd::TargetRm { name } => c("target.delete", json!({"name": name})).await?,
         ModelCmd::Runners => c("runner.list", json!({})).await?,
         ModelCmd::Models => c("model.list", json!({})).await?,
         ModelCmd::Installed { target } => c("model.installed", json!({"target": target})).await?,

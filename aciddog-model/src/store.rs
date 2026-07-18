@@ -4,6 +4,7 @@ use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::config::TargetConfig;
 use crate::model::{
     DeployStatus, Deployment, HardwareInfo, PullJob, PullStatus, Registry, TargetModel,
 };
@@ -54,6 +55,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS registries(
                name TEXT PRIMARY KEY, host TEXT NOT NULL,
                insecure INTEGER NOT NULL DEFAULT 0,
+               created_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS targets(
+               name TEXT PRIMARY KEY, machine TEXT NOT NULL,
+               model_dir TEXT NOT NULL, deploy_dir TEXT NOT NULL,
+               unified_memory INTEGER,
                created_at TEXT NOT NULL);",
         )?;
         Ok(Self { db })
@@ -331,6 +337,51 @@ impl Store {
         Ok(())
     }
 
+    // --- API-managed targets -------------------------------------------------
+
+    pub fn save_target(&self, t: &TargetConfig) -> Result<TargetConfig> {
+        self.db.execute(
+            "INSERT INTO targets(name,machine,model_dir,deploy_dir,unified_memory,created_at)
+             VALUES(?,?,?,?,?,?)
+             ON CONFLICT(name) DO UPDATE SET
+               machine=excluded.machine, model_dir=excluded.model_dir,
+               deploy_dir=excluded.deploy_dir, unified_memory=excluded.unified_memory",
+            params![
+                t.name,
+                t.machine,
+                t.model_dir,
+                t.deploy_dir,
+                t.unified_memory,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        let mut q = self.db.prepare(&format!("{SELECT_TARGET} WHERE name=?"))?;
+        Ok(q.query_row([&t.name], row_target)?)
+    }
+
+    pub fn stored_targets(&self) -> Result<Vec<TargetConfig>> {
+        let mut q = self.db.prepare(&format!("{SELECT_TARGET} ORDER BY name"))?;
+        Ok(q.query_map([], row_target)?
+            .filter_map(Result::ok)
+            .collect())
+    }
+
+    pub fn stored_target(&self, name: &str) -> Result<Option<TargetConfig>> {
+        let mut q = self.db.prepare(&format!("{SELECT_TARGET} WHERE name=?"))?;
+        q.query_row([name], row_target)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn delete_target(&self, name: &str) -> Result<bool> {
+        let n = self
+            .db
+            .execute("DELETE FROM targets WHERE name=?", params![name])?;
+        self.db
+            .execute("DELETE FROM target_hardware WHERE target=?", params![name])?;
+        Ok(n > 0)
+    }
+
     // --- registries ----------------------------------------------------------
 
     pub fn save_registry(&self, name: &str, host: &str, insecure: bool) -> Result<Registry> {
@@ -417,6 +468,18 @@ fn row_pull(row: &rusqlite::Row<'_>) -> rusqlite::Result<PullJob> {
         created_at: row.get(14)?,
         updated_at: row.get(15)?,
         finished_at: row.get(16)?,
+    })
+}
+
+const SELECT_TARGET: &str = "SELECT name,machine,model_dir,deploy_dir,unified_memory FROM targets";
+
+fn row_target(row: &rusqlite::Row<'_>) -> rusqlite::Result<TargetConfig> {
+    Ok(TargetConfig {
+        name: row.get(0)?,
+        machine: row.get(1)?,
+        model_dir: row.get(2)?,
+        deploy_dir: row.get(3)?,
+        unified_memory: row.get(4)?,
     })
 }
 
@@ -586,6 +649,53 @@ mod tests {
         assert!(s.installed("beast", "reg/m:1").unwrap().is_none());
         s.remove_target_model("spark", "sha256:abc").unwrap();
         assert!(s.installed("spark", "reg/m:1").unwrap().is_none());
+    }
+
+    #[test]
+    fn targets_save_lookup_delete() {
+        let (_t, s) = store();
+        let spark = TargetConfig {
+            name: "spark".into(),
+            machine: "dgx".into(),
+            model_dir: "/models".into(),
+            deploy_dir: "/deploys".into(),
+            unified_memory: Some(true),
+        };
+        let saved = s.save_target(&spark).unwrap();
+        assert_eq!(saved.machine, "dgx");
+        assert_eq!(saved.unified_memory, Some(true));
+        // Upsert updates fields in place.
+        let updated = s
+            .save_target(&TargetConfig {
+                unified_memory: None,
+                machine: "dgx2".into(),
+                ..spark.clone()
+            })
+            .unwrap();
+        assert_eq!(updated.machine, "dgx2");
+        assert_eq!(updated.unified_memory, None);
+        assert_eq!(s.stored_targets().unwrap().len(), 1);
+        assert!(s.stored_target("spark").unwrap().is_some());
+        assert!(s.stored_target("nope").unwrap().is_none());
+        // Delete drops the target and its probed hardware.
+        s.set_hardware(
+            "spark",
+            &HardwareInfo {
+                arch: crate::model::Arch::X86_64,
+                cpu_model: None,
+                cpus: 1,
+                ram_mb: 1,
+                gpus: vec![],
+                unified_memory: false,
+                disk_total_mb: 1,
+                disk_free_mb: 1,
+                probed_at: "t".into(),
+            },
+        )
+        .unwrap();
+        assert!(s.delete_target("spark").unwrap());
+        assert!(!s.delete_target("spark").unwrap());
+        assert!(s.hardware("spark").unwrap().is_none());
     }
 
     #[test]
