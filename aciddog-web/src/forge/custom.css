@@ -4702,6 +4702,16 @@ body.pane-dragging .pane-frame-head {
   white-space: nowrap;
 }
 
+/* Per-registry credential assignment select on the registry row. */
+.model-row-cred {
+  background: var(--bg-2);
+  color: var(--fg-1);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
 /* Local registries add form: the inline plain-http toggle. */
 .model-insecure-toggle {
   display: inline-flex;

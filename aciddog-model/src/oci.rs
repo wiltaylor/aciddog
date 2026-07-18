@@ -166,6 +166,17 @@ impl RegistryClient {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
             .context("registry returned 401 without a WWW-Authenticate challenge")?;
+        // Basic-only registries (htpasswd registry:2) have no token service:
+        // the first request already carried Basic when a credential is
+        // assigned, so a Basic challenge here means missing or bad creds.
+        if is_basic_challenge(&challenge) {
+            if auth.is_some() {
+                bail!("registry rejected the assigned credentials (Basic auth)")
+            }
+            bail!(
+                "registry requires credentials (Basic auth): save a registry credential and assign it to this host"
+            )
+        }
         let token = self.fetch_token(&challenge, auth, None).await?;
         Ok(build(Some(&token)).send().await?)
     }
@@ -212,11 +223,7 @@ impl RegistryClient {
         else {
             return Ok(None);
         };
-        if challenge
-            .trim_start()
-            .to_ascii_lowercase()
-            .starts_with("basic")
-        {
+        if is_basic_challenge(&challenge) {
             let auth = auth.with_context(|| {
                 format!(
                     "registry {} requires Basic credentials; assign one with regcred",
@@ -536,6 +543,14 @@ fn dedupe_filenames(files: &mut [ModelFile]) {
     }
 }
 
+/// A WWW-Authenticate challenge advertising HTTP Basic (no token service).
+fn is_basic_challenge(challenge: &str) -> bool {
+    challenge
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("basic")
+}
+
 /// `user:pass` base64 for a Basic Authorization header.
 fn basic_credentials(auth: &RegistryAuth) -> String {
     use base64::prelude::*;
@@ -623,6 +638,15 @@ mod tests {
         r.insecure = true;
         assert!(r.manifest_url().starts_with("http://registry.example.com/"));
         assert_eq!(r.blob_url_base(), "http://registry.example.com/v2/m/blobs");
+    }
+
+    #[test]
+    fn basic_challenges_detected() {
+        assert!(is_basic_challenge("Basic realm=\"Authorization Required\""));
+        assert!(is_basic_challenge("  basic realm=\"x\""));
+        assert!(!is_basic_challenge(
+            "Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\""
+        ));
     }
 
     #[test]

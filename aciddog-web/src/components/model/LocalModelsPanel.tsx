@@ -537,6 +537,7 @@ export default function LocalModelsPanel(props: { notify: Notify; page: LocalMod
           <LocalRegistriesSection
             registries={registries()}
             assignments={assignments()}
+            creds={creds()}
             notify={props.notify}
             onChanged={() => void refresh()}
           />
@@ -1231,6 +1232,7 @@ function HfImportModal(props: {
 function LocalRegistriesSection(props: {
   registries: ModelRegistry[];
   assignments: RegAssignment[];
+  creds: RegCred[];
   notify: Notify;
   onChanged: () => void;
 }) {
@@ -1240,6 +1242,24 @@ function LocalRegistriesSection(props: {
 
   const credFor = (host: string) =>
     props.assignments.find((a) => a.host === host)?.credential ?? null;
+
+  const assignCred = async (registry: ModelRegistry, credential: string) => {
+    try {
+      await modelCall('regcred.assign', {
+        host: registry.host,
+        credential: credential || undefined,
+      });
+      props.notify(
+        'success',
+        credential
+          ? `${registry.name} now authenticates with ${credential}`
+          : `${registry.name} set to anonymous`,
+      );
+      props.onChanged();
+    } catch (error) {
+      props.notify('danger', error instanceof Error ? error.message : String(error));
+    }
+  };
 
   const save = async () => {
     try {
@@ -1287,12 +1307,15 @@ function LocalRegistriesSection(props: {
               <Show when={registry.insecure}>
                 <Badge tone="warning">plain http</Badge>
               </Show>
-              <Show
-                when={credFor(registry.host)}
-                fallback={<span class="ws-settings-hint">anonymous</span>}
+              <select
+                class="model-row-cred"
+                title="Credential used for this registry's host"
+                value={credFor(registry.host) ?? ''}
+                onInput={(e) => void assignCred(registry, e.currentTarget.value)}
               >
-                {(cred) => <span>credential: {cred()}</span>}
-              </Show>
+                <option value="">anonymous</option>
+                <For each={props.creds}>{(c) => <option value={c.name}>{c.name}</option>}</For>
+              </select>
               <Button
                 size="sm"
                 variant="ghost"
