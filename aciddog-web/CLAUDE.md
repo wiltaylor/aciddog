@@ -425,35 +425,6 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `aciddog cron run`, UI Run button) fires synchronously, ignoring
   `enabled`, 409 while running. Last-run outcomes are live snapshot state
   (`Workspace.cron_runs`, the pkg_sync pattern; reset on restart).
-- **Local models** (Settings → Systems → Local models): management of AI
-  models on remote machines (e.g. DGX Spark), backed by the **aciddog-model
-  daemon** (sibling crate) through `bridge/src/model_control.rs` →
-  `POST /api/model/call` (allowlisted admin passthrough, env_control pattern;
-  socket/token via `ACIDDOG_MODEL_SOCKET`/`ACIDDOG_MODEL_ADMIN_TOKEN_FILE`).
-  The daemon tracks **targets** (remote-control machines + probed hardware:
-  arch x86_64/aarch64, RAM, GPUs, unified memory, disk), pulls **model
-  weights** from OCI registries (pure-Rust client for manifest resolution;
-  named **registries** live in the daemon's SQLite via `registry.save|list|
-  delete`, with an `insecure` flag switching plain-HTTP for self-hosted LAN
-  registries), and runs **model runners** as docker-compose projects on
-  targets (OpenAI-compatible API port, MODEL volume, tunable options) —
-  model/runner presets live in the daemon's WCL config. Runner images may
-  carry a `dev.aciddog.runner` JSON label (schema 1, RunnerPreset-shaped) read
-  via `registry.runner_manifest`; the Add-runner modal auto-fills from it. Weight transfer:
-  remote targets `curl` blobs **straight from the registry** over a
-  remote-control shell (nothing is staged on the daemon host) — the daemon
-  resolves the manifest and mints the Authorization header (short-lived
-  pull-scoped Bearer token when the registry has a token service, Basic only
-  for token-less registries, nothing for anonymous ones; the value crosses
-  the PTY with echo off, never argv). Local targets install via the daemon's
-  blob cache (which is the target host). UI: Settings → Local models group —
-  `src/components/model/LocalModelsPanel.tsx` paged as Targets / Deployments
-  (saved target+model+runner **definitions** via `deploydef.save|list|delete|
-  activate|deactivate` — activate pulls weights + starts the compose,
-  deactivate stops it; plus live containers + pulls) / Models & runners /
-  Registries (local registries + credentials),
-  polls every 3 s while anything is transitional. CLI: `aciddog model …`
-  (`aciddog-cli` passthrough).
 - **web↔agent channel** (bridge is the daemon): `bridge/src/agent.rs` listens
   on `~/.webui/agent.sock`; the **`webui` CLI** (`bridge/src/bin/webui.rs`)
   sends commands — `webui open <url>` → loopback-hosted urls (localhost/

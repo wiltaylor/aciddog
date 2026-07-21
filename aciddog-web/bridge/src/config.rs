@@ -70,9 +70,6 @@ pub struct Config {
     /// aciddog-env (ephemeral environments) daemon socket and admin token.
     pub env_sock: PathBuf,
     pub env_admin_token: PathBuf,
-    /// aciddog-model (local AI models) daemon socket and admin token.
-    pub model_sock: PathBuf,
-    pub model_admin_token: PathBuf,
     /// Parent directory containing filesystem-backed workspaces.
     pub workspaces_dir: PathBuf,
     /// Git credential store (0700 dir; secrets 0600). Override:
@@ -245,15 +242,6 @@ impl Config {
                     .unwrap_or_else(|| home.join(".config"))
                     .join("aciddog-env/admin.token"),
             },
-            model_sock: model_socket_path(),
-            model_admin_token: match std::env::var("ACIDDOG_MODEL_ADMIN_TOKEN_FILE") {
-                Ok(path) if !path.trim().is_empty() => PathBuf::from(path),
-                _ => std::env::var_os("XDG_CONFIG_HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| home.join(".config"))
-                    .join("aciddog-model/admin.token"),
-            },
             workspaces_dir,
             gitcred_dir,
             pkg_drafts_dir,
@@ -282,18 +270,6 @@ fn env_socket_path() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir).join("aciddog-env/daemon.sock"),
         None => PathBuf::from(format!("/tmp/aciddog-env-{}/daemon.sock", unsafe {
-            libc::getuid()
-        })),
-    }
-}
-
-fn model_socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("ACIDDOG_MODEL_SOCKET").filter(|v| !v.is_empty()) {
-        return PathBuf::from(path);
-    }
-    match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("aciddog-model/daemon.sock"),
-        None => PathBuf::from(format!("/tmp/aciddog-model-{}/daemon.sock", unsafe {
             libc::getuid()
         })),
     }

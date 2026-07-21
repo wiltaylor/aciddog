@@ -56,17 +56,15 @@ COPY aciddog-task/ ./aciddog-task/
 COPY aciddog-memory/ ./aciddog-memory/
 COPY aciddog-remote-control/ ./aciddog-remote-control/
 COPY aciddog-env/ ./aciddog-env/
-COPY aciddog-model/ ./aciddog-model/
 COPY aciddog-cli/ ./aciddog-cli/
 COPY aciddog-web/bridge/ ./aciddog-web/bridge/
 COPY --from=web /work/aciddog/aciddog-web/dist ./aciddog-web/dist
 # aciddog-run (agent PTY runner), aciddog-pkg (package/harness manager),
-# aciddog-subman (subscription manager), aciddog-task (task manager daemon
-# behind the Tasks section) and aciddog-model (local AI model daemon behind
-# Settings -> Local models and benchmarks) ship in the image too: the bridge
-# spawns/proxies them for agent panes and the Settings/Tasks UI. aciddog (the
-# umbrella CLI) ships so in-container agents can drive the bridge.
-# `--bin aciddog-run` / `--bin aciddog-model` keep the fake test harnesses out.
+# aciddog-subman (subscription manager) and aciddog-task (task manager daemon
+# behind the Tasks section) ship in the image too: the bridge spawns/proxies
+# them for agent panes and the Settings/Tasks UI. aciddog (the umbrella CLI)
+# ships so in-container agents can drive the bridge.
+# `--bin aciddog-run` keeps the fake test harnesses out.
 RUN cargo build --release -p aciddog-bridge --bin aciddog-bridge --bin webui \
     && cargo build --release -p aciddog-run --bin aciddog-run \
     && cargo build --release -p aciddog-pkg --bin aciddog-pkg \
@@ -75,7 +73,6 @@ RUN cargo build --release -p aciddog-bridge --bin aciddog-bridge --bin webui \
     && cargo build --release -p aciddog-memory --bin aciddog-memory \
     && cargo build --release -p aciddog-remote-control --bin aciddog-remote-control \
     && cargo build --release -p aciddog-env --bin aciddog-env \
-    && cargo build --release -p aciddog-model --bin aciddog-model \
     && cargo build --release -p aciddog-cli --bin aciddog
 # Static musl endpoint binaries for both arches, served by the bridge's
 # pairing-code-gated download route (cross artifacts land in
@@ -167,7 +164,6 @@ COPY --from=bridge /work/aciddog/target/release/aciddog-task /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-memory /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-remote-control /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog-env /usr/local/bin/
-COPY --from=bridge /work/aciddog/target/release/aciddog-model /usr/local/bin/
 COPY --from=bridge /work/aciddog/target/release/aciddog /usr/local/bin/
 
 # Per-arch static endpoint binaries for onboarding remote machines, served by

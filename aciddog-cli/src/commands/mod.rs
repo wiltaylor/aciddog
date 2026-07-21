@@ -66,7 +66,6 @@ pub async fn dispatch(ctx: &Ctx, cmd: Command) -> Result<()> {
         Command::Subman(c) => subman::run(ctx, c).await,
         Command::Env(c) => passthrough::env(ctx, c).await,
         Command::Remote(c) => passthrough::remote(ctx, c).await,
-        Command::Model(c) => passthrough::model(ctx, c).await,
         Command::Webhook(c) => webhook::run(ctx, c).await,
         Command::Term(c) => term::run(ctx, c).await,
     }

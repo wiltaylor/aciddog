@@ -19,7 +19,6 @@ mod files;
 mod gitcred;
 mod gitrepo;
 mod memory;
-mod model_control;
 mod pkg;
 mod pkg_sync;
 mod pkgcred;
