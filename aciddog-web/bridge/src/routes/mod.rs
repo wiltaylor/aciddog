@@ -94,7 +94,6 @@ pub fn router(state: AppState) -> Router {
             "/api/remote-control/endpoint/install-ssh",
             post(crate::remote_control::install_ssh),
         )
-        .route("/api/env/call", post(crate::env_control::admin_call))
         // Session state + mutations (the bridge owns the model).
         .route("/api/state", get(workspace::state_snapshot))
         .route("/api/workspace/create", post(workspace::workspace_create))

@@ -374,27 +374,18 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   helpers; the bridge stamps `from`/`author` = `user` on mail/worklog writes.
 - **Workspace test runner** (sidebar → Tests): long-running suites (e2e/UI
   runs) not tied to a task, declared as `test "<name>" { command repo? dir?
-  timeout? env? environment { template ttl_minutes? }? }` blocks in
+  timeout? env? }` blocks in
   workspace.wcl (`workspace_store::TestDef`, on the snapshot as
   `Workspace.tests`; CRUD `POST /api/workspace/test_def/save|delete` +
   settings section `workspace-settings/TestDefsSection.tsx`). The engine is
   `bridge/src/testrunner.rs` (`AppState.tests`): `POST /api/test/run` (one
   active run per definition, 409 otherwise; distinct tests run concurrently),
   `/api/test/cancel`, `GET /api/test/runs`, and cursor-based
-  `GET /api/test/output` replay. **Host mode** runs `/bin/sh -c <command>` in
+  `GET /api/test/output` replay. Runs execute `/bin/sh -c <command>` in
   the repo's *main checkout* (`gitrepo::resolve_spawn_dir`; `dir` confined
   below it), own process group (cancel/timeout SIGKILLs the whole recipe
   tree), `ACIDDOG_TEST_{WORKSPACE,NAME,RUN}` + `env` pairs exported.
-  **Environment mode** (an `environment` block) mints an env-daemon
-  capability under the reserved pseudo-agent `test-runner`/`<run id>`
-  (`env_control::issue_test_capability` — the name is rejected for real agent
-  definitions), creates the env from the template, waits for ready,
-  self-issues a remote-control token for the env's machine and drives one
-  `shell.exec {close:true}` polled via `shell.read`; `session.revoke` tears
-  the env down afterwards (boot reconcile destroys orphans; the daemon's TTL
-  reaper backstops). Repo access inside an env is clone-inside — the repo url
-  is exported as `ACIDDOG_TEST_REPO_URL`; per-run mounts and git credentials
-  are not injected. Output streams as `test_output` bus events (byte-cursor
+  Output streams as `test_output` bus events (byte-cursor
   chunks, ~100 ms flush) with `test_changed` on status transitions; run
   history (status, duration, bounded 32k-char tail) persists as atomic JSON
   per workspace under `cfg.test_runs_dir` (default

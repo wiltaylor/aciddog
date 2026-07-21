@@ -116,8 +116,6 @@ export interface AgentDef {
   // Harness tool ids disabled for instances (from the harness's catalog).
   disabled_tools?: string[];
   remotes?: RemoteGrant[];
-  // Ephemeral-environment capability (docker/vmlab templates).
-  environments?: EnvGrant | null;
   pinned: boolean;
   // Task launches default to the task worktree; false starts in repo main.
   task_worktree?: boolean;
@@ -133,13 +131,6 @@ export interface RemoteGrant {
   elevation: boolean;
   interactive: boolean;
   blocked_commands: string[];
-}
-
-export interface EnvGrant {
-  templates: string[];
-  arbitrary: boolean;
-  max_environments: number;
-  ttl_minutes?: number | null;
 }
 
 export interface RemoteMachine {
@@ -166,21 +157,18 @@ export interface ScriptDef {
 }
 
 // A long-running test suite declared in workspace.wcl (bridge-owned `test`
-// block). Without `environment` the command runs on the host in the repo's
-// main checkout; with it, inside an ephemeral environment created from the
-// named aciddog-env template.
+// block). The command runs on the host in the repo's main checkout.
 export interface TestDef {
   name: string;
   // Free-form shell, usually a justfile recipe ("just e2e").
   command: string;
   // Workspace repo whose main checkout is the cwd; absent = workspace root.
   repo?: string | null;
-  // Relative subdir inside the cwd (host mode).
+  // Relative subdir inside the cwd.
   dir?: string | null;
   timeout_secs?: number;
   // Extra "KEY=VALUE" pairs exported before the command runs.
   env?: string[];
-  environment?: { template: string; ttl_minutes?: number | null } | null;
 }
 
 // A scheduled job declared in workspace.wcl (bridge-owned `cron` block).
@@ -231,8 +219,6 @@ export interface TestRun {
   duration_ms?: number | null;
   // Bounded output kept on finished runs; live output streams separately.
   output_tail?: string;
-  // Ephemeral environment id (environment mode only).
-  env_id?: string | null;
   error?: string | null;
 }
 

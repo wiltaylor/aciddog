@@ -60,7 +60,6 @@ unwraps both; `aciddog api` shows the raw wire form.
 model?, prompt?, system_prompt?, system_prompt_mode?, subscription?,
 vaults: [{vault, access: "read"|"write"}], disabled_tools: [],
 remotes: [{machine, elevation, interactive, blocked_commands}],
-environments?: {templates, arbitrary, max_environments, ttl_minutes?},
 pinned, task_worktree, mailbox, leader, prev_name?}`.
 
 `cron_def save` body: `{workspace_id, name, enabled, prev_name?}` plus exactly
@@ -133,7 +132,6 @@ Package target flags (install/rm/update/deploy/undeploy/list/status/promote):
 
 | Route | Command |
 | ----- | ------- |
-| `POST /api/env/call` | `aciddog env call <METHOD> [PARAMS]` + sugar `env info\|templates\|hosts\|list\|destroy` (allowlist: info, template.list, host.list, env.list, env.destroy) |
 | `POST /api/remote-control/call` | `aciddog remote call …` + sugar `remote info\|machines\|machine-rm\|transcripts\|transcript-read\|transcript-rm` (allowlist: info, pair.create, pair.approve, machine.list/connect/probe_ssh/add_ssh/delete, transcript.list/read/delete) |
 | `GET /api/memory/vaults`, `POST /api/memory/vault/create\|delete` | `memory vaults` / `memory vault create\|rm --scope global\|workspace` |
 | `GET /api/chatlogs\|read\|asset`, `POST /api/chatlogs/delete` | `chatlog list\|read\|asset\|rm` |

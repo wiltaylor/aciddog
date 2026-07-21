@@ -137,10 +137,6 @@ async fn def(ctx: &Ctx, cmd: AgentDefCmd) -> Result<()> {
             vaults,
             disabled_tools,
             remotes,
-            env_templates,
-            env_arbitrary,
-            env_max,
-            env_ttl,
             pinned,
             no_task_worktree,
             no_mailbox,
@@ -205,17 +201,6 @@ async fn def(ctx: &Ctx, cmd: AgentDefCmd) -> Result<()> {
                     })
                     .collect();
                 body.insert("remotes".into(), Value::Array(grants));
-            }
-            if !env_templates.is_empty() || env_arbitrary {
-                body.insert(
-                    "environments".into(),
-                    json!({
-                        "templates": env_templates,
-                        "arbitrary": env_arbitrary,
-                        "max_environments": env_max.unwrap_or(1),
-                        "ttl_minutes": env_ttl,
-                    }),
-                );
             }
             // Server-mirrored defaults, set only when the flag or json didn't.
             for (key, default) in [

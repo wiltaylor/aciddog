@@ -69,32 +69,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aciddog-env"
-version = "0.1.0"
-dependencies = [
- "aciddog-common",
- "anyhow",
- "assert_cmd",
- "base64 0.22.1",
- "chrono",
- "clap",
- "dirs 5.0.1",
- "libc",
- "predicates",
- "rand 0.9.4",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "wcl_lang",
-]
-
-[[package]]
 name = "aciddog-memory"
 version = "0.1.0"
 dependencies = [

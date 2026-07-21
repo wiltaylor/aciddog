@@ -93,10 +93,6 @@ aciddog test output "$RUN" -w "$WS" --json | jq -r .data
 aciddog test cancel "$RUN" -w "$WS"                 # if needed
 ```
 
-A test can run inside an ephemeral environment instead of the host:
-`aciddog test save … --env-template <tpl> --env-ttl 60` (templates:
-`aciddog env templates`).
-
 ## 4. Wire up automation: columns that dispatch, webhooks that file mail
 
 ```sh

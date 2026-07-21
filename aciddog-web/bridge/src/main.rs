@@ -13,7 +13,6 @@ mod chatlogs;
 mod config;
 mod cron;
 mod desktop;
-mod env_control;
 mod error;
 mod files;
 mod gitcred;
@@ -142,10 +141,6 @@ async fn main() -> Result<()> {
         tests: testrunner::TestRuns::new(cfg.clone(), bus.clone()),
         crons: cron::CronRuntime::default(),
     };
-
-    // Ephemeral environments left over from test runs of a previous bridge
-    // life are orphans — destroy them (the env daemon's TTL reaper backstops).
-    testrunner::spawn_boot_reconcile(state.clone());
 
     // Column automation: agent dispatch remains serialized; scripts spawn
     // independently so a long compile never stalls subsequent entries.

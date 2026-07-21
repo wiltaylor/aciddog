@@ -1,6 +1,6 @@
 ---
 name: aciddog
-description: Control an aciddog installation with the `aciddog` CLI — discover bridge state, log in, create and manage workspaces, drive agents, kanban tasks, tests, packages, repos and environments over the bridge HTTP API. Use when asked to set up, operate, inspect or automate aciddog, overall or per workspace.
+description: Control an aciddog installation with the `aciddog` CLI — discover bridge state, log in, create and manage workspaces, drive agents, kanban tasks, tests, packages and repos over the bridge HTTP API. Use when asked to set up, operate, inspect or automate aciddog, overall or per workspace.
 user-invocable: true
 argument-hint: [what to do with aciddog]
 ---
@@ -9,9 +9,8 @@ argument-hint: [what to do with aciddog]
 
 aciddog is a self-hosted platform for driving AI coding agents: a web
 **bridge** (the `aciddog-web` server) owns workspaces → tabs → panes, and
-fronts the task daemon (kanban + mail), env daemon (ephemeral docker/vmlab
-environments), remote-control, package manager, subscriptions and memory
-vaults. The `aciddog` binary is a pure HTTP client of that bridge — one
+fronts the task daemon (kanban + mail), remote-control, package manager,
+subscriptions and memory vaults. The `aciddog` binary is a pure HTTP client of that bridge — one
 command surface for everything the web UI can do.
 
 ## Always start with discovery
@@ -65,7 +64,7 @@ aciddog term read <pane-id> --strip-ansi       # eyes on any terminal pane
 aciddog agent stop <pid> -w "$WS"
 ```
 
-Complex definitions (vault/remote/environment grants) are easiest via
+Complex definitions (vault/remote grants) are easiest via
 `--from-json` with the full request body — see `reference/routes.md`.
 
 Tasks + mail (the kanban column a card sits in IS its status; the rightmost
@@ -106,13 +105,12 @@ aciddog cron list -w "$WS"                     # schedules + last-run status
 aciddog cron run morning-report -w "$WS"       # fire now; exit 0 iff it succeeded
 ```
 
-Packages, subscriptions, environments:
+Packages and subscriptions:
 
 ```sh
 aciddog pkg harness list                       # installed agent CLIs
 aciddog pkg install my-skills --scope user
 aciddog subman accounts
-aciddog env templates && aciddog env list      # ephemeral environments
 ```
 
 Waiting for changes: `aciddog events --topics task_changed,state_changed`

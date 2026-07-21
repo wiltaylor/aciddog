@@ -38,7 +38,7 @@ pub fn print_json(v: &Value) {
     }
 }
 
-/// Render rows as aligned columns (the aciddog-env `templates` style).
+/// Render rows as aligned columns.
 pub fn print_table(headers: &[&str], rows: &[Vec<String>]) {
     let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
     for row in rows {

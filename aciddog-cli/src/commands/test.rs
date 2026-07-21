@@ -31,8 +31,6 @@ pub async fn run(ctx: &Ctx, cmd: TestCmd) -> Result<()> {
             dir,
             timeout_secs,
             env,
-            env_template,
-            env_ttl,
             rename_from,
         } => {
             let id = ws_id(ctx, &ws).await?;
@@ -49,12 +47,6 @@ pub async fn run(ctx: &Ctx, cmd: TestCmd) -> Result<()> {
             }
             if let Some(d) = dir {
                 obj.insert("dir".into(), Value::String(d));
-            }
-            if let Some(t) = env_template {
-                obj.insert(
-                    "environment".into(),
-                    json!({"template": t, "ttl_minutes": env_ttl}),
-                );
             }
             if let Some(prev) = rename_from {
                 obj.insert("prev_name".into(), Value::String(prev));

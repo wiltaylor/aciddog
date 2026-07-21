@@ -1,11 +1,8 @@
 //! Workspace test runner: long-running test suites (`test` blocks in
 //! workspace.wcl — think e2e/UI runs) executed on demand, not tied to a task.
 //!
-//! Host mode runs `/bin/sh -c <command>` in the repo's main checkout (like a
-//! developer running `just e2e`). Environment mode creates an ephemeral
-//! environment from an aciddog-env template under the pseudo-agent identity
-//! `test-runner`/`<run id>` and drives the command through the environment's
-//! remote-control machine, destroying it afterwards.
+//! Runs execute `/bin/sh -c <command>` in the repo's main checkout (like a
+//! developer running `just e2e`).
 //!
 //! Live output streams on the event bus (`test_output`, cursor-based) with a
 //! replayable buffer behind `GET /api/test/output`; run history persists as
@@ -30,11 +27,6 @@ use crate::error::ApiError;
 use crate::routes::AppState;
 use crate::workspace_store::TestDef;
 
-/// The identity test-run environment capabilities are issued under. Reserved:
-/// agent definitions may not take this name (their stop path would revoke
-/// in-flight test environments).
-pub const TEST_RUNNER_AGENT: &str = "test-runner";
-
 /// Live output ring kept per active run (tail wins).
 pub(crate) const MAX_LIVE_BUFFER: usize = 256 * 1024;
 pub(crate) const TRIMMED_LIVE_BUFFER: usize = 224 * 1024;
@@ -43,8 +35,6 @@ pub(crate) const MAX_TAIL_CHARS: usize = 32_000;
 /// History caps: per workspace and per test definition (newest kept).
 const MAX_RUNS_PER_WORKSPACE: usize = 100;
 const MAX_RUNS_PER_TEST: usize = 20;
-/// How long an environment may take to reach ready.
-pub(crate) const ENV_CREATE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,9 +63,6 @@ pub struct TestRun {
     pub duration_ms: Option<u64>,
     #[serde(default)]
     pub output_tail: String,
-    /// Ephemeral environment id (environment mode only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -284,7 +271,6 @@ impl TestRuns {
                 finished_at: None,
                 duration_ms: None,
                 output_tail: String::new(),
-                env_id: None,
                 error: None,
             };
             ws.active.insert(
@@ -311,13 +297,9 @@ impl TestRuns {
         let workspace_id = workspace_id.to_string();
         tokio::spawn(async move {
             let runs = state.tests.clone();
-            let outcome = if def.environment.is_some() {
-                runs.run_env(&state, &workspace_id, &def, &run_id, &mut cancel_rx)
-                    .await
-            } else {
-                runs.run_host(&state, &workspace_id, &def, &run_id, &mut cancel_rx)
-                    .await
-            };
+            let outcome = runs
+                .run_host(&state, &workspace_id, &def, &run_id, &mut cancel_rx)
+                .await;
             runs.finalize(&workspace_id, &def.name, &run_id, outcome);
         });
         Ok(run)
@@ -374,11 +356,6 @@ impl TestRuns {
         );
     }
 
-    /// A lifecycle line ("creating environment…") written into the run log.
-    fn append_note(&self, workspace_id: &str, run_id: &str, note: &str) {
-        self.append_output(workspace_id, run_id, &format!("[test-runner] {note}\n"));
-    }
-
     /// Move an active run to its terminal record, persist and notify.
     fn finalize(&self, workspace_id: &str, test: &str, run_id: &str, outcome: RunOutcome) {
         let history = {
@@ -392,7 +369,6 @@ impl TestRuns {
             if let Some(run) = ws.history.iter_mut().find(|r| r.id == run_id) {
                 run.status = outcome.status;
                 run.exit_code = outcome.exit_code;
-                run.env_id = outcome.env_id;
                 run.error = outcome.error;
                 run.finished_at = Some(unix_now());
                 run.duration_ms = Some(active.started.elapsed().as_millis() as u64);
@@ -482,171 +458,6 @@ impl TestRuns {
         let end = run_host_process(
             command,
             Duration::from_secs(def.timeout_secs),
-            cancel_rx,
-            |chunk| self.append_output(workspace_id, run_id, chunk),
-        )
-        .await;
-        match end {
-            ExecEnd::Exit(code) => RunOutcome::exit(code),
-            ExecEnd::Timeout => RunOutcome::timeout(def.timeout_secs),
-            ExecEnd::Cancelled => RunOutcome::cancelled(),
-            ExecEnd::Error(message) => RunOutcome::error(message),
-        }
-    }
-
-    /* ------------------------- environment mode ------------------------- */
-
-    async fn run_env(
-        &self,
-        state: &AppState,
-        workspace_id: &str,
-        def: &TestDef,
-        run_id: &str,
-        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-    ) -> RunOutcome {
-        let cfg = &state.cfg;
-        let Some(env_ref) = &def.environment else {
-            return RunOutcome::error("test has no environment block".into());
-        };
-        let ttl_minutes = env_ref
-            .ttl_minutes
-            .unwrap_or(def.timeout_secs.div_ceil(60) + 15);
-
-        self.append_note(
-            workspace_id,
-            run_id,
-            &format!(
-                "creating environment from template \"{}\"…",
-                env_ref.template
-            ),
-        );
-        let env_token = match crate::env_control::issue_runner_capability(
-            cfg,
-            workspace_id,
-            TEST_RUNNER_AGENT,
-            run_id,
-            &env_ref.template,
-            ttl_minutes,
-        )
-        .await
-        {
-            Ok(token) => token,
-            Err(e) => return RunOutcome::error(format!("environment capability: {e:#}")),
-        };
-
-        let outcome = self
-            .run_env_inner(state, workspace_id, def, run_id, cancel_rx, &env_token)
-            .await;
-
-        // Always tear down: revoking the capability destroys every env it
-        // owns (and their remote-control machines).
-        if let Err(e) = crate::env_control::revoke(cfg, &env_token).await {
-            tracing::warn!(run = run_id, "revoke test env capability: {e:#}");
-        }
-        self.append_note(workspace_id, run_id, "environment destroyed");
-        outcome
-    }
-
-    async fn run_env_inner(
-        &self,
-        state: &AppState,
-        workspace_id: &str,
-        def: &TestDef,
-        run_id: &str,
-        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-        env_token: &str,
-    ) -> RunOutcome {
-        let cfg = &state.cfg;
-        let env_ref = def.environment.as_ref().expect("checked by caller");
-
-        // Create + wait for ready.
-        let overall_deadline = tokio::time::Instant::now() + Duration::from_secs(def.timeout_secs);
-        let (env_id, machine) = match create_env_and_wait(
-            cfg,
-            env_token,
-            &env_ref.template,
-            &format!("test-{}", def.name),
-            cancel_rx,
-        )
-        .await
-        {
-            EnvSetup::Ready { env_id, machine } => (env_id, machine),
-            EnvSetup::Cancelled { env_id } => {
-                let mut outcome = RunOutcome::cancelled();
-                if let Some(env_id) = env_id {
-                    outcome = outcome.with_env(&env_id);
-                }
-                return outcome;
-            }
-            EnvSetup::Failed { env_id, message } => {
-                let mut outcome = RunOutcome::error(message);
-                if let Some(env_id) = env_id {
-                    outcome = outcome.with_env(&env_id);
-                }
-                return outcome;
-            }
-        };
-        self.append_note(
-            workspace_id,
-            run_id,
-            &format!("environment ready (machine {machine})"),
-        );
-
-        // Self-issue a remote-control capability for the env's machine.
-        let rc_token = match crate::remote_control::issue_machine_token(
-            cfg,
-            workspace_id,
-            TEST_RUNNER_AGENT,
-            run_id,
-            &machine,
-        )
-        .await
-        {
-            Ok(token) => token,
-            Err(e) => {
-                return RunOutcome::error(format!("remote-control capability: {e:#}"))
-                    .with_env(&env_id)
-            }
-        };
-        let outcome = self
-            .exec_in_machine(
-                state,
-                workspace_id,
-                def,
-                run_id,
-                cancel_rx,
-                &rc_token,
-                &machine,
-                overall_deadline,
-            )
-            .await;
-        if let Err(e) = crate::remote_control::revoke(cfg, &rc_token).await {
-            tracing::warn!(run = run_id, "revoke test rc capability: {e:#}");
-        }
-        outcome.with_env(&env_id)
-    }
-
-    /// Drive the command through the machine's PTY shell (shared machinery in
-    /// [`exec_script_in_machine`]).
-    #[allow(clippy::too_many_arguments)]
-    async fn exec_in_machine(
-        &self,
-        state: &AppState,
-        workspace_id: &str,
-        def: &TestDef,
-        run_id: &str,
-        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-        rc_token: &str,
-        machine: &str,
-        deadline: tokio::time::Instant,
-    ) -> RunOutcome {
-        let script = env_script(state, workspace_id, def, run_id);
-        let end = exec_script_in_machine(
-            &state.cfg,
-            rc_token,
-            machine,
-            &script,
-            deadline,
             cancel_rx,
             |chunk| self.append_output(workspace_id, run_id, chunk),
         )
@@ -768,208 +579,6 @@ pub(crate) async fn run_host_process(
     end
 }
 
-/// The result of creating an ephemeral environment and waiting for ready.
-pub(crate) enum EnvSetup {
-    Ready {
-        env_id: String,
-        machine: String,
-    },
-    Cancelled {
-        env_id: Option<String>,
-    },
-    Failed {
-        env_id: Option<String>,
-        message: String,
-    },
-}
-
-/// `env.create` from a template under an issued capability token, then poll
-/// `env.status` until the environment is ready (bounded by
-/// [`ENV_CREATE_TIMEOUT`]).
-pub(crate) async fn create_env_and_wait(
-    cfg: &Config,
-    env_token: &str,
-    template: &str,
-    name: &str,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-) -> EnvSetup {
-    let created = match crate::env_control::call_token(
-        cfg,
-        env_token,
-        "env.create",
-        json!({"template": template, "name": name}),
-    )
-    .await
-    {
-        Ok(created) => created,
-        Err(e) => {
-            return EnvSetup::Failed {
-                env_id: None,
-                message: format!("environment create: {e:#}"),
-            }
-        }
-    };
-    let Some(env_id) = created["environment"]["id"].as_str().map(str::to_owned) else {
-        return EnvSetup::Failed {
-            env_id: None,
-            message: "environment create returned no id".into(),
-        };
-    };
-    let create_deadline = tokio::time::Instant::now() + ENV_CREATE_TIMEOUT;
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {},
-            _ = cancel_rx.changed() => return EnvSetup::Cancelled { env_id: Some(env_id) },
-        }
-        if tokio::time::Instant::now() >= create_deadline {
-            return EnvSetup::Failed {
-                env_id: Some(env_id),
-                message: "environment did not become ready in time".into(),
-            };
-        }
-        let status = match crate::env_control::call_token(
-            cfg,
-            env_token,
-            "env.status",
-            json!({"env": env_id}),
-        )
-        .await
-        {
-            Ok(status) => status,
-            Err(e) => {
-                return EnvSetup::Failed {
-                    env_id: Some(env_id),
-                    message: format!("environment status: {e:#}"),
-                }
-            }
-        };
-        let env = &status["environment"];
-        match env["status"].as_str().unwrap_or("") {
-            "ready" => match env["machine"].as_str() {
-                Some(machine) => {
-                    return EnvSetup::Ready {
-                        env_id,
-                        machine: machine.to_owned(),
-                    }
-                }
-                None => {
-                    return EnvSetup::Failed {
-                        env_id: Some(env_id),
-                        message: "ready environment has no machine".into(),
-                    }
-                }
-            },
-            "error" => {
-                return EnvSetup::Failed {
-                    env_id: Some(env_id),
-                    message: format!(
-                        "environment failed: {}",
-                        env["error"].as_str().unwrap_or("unknown error")
-                    ),
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Drive a script through a machine's PTY shell: one `shell.exec` with
-/// `close: true` (the daemon appends an exit marker), polled via cursor-based
-/// `shell.read`. The `[aciddog-exit:N]` marker line is filtered out of the
-/// streamed output.
-pub(crate) async fn exec_script_in_machine(
-    cfg: &Config,
-    rc_token: &str,
-    machine: &str,
-    script: &str,
-    deadline: tokio::time::Instant,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-    mut on_output: impl FnMut(&str),
-) -> ExecEnd {
-    use base64::prelude::*;
-    let shell = match crate::remote_control::call_token(
-        cfg,
-        rc_token,
-        "shell.open",
-        json!({"machine": machine}),
-    )
-    .await
-    {
-        Ok(v) => match v["shell"]["id"].as_str().map(str::to_owned) {
-            Some(shell) => shell,
-            None => return ExecEnd::Error("shell.open returned no id".into()),
-        },
-        Err(e) => return ExecEnd::Error(format!("shell open: {e:#}")),
-    };
-
-    if let Err(e) = crate::remote_control::call_token(
-        cfg,
-        rc_token,
-        "shell.exec",
-        json!({"shell": shell, "command": script, "close": true}),
-    )
-    .await
-    {
-        return ExecEnd::Error(format!("shell exec: {e:#}"));
-    }
-
-    // PTY output is merged and line-ish; buffer partial lines so the
-    // daemon's `[aciddog-exit:N]` marker can be filtered out of the log.
-    let mut cursor = 0u64;
-    let mut linebuf = String::new();
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(300)) => {},
-            _ = cancel_rx.changed() => {
-                let _ = crate::remote_control::call_token(
-                    cfg, rc_token, "shell.close", json!({"shell": shell})).await;
-                return ExecEnd::Cancelled;
-            },
-        }
-        if tokio::time::Instant::now() >= deadline {
-            let _ = crate::remote_control::call_token(
-                cfg,
-                rc_token,
-                "shell.close",
-                json!({"shell": shell}),
-            )
-            .await;
-            return ExecEnd::Timeout;
-        }
-        let v = match crate::remote_control::call_token(
-            cfg,
-            rc_token,
-            "shell.read",
-            json!({"shell": shell, "cursor": cursor}),
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => return ExecEnd::Error(format!("shell read: {e:#}")),
-        };
-        if let Ok(data) = BASE64_STANDARD.decode(v["data"].as_str().unwrap_or("")) {
-            linebuf.push_str(&String::from_utf8_lossy(&data));
-            let mut out = String::new();
-            while let Some(pos) = linebuf.find('\n') {
-                let line: String = linebuf.drain(..=pos).collect();
-                if !line.contains("[aciddog-exit:") {
-                    out.push_str(&line);
-                }
-            }
-            on_output(&out);
-        }
-        cursor = v["cursor"].as_u64().unwrap_or(cursor);
-        if v["shell"]["exited"].as_bool().unwrap_or(false) {
-            if !linebuf.is_empty() && !linebuf.contains("[aciddog-exit:") {
-                let remainder = std::mem::take(&mut linebuf);
-                on_output(&remainder);
-            }
-            let code = v["shell"]["exit_code"].as_i64().map(|c| c as i32);
-            return ExecEnd::Exit(code);
-        }
-    }
-}
-
 /// Resolve a host run's working directory: the repo's main checkout (or the
 /// workspace root), with `dir` joined and confined below it.
 pub(crate) async fn host_cwd(
@@ -1007,58 +616,6 @@ pub(crate) async fn host_cwd(
     Ok(canon)
 }
 
-/// The script run inside an ephemeral environment: exported env pairs +
-/// `ACIDDOG_TEST_*` context (including the repo url so the command can
-/// clone), then the test command.
-fn env_script(state: &AppState, workspace_id: &str, def: &TestDef, run_id: &str) -> String {
-    let mut exports = vec![
-        format!(
-            "export ACIDDOG_TEST_WORKSPACE={}",
-            shell_quote(workspace_id)
-        ),
-        format!("export ACIDDOG_TEST_NAME={}", shell_quote(&def.name)),
-        format!("export ACIDDOG_TEST_RUN={}", shell_quote(run_id)),
-    ];
-    if let Some(repo) = &def.repo {
-        let url = state
-            .sessions
-            .snapshot()
-            .workspaces
-            .iter()
-            .find(|w| w.id == workspace_id)
-            .and_then(|w| {
-                w.repos
-                    .iter()
-                    .find(|r| &r.name == repo)
-                    .map(|r| r.url.clone())
-            });
-        if let Some(url) = url {
-            exports.push(format!(
-                "export ACIDDOG_TEST_REPO_URL={}",
-                shell_quote(&url)
-            ));
-        }
-    }
-    for pair in &def.env {
-        if let Some((key, value)) = pair.split_once('=') {
-            exports.push(format!("export {key}={}", shell_quote(value)));
-        }
-    }
-    format!("{}; {}", exports.join("; "), def.command)
-}
-
-pub(crate) fn shell_quote(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@".contains(&b))
-    {
-        value.into()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
-}
-
 async fn pump(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
@@ -1092,7 +649,6 @@ async fn kill_group(child: &mut tokio::process::Child) {
 struct RunOutcome {
     status: RunStatus,
     exit_code: Option<i32>,
-    env_id: Option<String>,
     error: Option<String>,
 }
 
@@ -1104,7 +660,6 @@ impl RunOutcome {
                 _ => RunStatus::Failed,
             },
             exit_code: code,
-            env_id: None,
             error: None,
         }
     }
@@ -1112,7 +667,6 @@ impl RunOutcome {
         RunOutcome {
             status: RunStatus::Error,
             exit_code: None,
-            env_id: None,
             error: Some(message),
         }
     }
@@ -1120,7 +674,6 @@ impl RunOutcome {
         RunOutcome {
             status: RunStatus::Timeout,
             exit_code: None,
-            env_id: None,
             error: Some(format!("timed out after {secs}s")),
         }
     }
@@ -1128,45 +681,9 @@ impl RunOutcome {
         RunOutcome {
             status: RunStatus::Cancelled,
             exit_code: None,
-            env_id: None,
             error: None,
         }
     }
-    fn with_env(mut self, env_id: &str) -> Self {
-        self.env_id = Some(env_id.to_string());
-        self
-    }
-}
-
-/// Destroy leftover test-runner environments from a previous bridge life.
-/// Active runs die with the bridge, so anything owned by `test-runner` is an
-/// orphan; the env daemon's TTL reaper is the backstop if this fails too.
-pub fn spawn_boot_reconcile(state: AppState) {
-    tokio::spawn(async move {
-        let envs = match crate::env_control::call(&state.cfg, "env.list", json!({})).await {
-            Ok(v) => v["environments"].as_array().cloned().unwrap_or_default(),
-            // The env daemon not running is normal — nothing to clean.
-            Err(_) => return,
-        };
-        for env in envs {
-            let live = matches!(
-                env["status"].as_str().unwrap_or(""),
-                "creating" | "ready" | "error"
-            );
-            if !live || env["owner_agent"].as_str() != Some(TEST_RUNNER_AGENT) {
-                continue;
-            }
-            let Some(id) = env["id"].as_str() else {
-                continue;
-            };
-            tracing::info!(env = id, "destroying orphaned test-runner environment");
-            if let Err(e) =
-                crate::env_control::call(&state.cfg, "env.destroy", json!({"env": id})).await
-            {
-                tracing::warn!(env = id, "orphan env destroy failed: {e:#}");
-            }
-        }
-    });
 }
 
 /* -------------------------------- handlers ------------------------------- */
@@ -1311,14 +828,6 @@ pub async fn def_save_handler(
             )));
         }
     }
-    if let Some(env_ref) = &def.environment {
-        if env_ref.template.trim().is_empty() {
-            return Err(ApiError::bad_request("environment template is required"));
-        }
-        crate::env_control::validate_template(&state.cfg, &env_ref.template)
-            .await
-            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    }
     let prev_name = req.prev_name;
     let workspace_id = req.workspace_id.clone();
     let tests = {
@@ -1378,13 +887,6 @@ mod tests {
         let s = "aé"; // 'é' spans bytes 1..3
         assert_eq!(ceil_char_boundary(s, 2), 3);
         assert_eq!(ceil_char_boundary(s, 5), 3);
-    }
-
-    #[test]
-    fn shell_quote_escapes_awkward_values() {
-        assert_eq!(shell_quote("simple-1.0"), "simple-1.0");
-        assert_eq!(shell_quote("with space"), "'with space'");
-        assert_eq!(shell_quote("it's"), "'it'\\''s'");
     }
 
     #[test]

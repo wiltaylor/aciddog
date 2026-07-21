@@ -6,15 +6,7 @@
 
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from 'solid-js';
 import { Badge, Button } from '@forge/ui';
-import {
-  Box,
-  FlaskConical,
-  GitBranch,
-  Play,
-  Settings as SettingsIcon,
-  Square,
-  X,
-} from 'lucide-solid';
+import { FlaskConical, GitBranch, Play, Settings as SettingsIcon, Square, X } from 'lucide-solid';
 
 import type { SessionStore } from '../../state/session';
 import { formatDuration, testRunBadge, testsStore } from '../../state/tests';
@@ -180,11 +172,6 @@ export default function WorkspaceTests(props: {
                           <GitBranch size={10} /> {def.repo}
                         </Badge>
                       </Show>
-                      <Show when={def.environment}>
-                        <Badge tone="info">
-                          <Box size={10} /> {def.environment!.template}
-                        </Badge>
-                      </Show>
                       <Show when={last()}>
                         {(run) => (
                           <>
@@ -232,11 +219,7 @@ export default function WorkspaceTests(props: {
             <>
               <header class="test-head">
                 <div>
-                  <div class="eyebrow">
-                    {def().environment
-                      ? `environment · ${def().environment!.template}`
-                      : `host · ${def().repo ?? 'workspace root'}`}
-                  </div>
+                  <div class="eyebrow">{`host · ${def().repo ?? 'workspace root'}`}</div>
                   <h2>{def().name}</h2>
                   <p>{def().command}</p>
                 </div>

@@ -179,7 +179,6 @@ export const saveAgentDef = (workspaceId: string, def: AgentDef, prevName?: stri
     vaults: def.vaults,
     disabled_tools: def.disabled_tools ?? [],
     remotes: def.remotes ?? [],
-    ...(def.environments ? { environments: def.environments } : {}),
     pinned: def.pinned,
     task_worktree: def.task_worktree ?? true,
     mailbox: def.mailbox ?? true,
@@ -201,9 +200,6 @@ export const installEndpointSsh = (body: {
   host_key: string;
 }) =>
   post<{ paired: boolean; output_tail: string }>('/api/remote-control/endpoint/install-ssh', body);
-
-export const envCall = <T = unknown>(method: string, params: unknown = {}) =>
-  post<T>('/api/env/call', { method, params });
 
 export const memoryVaults = (workspaceId?: string) =>
   apiGet<{ vaults: MemoryVault[] }>(
@@ -298,7 +294,6 @@ export const saveTestDef = (workspaceId: string, def: TestDef, prevName?: string
     env: def.env ?? [],
     ...(def.repo ? { repo: def.repo } : {}),
     ...(def.dir ? { dir: def.dir } : {}),
-    ...(def.environment ? { environment: def.environment } : {}),
     ...(prevName ? { prev_name: prevName } : {}),
   }).then((r) => r.tests);
 

@@ -65,42 +65,6 @@ async fn call(cfg: &Config, method: &str, params: Value) -> Result<Value> {
     raw_call(cfg, auth.trim(), method, params).await
 }
 
-/// Capability-authenticated call (an issued session token).
-pub(crate) async fn call_token(
-    cfg: &Config,
-    token: &str,
-    method: &str,
-    params: Value,
-) -> Result<Value> {
-    raw_call(cfg, token, method, params).await
-}
-
-/// Self-issue a capability for one machine (the test runner's exec channel
-/// into an ephemeral environment).
-pub(crate) async fn issue_machine_token(
-    cfg: &Config,
-    workspace: &str,
-    agent: &str,
-    instance: &str,
-    machine: &str,
-) -> Result<String> {
-    let value = call(
-        cfg,
-        "session.issue",
-        json!({
-            "workspace": workspace,
-            "agent": agent,
-            "instance": instance,
-            "grants": [{"machine": machine}],
-        }),
-    )
-    .await?;
-    value["token"]
-        .as_str()
-        .map(str::to_owned)
-        .context("session.issue returned no token")
-}
-
 pub async fn issue(
     cfg: &Config,
     workspace: &str,

@@ -177,9 +177,6 @@ pub enum Command {
     /// Subscription accounts (aciddog-subman via the bridge)
     #[command(subcommand)]
     Subman(SubmanCmd),
-    /// Ephemeral environments (env daemon passthrough, admin methods)
-    #[command(subcommand)]
-    Env(EnvCmd),
     /// Remote-control daemon passthrough (admin methods)
     #[command(subcommand)]
     Remote(RemoteCmd),
@@ -415,18 +412,6 @@ pub enum AgentDefCmd {
         /// Remote machine grant by name (repeatable; fine-grained opts via --from-json)
         #[arg(long = "remote")]
         remotes: Vec<String>,
-        /// Environment template grant (repeatable)
-        #[arg(long = "env-template")]
-        env_templates: Vec<String>,
-        /// Allow arbitrary environment specs
-        #[arg(long)]
-        env_arbitrary: bool,
-        /// Max concurrent environments
-        #[arg(long)]
-        env_max: Option<u64>,
-        /// Environment TTL in minutes
-        #[arg(long)]
-        env_ttl: Option<u64>,
         /// Keep one instance always running
         #[arg(long)]
         pinned: bool,
@@ -511,12 +496,6 @@ pub enum TestCmd {
         /// Extra env var K=V (repeatable)
         #[arg(long = "env")]
         env: Vec<String>,
-        /// Run inside an ephemeral environment from this template
-        #[arg(long)]
-        env_template: Option<String>,
-        /// With --env-template: environment TTL in minutes
-        #[arg(long, requires = "env_template")]
-        env_ttl: Option<u64>,
         /// Rename: the definition's previous name
         #[arg(long)]
         rename_from: Option<String>,
@@ -1489,26 +1468,6 @@ pub enum SubmanCmd {
         #[arg(long)]
         key_stdin: bool,
     },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum EnvCmd {
-    /// Call an allowlisted env-daemon admin method
-    Call {
-        method: String,
-        /// JSON params, default {}
-        params: Option<String>,
-    },
-    /// Daemon info
-    Info,
-    /// List environment templates
-    Templates,
-    /// List provider hosts
-    Hosts,
-    /// List live environments
-    List,
-    /// Destroy an environment by id
-    Destroy { env: String },
 }
 
 #[derive(Subcommand, Debug)]

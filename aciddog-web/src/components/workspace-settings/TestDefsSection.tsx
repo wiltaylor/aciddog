@@ -1,8 +1,8 @@
-import { createEffect, createSignal, For, on, onMount, Show } from 'solid-js';
+import { createEffect, createSignal, For, on, Show } from 'solid-js';
 import { FlaskConical, Plus, Trash2 } from 'lucide-solid';
 
 import { Badge, Button, Input } from '@forge/ui';
-import { deleteTestDef, envCall, saveTestDef } from '../../api/client';
+import { deleteTestDef, saveTestDef } from '../../api/client';
 import type { RepoDef, TestDef } from '../../api/types';
 import type { Notify } from '../taskman/notify';
 
@@ -15,8 +15,6 @@ interface TestEditor {
   dir: string;
   // One KEY=VALUE per line.
   env: string;
-  template: string;
-  ttl: string;
 }
 
 const emptyEditor = (): TestEditor => ({
@@ -27,8 +25,6 @@ const emptyEditor = (): TestEditor => ({
   repo: '',
   dir: '',
   env: '',
-  template: '',
-  ttl: '',
 });
 
 // Long-running test suites (workspace.wcl `test` blocks), run from the Tests
@@ -43,8 +39,6 @@ export default function TestDefsSection(props: {
   const [tests, setTests] = createSignal<TestDef[]>(props.tests);
   const [editor, setEditor] = createSignal<TestEditor | null>(null);
   const [saving, setSaving] = createSignal(false);
-  // Env templates for the picker; null = env daemon unreachable (free text).
-  const [templates, setTemplates] = createSignal<string[] | null>([]);
 
   createEffect(
     on(
@@ -53,12 +47,6 @@ export default function TestDefsSection(props: {
     ),
   );
   createEffect(() => setTests(props.tests));
-
-  onMount(() => {
-    void envCall<{ templates: { name: string }[] }>('template.list')
-      .then((r) => setTemplates((r.templates ?? []).map((t) => t.name)))
-      .catch(() => setTemplates(null));
-  });
 
   const openEditor = (def?: TestDef) =>
     setEditor(
@@ -71,8 +59,6 @@ export default function TestDefsSection(props: {
             repo: def.repo ?? '',
             dir: def.dir ?? '',
             env: (def.env ?? []).join('\n'),
-            template: def.environment?.template ?? '',
-            ttl: def.environment?.ttl_minutes != null ? String(def.environment.ttl_minutes) : '',
           }
         : emptyEditor(),
     );
@@ -93,11 +79,6 @@ export default function TestDefsSection(props: {
       props.notify('danger', 'Env entries must be KEY=VALUE, one per line');
       return;
     }
-    const ttl = value.ttl.trim() ? Number.parseInt(value.ttl, 10) : null;
-    if (ttl != null && (!Number.isFinite(ttl) || ttl < 1)) {
-      props.notify('danger', 'Environment TTL must be a positive number of minutes');
-      return;
-    }
     setSaving(true);
     try {
       const next = await saveTestDef(
@@ -109,9 +90,6 @@ export default function TestDefsSection(props: {
           repo: value.repo || null,
           dir: value.dir.trim() || null,
           env,
-          environment: value.template.trim()
-            ? { template: value.template.trim(), ...(ttl != null ? { ttl_minutes: ttl } : {}) }
-            : null,
         },
         value.prevName ?? undefined,
       );
@@ -149,10 +127,7 @@ export default function TestDefsSection(props: {
       <p class="ws-settings-hint">
         On-demand suites (think e2e UI runs) started from the Tests section, not tied to a task. The
         command runs through <code>/bin/sh</code> in the repo&apos;s main checkout — usually a
-        justfile recipe like <code>just e2e</code>. Picking an environment template runs it inside a
-        fresh ephemeral environment instead (the repo URL arrives as{' '}
-        <code>ACIDDOG_TEST_REPO_URL</code> for the command to clone; the environment is destroyed
-        after the run).
+        justfile recipe like <code>just e2e</code>.
       </p>
       <div class="script-def-list">
         <For each={tests()}>
@@ -168,9 +143,6 @@ export default function TestDefsSection(props: {
               <Badge tone="neutral">{def.timeout_secs ?? 3600}s</Badge>
               <Show when={def.repo}>
                 <Badge tone="neutral">{def.repo}</Badge>
-              </Show>
-              <Show when={def.environment}>
-                <Badge tone="info">{def.environment!.template}</Badge>
               </Show>
               <span class="ws-settings-def-actions">
                 <Button size="sm" variant="ghost" onClick={() => openEditor(def)}>
@@ -264,50 +236,6 @@ export default function TestDefsSection(props: {
                 onInput={(event) => setEditor({ ...value(), env: event.currentTarget.value })}
               />
             </label>
-            <div class="script-def-editor-grid">
-              <Show
-                when={templates() !== null}
-                fallback={
-                  <Input
-                    label="Environment template (optional; env daemon offline)"
-                    placeholder="e2e-runner"
-                    value={value().template}
-                    disabled={saving()}
-                    onInput={(event: InputEvent & { currentTarget: HTMLInputElement }) =>
-                      setEditor({ ...value(), template: event.currentTarget.value })
-                    }
-                  />
-                }
-              >
-                <label class="agent-def-field">
-                  <span>Ephemeral environment</span>
-                  <select
-                    class="agent-def-select"
-                    value={value().template}
-                    disabled={saving()}
-                    onInput={(event) =>
-                      setEditor({ ...value(), template: event.currentTarget.value })
-                    }
-                  >
-                    <option value="">run on host</option>
-                    <For each={templates() ?? []}>{(t) => <option value={t}>{t}</option>}</For>
-                  </select>
-                </label>
-              </Show>
-              <Show when={value().template.trim()}>
-                <Input
-                  label="Environment TTL (minutes, optional)"
-                  type="number"
-                  min="1"
-                  placeholder="auto"
-                  value={value().ttl}
-                  disabled={saving()}
-                  onInput={(event: InputEvent & { currentTarget: HTMLInputElement }) =>
-                    setEditor({ ...value(), ttl: event.currentTarget.value })
-                  }
-                />
-              </Show>
-            </div>
             <div class="agent-def-editor-actions">
               <Button
                 size="sm"
