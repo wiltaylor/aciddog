@@ -26,7 +26,6 @@ function workspace(overrides: Partial<Workspace> = {}): Workspace {
     repos: [{ name: 'app', url: 'https://example.com/app.git' }],
     packages: [],
     tests: [],
-    benchmarks: [],
     crons: [],
     leaders: [],
     ...overrides,

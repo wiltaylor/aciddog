@@ -114,7 +114,7 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 /// A time-ordered, collision-free run id with the given prefix (`tr` for
-/// test runs, `br` for benchmark runs).
+/// test runs).
 pub(crate) fn new_run_id(prefix: &str) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -660,10 +660,9 @@ impl TestRuns {
     }
 }
 
-/* ------------------ shared execution machinery (tests + benchmarks) ------- */
+/* ------------------------ execution machinery ---------------------------- */
 
-/// How a generic command execution ended. Shared by the test runner and the
-/// benchmark runner, which map it onto their own outcome types.
+/// How a generic command execution ended.
 pub(crate) enum ExecEnd {
     Exit(Option<i32>),
     Timeout,

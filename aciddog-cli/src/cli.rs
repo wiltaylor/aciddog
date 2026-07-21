@@ -138,10 +138,6 @@ pub enum Command {
     /// Workspace test suites (define/run/follow)
     #[command(subcommand)]
     Test(TestCmd),
-    /// Workspace model benchmarks (case-by-case runs against local models or
-    /// subscriptions)
-    #[command(subcommand)]
-    Bench(BenchCmd),
     /// Workspace cron jobs (scheduled scripts, mail or tickets)
     #[command(subcommand)]
     Cron(CronCmd),
@@ -557,95 +553,6 @@ pub enum TestCmd {
         /// Filter to one test definition
         #[arg(long)]
         test: Option<String>,
-    },
-    /// Read a run's output from a byte cursor
-    Output {
-        run_id: String,
-        #[command(flatten)]
-        ws: WsOpt,
-        #[arg(long, default_value_t = 0)]
-        cursor: u64,
-        /// Keep polling until the run finishes
-        #[arg(long)]
-        follow: bool,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-#[allow(clippy::large_enum_variant)]
-pub enum BenchCmd {
-    /// List benchmark definitions
-    List {
-        #[command(flatten)]
-        ws: WsOpt,
-    },
-    /// Create or update a benchmark definition
-    Save {
-        name: String,
-        #[command(flatten)]
-        ws: WsOpt,
-        /// Shell command run once per case (/bin/sh -c)
-        #[arg(long)]
-        command: String,
-        /// Run in this workspace repo's main checkout
-        #[arg(long)]
-        repo: Option<String>,
-        /// Subdirectory below the checkout
-        #[arg(long)]
-        dir: Option<String>,
-        /// Per-case timeout in seconds
-        #[arg(long, default_value_t = 600)]
-        timeout_secs: u64,
-        /// Extra env var K=V exported for every case (repeatable)
-        #[arg(long = "env")]
-        env: Vec<String>,
-        /// Run each case inside an ephemeral environment from this template
-        #[arg(long)]
-        env_template: Option<String>,
-        /// With --env-template: environment TTL in minutes
-        #[arg(long, requires = "env_template")]
-        env_ttl: Option<u64>,
-        /// Baseline case name (repeatable; no model, no subscription)
-        #[arg(long = "case")]
-        cases: Vec<String>,
-        /// Full case list as a JSON array (inline / @file / -), each item
-        /// {name, model?: {target, model, runner, port?, options?: ["K=V"]},
-        /// subscription?, env?: ["K=V"]} — combined with --case entries
-        #[arg(long)]
-        cases_json: Option<String>,
-        /// Rename: the definition's previous name
-        #[arg(long)]
-        rename_from: Option<String>,
-    },
-    /// Delete a benchmark definition
-    Rm {
-        name: String,
-        #[command(flatten)]
-        ws: WsOpt,
-    },
-    /// Start a run (409 while one is already running); --follow streams output
-    Run {
-        /// Benchmark definition name
-        benchmark: String,
-        #[command(flatten)]
-        ws: WsOpt,
-        /// Poll output until the run finishes; exit reflects the run status
-        #[arg(long)]
-        follow: bool,
-    },
-    /// Cancel a run (remaining cases are marked cancelled)
-    Cancel {
-        run_id: String,
-        #[command(flatten)]
-        ws: WsOpt,
-    },
-    /// List runs (newest first) with per-case results
-    Runs {
-        #[command(flatten)]
-        ws: WsOpt,
-        /// Filter to one benchmark definition
-        #[arg(long)]
-        benchmark: Option<String>,
     },
     /// Read a run's output from a byte cursor
     Output {

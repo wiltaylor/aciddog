@@ -51,8 +51,6 @@ pub struct AppState {
     pub script_runs: Arc<tokio::sync::Mutex<HashSet<String>>>,
     /// Workspace test runs: live buffers + persisted history.
     pub tests: crate::testrunner::TestRuns,
-    /// Workspace benchmark runs: live buffers + persisted history.
-    pub benchmarks: crate::benchmark::BenchRuns,
     /// Cron scheduler bookkeeping (running flags + fire anchors).
     pub crons: crate::cron::CronRuntime,
     /// Serializes UI-owned aciddog-run harness-default writes.
@@ -168,24 +166,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/test/cancel", post(crate::testrunner::cancel_handler))
         .route("/api/test/runs", get(crate::testrunner::runs_handler))
         .route("/api/test/output", get(crate::testrunner::output_handler))
-        .route(
-            "/api/workspace/benchmark_def/save",
-            post(crate::benchmark::def_save_handler),
-        )
-        .route(
-            "/api/workspace/benchmark_def/delete",
-            post(crate::benchmark::def_delete_handler),
-        )
-        .route("/api/benchmark/run", post(crate::benchmark::run_handler))
-        .route(
-            "/api/benchmark/cancel",
-            post(crate::benchmark::cancel_handler),
-        )
-        .route("/api/benchmark/runs", get(crate::benchmark::runs_handler))
-        .route(
-            "/api/benchmark/output",
-            get(crate::benchmark::output_handler),
-        )
         .route(
             "/api/workspace/package/add",
             post(crate::pkg_sync::package_add_handler),

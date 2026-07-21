@@ -10,8 +10,6 @@ import type {
   AgentDef,
   MemoryVault,
   AvailablePackage,
-  BenchRun,
-  BenchmarkDef,
   BridgeState,
   ChatLogManifest,
   ChatLogRecord,
@@ -336,60 +334,6 @@ export interface TestOutputChunk {
 
 export const testOutput = (workspace: string, run: string, cursor = 0) =>
   apiGet<TestOutputChunk>('/api/test/output', { workspace, run, cursor: String(cursor) });
-
-// --- Benchmarks (workspace `benchmark` blocks + /api/benchmark/*) -----------
-// Definitions ride on the state snapshot (Workspace.benchmarks); runs live in
-// the bridge's run store. Live updates: `benchmark_changed` (status
-// transitions, case-tagged) and `benchmark_output` (cursor-based output
-// chunks) bus events.
-
-export const saveBenchmarkDef = (workspaceId: string, def: BenchmarkDef, prevName?: string) =>
-  post<{ benchmarks: BenchmarkDef[] }>('/api/workspace/benchmark_def/save', {
-    workspace_id: workspaceId,
-    name: def.name,
-    command: def.command,
-    timeout_secs: def.timeout_secs ?? 600,
-    env: def.env ?? [],
-    cases: def.cases,
-    ...(def.repo ? { repo: def.repo } : {}),
-    ...(def.dir ? { dir: def.dir } : {}),
-    ...(def.environment ? { environment: def.environment } : {}),
-    ...(prevName ? { prev_name: prevName } : {}),
-  }).then((r) => r.benchmarks);
-
-export const deleteBenchmarkDef = (workspaceId: string, name: string) =>
-  post<{ benchmarks: BenchmarkDef[] }>('/api/workspace/benchmark_def/delete', {
-    workspace_id: workspaceId,
-    name,
-  }).then((r) => r.benchmarks);
-
-export const benchRun = (workspaceId: string, benchmark: string) =>
-  post<{ run: BenchRun }>('/api/benchmark/run', {
-    workspace_id: workspaceId,
-    benchmark,
-  }).then((r) => r.run);
-
-export const benchCancel = (workspaceId: string, runId: string) =>
-  post<{ run: BenchRun }>('/api/benchmark/cancel', {
-    workspace_id: workspaceId,
-    run_id: runId,
-  }).then((r) => r.run);
-
-export const benchRuns = (workspace: string, benchmark?: string) =>
-  apiGet<{ runs: BenchRun[] }>('/api/benchmark/runs', {
-    workspace,
-    ...(benchmark ? { benchmark } : {}),
-  }).then((r) => r.runs ?? []);
-
-export interface BenchOutputChunk {
-  data: string;
-  cursor: number;
-  done: boolean;
-  status: BenchRun['status'];
-}
-
-export const benchOutput = (workspace: string, run: string, cursor = 0) =>
-  apiGet<BenchOutputChunk>('/api/benchmark/output', { workspace, run, cursor: String(cursor) });
 
 // Where a headless agent instance runs: a repo's main checkout, an existing
 // worktree, or a new worktree created on the fly (branch off the default).

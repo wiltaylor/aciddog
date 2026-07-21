@@ -114,28 +114,6 @@ body {
 .test-log-trimmed { color: var(--fg-3); font-style: italic; }
 @media (max-width: 720px) { .tests-page { grid-template-columns: 1fr; overflow-y: auto; } .tests-index { max-height: 40vh; border-right: 0; border-bottom: 1px solid var(--border); } .tests-detail { min-height: 55vh; } }
 
-/* ----- benchmarks (workspace benchmark runner) --------------------------- */
-/* Shares the tests two-pane reader classes; the bits below are the per-case
-   results list (status row + expandable output/metrics). */
-.bench-cases { flex: 0 0 auto; display: flex; flex-direction: column; gap: 4px; margin: 12px 24px 0; max-height: 40%; overflow-y: auto; }
-.bench-case { border: 1px solid var(--border); border-radius: 3px; background: var(--bg-1); }
-.bench-case-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 10px; border: 0; color: var(--fg-1); background: transparent; font: 11px var(--font-mono); text-align: left; cursor: pointer; }
-.bench-case-row:hover, .bench-case-row.is-open { background: var(--bg-2); }
-.bench-case-row strong { font-size: 12px; font-weight: 600; }
-.bench-case-meta { flex: 0 0 auto; color: var(--fg-3); font: 10px var(--font-mono); }
-.bench-case-metrics { min-width: 0; flex: 1; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
-.bench-metric { color: var(--fg-3); font: 10px var(--font-mono); white-space: nowrap; }
-.bench-metric b { color: var(--fg-1); font-weight: 600; }
-.bench-case-detail { border-top: 1px solid var(--border); }
-.bench-case-detail .test-run-error { margin: 8px 10px 0; }
-.bench-case-output { margin: 8px 10px 10px; padding: 8px; max-height: 200px; overflow: auto; border: 1px solid var(--border); border-radius: 3px; color: var(--fg-2); background: var(--bg-0); font: 10px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-
-/* Case sub-editors in workspace settings (Benchmarks section). */
-.bench-case-editors { display: flex; flex-direction: column; gap: 8px; }
-.bench-case-editors-head { display: flex; align-items: center; justify-content: space-between; color: var(--fg-2); font-size: 12px; font-weight: 600; }
-.bench-case-editor { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-1); }
-.bench-case-editor-actions { display: flex; justify-content: flex-end; }
-
 #root {
   height: 100vh;
   overflow: hidden;

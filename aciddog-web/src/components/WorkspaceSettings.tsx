@@ -6,7 +6,6 @@ import {
   Clock,
   Columns3,
   FlaskConical,
-  Gauge,
   GitBranch,
   ScrollText,
   SlidersHorizontal,
@@ -18,7 +17,6 @@ import {
 import type { SessionStore } from '../state/session';
 import WorkspacePackagesSection from './WorkspacePackagesSection';
 import AgentDefsSection from './workspace-settings/AgentDefsSection';
-import BenchmarkDefsSection from './workspace-settings/BenchmarkDefsSection';
 import BoardsSection from './workspace-settings/BoardsSection';
 import ChatLogsSection from './workspace-settings/ChatLogsSection';
 import ColumnsSection from './workspace-settings/ColumnsSection';
@@ -45,7 +43,6 @@ export type WorkspaceSettingsPage =
   | 'agents'
   | 'scripts'
   | 'tests'
-  | 'benchmarks'
   | 'crons'
   | 'chatlogs';
 
@@ -97,7 +94,6 @@ export default function WorkspaceSettings(props: {
               {nav('vaults', 'Vaults', Brain)}
               <div class="eyebrow">Automation</div>
               {nav('tests', 'Tests', FlaskConical)}
-              {nav('benchmarks', 'Benchmarks', Gauge)}
               {nav('crons', 'Cron jobs', Clock)}
               <div class="eyebrow">Archive</div>
               {nav('chatlogs', 'Chat logs', ScrollText)}
@@ -141,14 +137,6 @@ export default function WorkspaceSettings(props: {
                   workspaceId={w().id}
                   repos={w().repos}
                   tests={w().tests}
-                  notify={notify}
-                />
-              </Show>
-              <Show when={props.page === 'benchmarks'}>
-                <BenchmarkDefsSection
-                  workspaceId={w().id}
-                  repos={w().repos}
-                  benchmarks={w().benchmarks}
                   notify={notify}
                 />
               </Show>

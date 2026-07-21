@@ -97,18 +97,6 @@ aciddog test save e2e -w "$WS" --command "just test" --repo proj
 aciddog test run e2e -w "$WS" --follow         # streams output; exit 0 iff passed
 ```
 
-Benchmarks (compare local model configs/subscriptions; cases run
-sequentially, model cases deploy via aciddog-model and are destroyed after —
-the command reports metrics by printing `ACIDDOG_BENCH_RESULT {json}` lines):
-
-```sh
-aciddog bench save models -w "$WS" --command "python bench.py" \
-  --cases-json '[{"name":"qwen","model":{"target":"dgx","model":"qwen2.5-7b","runner":"vllm"}},
-                 {"name":"cloud","subscription":"claude/work"}]'
-aciddog bench run models -w "$WS" --follow     # exit 0 iff every case passed
-aciddog bench runs -w "$WS" --json             # per-case status + metrics
-```
-
 Cron jobs (scheduled scripts/mail/tickets; defined in workspace settings or
 as `cron` blocks in workspace.wcl — create via `api POST
 /api/workspace/cron_def/save`, see `reference/routes.md`):
