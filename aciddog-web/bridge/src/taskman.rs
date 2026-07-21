@@ -1126,14 +1126,72 @@ pub async fn attachment_remove_handler(
     proxy(&state, "task.attachment.remove", params).await
 }
 
+/// Send mail as the user. Body: `{to, body, subject?, task?, attachments?:
+/// [{name, mime?, data_base64}]}` — the daemon owns attachment validation
+/// (name charset, size cap, per-message count).
 pub async fn mail_send_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut params = pick(&body, &["to", "body", "task"]);
+    let mut params = pick(&body, &["to", "body", "subject", "task"]);
+    let entries = body
+        .get("attachments")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty());
+    if let Some(entries) = entries {
+        let mut attachments = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::bad_request("attachment missing name"))?;
+            let data = entry
+                .get("data_base64")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::bad_request("attachment missing data_base64"))?;
+            let mut att = json!({"name": name, "data": strip_data_url(data)});
+            if let Some(mime) = entry.get("mime").and_then(Value::as_str) {
+                att["mime"] = json!(mime);
+            }
+            attachments.push(att);
+        }
+        params["attachments"] = json!(attachments);
+    }
     params["from"] = json!("user");
     proxy(&state, "mail.send", params).await
+}
+
+/// File user-inbox messages out of the main view. Body: `{ids}`.
+pub async fn mail_archive_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    proxy(&state, "mail.archive", pick(&body, &["ids"])).await
+}
+
+pub async fn mail_unarchive_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    proxy(&state, "mail.unarchive", pick(&body, &["ids"])).await
+}
+
+/// Fetch a mail attachment's metadata and base64 payload. Body:
+/// `{message, file}` (`file` = attachment id or name).
+pub async fn mail_attachment_get_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    proxy(
+        &state,
+        "mail.attachment.get",
+        pick(&body, &["message", "file"]),
+    )
+    .await
 }
 
 /* ------------------------------- chat ----------------------------------- */

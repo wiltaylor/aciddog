@@ -189,8 +189,8 @@ independent.
 - **Persistent home:** the `overseer` user's home (`/home/overseer`) is a named
   volume, so your files and agent configs survive restarts. (Pane layout is
   in-memory and resets with the container.)
-- **Tooling:** `git`, `gh`, `ripgrep` (`rg`), `node`/`npm`, `uv`, `just`, `go`,
-  `rust`/`cargo`, `starship`, and `fastfetch` are installed for real work.
+- **Tooling:** `git`, `gh`, `ripgrep` (`rg`), `node`/`npm`, `bun`, `uv`, `just`,
+  `go`, `rust`/`cargo`, `starship`, and `fastfetch` are installed for real work.
 - **AI harnesses:** set `HARNESS_*` env vars in `docker-compose.yml`
   (`HARNESS_CLAUDE_CODE: "1"`, `HARNESS_CODEX`, `HARNESS_COPILOT`,
   `HARNESS_PI`, `HARNESS_OMP`, or `HARNESS_EXTRA_NPM` for

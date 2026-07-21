@@ -471,8 +471,24 @@ pub fn router(state: AppState) -> Router {
             "/api/task/agent/remove",
             post(taskman::agent_remove_handler),
         )
-        .route("/api/task/mailbox/send", post(taskman::mail_send_handler))
+        .route(
+            "/api/task/mailbox/send",
+            // Mail may carry inline file attachments.
+            post(taskman::mail_send_handler).layer(DefaultBodyLimit::max(IMAGE_BODY_LIMIT)),
+        )
         .route("/api/task/mailbox/ack", post(taskman::mail_ack_handler))
+        .route(
+            "/api/task/mailbox/archive",
+            post(taskman::mail_archive_handler),
+        )
+        .route(
+            "/api/task/mailbox/unarchive",
+            post(taskman::mail_unarchive_handler),
+        )
+        .route(
+            "/api/task/mailbox/attachment/get",
+            post(taskman::mail_attachment_get_handler),
+        )
         .route("/api/task/chats", get(taskman::chats_handler))
         .route("/api/task/chat", get(taskman::chat_get_handler))
         .route("/api/task/chat/create", post(taskman::chat_create_handler))

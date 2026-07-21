@@ -52,26 +52,33 @@ interface CacheEntry {
 }
 
 export interface AttachmentCache {
-  blobFor(taskId: string, att: TaskAttachment): Promise<Blob>;
-  urlFor(taskId: string, att: TaskAttachment): Promise<string>;
-  textFor(taskId: string, att: TaskAttachment): Promise<string>;
+  blobFor(ownerId: string, att: TaskAttachment): Promise<Blob>;
+  urlFor(ownerId: string, att: TaskAttachment): Promise<string>;
+  textFor(ownerId: string, att: TaskAttachment): Promise<string>;
   invalidate(attId: string): void;
   dispose(): void;
 }
 
-export function createAttachmentCache(): AttachmentCache {
+// The owner id is a task id by default; mail passes a message id together
+// with a fetcher hitting the mailbox attachment route.
+export function createAttachmentCache(
+  fetch: (
+    ownerId: string,
+    file: string,
+  ) => Promise<{ attachment: TaskAttachment; data: string }> = taskAttachmentGet,
+): AttachmentCache {
   const entries = new Map<string, CacheEntry>();
 
   const evict = (entry: CacheEntry | undefined) => {
     if (entry?.url) URL.revokeObjectURL(entry.url);
   };
 
-  const load = async (taskId: string, att: TaskAttachment): Promise<CacheEntry> => {
+  const load = async (ownerId: string, att: TaskAttachment): Promise<CacheEntry> => {
     const key = `${att.id}:${att.updated_at}`;
     const cached = entries.get(att.id);
     if (cached && cached.key === key) return cached;
     evict(cached);
-    const res = await taskAttachmentGet(taskId, att.id);
+    const res = await fetch(ownerId, att.id);
     const entry: CacheEntry = { key, blob: base64ToBlob(res.data, res.attachment.mime) };
     entries.set(att.id, entry);
     return entry;

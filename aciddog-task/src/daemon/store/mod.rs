@@ -28,6 +28,7 @@ use migrate::{STATE_VERSION, migrate};
 pub use agents::{RegisterAgentForTaskParams, RegisterAgentParams};
 pub use attachments::{MAX_ATTACHMENT_BYTES, NewAttachment};
 pub use columns::{CreateColumnParams, UpdateColumnParams};
+pub use mail::NewMessage;
 pub use tasks::CreateTaskParams;
 
 /// The entire persisted document. One file, one atomic write per mutation:

@@ -345,11 +345,31 @@ pub struct Message {
     pub to: String,
     #[serde(default)]
     pub task: Option<String>,
+    /// Email-style subject; readers fall back to a body preview when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
     pub body: String,
+    /// Files carried by this message; blobs live at
+    /// `attachments/<message-id>/<attachment-id>` beside `state.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     pub sent_at: String,
     /// Unread while `None`.
     #[serde(default)]
     pub acked_at: Option<String>,
+    /// Filed out of the inbox view while `Some`. Archiving implies ack.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+}
+
+pub fn validate_subject(subject: &str) -> Result<(), String> {
+    let ok = !subject.trim().is_empty()
+        && subject.len() <= 200
+        && subject.chars().all(|c| !c.is_control());
+    if !ok {
+        return Err("subject must be 1-200 chars with no control characters".into());
+    }
+    Ok(())
 }
 
 pub fn now_iso() -> String {
@@ -639,6 +659,38 @@ mod tests {
         assert_eq!(v["kind"], "file");
         assert_eq!(v["id"], "f-1");
         assert_eq!(v["name"], "diagram.png");
+
+        let msg = Message {
+            id: "m-1".into(),
+            from: ACTOR_USER.into(),
+            to: "a-1".into(),
+            task: None,
+            subject: None,
+            body: "hi".into(),
+            attachments: vec![],
+            sent_at: now_iso(),
+            acked_at: None,
+            archived_at: None,
+        };
+        let v = serde_json::to_value(&msg).unwrap();
+        // Optional email fields are omitted, not null, when unset.
+        assert!(v.get("subject").is_none());
+        assert!(v.get("attachments").is_none());
+        assert!(v.get("archived_at").is_none());
+        // Old on-disk messages (no new fields) still deserialize.
+        let old: Message = serde_json::from_str(
+            r#"{"id":"m-2","from":"user","to":"a-1","body":"x","sent_at":"t"}"#,
+        )
+        .unwrap();
+        assert!(old.subject.is_none() && old.attachments.is_empty() && old.archived_at.is_none());
+    }
+
+    #[test]
+    fn subject_validation() {
+        assert!(validate_subject("Build failed on main").is_ok());
+        for bad in ["", "  ", "a\nb", &"x".repeat(201)] {
+            assert!(validate_subject(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

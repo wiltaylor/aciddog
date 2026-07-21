@@ -444,7 +444,12 @@ function Dashboard() {
               />
             </Show>
             <Show when={workspaceView() === 'mail'}>
-              <WorkspaceMail />
+              <WorkspaceMail
+                onOpenTask={(taskId) => {
+                  selectView('board');
+                  void taskman.openTask(taskId);
+                }}
+              />
             </Show>
             <Show when={workspaceView() === 'chats'}>
               <WorkspaceChats />

@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use predicates::prelude::PredicateBooleanExt;
 use serde_json::{Value, json};
 
 struct Daemon {
@@ -181,6 +184,36 @@ fn board_crud_and_mail() {
             .unwrap()
             .is_empty()
     );
+
+    // Email-style extras: subject + attachment on send, fetch, archive.
+    let sent = d.rpc(
+        "mail.send",
+        json!({
+            "to": "user", "from": agent["id"], "body": "see the log",
+            "subject": "Build failed",
+            "attachments": [{"name": "build.log", "data": BASE64_STANDARD.encode(b"boom")}],
+        }),
+    )["message"]
+        .clone();
+    assert_eq!(sent["subject"], "Build failed");
+    assert_eq!(sent["attachments"][0]["name"], "build.log");
+    let fetched = d.rpc(
+        "mail.attachment.get",
+        json!({"message": sent["id"], "file": "build.log"}),
+    );
+    assert_eq!(
+        BASE64_STANDARD
+            .decode(fetched["data"].as_str().unwrap())
+            .unwrap(),
+        b"boom"
+    );
+    // Archiving implies ack: the user's unread count drops without mail.ack.
+    d.rpc("mail.archive", json!({"ids": [sent["id"]]}));
+    let unread = d.rpc("mail.unread", json!({}));
+    assert!(unread["counts"]["user"].is_null(), "{unread}");
+    let listed = d.rpc("mail.list", json!({"mailbox": "user"}));
+    assert!(listed["messages"][0]["archived_at"].is_string());
+    d.rpc("mail.unarchive", json!({"ids": [sent["id"]]}));
 
     // Deregister flips the agent offline but keeps it.
     d.rpc("agent.deregister", json!({"id": "dev"}));
@@ -457,6 +490,47 @@ fn cli_end_to_end() {
         .assert()
         .success()
         .stdout(predicates::str::contains("ping"));
+
+    // Subject + attachment travel through send; `mail get` fetches the file
+    // (text prints to stdout); archived mail leaves the default inbox view.
+    let attach_path = d.tmp.path().join("report.txt");
+    std::fs::write(&attach_path, "all green").unwrap();
+    d.cli()
+        .env("ACIDDOG_TASK_AGENT", agent_id)
+        .args(["mail", "send", "user", "details attached"])
+        .args(["--subject", "Nightly report"])
+        .arg("--attach")
+        .arg(&attach_path)
+        .assert()
+        .success();
+    let user_mail = d.rpc("mail.list", json!({"mailbox": "user"}));
+    let mail_id = user_mail["messages"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(user_mail["messages"][0]["subject"], "Nightly report");
+    d.cli()
+        .args(["mail", "get", &mail_id, "report.txt"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("all green"));
+    d.cli()
+        .args(["mail", "inbox"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Nightly report"));
+    d.cli()
+        .args(["mail", "archive", &mail_id])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("archived 1"));
+    d.cli()
+        .args(["mail", "inbox"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Nightly report").not());
+    d.cli()
+        .args(["mail", "inbox", "--archived"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Nightly report"));
 
     // Blocking and questions: asking blocks the card; task show points at
     // the pending questions.

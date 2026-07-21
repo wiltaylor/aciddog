@@ -3528,10 +3528,10 @@ body.pane-dragging .pane-frame-head {
   gap: 6px 14px;
 }
 
-/* Mailboxes: box list left, thread right. */
+/* Mail as an email client: mailbox rail, message list, reading pane. */
 .mail-layout {
   display: grid;
-  grid-template-columns: 200px 1fr;
+  grid-template-columns: 200px minmax(280px, 360px) 1fr;
   gap: var(--sp-4);
   min-height: 320px;
 }
@@ -3568,66 +3568,234 @@ body.pane-dragging .pane-frame-head {
 .mail-box.is-archived { opacity: .68; }
 .mail-box-presence { width: 6px; height: 6px; border-radius: 50%; background: var(--fg-3); }
 .mail-box-presence.is-online { background: var(--success, #48b176); box-shadow: 0 0 0 2px color-mix(in srgb, var(--success, #48b176) 15%, transparent); }
-.mail-thread-wrap {
+/* Middle column: the message list. */
+.mail-msglist {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md, 8px);
+  background: var(--bg-1);
+  overflow-y: auto;
+  max-height: calc(100vh - 180px);
+}
+.mail-msglist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  background: var(--bg-1);
+  z-index: 1;
+}
+.mail-msglist-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-0);
+}
+.mail-tabs {
+  display: flex;
+  gap: 2px;
+}
+.mail-tab {
+  font: inherit;
+  font-size: 12px;
+  color: var(--fg-2);
+  background: none;
+  border: none;
+  border-radius: 6px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+.mail-tab:hover {
+  background: var(--bg-2);
+  color: var(--fg-1);
+}
+.mail-tab.is-active {
+  background: var(--bg-2);
+  color: var(--fg-0);
+  font-weight: 600;
+}
+.mail-msglist-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  color: var(--fg-2);
+}
+.mail-msglist-item:hover {
+  background: var(--bg-2);
+}
+.mail-msglist-item.is-active {
+  background: var(--bg-2);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.mail-msglist-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.mail-msglist-from {
+  font-size: 12px;
+  color: var(--fg-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mail-msglist-date {
+  font-size: 10px;
+  color: var(--fg-3);
+  flex-shrink: 0;
+}
+.mail-msglist-subject {
+  font-size: 13px;
+  color: var(--fg-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mail-msglist-item.is-unread .mail-msglist-from,
+.mail-msglist-item.is-unread .mail-msglist-subject {
+  font-weight: 600;
+  color: var(--fg-0);
+}
+.mail-msglist-bottom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--fg-3);
+}
+.mail-msglist-snippet {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mail-msglist-task {
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+/* Right column: the reading pane. */
+.mail-read {
   display: flex;
   flex-direction: column;
   min-width: 0;
   gap: var(--sp-3);
+  overflow-y: auto;
+  max-height: calc(100vh - 180px);
 }
-.mail-thread {
+.mail-read-head {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  overflow-y: auto;
-  max-height: calc(100vh - 280px);
+  gap: 4px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
 }
-.mail-msg {
-  max-width: 85%;
-  align-self: flex-start;
-  background: var(--bg-1);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 8px 10px;
+.mail-read-subject {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg-0);
 }
-.mail-msg.is-user {
-  align-self: flex-end;
-  background: var(--bg-2);
-}
-.mail-msg-head {
+.mail-read-meta {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   font-size: 11px;
   color: var(--fg-2);
-  margin-bottom: 4px;
 }
-.mail-msg-from {
+.mail-read-actors {
   font-weight: 600;
   color: var(--fg-1);
 }
-.mail-msg-body {
-  font-size: 13px;
-  white-space: pre-wrap;
-}
-.mail-compose {
-  display: flex;
-  gap: 8px;
-}
-.mail-compose-input {
+.mail-read-spacer {
   flex: 1;
-  min-width: 0;
-  height: 32px;
+}
+.mail-read-taskchip {
+  font-size: 11px;
+  color: var(--accent);
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 1px 6px;
+  cursor: pointer;
+}
+.mail-read-taskchip:hover {
+  border-color: var(--accent);
+}
+.mail-read-body {
+  font-size: 13px;
+  color: var(--fg-1);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mail-read-attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+/* Compose modal. */
+.mail-compose-modal {
+  width: min(560px, calc(100vw - 32px));
+}
+.mail-compose-body {
   font: inherit;
   font-size: 13px;
   color: var(--fg-0);
   background: var(--bg-0);
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 0 10px;
+  padding: 8px 10px;
+  resize: vertical;
+  min-height: 96px;
 }
-.mail-compose-input:focus {
+.mail-compose-body:focus {
   outline: none;
   border-color: var(--accent);
+}
+.mail-compose-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mail-compose-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--fg-1);
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 8px;
+}
+.mail-compose-file .col-mono {
+  font-size: 10px;
+  color: var(--fg-3);
+}
+.mail-compose-file button {
+  display: inline-flex;
+  align-items: center;
+  background: none;
+  border: none;
+  color: var(--fg-3);
+  cursor: pointer;
+  padding: 0;
+}
+.mail-compose-file button:hover {
+  color: var(--danger, #d06467);
 }
 
 /* Workspace chats: multi-agent chat sessions (reuses the mail layout). */
@@ -4152,6 +4320,10 @@ body.pane-dragging .pane-frame-head {
   .mail-list {
     flex-direction: row;
     flex-wrap: wrap;
+  }
+  .mail-msglist,
+  .mail-read {
+    max-height: none;
   }
   .board-page,
   .mail-page {

@@ -680,13 +680,26 @@ fn format_mail_prompt(messages: &[Value]) -> String {
             .as_str()
             .map(|t| format!(" (re task {t})"))
             .unwrap_or_default();
+        let subject = m["subject"]
+            .as_str()
+            .map(|s| format!(" [{s}]"))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "- from {} at {}{}: {}\n",
+            "- from {} at {}{}{}: {}\n",
             m["from"].as_str().unwrap_or("?"),
             m["sent_at"].as_str().unwrap_or("?"),
             re_task,
+            subject,
             m["body"].as_str().unwrap_or(""),
         ));
+        if let Some(atts) = m["attachments"].as_array().filter(|a| !a.is_empty()) {
+            let names: Vec<&str> = atts.iter().filter_map(|a| a["name"].as_str()).collect();
+            out.push_str(&format!(
+                "  attachments: {} — fetch with `aciddog-task mail get {} <name>`\n",
+                names.join(", "),
+                m["id"].as_str().unwrap_or("?"),
+            ));
+        }
     }
     out.push_str(
         "\nHandle these messages now. To reply, run `aciddog-task mail send <recipient> \

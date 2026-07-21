@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { allowedTransitions, createTaskmanStore, doneColumnId, taskAgentBadge } from './taskman';
+import {
+  allowedTransitions,
+  createTaskmanStore,
+  doneColumnId,
+  mailGroupsFor,
+  taskAgentBadge,
+} from './taskman';
 import type { TaskAgent, TaskColumn } from '../api/types';
 
 const col = (id: string, order = 0, transitions: string[] | null = null): TaskColumn => ({
@@ -52,6 +58,73 @@ describe('taskAgentBadge', () => {
     });
     expect(taskAgentBadge(agent({ run_state: 'blocked' })).tone).toBe('warning');
     expect(taskAgentBadge(agent({})).label).toBe('online');
+  });
+});
+
+describe('mailGroupsFor', () => {
+  const agent = (over: Partial<TaskAgent>): TaskAgent => ({
+    id: 'a-1',
+    name: 'dev',
+    status: 'offline',
+    registered_at: '2026-01-01T00:00:00Z',
+    last_seen_at: 't',
+    ...over,
+  });
+
+  it('bundles session agents under their definition mailbox', () => {
+    const groups = mailGroupsFor(
+      [
+        agent({ id: 'a-def', name: 'dev', mailbox_status: 'active' }),
+        agent({ id: 'a-s1', name: 'dev-t1', definition: 'dev', status: 'online' }),
+        agent({ id: 'a-s2', name: 'dev-t2', definition: 'dev' }),
+      ],
+      { 'a-def': 1, 'a-s1': 2 },
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({
+      id: 'a-def',
+      name: 'dev',
+      unread: 3,
+      online: true,
+      archived: false,
+    });
+    expect(groups[0].memberIds).toEqual(['a-def', 'a-s1', 'a-s2']);
+  });
+
+  it('session-only groups anchor on the newest member', () => {
+    const groups = mailGroupsFor(
+      [
+        agent({ id: 'a-old', name: 'cli', registered_at: '2026-01-01T00:00:00Z' }),
+        agent({ id: 'a-new', name: 'cli', registered_at: '2026-02-01T00:00:00Z' }),
+      ],
+      {},
+    );
+    expect(groups).toHaveLength(1);
+    expect(groups[0].id).toBe('a-new');
+  });
+
+  it('archived mailboxes stay archived unless a session member is live', () => {
+    const archived = mailGroupsFor([agent({ id: 'a-1', mailbox_status: 'archived' })], {});
+    expect(archived[0].archived).toBe(true);
+    const revived = mailGroupsFor(
+      [
+        agent({ id: 'a-1', mailbox_status: 'archived' }),
+        agent({ id: 'a-s', name: 'dev-t1', definition: 'dev', status: 'online' }),
+      ],
+      {},
+    );
+    expect(revived[0].archived).toBe(false);
+  });
+
+  it('keeps distinct names apart', () => {
+    const groups = mailGroupsFor(
+      [
+        agent({ id: 'a-1', name: 'dev', mailbox_status: 'active' }),
+        agent({ id: 'a-2', name: 'review', mailbox_status: 'active' }),
+      ],
+      {},
+    );
+    expect(groups.map((g) => g.name).sort()).toEqual(['dev', 'review']);
   });
 });
 

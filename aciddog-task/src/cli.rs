@@ -366,19 +366,43 @@ pub enum MailCmd {
         /// Task this message relates to
         #[arg(long)]
         task: Option<String>,
+        /// Email-style subject line
+        #[arg(long)]
+        subject: Option<String>,
+        /// Attach a file (repeatable, max 8 per message)
+        #[arg(long = "attach")]
+        attach: Vec<std::path::PathBuf>,
     },
     /// Read a mailbox (defaults to your own: agent identity, else `user`)
     Inbox {
         /// Only unread messages
         #[arg(long)]
         unread: bool,
+        /// Show archived messages instead of hiding them
+        #[arg(long)]
+        archived: bool,
         /// Mailbox to read: `user` or an agent id/name
         #[arg(long)]
         mailbox: Option<String>,
     },
     /// Acknowledge messages by id
     Ack { ids: Vec<String> },
-    /// Delete old acknowledged messages
+    /// Archive messages (implies ack; hidden from the default inbox view)
+    Archive { ids: Vec<String> },
+    /// Restore archived messages to the inbox view
+    Unarchive { ids: Vec<String> },
+    /// Fetch a mail attachment: text prints to stdout, binary is written to
+    /// a file in the current directory (its path is printed)
+    Get {
+        /// Message id
+        id: String,
+        /// Attachment name or id
+        file: String,
+        /// Write to this path instead (`-` = raw bytes to stdout)
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+    /// Delete old acknowledged messages (archived mail is kept)
     Prune {
         /// Age threshold in days (default: the daemon's `prune_days` config, 30)
         #[arg(long)]

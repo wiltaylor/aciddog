@@ -797,10 +797,16 @@ export interface TaskMessage {
   // 'user' or an agent id.
   to: string;
   task?: string | null;
+  // Email-style subject; readers fall back to a body preview when absent.
+  subject?: string | null;
   body: string;
+  // Bytes travel as base64 through /api/task/mailbox/attachment/get.
+  attachments?: TaskAttachment[];
   sent_at: string;
   // Unread while null/absent.
   acked_at?: string | null;
+  // Filed out of the inbox view while set. Archiving implies ack.
+  archived_at?: string | null;
 }
 
 // A multi-agent chat session on a workspace. Participants are the daemon

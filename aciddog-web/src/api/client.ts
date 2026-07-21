@@ -1209,11 +1209,29 @@ export const taskTagDelete = (id: string) => post<{ tag: TaskTag }>('/api/task/t
 export const taskTagsAddDefaults = (board: string) =>
   post<{ tags: TaskTag[] }>('/api/task/tag/add_defaults', { board });
 
-export const taskMailSend = (to: string, body: string, task?: string) =>
-  post<{ message: TaskMessage }>('/api/task/mailbox/send', { to, body, task });
+export interface MailSendOpts {
+  subject?: string;
+  task?: string;
+  attachments?: { name: string; mime?: string; data_base64: string }[];
+}
+
+export const taskMailSend = (to: string, body: string, opts: MailSendOpts = {}) =>
+  post<{ message: TaskMessage }>('/api/task/mailbox/send', { to, body, ...opts });
 
 export const taskMailAck = (ids: string[]) =>
   post<{ acked: number }>('/api/task/mailbox/ack', { ids });
+
+export const taskMailArchive = (ids: string[]) =>
+  post<{ archived: number }>('/api/task/mailbox/archive', { ids });
+
+export const taskMailUnarchive = (ids: string[]) =>
+  post<{ unarchived: number }>('/api/task/mailbox/unarchive', { ids });
+
+export const taskMailAttachmentGet = (message: string, file: string) =>
+  post<{ attachment: TaskAttachment; data: string }>('/api/task/mailbox/attachment/get', {
+    message,
+    file,
+  });
 
 // A workspace's chat sessions (open and closed).
 export const taskChats = (workspace: string) =>

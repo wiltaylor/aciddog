@@ -151,7 +151,7 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
 - OS user **`overseer`**; `/home/overseer` is a **named volume** (files +
   agent configs persist; pane layout is in-memory and resets). Dev tools
   (dnf): `git gh ripgrep nodejs npm golang rust cargo fastfetch`; standalone
-  installers to `/usr/local/bin`: `just`, `uv`, `starship`.
+  installers to `/usr/local/bin`: `just`, `uv`, `bun`, `starship`.
 - **AI harnesses:** `docker/install-harnesses.sh` (a supervisord one-shot, runs
   as overseer each start) runs `aciddog-pkg harness install <name>` for each
   set `HARNESS_*` env var (claude/codex/copilot/pi/omp), installing

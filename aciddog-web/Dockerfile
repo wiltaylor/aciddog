@@ -95,7 +95,7 @@ RUN dnf -y install \
       tigervnc-server-minimal icewm xterm wmctrl xsetroot \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
       git gh ripgrep sqlite nodejs npm golang rust cargo fastfetch openssh-clients sudo \
-      gawk tar gzip xz findutils \
+      gawk tar gzip xz findutils unzip \
       moby-engine containerd runc fuse-overlayfs iptables-nft \
     && dnf clean all
 
@@ -117,6 +117,12 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://just.systems/install.sh \
 RUN curl -LsSf https://astral.sh/uv/install.sh \
       | env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh \
     && uv --version
+
+# bun (JS runtime + package manager). BUN_INSTALL=/usr/local lands the
+# binary (+ bunx symlink) in /usr/local/bin; needs unzip from dnf above.
+RUN curl -fsSL https://bun.sh/install \
+      | env BUN_INSTALL=/usr/local bash \
+    && bun --version
 
 # cloudflared (Cloudflare tunnel connector; release assets use amd64/arm64).
 RUN case "$(uname -m)" in aarch64) a=arm64 ;; *) a=amd64 ;; esac \

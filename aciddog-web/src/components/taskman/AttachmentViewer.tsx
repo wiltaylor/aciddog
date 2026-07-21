@@ -18,6 +18,7 @@ import MarkdownView from './MarkdownView';
 import type { Notify } from './notify';
 
 interface Props {
+  // Task id, or a message id when viewing mail attachments (readonly).
   taskId: string;
   attachment: TaskAttachment;
   // Siblings, for markdown image/link resolution and navigation.
@@ -27,6 +28,9 @@ interface Props {
   onClose: () => void;
   // Open another attachment in this viewer (markdown links to siblings).
   onOpen: (att: TaskAttachment) => void;
+  // Hide the Edit/Save affordances — mail attachments are immutable, and the
+  // save path targets the task attachment route.
+  readonly?: boolean;
 }
 
 export default function AttachmentViewer(props: Props) {
@@ -87,7 +91,8 @@ export default function AttachmentViewer(props: Props) {
     }
   };
 
-  const editable = createMemo(() => kind() === 'markdown' || kind() === 'text');
+  const textual = createMemo(() => kind() === 'markdown' || kind() === 'text');
+  const editable = createMemo(() => textual() && !props.readonly);
 
   return (
     <div class="taskman-modal-backdrop" onClick={() => props.onClose()}>
@@ -159,7 +164,7 @@ export default function AttachmentViewer(props: Props) {
                   </Button>
                 </div>
               </Match>
-              <Match when={editable()}>
+              <Match when={textual()}>
                 <Show
                   when={text() !== null}
                   fallback={<div class="attachment-viewer-empty">Loading…</div>}

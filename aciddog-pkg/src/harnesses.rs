@@ -29,20 +29,20 @@ fn defaults(id: HarnessId) -> Defaults {
             update: "claude update",
         },
         HarnessId::Codex => Defaults {
-            install: "npm install -g @openai/codex@latest",
-            update: "npm install -g @openai/codex@latest",
+            install: "npm install -g --force @openai/codex@latest",
+            update: "npm install -g --force @openai/codex@latest",
         },
         HarnessId::Copilot => Defaults {
-            install: "npm install -g @github/copilot@latest",
-            update: "npm install -g @github/copilot@latest",
+            install: "npm install -g --force @github/copilot@latest",
+            update: "npm install -g --force @github/copilot@latest",
         },
         HarnessId::Pi => Defaults {
-            install: "npm install -g @earendil-works/pi-coding-agent@latest",
-            update: "npm install -g @earendil-works/pi-coding-agent@latest",
+            install: "npm install -g --force @earendil-works/pi-coding-agent@latest",
+            update: "npm install -g --force @earendil-works/pi-coding-agent@latest",
         },
         HarnessId::Omp => Defaults {
-            install: "npm install -g @oh-my-pi/pi-coding-agent@latest",
-            update: "npm install -g @oh-my-pi/pi-coding-agent@latest",
+            install: "npm install -g --force @oh-my-pi/pi-coding-agent@latest",
+            update: "npm install -g --force @oh-my-pi/pi-coding-agent@latest",
         },
     }
 }

@@ -680,7 +680,6 @@ fn read_attachment_file(path: &std::path::Path, name: Option<String>) -> Result<
 
 fn run_attach(mut client: Client, json_out: bool, cmd: crate::cli::AttachCmd) -> Result<()> {
     use crate::cli::AttachCmd;
-    use base64::Engine;
     match cmd {
         AttachCmd::Add {
             id,
@@ -733,33 +732,7 @@ fn run_attach(mut client: Client, json_out: bool, cmd: crate::cli::AttachCmd) ->
         }
         AttachCmd::Get { id, file, out } => {
             let result = client.call("task.attachment.get", json!({"id": id, "file": file}))?;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(result["data"].as_str().unwrap_or_default())
-                .map_err(|e| anyhow::anyhow!("daemon returned invalid base64: {e}"))?;
-            let att = &result["attachment"];
-            let name = att["name"].as_str().unwrap_or("attachment");
-            let mime = att["mime"].as_str().unwrap_or("application/octet-stream");
-            match out {
-                Some(path) if path == std::path::Path::new("-") => {
-                    use std::io::Write;
-                    std::io::stdout().write_all(&bytes)?;
-                }
-                Some(path) => {
-                    std::fs::write(&path, &bytes)
-                        .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))?;
-                    println!("{}", path.display());
-                }
-                None if crate::model::mime_is_text(mime) => {
-                    print!("{}", String::from_utf8_lossy(&bytes));
-                }
-                None => {
-                    // Server-validated names carry no path separators.
-                    let path = std::env::current_dir()?.join(name);
-                    std::fs::write(&path, &bytes)
-                        .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))?;
-                    println!("{}", path.display());
-                }
-            }
+            write_attachment_result(&result, out)?;
         }
         AttachCmd::Rm { id, file } => {
             let result = client.call(
@@ -772,6 +745,44 @@ fn run_attach(mut client: Client, json_out: bool, cmd: crate::cli::AttachCmd) ->
                     result["removed"]["name"].as_str().unwrap_or(&file)
                 );
             });
+        }
+    }
+    Ok(())
+}
+
+/// Print/write a fetched attachment (`{attachment, data}` result): text to
+/// stdout, binary to a file whose path is printed; `--out` overrides, `-`
+/// streams raw bytes to stdout.
+fn write_attachment_result(
+    result: &serde_json::Value,
+    out: Option<std::path::PathBuf>,
+) -> Result<()> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(result["data"].as_str().unwrap_or_default())
+        .map_err(|e| anyhow::anyhow!("daemon returned invalid base64: {e}"))?;
+    let att = &result["attachment"];
+    let name = att["name"].as_str().unwrap_or("attachment");
+    let mime = att["mime"].as_str().unwrap_or("application/octet-stream");
+    match out {
+        Some(path) if path == std::path::Path::new("-") => {
+            use std::io::Write;
+            std::io::stdout().write_all(&bytes)?;
+        }
+        Some(path) => {
+            std::fs::write(&path, &bytes)
+                .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))?;
+            println!("{}", path.display());
+        }
+        None if crate::model::mime_is_text(mime) => {
+            print!("{}", String::from_utf8_lossy(&bytes));
+        }
+        None => {
+            // Server-validated names carry no path separators.
+            let path = std::env::current_dir()?.join(name);
+            std::fs::write(&path, &bytes)
+                .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))?;
+            println!("{}", path.display());
         }
     }
     Ok(())
@@ -805,11 +816,26 @@ fn resolve_tag_ids(client: &mut Client, board: &str, keys: &[String]) -> Result<
 fn run_mail(cmd: MailCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
     let mut client = Client::connect(dirs)?;
     match cmd {
-        MailCmd::Send { to, body, task } => {
-            let result = client.call(
-                "mail.send",
-                json!({"to": to, "body": body, "task": task, "from": identity()}),
-            )?;
+        MailCmd::Send {
+            to,
+            body,
+            task,
+            subject,
+            attach,
+        } => {
+            let mut params = json!({"to": to, "body": body, "task": task, "from": identity()});
+            if let Some(subject) = subject {
+                params["subject"] = json!(subject);
+            }
+            if !attach.is_empty() {
+                let mut attachments = Vec::with_capacity(attach.len());
+                for path in &attach {
+                    let (name, data) = read_attachment_file(path, None)?;
+                    attachments.push(json!({"name": name, "data": data}));
+                }
+                params["attachments"] = json!(attachments);
+            }
+            let result = client.call("mail.send", params)?;
             done(json_out, &result, || {
                 println!(
                     "sent {} to {}",
@@ -818,14 +844,25 @@ fn run_mail(cmd: MailCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                 );
             });
         }
-        MailCmd::Inbox { unread, mailbox } => {
+        MailCmd::Inbox {
+            unread,
+            archived,
+            mailbox,
+        } => {
             let mailbox = mailbox.unwrap_or_else(identity);
             let result = client.call(
                 "mail.list",
                 json!({"mailbox": mailbox, "unread_only": unread}),
             )?;
             done(json_out, &result, || {
-                let messages = result["messages"].as_array().cloned().unwrap_or_default();
+                // The daemon returns everything; hide archived unless asked.
+                let messages: Vec<_> = result["messages"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| m["archived_at"].is_null() != archived)
+                    .collect();
                 if messages.is_empty() {
                     println!("no messages");
                     return;
@@ -836,8 +873,14 @@ fn run_mail(cmd: MailCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                     } else {
                         "read"
                     };
+                    let n_att = m["attachments"].as_array().map_or(0, Vec::len);
+                    let att_note = if n_att > 0 {
+                        format!(" ({n_att} attachment(s))")
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "[{}] {} from {} ({}){}",
+                        "[{}] {} from {} ({}){}{}",
                         m["id"].as_str().unwrap_or("?"),
                         m["sent_at"].as_str().unwrap_or("?"),
                         m["from"].as_str().unwrap_or("?"),
@@ -846,7 +889,11 @@ fn run_mail(cmd: MailCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
                             .as_str()
                             .map(|t| format!(" re {t}"))
                             .unwrap_or_default(),
+                        att_note,
                     );
+                    if let Some(subject) = m["subject"].as_str() {
+                        println!("  subject: {subject}");
+                    }
                     println!("  {}", m["body"].as_str().unwrap_or(""));
                 }
             });
@@ -856,6 +903,23 @@ fn run_mail(cmd: MailCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
             done(json_out, &result, || {
                 println!("acked {} message(s)", result["acked"]);
             });
+        }
+        MailCmd::Archive { ids } => {
+            let result = client.call("mail.archive", json!({"ids": ids}))?;
+            done(json_out, &result, || {
+                println!("archived {} message(s)", result["archived"]);
+            });
+        }
+        MailCmd::Unarchive { ids } => {
+            let result = client.call("mail.unarchive", json!({"ids": ids}))?;
+            done(json_out, &result, || {
+                println!("unarchived {} message(s)", result["unarchived"]);
+            });
+        }
+        MailCmd::Get { id, file, out } => {
+            let result =
+                client.call("mail.attachment.get", json!({"message": id, "file": file}))?;
+            write_attachment_result(&result, out)?;
         }
         MailCmd::Prune { older_than } => {
             // Omit the param when unset so the daemon's configured default applies.

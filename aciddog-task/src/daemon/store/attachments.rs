@@ -30,13 +30,13 @@ impl Store {
     }
 
     /// Blob paths are built exclusively from server-generated ids
-    /// (`t-<hex>` / `f-<hex>`), never from user-supplied names.
-    fn blob_path(&self, task_id: &str, att_id: &str) -> PathBuf {
-        self.attachments_root().join(task_id).join(att_id)
+    /// (`t-<hex>` / `m-<hex>` / `f-<hex>`), never from user-supplied names.
+    pub(super) fn blob_path(&self, owner_id: &str, att_id: &str) -> PathBuf {
+        self.attachments_root().join(owner_id).join(att_id)
     }
 
-    fn write_blob(&self, task_id: &str, att_id: &str, bytes: &[u8]) -> Result<()> {
-        let dir = self.attachments_root().join(task_id);
+    pub(super) fn write_blob(&self, owner_id: &str, att_id: &str, bytes: &[u8]) -> Result<()> {
+        let dir = self.attachments_root().join(owner_id);
         ensure_private_dir(&dir).map_err(|e| StoreError::Io(e.to_string()))?;
         let path = dir.join(att_id);
         let tmp = dir.join(format!("{att_id}.tmp"));
@@ -48,13 +48,13 @@ impl Store {
         std::fs::rename(&tmp, &path).map_err(|e| StoreError::Io(e.to_string()))
     }
 
-    /// Remove a task's whole blob dir. Best-effort: call after the state
-    /// mutation, ignore errors.
-    pub(super) fn remove_attachment_dir(&self, task_id: &str) {
-        let _ = std::fs::remove_dir_all(self.attachments_root().join(task_id));
+    /// Remove an owner's (task or message) whole blob dir. Best-effort: call
+    /// after the state mutation, ignore errors.
+    pub(super) fn remove_attachment_dir(&self, owner_id: &str) {
+        let _ = std::fs::remove_dir_all(self.attachments_root().join(owner_id));
     }
 
-    fn validate_attachment_bytes(bytes: &[u8]) -> Result<()> {
+    pub(super) fn validate_attachment_bytes(bytes: &[u8]) -> Result<()> {
         if bytes.is_empty() {
             return Err(invalid("attachment must not be empty"));
         }

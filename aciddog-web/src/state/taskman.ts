@@ -17,6 +17,8 @@ import {
   taskGet,
   taskInfo,
   taskMailAck,
+  taskMailArchive,
+  taskMailUnarchive,
   taskMailbox,
   taskUnread,
   taskdUnavailable,
@@ -60,6 +62,47 @@ export const allowedTransitions = (columns: TaskColumn[], fromId: string): TaskC
 // Unanswered questions on a card (the count shown on badges/chips).
 export const unansweredQuestions = (task: TaskItem) =>
   (task.questions ?? []).filter((q) => !q.answer);
+
+// One Mail-rail row per agent *group*: a definition mailbox plus every
+// session agent spawned from it (`definition`), or session agents sharing a
+// name when no definition mailbox exists. Mirrors the daemon's
+// `Store::mailbox_group`, which merges the group's thread server-side.
+export interface MailGroup {
+  // The box id opened on select (the group's anchor agent id).
+  id: string;
+  name: string;
+  unread: number;
+  online: boolean;
+  archived: boolean;
+  memberIds: string[];
+}
+
+export function mailGroupsFor(agents: TaskAgent[], unread: Record<string, number>): MailGroup[] {
+  const byName = new Map<string, TaskAgent[]>();
+  for (const a of agents) {
+    const key = a.definition ?? a.name;
+    const list = byName.get(key);
+    if (list) list.push(a);
+    else byName.set(key, [a]);
+  }
+  const groups: MailGroup[] = [];
+  for (const [name, members] of byName) {
+    // Anchor: active definition mailbox → archived one → newest session.
+    const anchor =
+      members.find((a) => a.mailbox_status === 'active') ??
+      members.find((a) => a.mailbox_status === 'archived') ??
+      [...members].sort((a, b) => b.registered_at.localeCompare(a.registered_at))[0];
+    groups.push({
+      id: anchor.id,
+      name,
+      unread: members.reduce((sum, a) => sum + (unread[a.id] ?? 0), 0),
+      online: members.some((a) => a.status === 'online'),
+      archived: anchor.mailbox_status === 'archived' && !members.some((a) => a.status === 'online'),
+      memberIds: members.map((a) => a.id),
+    });
+  }
+  return groups;
+}
 
 export interface TaskmanState {
   // Daemon reachable (from /api/task/info + `daemon` events). While false the
@@ -391,6 +434,19 @@ export function createTaskmanStore() {
     await Promise.all([loadUnread(), loadUserInbox()]);
   }
 
+  // File user-inbox messages out of the main view (archiving implies ack).
+  async function archiveUser(ids: string[]) {
+    if (ids.length === 0) return;
+    await guard(() => taskMailArchive(ids));
+    await Promise.all([loadUnread(), loadUserInbox()]);
+  }
+
+  async function unarchiveUser(ids: string[]) {
+    if (ids.length === 0) return;
+    await guard(() => taskMailUnarchive(ids));
+    await Promise.all([loadUnread(), loadUserInbox()]);
+  }
+
   function clearError() {
     setState('error', null);
   }
@@ -433,6 +489,8 @@ export function createTaskmanStore() {
     openBox,
     openChat,
     ackUser,
+    archiveUser,
+    unarchiveUser,
     clearError,
     guard,
     mutate,

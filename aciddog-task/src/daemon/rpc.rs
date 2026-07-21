@@ -2,8 +2,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::store::{
-    AnswerInput, CreateColumnParams, CreateTaskParams, NewAttachment, RegisterAgentForTaskParams,
-    RegisterAgentParams, StoreError, UpdateColumnParams,
+    AnswerInput, CreateColumnParams, CreateTaskParams, NewAttachment, NewMessage,
+    RegisterAgentForTaskParams, RegisterAgentParams, StoreError, UpdateColumnParams,
 };
 use super::{Shared, monitor};
 use crate::model::{ACTOR_SYSTEM, ACTOR_USER, DefaultColumn, DefaultTag, QuestionKind, now_iso};
@@ -681,7 +681,28 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let body = p_str_req(&params, "body")?;
             let from = p_str(&params, "from").unwrap_or_else(|| ACTOR_USER.into());
             let to = resolve_mailbox(shared, &to_key)?;
-            let msg = shared.mutate(|s| s.send_mail(&from, &to, p_str(&params, "task"), &body))?;
+            let mut attachments = Vec::new();
+            if let Some(entries) = params.get("attachments").and_then(Value::as_array) {
+                for entry in entries {
+                    let bytes = p_bytes_b64(entry, "data")?
+                        .ok_or_else(|| RpcError::invalid_params("attachment missing 'data'"))?;
+                    attachments.push(NewAttachment {
+                        name: p_str_req(entry, "name")?,
+                        mime: p_str(entry, "mime"),
+                        bytes,
+                    });
+                }
+            }
+            let msg = shared.mutate(|s| {
+                s.send_mail_ext(NewMessage {
+                    from,
+                    to,
+                    task: p_str(&params, "task"),
+                    subject: p_str(&params, "subject"),
+                    body,
+                    attachments,
+                })
+            })?;
             Ok(json!({"message": msg}))
         }
         "mail.list" => {
@@ -698,6 +719,26 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
                 .ok_or_else(|| RpcError::invalid_params("missing 'ids'"))?;
             let acked = shared.mutate(|s| s.ack_mail(&ids))?;
             Ok(json!({"acked": acked}))
+        }
+        "mail.archive" => {
+            let ids = p_str_vec(&params, "ids")
+                .ok_or_else(|| RpcError::invalid_params("missing 'ids'"))?;
+            let archived = shared.mutate(|s| s.archive_mail(&ids))?;
+            Ok(json!({"archived": archived}))
+        }
+        "mail.unarchive" => {
+            let ids = p_str_vec(&params, "ids")
+                .ok_or_else(|| RpcError::invalid_params("missing 'ids'"))?;
+            let unarchived = shared.mutate(|s| s.unarchive_mail(&ids))?;
+            Ok(json!({"unarchived": unarchived}))
+        }
+        "mail.attachment.get" => {
+            use base64::Engine;
+            let message = p_str_req(&params, "message")?;
+            let file = p_str_req(&params, "file")?;
+            let (attachment, bytes) = shared.read(|s| s.mail_attachment_read(&message, &file))?;
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            Ok(json!({"attachment": attachment, "data": data}))
         }
         "mail.prune" => {
             // Config's prune_days is the default; an explicit param wins.
