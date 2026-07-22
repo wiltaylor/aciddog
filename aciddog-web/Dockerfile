@@ -43,7 +43,8 @@ FROM rust:1-trixie AS bridge
 RUN apt-get update && apt-get install -y --no-install-recommends python3-pip \
     && rm -rf /var/lib/apt/lists/* \
     && pip3 install --break-system-packages cargo-zigbuild==0.23.0 \
-    && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+    && rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl \
+         x86_64-pc-windows-gnu
 COPY --from=forge . /work/forge
 WORKDIR /work/aciddog
 COPY Cargo.toml Cargo.lock ./
@@ -77,6 +78,10 @@ RUN cargo build --release -p aciddog-bridge --bin aciddog-bridge --bin webui \
 # target/<triple>/release/ — no clash with the native build above).
 RUN cargo zigbuild --release -p aciddog-remote-control --bin aciddog-remote-control \
       --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+# Windows endpoint exe (same pairing-code-gated route, arch `windows-x86_64`)
+# so a Windows host next to a deployed container can onboard itself.
+RUN cargo zigbuild --release -p aciddog-remote-control --bin aciddog-remote-control \
+      --target x86_64-pc-windows-gnu
 
 # ---- runtime ----
 # Pinned by release (not :latest) so rebuilds are reproducible-ish. The
@@ -169,6 +174,8 @@ COPY --from=bridge /work/aciddog/target/x86_64-unknown-linux-musl/release/aciddo
       /usr/local/share/aciddog/endpoint/x86_64/aciddog-remote-control
 COPY --from=bridge /work/aciddog/target/aarch64-unknown-linux-musl/release/aciddog-remote-control \
       /usr/local/share/aciddog/endpoint/aarch64/aciddog-remote-control
+COPY --from=bridge /work/aciddog/target/x86_64-pc-windows-gnu/release/aciddog-remote-control.exe \
+      /usr/local/share/aciddog/endpoint/windows-x86_64/aciddog-remote-control.exe
 
 # Make `webui open` the default browser: anything that shells out to xdg-open /
 # $BROWSER / www-browser to open a URL lands in a web tab. /usr/local/bin is

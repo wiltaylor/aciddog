@@ -254,6 +254,49 @@ independent.
   VNC widget, and the preview proxy; only the per-workspace X stack runs
   alongside it. `just demo-down` stops it.
 
+## Production deploy
+
+`just demo` builds from source and needs the sibling forge checkout. The
+`deploy-*` recipes instead run the **prebuilt image** from GHCR (published by
+`.github/workflows/docker-image.yml`) out of an install dir that holds
+everything: the production compose file, a `.env` with all secrets (0600), and
+a standalone justfile — so the dir keeps working on machines without any
+source checkout.
+
+```sh
+just deploy-install    # scaffold ~/.local/share/aciddog/deploy (override: ACIDDOG_DEPLOY_DIR)
+$EDITOR ~/.local/share/aciddog/deploy/.env
+just deploy-up         # validate .env, docker login ghcr.io, pull, start
+```
+
+The `.env` picks one of two modes via `TUNNEL_MODE`:
+
+- **`token` — public**: a permanent Cloudflare named tunnel on your domain.
+  Create the tunnel in the [Zero Trust dashboard](https://one.dash.cloudflare.com/)
+  (public hostname → `http://localhost:8080`), set `TUNNEL_TOKEN` +
+  `TUNNEL_HOSTNAME`, and set login auth: `FORGE_AUTH_USERS` with an
+  **argon2id hash** (`just hash 'your password'` on the dev box — plaintext is
+  refused in this mode) and a persistent `FORGE_JWT_SECRET` (≥32 chars).
+- **`off` — local**: no tunnel, and optionally no login (`AUTH_DISABLE=1`;
+  the entrypoint only permits that while the tunnel is off). The only secret
+  needed is `GHCR_TOKEN`, a GitHub token with `read:packages` used purely to
+  pull the private image — leave it empty if docker is already logged in.
+
+Day-2: `deploy-upgrade` (pull newest image + restart; the home volume
+survives), `deploy-status`, `deploy-logs`, `deploy-down`, and
+`deploy-uninstall` (`purge=yes` also removes volumes, `.env` and the dir).
+`image-build` / `image-push` build the same image from the dev box.
+
+**No-source machines (incl. Windows):** copy the install dir (or scaffold it
+elsewhere with `ACIDDOG_DEPLOY_DIR`) to any machine with docker, `just` and
+`uv` — the dropped justfile exposes `just up/upgrade/down/status/logs/
+uninstall` directly. On the Windows host the stack runs on,
+`just remote-install <pairing code>` also onboards the machine as a
+remote-control endpoint: it downloads the Windows endpoint exe from the
+bridge (pairing-code gated), pairs it, and registers a logon scheduled task
+running `endpoint connect` — then approve the fingerprint in Settings →
+Remote control.
+
 ## Stack
 
 - [SolidJS](https://www.solidjs.com/) + [Vite](https://vite.dev/) + TypeScript

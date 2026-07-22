@@ -1,0 +1,64 @@
+# Production compose for aciddog-web. `just aciddog-web deploy-install` copies
+# this file into the install dir (default ~/.local/share/aciddog/deploy) next
+# to a .env holding all secrets — every ${VAR} below interpolates from it.
+# Unlike the dev compose there is no build: the image is pulled prebuilt from
+# GHCR, so this file works on machines with no source checkout.
+#
+# Project + container are `aciddog-deploy`, deliberately NOT `aciddog-web`:
+# on a dev box the demo stack (`just demo`) owns that name, and compose treats
+# a same-named container as its own — a deploy `down` would take the demo down.
+name: aciddog-deploy
+
+services:
+  aciddog-web:
+    image: ${ACIDDOG_IMAGE:-ghcr.io/wiltaylor/aciddog-web}:${ACIDDOG_IMAGE_TAG:-latest}
+    container_name: aciddog-deploy
+    ports:
+      # 127.0.0.1 by default: in token mode cloudflared runs inside the
+      # container and dials localhost:8080, so nothing needs host exposure.
+      # Local mode can set ACIDDOG_BIND=0.0.0.0:8080 to open it to the LAN.
+      - "${ACIDDOG_BIND:-127.0.0.1:8080}:8080"
+    environment:
+      # Only these reach the container — the deploy-only vars (GHCR_USER,
+      # GHCR_TOKEN, ACIDDOG_IMAGE*, ACIDDOG_BIND) deliberately do not.
+      TUNNEL_MODE: ${TUNNEL_MODE:?set TUNNEL_MODE in .env (token|off)}
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+      TUNNEL_HOSTNAME: ${TUNNEL_HOSTNAME:-}
+      FORGE_AUTH_USERS: ${FORGE_AUTH_USERS:-}
+      FORGE_JWT_SECRET: ${FORGE_JWT_SECRET:-}
+      AUTH_DISABLE: ${AUTH_DISABLE:-}
+      ACIDDOG_REMOTE_MASTER_KEY: ${ACIDDOG_REMOTE_MASTER_KEY:-}
+      DOCKER_MODE: ${DOCKER_MODE:-dind}
+      FORGE_VNC_ENABLE: "1"
+      FORGE_DESKTOP_ALLOW_HOSTS: "127.0.0.1"
+      HERDR_WEB_DESKTOP: "1"
+      HERDR_WEB_PREVIEW: "1"
+      HERDR_WEB_PREVIEW_DEFAULT_URL: ""
+      HARNESS_CLAUDE_CODE: ${HARNESS_CLAUDE_CODE:-1}
+      HARNESS_CODEX: ${HARNESS_CODEX:-1}
+      HARNESS_COPILOT: ${HARNESS_COPILOT:-1}
+      HARNESS_PI: ${HARNESS_PI:-1}
+      HARNESS_OMP: ${HARNESS_OMP:-1}
+      HARNESS_AUTO_UPDATE: ${HARNESS_AUTO_UPDATE:-}
+    volumes:
+      # Persist the overseer user's home (files/projects + agent configs).
+      - overseer-home:/home/overseer
+      # Docker images/containers for DOCKER_MODE=dind (unused when off).
+      - docker-data:/var/lib/docker
+    # DOCKER_MODE=dind (default) runs a full docker daemon inside. sysbox/dood
+    # need compose-level edits — see the dev compose in the repo.
+    privileged: true
+    # Reap zombies (PID 1 init).
+    init: true
+    shm_size: "256m"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  overseer-home:
+  docker-data:

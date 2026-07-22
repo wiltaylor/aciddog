@@ -158,3 +158,55 @@ demo-down:
 [group('demo')]
 demo-reset:
 	docker compose down -v
+
+# --- production deploy ------------------------------------------------------
+# Install dir holding the prod compose + .env (all secrets) + a standalone
+# justfile, so no-source machines can run the stack with plain `just`.
+
+deploy_dir := env("ACIDDOG_DEPLOY_DIR", env("HOME") / ".local/share/aciddog/deploy")
+
+[private]
+deploy-run +args:
+	uv run --no-project "{{ justfile_directory() }}/deploy/deploy.py" --dir "{{ deploy_dir }}" {{ args }}
+
+# Scaffold the install dir (compose + standalone justfile + .env template), then edit the .env and deploy-up
+[group('deploy')]
+deploy-install: (deploy-run "install")
+
+# Validate the deploy .env (placeholders, mode-specific required vars, hashes)
+[group('deploy')]
+deploy-check: (deploy-run "check")
+
+# Validate the .env, log in to ghcr.io and start the stack detached
+[group('deploy')]
+deploy-up: (deploy-run "up")
+
+# Refresh the installed files, pull the newest image and restart onto it
+[group('deploy')]
+deploy-upgrade: (deploy-run "upgrade")
+
+# Stop the stack (home + docker volumes are kept)
+[group('deploy')]
+deploy-down: (deploy-run "down")
+
+# Show deploy container status and the image tag in use
+[group('deploy')]
+deploy-status: (deploy-run "status")
+
+# Follow the deployed container's logs
+[group('deploy')]
+deploy-logs: (deploy-run "logs")
+
+# Remove the stack; purge=yes also deletes volumes, .env and the install dir
+[group('deploy')]
+deploy-uninstall purge='no': (deploy-run ("uninstall --purge " + purge))
+
+# Build the production image locally (needs the ../../forge sibling checkout)
+[group('deploy')]
+image-build tag='dev':
+	docker buildx build --load --target runtime --build-context forge=../../forge -f Dockerfile -t ghcr.io/wiltaylor/aciddog-web:{{ tag }} ..
+
+# Push a locally built image tag to GHCR (docker login ghcr.io first)
+[group('deploy')]
+image-push tag='dev': (image-build tag)
+	docker push ghcr.io/wiltaylor/aciddog-web:{{ tag }}

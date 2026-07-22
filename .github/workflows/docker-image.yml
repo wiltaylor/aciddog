@@ -1,0 +1,72 @@
+name: Docker image
+
+# Build the aciddog-web container and push it to GHCR so machines can install
+# from the prebuilt image alone (see aciddog-web/deploy/). The Dockerfile
+# needs the forge framework as a second BuildKit context — the same sibling
+# layout the dev compose uses (`additional_contexts: forge: ../../forge`).
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: docker-image-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-push:
+    name: Build and push aciddog-web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      # forge is public today, so the default token works; FORGE_REPO_TOKEN
+      # (a PAT with read access to wiltaylor/forge) takes over automatically
+      # if the repo ever goes private.
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
+      # The build is heavy (full Rust release workspace + zigbuild cross
+      # targets + two node builds); reclaim ~25GB from the runner first.
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/wiltaylor/aciddog-web
+          # latest tracks main; the bare short sha is the pin/rollback handle
+          # (ACIDDOG_IMAGE_TAG in the deploy .env); v* tags publish semver.
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=
+            type=semver,pattern={{version}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: aciddog
+          file: aciddog/aciddog-web/Dockerfile
+          target: runtime
+          build-contexts: |
+            forge=forge
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Registry layer cache: the GHA cache's 10GB cap is too small for
+          # this image; a registry ref survives and keeps rebuilds incremental.
+          cache-from: type=registry,ref=ghcr.io/wiltaylor/aciddog-web:buildcache
+          cache-to: type=registry,ref=ghcr.io/wiltaylor/aciddog-web:buildcache,mode=max

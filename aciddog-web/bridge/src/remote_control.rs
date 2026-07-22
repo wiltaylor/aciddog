@@ -176,11 +176,15 @@ fn pairing_ws_url(base: &str) -> String {
     }
 }
 
-/// Canonical on-disk arch directory for a `uname -m`-style value.
-fn normalize_arch(value: &str) -> Option<&'static str> {
+/// Canonical on-disk arch directory + binary filename for a requested arch
+/// (`uname -m` values on unix, `windows-x86_64` for the Windows exe).
+fn normalize_arch(value: &str) -> Option<(&'static str, &'static str)> {
     match value.trim() {
-        "x86_64" | "amd64" => Some("x86_64"),
-        "aarch64" | "arm64" => Some("aarch64"),
+        "x86_64" | "amd64" => Some(("x86_64", "aciddog-remote-control")),
+        "aarch64" | "arm64" => Some(("aarch64", "aciddog-remote-control")),
+        "windows-x86_64" | "windows-amd64" | "windows" => {
+            Some(("windows-x86_64", "aciddog-remote-control.exe"))
+        }
         _ => None,
     }
 }
@@ -221,10 +225,10 @@ pub async fn endpoint_binary(
     Query(query): Query<EndpointBinaryQuery>,
     State(state): State<AppState>,
 ) -> Response {
-    let Some(arch) = normalize_arch(&arch) else {
+    let Some((arch, filename)) = normalize_arch(&arch) else {
         return (
             StatusCode::BAD_REQUEST,
-            "unsupported architecture (expected x86_64/amd64 or aarch64/arm64)",
+            "unsupported architecture (expected x86_64/amd64, aarch64/arm64 or windows-x86_64)",
         )
             .into_response();
     };
@@ -239,11 +243,7 @@ pub async fn endpoint_binary(
         tracing::warn!("endpoint-binary download rejected: {error:#}");
         return (StatusCode::FORBIDDEN, "invalid pairing code").into_response();
     }
-    let path = state
-        .cfg
-        .endpoint_bin_dir
-        .join(arch)
-        .join("aciddog-remote-control");
+    let path = state.cfg.endpoint_bin_dir.join(arch).join(filename);
     let file = match tokio::fs::File::open(&path).await {
         Ok(file) => file,
         Err(_) => {
@@ -260,7 +260,7 @@ pub async fn endpoint_binary(
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(
             header::CONTENT_DISPOSITION,
-            "attachment; filename=\"aciddog-remote-control\"",
+            format!("attachment; filename=\"{filename}\""),
         );
     if let Some(size) = size {
         response = response.header(header::CONTENT_LENGTH, size);
@@ -375,11 +375,20 @@ mod tests {
 
     #[test]
     fn arch_normalization_accepts_uname_aliases() {
-        assert_eq!(normalize_arch("x86_64"), Some("x86_64"));
-        assert_eq!(normalize_arch("amd64"), Some("x86_64"));
-        assert_eq!(normalize_arch("aarch64"), Some("aarch64"));
-        assert_eq!(normalize_arch("arm64"), Some("aarch64"));
-        assert_eq!(normalize_arch(" aarch64\n"), Some("aarch64"));
+        let unix = "aciddog-remote-control";
+        assert_eq!(normalize_arch("x86_64"), Some(("x86_64", unix)));
+        assert_eq!(normalize_arch("amd64"), Some(("x86_64", unix)));
+        assert_eq!(normalize_arch("aarch64"), Some(("aarch64", unix)));
+        assert_eq!(normalize_arch("arm64"), Some(("aarch64", unix)));
+        assert_eq!(normalize_arch(" aarch64\n"), Some(("aarch64", unix)));
+        assert_eq!(
+            normalize_arch("windows-x86_64"),
+            Some(("windows-x86_64", "aciddog-remote-control.exe"))
+        );
+        assert_eq!(
+            normalize_arch("windows"),
+            Some(("windows-x86_64", "aciddog-remote-control.exe"))
+        );
         assert_eq!(normalize_arch("riscv64"), None);
         assert_eq!(normalize_arch(""), None);
     }

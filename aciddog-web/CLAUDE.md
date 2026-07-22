@@ -198,6 +198,15 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `docker/docker-daemon.sh`. overseer is in the `docker` group; dood remaps
   the socket gid in the entrypoint. Compose-level bits can't be flipped by
   env — match the commented compose stanza to `DOCKER_MODE`.
+- **Production deploy** (`deploy/`, justfile `deploy-*` recipes): prebuilt
+  image from GHCR (`.github/workflows/docker-image.yml` at the repo root —
+  checks out forge as a second build context) run from an install dir
+  (default `~/.local/share/aciddog/deploy`) holding the prod compose +
+  secrets `.env` + a standalone justfile; `deploy/deploy.py` (uv, stdlib)
+  does scaffold/validate/compose and, on the host machine,
+  `remote-install` (endpoint download + pair + startup). The endpoint bin
+  dir also ships a Windows exe (`windows-x86_64/`, zigbuilt) served by the
+  same pairing-code-gated route.
 - **Files panes** (`src/components/FileBrowser.tsx`): fs/git endpoints on the
   bridge (`bridge/src/files.rs` → `/api/fs/{list,read,write}`,
   `/api/git/{status,diff}`; `git` shelled out) back a lazy tree + CodeMirror
