@@ -243,6 +243,10 @@ pub struct Sessions {
     bus: EventBus,
     exit_tx: mpsc::UnboundedSender<String>,
     workspace_base: Option<PathBuf>,
+    /// Whether per-workspace isolated desktops exist (`HERDR_WEB_DESKTOP`,
+    /// set in the container). Gates DISPLAY injection into spawned processes
+    /// — outside the container the host's own DISPLAY must win.
+    desktop_enabled: bool,
 }
 
 impl Sessions {
@@ -267,6 +271,7 @@ impl Sessions {
             subman_bin,
             bus,
             None,
+            false,
         )
     }
 
@@ -280,6 +285,7 @@ impl Sessions {
         subman_bin: String,
         bus: EventBus,
         workspace_base: PathBuf,
+        desktop_enabled: bool,
     ) -> (Arc<Sessions>, mpsc::UnboundedReceiver<String>) {
         Self::build(
             shell,
@@ -290,6 +296,7 @@ impl Sessions {
             subman_bin,
             bus,
             Some(workspace_base),
+            desktop_enabled,
         )
     }
 
@@ -303,6 +310,7 @@ impl Sessions {
         subman_bin: String,
         bus: EventBus,
         workspace_base: Option<PathBuf>,
+        desktop_enabled: bool,
     ) -> (Arc<Sessions>, mpsc::UnboundedReceiver<String>) {
         let (exit_tx, exit_rx) = mpsc::unbounded_channel();
         (
@@ -319,6 +327,7 @@ impl Sessions {
                 bus,
                 exit_tx,
                 workspace_base,
+                desktop_enabled,
             }),
             exit_rx,
         )
@@ -573,6 +582,15 @@ impl Sessions {
     pub fn workspace_number(&self, id: &str) -> Option<u32> {
         let s = self.state.lock().unwrap();
         s.workspaces.iter().find(|w| w.id == id).map(|w| w.number)
+    }
+
+    /// The workspace's isolated X display number, for `DISPLAY=:N` in
+    /// spawned-process env. None when per-workspace desktops aren't enabled
+    /// (dev outside the container — the host's own DISPLAY must win).
+    pub fn display_number(&self, id: &str) -> Option<u32> {
+        self.desktop_enabled
+            .then(|| self.workspace_number(id))
+            .flatten()
     }
 
     pub fn workspace_root(&self, id: &str) -> Option<PathBuf> {
@@ -985,6 +1003,7 @@ impl Sessions {
             match PtySession::spawn(
                 pane.id.clone(),
                 &pane.workspace_id,
+                self.display_number(&pane.workspace_id),
                 program,
                 &args,
                 &cwd,
@@ -1576,6 +1595,7 @@ mod tests {
                 "aciddog-subman".into(),
                 EventBus::new(),
                 base.clone(),
+                false,
             )
             .0
         };

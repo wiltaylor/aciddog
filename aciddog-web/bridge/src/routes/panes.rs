@@ -82,6 +82,7 @@ pub(super) async fn pane_open(
     State(state): State<AppState>,
     Json(req): Json<PaneOpenReq>,
 ) -> Result<Json<crate::sessions::Pane>, ApiError> {
+    let is_agent = req.agent.is_some();
     let pane = state.sessions.open_pane(OpenPane {
         tab_id: req.tab_id,
         kind: req.kind,
@@ -91,6 +92,17 @@ pub(super) async fn pane_open(
         agent: req.agent,
         subman_login: req.subman_login,
     })?;
+    // Agent panes exec the harness directly (no bashrc `webui display`), so
+    // start the workspace desktop their DISPLAY points at. Detached: the
+    // harness takes seconds to boot, desktop-up is idempotent.
+    if is_agent && state.cfg.feature_desktop {
+        let workspace_id = pane.workspace_id.clone();
+        let state = state.clone();
+        tokio::spawn(async move {
+            crate::desktop::ensure_for_workspace(&state.desktops, &state.sessions, &workspace_id)
+                .await;
+        });
+    }
     Ok(Json(pane))
 }
 

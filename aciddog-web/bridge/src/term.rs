@@ -366,6 +366,7 @@ mod tests {
             PtySession::spawn(
                 "p-term-test".into(),
                 "ws-term-test",
+                None,
                 "/bin/sh",
                 &[],
                 std::path::Path::new("/"),

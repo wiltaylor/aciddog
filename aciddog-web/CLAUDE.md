@@ -48,7 +48,8 @@ env prefix is a legacy naming choice).
     (portable-pty): spawns `program + args` (the shell from
     `HERDR_WEB_SHELL`/`$SHELL`, or `aciddog-run run <harness>` from
     `HERDR_WEB_ACIDDOG_RUN_BIN`), env `TERM` + `HERDR_WORKSPACE_ID` (name kept
-    so the container bashrc and `webui` CLI are untouched); `child_pid()`
+    so the container bashrc and `webui` CLI are untouched) + `DISPLAY=:N`
+    (the workspace's isolated X display, container only); `child_pid()`
     feeds agentmon. A reader thread appends to a 256KiB ring buffer AND
     broadcasts **under one lock** — that makes `attach()` (snapshot +
     subscribe under the same lock) gap- and duplicate-free. A wait thread
@@ -186,9 +187,16 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `desktop-up <N>` starts TigerVNC `Xvnc :N` (X server + VNC on 5900+N in one
   process) + icewm (dark IceAdwaita; config via `docker/icewm/` → `/etc/icewm`)
   (N = the workspace's server-assigned number, smallest free), spawned lazily
-  by the bridge (`bridge/src/desktop.rs`) when first used. A pane's shell runs
-  `webui display` from `/etc/bashrc` (keyed on `HERDR_WORKSPACE_ID`, which the
-  bridge sets in the PTY env) to set `DISPLAY`. forge's VNC widget
+  by the bridge (`bridge/src/desktop.rs`) when first used. The bridge injects
+  `DISPLAY=:N` into every workspace-scoped spawn — PTY panes (pty.rs), headless
+  agents (`spawn_agent_definition`, which also ensures the desktop is up),
+  mailbox/column scripts, test runs and cron scripts — via
+  `Sessions::display_number`, which returns None unless `HERDR_WEB_DESKTOP` is
+  set (dev outside the container keeps the host DISPLAY). Interactive shells
+  additionally run `webui display` from `/etc/bashrc` (keyed on
+  `HERDR_WORKSPACE_ID`), which re-exports the same value and self-heals the
+  desktop; agent panes trigger the same ensure detached on pane open.
+  forge's VNC widget
   (`WS /api/desktop/vnc`, `FORGE_DESKTOP_ALLOW_HOSTS=127.0.0.1`) connects
   straight to `127.0.0.1:5900+N` — the viewer scales the desktop to the pane
   (`scale="fit"`); client-driven X resizing (SetDesktopSize) is not part of

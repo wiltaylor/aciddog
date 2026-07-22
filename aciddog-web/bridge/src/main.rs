@@ -91,6 +91,7 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|| "aciddog-subman".into()),
         bus.clone(),
         cfg.workspaces_dir.clone(),
+        cfg.feature_desktop,
     );
     sessions.bootstrap_persistent();
 

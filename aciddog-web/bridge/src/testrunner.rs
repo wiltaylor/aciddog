@@ -449,6 +449,10 @@ impl TestRuns {
             .env("ACIDDOG_TEST_NAME", &def.name)
             .env("ACIDDOG_TEST_RUN", run_id)
             .env("PATH", crate::taskman::script_path(state));
+        // Before the def's own pairs so an explicit env DISPLAY=… wins.
+        if let Some(n) = state.sessions.display_number(workspace_id) {
+            command.env("DISPLAY", format!(":{n}"));
+        }
         for pair in &def.env {
             if let Some((key, value)) = pair.split_once('=') {
                 command.env(key, value);

@@ -73,12 +73,15 @@ impl Ring {
 impl PtySession {
     /// Spawn `program args…` (a shell, or `aciddog-run run <harness>` for
     /// agent panes) on a fresh PTY. The child inherits the bridge's env plus
-    /// TERM and HERDR_WORKSPACE_ID (which the container bashrc uses to attach
-    /// the shell to its workspace's X display via `webui display`).
+    /// TERM, HERDR_WORKSPACE_ID and DISPLAY (`:N`, the workspace's isolated X
+    /// display) — agent panes exec the harness directly, so DISPLAY must be
+    /// set here; for shells the container bashrc re-exports the same value
+    /// via `webui display` (which also ensures the desktop is up).
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         pane_id: String,
         workspace_id: &str,
+        display: Option<u32>,
         program: &str,
         args: &[String],
         cwd: &Path,
@@ -98,6 +101,9 @@ impl PtySession {
         cmd.cwd(cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("HERDR_WORKSPACE_ID", workspace_id);
+        if let Some(n) = display {
+            cmd.env("DISPLAY", format!(":{n}"));
+        }
         if let Some(dir) = chat_log_dir {
             cmd.env("ACIDDOG_CHAT_LOG_DIR", dir);
         }
@@ -272,6 +278,7 @@ mod tests {
         let session = PtySession::spawn(
             "p-test".into(),
             "ws-test",
+            None,
             "/bin/sh",
             &[],
             Path::new("/"),
@@ -310,5 +317,43 @@ mod tests {
         let (snap, _rx, _c) = session.attach();
         assert!(String::from_utf8_lossy(&snap).contains("aciddog_marker"));
         session.detach(client);
+    }
+
+    #[tokio::test]
+    async fn pty_exports_the_workspace_display() {
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let session = PtySession::spawn(
+            "p-disp".into(),
+            "ws-disp",
+            Some(7),
+            "/bin/sh",
+            &[],
+            Path::new("/"),
+            None,
+            64 * 1024,
+            exit_tx,
+        )
+        .expect("spawn sh");
+
+        let (_snap, mut rx, _client) = session.attach();
+        session
+            .write_input(b"printf 'disp=[%s]' \"$DISPLAY\"; exit\n")
+            .unwrap();
+
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Match on the expanded value, not "disp=[" — the PTY echoes the
+        // input line (which contains the unexpanded format string) first.
+        while !String::from_utf8_lossy(&seen).contains("disp=[:7]") {
+            let chunk = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out waiting for output");
+            match chunk {
+                Ok(b) => seen.extend_from_slice(&b),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        assert!(String::from_utf8_lossy(&seen).contains("disp=[:7]"));
     }
 }

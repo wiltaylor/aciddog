@@ -750,6 +750,9 @@ async fn run_script_mailbox(
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        if let Some(n) = state.sessions.display_number(workspace_id) {
+            command.env("DISPLAY", format!(":{n}"));
+        }
         if let Some(task) = message["task"].as_str() {
             command.env("ACIDDOG_MAIL_TASK", task);
         }
@@ -1060,6 +1063,13 @@ pub(crate) async fn spawn_agent_definition(
         )
         .current_dir(cwd)
         .stdin(std::process::Stdio::null());
+    // GUI apps the agent launches (headed browsers, xterm, …) must land on the
+    // workspace's isolated X display: ensure it's running (idempotent) and
+    // point the harness at it. display_number is None outside the container.
+    if let Some(n) = state.sessions.display_number(workspace_id) {
+        crate::desktop::ensure_for_workspace(&state.desktops, &state.sessions, workspace_id).await;
+        cmd.env("DISPLAY", format!(":{n}"));
+    }
     let memory_token = crate::memory::issue(&state.cfg, workspace_id, def)
         .await
         .map_err(|e| ApiError::internal(format!("issue memory capability: {e:#}")))?;
@@ -1401,6 +1411,15 @@ pub(super) async fn workspace_agent_attach(
         agent: Some(format!("attach:{}:{}", agent.pid, agent.harness)),
         subman_login: None,
     })?;
+    // Self-heal the workspace desktop the attached agent's DISPLAY points at.
+    if state.cfg.feature_desktop {
+        let workspace_id = req.workspace_id.clone();
+        let state = state.clone();
+        tokio::spawn(async move {
+            crate::desktop::ensure_for_workspace(&state.desktops, &state.sessions, &workspace_id)
+                .await;
+        });
+    }
     Ok(Json(pane))
 }
 

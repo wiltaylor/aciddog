@@ -376,6 +376,7 @@ async fn execute(
         run_script(
             sock,
             crate::taskman::script_path(state),
+            state.sessions.display_number(workspace_id),
             workspace_id,
             root,
             &def.name,
@@ -420,9 +421,11 @@ async fn create_ticket(
 /// Run a workspace script definition standalone (the mailbox-script model,
 /// not the task-bound column-script one): `/bin/sh -c` in the workspace root,
 /// success = exit 0.
+#[allow(clippy::too_many_arguments)]
 async fn run_script(
     sock: &Path,
     path_env: String,
+    display: Option<u32>,
     workspace_id: &str,
     root: &Path,
     cron_name: &str,
@@ -447,6 +450,9 @@ async fn run_script(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    if let Some(n) = display {
+        command.env("DISPLAY", format!(":{n}"));
+    }
     let child = command
         .spawn()
         .map_err(|e| format!("script '{script_name}' could not start: {e}"))?;
@@ -936,6 +942,7 @@ mod tests {
         let summary = run_script(
             &sock,
             path_env.clone(),
+            None,
             "demo",
             &ws.root,
             "job",
@@ -950,6 +957,7 @@ mod tests {
         let error = run_script(
             &sock,
             path_env.clone(),
+            None,
             "demo",
             &ws.root,
             "job",
@@ -965,6 +973,7 @@ mod tests {
         let error = run_script(
             &sock,
             path_env.clone(),
+            None,
             "demo",
             &ws.root,
             "job",
@@ -974,7 +983,7 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("timed out after 1s"), "{error}");
 
-        let error = run_script(&sock, path_env, "demo", &ws.root, "job", "missing")
+        let error = run_script(&sock, path_env, None, "demo", &ws.root, "job", "missing")
             .await
             .unwrap_err();
         assert!(error.contains("not defined"), "{error}");

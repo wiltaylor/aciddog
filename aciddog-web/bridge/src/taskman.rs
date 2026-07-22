@@ -510,6 +510,9 @@ async fn run_script_on_task(state: &AppState, task_id: &str, script_name: &str, 
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    if let Some(n) = state.sessions.display_number(workspace) {
+        command.env("DISPLAY", format!(":{n}"));
+    }
 
     let (completion, output) = match command.spawn() {
         Ok(child) => match tokio::time::timeout(

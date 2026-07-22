@@ -165,14 +165,6 @@ RUN curl -sS https://starship.rs/install.sh | sh -s -- -y -b /usr/local/bin \
 RUN printf '\n# starship prompt\nif command -v starship >/dev/null 2>&1; then eval "$(starship init bash)"; fi\n' \
       >> /etc/bashrc
 
-# Show a system-info banner when an interactive terminal starts. Kept narrow —
-# small logo stacked ON TOP of the info, not beside it: a pane's PTY is resized
-# to its grid cell AFTER the first shell output, and xterm reflow of a wide
-# banner across a shrink looks bad — so every banner line stays narrower than
-# any realistic pane (~45 cols).
-RUN printf '\n# fastfetch banner on interactive shell start (kept narrow: see Dockerfile)\nif command -v fastfetch >/dev/null 2>&1; then fastfetch --logo fedora_small --logo-position top --structure title:separator:os:kernel:uptime:packages:memory:disk; fi\n' \
-      >> /etc/bashrc
-
 RUN useradd -m -s /bin/bash overseer
 RUN mkdir -p /home/overseer/workspaces
 
@@ -182,7 +174,7 @@ RUN mkdir -p /home/overseer/workspaces
 RUN groupadd -f docker && usermod -aG docker overseer
 
 # The bridge picks the pane shell from $SHELL; without it, it falls back to
-# /bin/bash anyway, but be explicit so ~/.bashrc (banner, PATH) always runs.
+# /bin/bash anyway, but be explicit so ~/.bashrc (prompt, PATH) always runs.
 ENV SHELL=/bin/bash
 
 # artifacts (the SPA is embedded inside aciddog-bridge)
