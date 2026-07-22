@@ -37,7 +37,9 @@ pub use items::{
     delete_handler, file_get_handler, file_write_handler, item_delete_handler, item_get_handler,
     item_save_handler, package_delete_handler, package_save_handler, tree_handler,
 };
-pub use publish::{github_owners_handler, push_handler, repo_connect_handler};
+pub use publish::{
+    github_owners_handler, github_repos_handler, push_handler, repo_connect_handler,
+};
 pub use repo::{ensure_handler, repos_handler, reset_handler};
 pub use scaffold::{item_add_handler, package_new_handler};
 pub use skills::{

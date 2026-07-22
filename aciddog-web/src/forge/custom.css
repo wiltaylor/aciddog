@@ -2169,7 +2169,8 @@ body.pane-dragging .pane-frame-head {
   border: 1px solid var(--pkg-line);
   border-radius: var(--r-md);
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
   background: var(--bg-0);
 }
 .pkg-mode-switch button {
@@ -2198,6 +2199,43 @@ body.pane-dragging .pane-frame-head {
   color: var(--pkg-muted);
   font-size: 11px;
 }
+.pkg-repo-pick {
+  margin: 0 0 13px;
+  max-height: 230px;
+  overflow-y: auto;
+  border: 1px solid var(--pkg-line);
+  border-radius: var(--r-md);
+  background: var(--bg-0);
+}
+.pkg-repo-pick button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  border: 0;
+  border-bottom: 1px solid var(--pkg-line);
+  background: transparent;
+  color: var(--fg-1);
+  font: 12px var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+.pkg-repo-pick button:last-child { border-bottom: 0; }
+.pkg-repo-pick button:hover { background: var(--bg-hover); }
+.pkg-repo-pick button.is-active {
+  background: var(--bg-hover);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.pkg-repo-pick-name { font-family: var(--font-mono); white-space: nowrap; }
+.pkg-repo-pick-desc {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--pkg-muted);
+}
+.pkg-repo-pick-empty { padding: 14px; margin: 0; }
 .pkg-install-modal {
   width: min(760px, calc(100vw - 32px));
 }

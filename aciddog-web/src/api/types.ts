@@ -865,6 +865,15 @@ export interface PkgGithubOwner {
   kind: 'user' | 'organization';
 }
 
+export interface PkgGithubRepo {
+  full_name: string;
+  name: string;
+  private: boolean;
+  description?: string | null;
+  clone_url: string;
+  updated_at?: string | null;
+}
+
 export interface PkgDraftTree {
   name: string;
   description?: string | null;

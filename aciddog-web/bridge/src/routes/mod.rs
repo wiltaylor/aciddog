@@ -275,6 +275,10 @@ pub fn router(state: AppState) -> Router {
             get(crate::pkgdraft::github_owners_handler),
         )
         .route(
+            "/api/pkg/draft/github/repos",
+            get(crate::pkgdraft::github_repos_handler),
+        )
+        .route(
             "/api/pkg/draft/repo",
             post(crate::pkgdraft::repo_connect_handler),
         )

@@ -35,6 +35,7 @@ import type {
   PkgDraftStatus,
   PkgDraftTree,
   PkgGithubOwner,
+  PkgGithubRepo,
   PkgSkillEntry,
   PkgRepo,
   PkgScope,
@@ -876,6 +877,14 @@ export const pkgDraftSkillPathDelete = (repo: string, pkg: string, name: string,
 export const pkgDraftGithubOwners = (credential: string) =>
   apiGet<{ owners: PkgGithubOwner[] }>('/api/pkg/draft/github/owners', { credential }).then(
     (r) => r.owners ?? [],
+  );
+
+// Repositories visible to a stored GitHub token (newest first, capped server
+// side) — lets the user pick an existing package repo instead of typing its
+// URL. The token stays on the bridge.
+export const pkgDraftGithubRepos = (credential: string) =>
+  apiGet<{ repos: PkgGithubRepo[] }>('/api/pkg/draft/github/repos', { credential }).then(
+    (r) => r.repos ?? [],
   );
 
 export const pkgDraftRepoConnect = (body: {

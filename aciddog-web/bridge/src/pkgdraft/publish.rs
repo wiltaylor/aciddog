@@ -74,6 +74,22 @@ fn github_client() -> reqwest::Client {
         .expect("static GitHub client configuration")
 }
 
+/// Resolve a stored github_token credential to its secret. The token is only
+/// ever used server-side for api.github.com calls — it never reaches a
+/// response body or log line.
+fn github_token_for(state: &AppState, credential: &str) -> Result<String, PkgError> {
+    pkg::validate_name(credential)?;
+    let cred = crate::gitcred::load(&state.cfg.gitcred_dir, credential)
+        .map_err(|e| PkgError::InvalidInput(format!("credential: {e:?}")))?;
+    if cred.kind != crate::gitcred::CredKind::GithubToken {
+        return Err(PkgError::InvalidInput(
+            "a GitHub token credential is required".into(),
+        ));
+    }
+    cred.secret()
+        .map_err(|e| PkgError::InvalidInput(format!("credential: {e:?}")))
+}
+
 #[derive(Deserialize)]
 pub struct GithubOwnersQ {
     credential: String,
@@ -86,18 +102,7 @@ pub async fn github_owners_handler(
     State(state): State<AppState>,
     Query(q): Query<GithubOwnersQ>,
 ) -> Result<Json<Value>, ApiError> {
-    pkg::validate_name(&q.credential)?;
-    let cred = crate::gitcred::load(&state.cfg.gitcred_dir, &q.credential)
-        .map_err(|e| PkgError::InvalidInput(format!("credential: {e:?}")))?;
-    if cred.kind != crate::gitcred::CredKind::GithubToken {
-        return Err(PkgError::InvalidInput(
-            "GitHub repository creation requires a GitHub token credential".into(),
-        )
-        .into());
-    }
-    let token = cred
-        .secret()
-        .map_err(|e| PkgError::InvalidInput(format!("credential: {e:?}")))?;
+    let token = github_token_for(&state, &q.credential)?;
     let client = github_client();
     let user = github_json(
         client
@@ -123,6 +128,60 @@ pub async fn github_owners_handler(
         }));
     }
     Ok(Json(json!({ "owners": owners })))
+}
+
+#[derive(Deserialize)]
+pub struct GithubReposQ {
+    credential: String,
+    /// Optional case-insensitive substring filter on full_name.
+    #[serde(default)]
+    q: String,
+}
+
+/// GET /api/pkg/draft/github/repos — repositories the stored token can see
+/// (owned + collaborator + org), newest-updated first, so an existing package
+/// repo can be picked instead of typing its URL. Paged fetch capped at 300
+/// rows (the UI filters further); the token never leaves the bridge.
+pub async fn github_repos_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<GithubReposQ>,
+) -> Result<Json<Value>, ApiError> {
+    let token = github_token_for(&state, &q.credential)?;
+    let client = github_client();
+    let filter = q.q.trim().to_lowercase();
+    let mut rows = Vec::new();
+    for page in 1..=3 {
+        let batch = github_json(
+            client
+                .get(format!(
+                    "https://api.github.com/user/repos?per_page=100&sort=updated&page={page}"
+                ))
+                .bearer_auth(&token),
+        )
+        .await?;
+        let Some(list) = batch.as_array() else { break };
+        for repo in list {
+            let Some(full) = repo["full_name"].as_str() else {
+                continue;
+            };
+            if !filter.is_empty() && !full.to_lowercase().contains(&filter) {
+                continue;
+            }
+            rows.push(json!({
+                "full_name": full,
+                "name": repo["name"],
+                "private": repo["private"],
+                "description": repo["description"],
+                "clone_url": repo["clone_url"],
+                "updated_at": repo["updated_at"],
+            }));
+        }
+        if list.len() < 100 {
+            break;
+        }
+    }
+    Ok(Json(json!({ "repos": rows })))
 }
 
 #[derive(Deserialize)]
