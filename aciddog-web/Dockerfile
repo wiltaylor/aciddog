@@ -181,9 +181,10 @@ COPY --from=bridge /work/aciddog/target/x86_64-pc-windows-gnu/release/aciddog-re
 # aciddog-pkg. Assembled here (manifest skeleton + the skill source) and
 # committed, because `aciddog-pkg repo add` clones — it needs a real git repo
 # with a HEAD. No version tag on purpose: resolution floats to HEAD, so only
-# package.wcl's version needs bumping. overseer-owned so git's
-# dubious-ownership check doesn't block the boot-time clone
-# (install-builtin-repo.sh registers it as repo `builtin`).
+# package.wcl's version needs bumping. Stays root-owned so overseer can never
+# modify it (registered read-only by install-builtin-repo.sh); the
+# safe.directory entry lets overseer's git clone/fetch read it regardless of
+# the ownership mismatch.
 COPY aciddog-web/docker/builtin-pkgs/ /usr/local/share/aciddog/pkg-repo/
 COPY aciddog-cli/skills/aciddog/ /usr/local/share/aciddog/pkg-repo/packages/aciddog/skills/aciddog/
 RUN cd /usr/local/share/aciddog/pkg-repo \
@@ -191,7 +192,7 @@ RUN cd /usr/local/share/aciddog/pkg-repo \
     && git add -A \
     && git -c user.name=Aciddog -c user.email=aciddog@localhost \
          commit -qm "Built-in aciddog package repository" \
-    && chown -R overseer:overseer /usr/local/share/aciddog/pkg-repo
+    && git config --system --add safe.directory /usr/local/share/aciddog/pkg-repo
 
 # Make `webui open` the default browser: anything that shells out to xdg-open /
 # $BROWSER / www-browser to open a URL lands in a web tab. /usr/local/bin is

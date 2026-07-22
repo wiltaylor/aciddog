@@ -374,6 +374,8 @@ export interface PkgRepo {
   url: string;
   // Bridge-side git credential assignment (gitcred name; https repos only).
   credential?: string | null;
+  // Read-only (the container's built-in repo): can't be removed or authored.
+  readonly?: boolean;
 }
 
 export interface AvailablePackage {

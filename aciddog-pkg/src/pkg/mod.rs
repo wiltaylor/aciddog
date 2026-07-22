@@ -22,9 +22,13 @@ use deploy::actions::Scope;
 pub fn dispatch(cmd: Command, dirs: &Dirs, json: bool) -> Result<()> {
     match cmd {
         Command::Repo(repo) => match repo {
-            RepoCmd::Add { url, name } => {
+            RepoCmd::Add {
+                url,
+                name,
+                readonly,
+            } => {
                 no_json(json)?;
-                ops::repo_add(dirs, &url, name.as_deref())
+                ops::repo_add(dirs, &url, name.as_deref(), readonly)
             }
             RepoCmd::Remove { name } => {
                 no_json(json)?;

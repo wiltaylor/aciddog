@@ -8,6 +8,6 @@
 set -u
 export PATH="$HOME/.local/bin:$PATH"
 
-aciddog-pkg repo add file:///usr/local/share/aciddog/pkg-repo --name builtin \
-    && echo "builtin-repo: registered as 'builtin'" \
+aciddog-pkg repo add file:///usr/local/share/aciddog/pkg-repo --name builtin --readonly \
+    && echo "builtin-repo: registered as 'builtin' (read-only)" \
     || echo "builtin-repo: FAILED to register (continuing)"

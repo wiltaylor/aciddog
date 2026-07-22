@@ -71,18 +71,31 @@ pub(super) fn git_text(out: std::process::Output) -> Result<String, PkgError> {
 pub(super) async fn repo_url(state: &AppState, repo: &str) -> Result<String, PkgError> {
     let out = pkg::run_pkg(&state.cfg, &["repo", "list", "--json"], None, FAST_TIMEOUT).await?;
     let v = pkg::json_result(out)?;
-    v["repos"]
+    let row = v["repos"]
         .as_array()
         .and_then(|rows| {
             rows.iter()
                 .find(|r| r["name"].as_str() == Some(repo))
-                .and_then(|r| r["url"].as_str().map(str::to_owned))
+                .cloned()
         })
         .ok_or_else(|| {
             PkgError::InvalidInput(format!(
                 "no package repo named '{repo}' — add it from Packages → Build packages"
             ))
-        })
+        })?;
+    // Read-only repos (the container's built-in one) can be installed from
+    // but never authored — this resolver is the choke point for every draft
+    // operation.
+    if row["readonly"].as_bool().unwrap_or(false) {
+        return Err(PkgError::InvalidInput(format!(
+            "repo '{repo}' is read-only (built into this installation) — its packages cannot \
+             be modified"
+        )));
+    }
+    row["url"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| PkgError::InvalidInput(format!("repo '{repo}' has no url")))
 }
 
 pub(super) async fn status(
@@ -265,6 +278,12 @@ pub async fn repos_handler(
     let mut rows = Vec::new();
     if let Some(repos) = v["repos"].as_array() {
         for r in repos {
+            // Read-only repos can't be authored — keep them out of the
+            // Build-packages surface entirely (they still show up in
+            // search/install).
+            if r["readonly"].as_bool().unwrap_or(false) {
+                continue;
+            }
             let name = r["name"].as_str().unwrap_or_default().to_string();
             let url = r["url"].as_str().unwrap_or_default().to_string();
             let credential = assigned

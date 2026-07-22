@@ -183,4 +183,7 @@ pub struct RepoRefs {
 pub struct RepoRef {
     pub name: String,
     pub url: String,
+    /// Read-only: cannot be removed or repointed, and promote/authoring
+    /// refuse to push to it (the container's built-in repo).
+    pub readonly: bool,
 }

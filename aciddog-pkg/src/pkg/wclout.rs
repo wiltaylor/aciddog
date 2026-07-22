@@ -45,8 +45,13 @@ pub fn emit_repo_refs(refs: &RepoRefs) -> String {
          repos {\n",
     );
     for r in &refs.repos {
+        let readonly = if r.readonly {
+            "\n    readonly = true"
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "  repo {} {{\n    url = {}\n  }}\n",
+            "  repo {} {{\n    url = {}{readonly}\n  }}\n",
             quote(&r.name),
             quote(&r.url),
         ));
@@ -92,19 +97,29 @@ mod tests {
     #[test]
     fn repos_round_trip_through_wcl() {
         let refs = RepoRefs {
-            repos: vec![RepoRef {
-                name: "wil-core".into(),
-                url: "https://github.com/wiltaylor/core-packages".into(),
-            }],
+            repos: vec![
+                RepoRef {
+                    name: "wil-core".into(),
+                    url: "https://github.com/wiltaylor/core-packages".into(),
+                    readonly: false,
+                },
+                RepoRef {
+                    name: "builtin".into(),
+                    url: "file:///usr/local/share/aciddog/pkg-repo".into(),
+                    readonly: true,
+                },
+            ],
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("repos.wcl");
         std::fs::write(&path, emit_repo_refs(&refs)).unwrap();
         let loaded = load::load_repo_refs(&path).unwrap();
-        assert_eq!(loaded.repos.len(), 1);
+        assert_eq!(loaded.repos.len(), 2);
         assert_eq!(
             loaded.repos[0].url,
             "https://github.com/wiltaylor/core-packages"
         );
+        assert!(!loaded.repos[0].readonly);
+        assert!(loaded.repos[1].readonly);
     }
 }

@@ -174,7 +174,7 @@ pub fn validate_account(account: &str) -> Result<()> {
 
 // ---- repos -----------------------------------------------------------------
 
-pub fn repo_add(dirs: &Dirs, url: &str, name: Option<&str>) -> Result<()> {
+pub fn repo_add(dirs: &Dirs, url: &str, name: Option<&str>, readonly: bool) -> Result<()> {
     let cache = store::ensure_cloned(dirs, url)?;
     let fetched = gitio::fetch(&cache);
     // An empty repository clones fine but has nothing to read — say so
@@ -201,11 +201,22 @@ pub fn repo_add(dirs: &Dirs, url: &str, name: Option<&str>) -> Result<()> {
     let path = resolve::repos_file(dirs);
     let mut refs = load::load_repo_refs(&path)?;
     if let Some(existing) = refs.repos.iter_mut().find(|r| r.name == name) {
+        // A read-only entry (the built-in repo) may only be re-asserted
+        // verbatim (the container does that on every boot) — never repointed
+        // or downgraded to writable.
+        if existing.readonly && (existing.url != url || !readonly) {
+            bail!(
+                "repo '{name}' is read-only (built into this installation) and cannot be \
+                 repointed or made writable"
+            );
+        }
         existing.url = url.to_string();
+        existing.readonly = readonly;
     } else {
         refs.repos.push(RepoRef {
             name: name.clone(),
             url: url.to_string(),
+            readonly,
         });
     }
     std::fs::create_dir_all(path.parent().unwrap())?;
@@ -221,6 +232,9 @@ pub fn repo_add(dirs: &Dirs, url: &str, name: Option<&str>) -> Result<()> {
 pub fn repo_remove(dirs: &Dirs, name: &str) -> Result<()> {
     let path = resolve::repos_file(dirs);
     let mut refs = load::load_repo_refs(&path)?;
+    if refs.repos.iter().any(|r| r.name == name && r.readonly) {
+        bail!("repo '{name}' is read-only (built into this installation) and cannot be removed");
+    }
     let before = refs.repos.len();
     refs.repos.retain(|r| r.name != name);
     if refs.repos.len() == before {
@@ -237,7 +251,7 @@ pub fn repo_list(dirs: &Dirs, json: bool) -> Result<()> {
         let repos: Vec<_> = refs
             .repos
             .iter()
-            .map(|r| serde_json::json!({ "name": r.name, "url": r.url }))
+            .map(|r| serde_json::json!({ "name": r.name, "url": r.url, "readonly": r.readonly }))
             .collect();
         print_json(&serde_json::json!({ "repos": repos }))?;
         return Ok(());

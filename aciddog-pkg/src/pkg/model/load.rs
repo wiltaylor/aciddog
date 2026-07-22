@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use wcl_lang::{Block, Document, Environment, Value};
 
 use super::types::*;
-use crate::config::{value_as_string, value_as_u64};
+use crate::config::{value_as_bool, value_as_string, value_as_u64};
 use crate::pkg::vocab;
 
 fn open_validated(path: &Path, import: &str) -> Result<Document> {
@@ -52,6 +52,10 @@ fn req_str(b: &Block, name: &str, what: &str) -> Result<String> {
 
 fn u64_field(b: &Block, name: &str) -> Option<u64> {
     b.field(name)?.value().ok().and_then(value_as_u64)
+}
+
+fn bool_field(b: &Block, name: &str) -> Option<bool> {
+    b.field(name)?.value().ok().and_then(value_as_bool)
 }
 
 fn str_list(b: &Block, name: &str) -> Option<Vec<String>> {
@@ -395,6 +399,7 @@ pub fn load_repo_refs(path: &Path) -> Result<RepoRefs> {
                 Ok(RepoRef {
                     name: label0(&b, "repo")?,
                     url: req_str(&b, "url", "repo")?,
+                    readonly: bool_field(&b, "readonly").unwrap_or(false),
                 })
             })
             .collect::<Result<Vec<_>>>()?,

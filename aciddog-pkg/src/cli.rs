@@ -270,6 +270,10 @@ pub enum RepoCmd {
         url: String,
         #[arg(long)]
         name: Option<String>,
+        /// Mark the repo read-only: it cannot be removed, repointed, or
+        /// pushed to (used for the container's built-in repo)
+        #[arg(long)]
+        readonly: bool,
     },
     /// Remove a repository
     Remove { name: String },

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-pub use aciddog_common::wcl::{value_as_string, value_as_u64};
+pub use aciddog_common::wcl::{value_as_bool, value_as_string, value_as_u64};
 use anyhow::{Context, Result};
 use wcl_lang::Document;
 

@@ -15,4 +15,7 @@ type AiCoreRepos {
 type AiCoreRepoRefDecl {
   @inline(0) name: utf8
   url: utf8
+  // Read-only repos (e.g. the container's built-in skill repo) cannot be
+  // removed, repointed, or pushed to (promote/authoring refuse them).
+  readonly: bool?
 }

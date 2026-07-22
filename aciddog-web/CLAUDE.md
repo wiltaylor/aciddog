@@ -156,8 +156,13 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   skeleton) is assembled into a git repo at `/usr/local/share/aciddog/
   pkg-repo` during the image build (the skill source is copied in from
   `aciddog-cli/skills/aciddog`) and registered as repo `builtin` each boot by
-  `docker/install-builtin-repo.sh` (supervisord one-shot, idempotent upsert).
-  Package `builtin/aciddog` deploys the aciddog control skill to agents.
+  `docker/install-builtin-repo.sh` (supervisord one-shot, idempotent upsert,
+  `--readonly`). Read-only repos (`readonly` in repos.wcl) can't be removed/
+  repointed (aciddog-pkg ops guards), promoted to, or authored (bridge
+  pkgdraft `repo_url` refuses + the draft repos list hides them); the baked
+  dir stays root-owned (system-gitconfig safe.directory lets overseer clone
+  it). Package `builtin/aciddog` deploys the aciddog control skill on demand
+  — nothing auto-installs.
 - **AI harnesses:** `docker/install-harnesses.sh` (a supervisord one-shot, runs
   as overseer each start) runs `aciddog-pkg harness install <name>` for each
   set `HARNESS_*` env var (claude/codex/copilot/pi/omp), installing

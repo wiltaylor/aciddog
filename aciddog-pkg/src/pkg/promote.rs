@@ -113,6 +113,18 @@ pub fn promote(ctx: &Ctx, name: &str, opts: &PromoteOpts) -> Result<()> {
     let repos = resolve::load_known_repos(ctx.dirs, true)?;
     let lock = resolve::read_lock(&ctx.lock_path())?;
     let entry = resolve::require_locked(&lock, name)?.clone();
+    let refs = load::load_repo_refs(&resolve::repos_file(ctx.dirs))?;
+    if refs
+        .repos
+        .iter()
+        .any(|r| r.name == entry.repo && r.readonly)
+    {
+        bail!(
+            "package '{name}' comes from read-only repo '{}' (built into this installation) — \
+             its contents cannot be modified",
+            entry.repo
+        );
+    }
     let (_, source) = resolve::find_package(&repos, &format!("{}/{name}", entry.repo))?;
     let (cache, subdir, branch) = match &source {
         PackageSource::InRepo { repo, path } => {
