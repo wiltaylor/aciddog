@@ -221,6 +221,12 @@ independent.
   In a workspace terminal, `docker` and `docker compose` work without `sudo`
   (overseer is in the `docker` group). Images/containers persist in the
   `docker-data` volume (dind/sysbox); `just demo-reset` wipes it.
+- **Built-in package repo:** the image ships a `builtin` package repository
+  (registered with aciddog-pkg on start) containing the **aciddog control
+  skill** — install `builtin/aciddog` globally or add a
+  `package "aciddog" {}` block to a workspace, and that workspace's agents
+  can drive aciddog themselves via the `aciddog` CLI: create workspaces,
+  define agents, manage boards, tests, packages and repos.
 - **Settings (gear icon in the topbar):** the package manager, backed by
   `aciddog-pkg`.
   - **Packages** — search/browse the configured repositories, install,

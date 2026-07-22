@@ -152,6 +152,12 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   agent configs persist; pane layout is in-memory and resets). Dev tools
   (dnf): `git gh ripgrep nodejs npm golang rust cargo fastfetch`; standalone
   installers to `/usr/local/bin`: `just`, `uv`, `bun`, `starship`.
+- **Built-in package repo:** `docker/builtin-pkgs/` (repo.wcl + package.wcl
+  skeleton) is assembled into a git repo at `/usr/local/share/aciddog/
+  pkg-repo` during the image build (the skill source is copied in from
+  `aciddog-cli/skills/aciddog`) and registered as repo `builtin` each boot by
+  `docker/install-builtin-repo.sh` (supervisord one-shot, idempotent upsert).
+  Package `builtin/aciddog` deploys the aciddog control skill to agents.
 - **AI harnesses:** `docker/install-harnesses.sh` (a supervisord one-shot, runs
   as overseer each start) runs `aciddog-pkg harness install <name>` for each
   set `HARNESS_*` env var (claude/codex/copilot/pi/omp), installing

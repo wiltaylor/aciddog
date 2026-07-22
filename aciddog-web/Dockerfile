@@ -177,6 +177,22 @@ COPY --from=bridge /work/aciddog/target/aarch64-unknown-linux-musl/release/acidd
 COPY --from=bridge /work/aciddog/target/x86_64-pc-windows-gnu/release/aciddog-remote-control.exe \
       /usr/local/share/aciddog/endpoint/windows-x86_64/aciddog-remote-control.exe
 
+# Built-in package repository: the aciddog control skill packaged for
+# aciddog-pkg. Assembled here (manifest skeleton + the skill source) and
+# committed, because `aciddog-pkg repo add` clones — it needs a real git repo
+# with a HEAD. No version tag on purpose: resolution floats to HEAD, so only
+# package.wcl's version needs bumping. overseer-owned so git's
+# dubious-ownership check doesn't block the boot-time clone
+# (install-builtin-repo.sh registers it as repo `builtin`).
+COPY aciddog-web/docker/builtin-pkgs/ /usr/local/share/aciddog/pkg-repo/
+COPY aciddog-cli/skills/aciddog/ /usr/local/share/aciddog/pkg-repo/packages/aciddog/skills/aciddog/
+RUN cd /usr/local/share/aciddog/pkg-repo \
+    && git init -q -b main \
+    && git add -A \
+    && git -c user.name=Aciddog -c user.email=aciddog@localhost \
+         commit -qm "Built-in aciddog package repository" \
+    && chown -R overseer:overseer /usr/local/share/aciddog/pkg-repo
+
 # Make `webui open` the default browser: anything that shells out to xdg-open /
 # $BROWSER / www-browser to open a URL lands in a web tab. /usr/local/bin is
 # ahead of /usr/bin, so these shims shadow any real xdg-open. Claude OAuth
@@ -193,6 +209,7 @@ ENV BROWSER=/usr/local/bin/xdg-open
 COPY aciddog-web/docker/supervisord.conf /etc/supervisor/aciddog-web.conf
 COPY aciddog-web/docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY aciddog-web/docker/install-harnesses.sh /usr/local/bin/install-harnesses.sh
+COPY aciddog-web/docker/install-builtin-repo.sh /usr/local/bin/install-builtin-repo.sh
 COPY aciddog-web/docker/docker-daemon.sh /usr/local/bin/docker-daemon
 COPY aciddog-web/docker/desktop-up.sh /usr/local/bin/desktop-up
 COPY aciddog-web/docker/desktop-watch.sh /usr/local/bin/desktop-watch
@@ -202,7 +219,8 @@ COPY aciddog-web/docker/cloudflared-tunnel.sh /usr/local/bin/cloudflared-tunnel
 COPY aciddog-web/docker/icewm/ /etc/icewm/
 
 RUN chmod +x /usr/local/bin/entrypoint.sh \
-      /usr/local/bin/install-harnesses.sh /usr/local/bin/docker-daemon \
+      /usr/local/bin/install-harnesses.sh /usr/local/bin/install-builtin-repo.sh \
+      /usr/local/bin/docker-daemon \
       /usr/local/bin/desktop-up /usr/local/bin/desktop-watch \
       /usr/local/bin/cloudflared-tunnel \
     && chown -R overseer:overseer /home/overseer
