@@ -6,6 +6,12 @@ import { forceUnauthorized, termSocketUrl, tokenExpired } from '../api/client';
 const BACKOFF_MIN_MS = 500;
 const BACKOFF_MAX_MS = 8000;
 
+// Pane id → force-refit hook, for the pane-header "fit" button: the widget
+// re-measures and resizes the PTY to the pane (its own ResizeObserver can
+// miss a resize while a pane is hidden, e.g. behind another tab).
+const fitters = new Map<string, () => void>();
+export const fitTerminal = (paneId: string) => fitters.get(paneId)?.();
+
 // A live terminal attached to one pane's persistent PTY via the forge widget
 // protocol (@forge/term speaks it natively; the bridge replays its scrollback
 // ring behind an ANSI reset on every attach, so reconnects are idempotent).
@@ -37,9 +43,12 @@ export default function Terminal(props: { paneId: string }) {
     if (s === 'closed' || s === 'error') scheduleReconnect();
   };
 
+  // eslint-disable-next-line solid/reactivity -- pane ids are immutable for a pane's lifetime
+  fitters.set(props.paneId, () => term?.fit());
   onCleanup(() => {
     disposed = true;
     if (retryTimer != null) clearTimeout(retryTimer);
+    fitters.delete(props.paneId);
   });
 
   return (

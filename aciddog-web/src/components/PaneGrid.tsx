@@ -4,6 +4,7 @@ import {
   Bot,
   FolderTree,
   Globe,
+  Maximize2,
   Monitor,
   PanelBottom,
   PanelRight,
@@ -25,7 +26,7 @@ import {
   setDropTarget,
   setPaneDrag,
 } from '../state/paneDrag';
-import Terminal from './Terminal';
+import Terminal, { fitTerminal } from './Terminal';
 import Desktop from './Desktop';
 import Browser from './Browser';
 import FileBrowser from './FileBrowser';
@@ -279,6 +280,15 @@ export default function PaneGrid(props: { session: SessionStore; tabId: string }
                         </span>
                       </Show>
                       <span class="pane-frame-actions">
+                        <Show when={pane()!.kind === 'terminal'}>
+                          <button
+                            title="Fit terminal to pane (force PTY resize)"
+                            aria-label="Fit terminal to pane"
+                            onClick={() => fitTerminal(paneId)}
+                          >
+                            <Maximize2 size={13} strokeWidth={1.5} />
+                          </button>
+                        </Show>
                         <button
                           title="Split right"
                           aria-label="Split right"
