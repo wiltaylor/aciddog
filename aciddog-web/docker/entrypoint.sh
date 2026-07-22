@@ -56,6 +56,13 @@ chown overseer:overseer /run/aciddog-remote || true
 chown -R overseer:overseer /home/overseer/.config/aciddog-remote-control \
     /home/overseer/.local/share/aciddog-remote-control \
     /home/overseer/.local/state/aciddog-remote-control || true
+# The mkdir -p above runs as root, so on a fresh home volume it creates the
+# INTERMEDIATE dirs (~/.config, ~/.local, ~/.local/{share,state}) root-owned —
+# then taskd/memoryd can't mkdir their own subdirs and npm/harness installers
+# can't write the ~/.local prefix. Hand the intermediates to overseer
+# (non-recursive: never touch what's inside on an existing volume).
+chown overseer:overseer /home/overseer/.config /home/overseer/.local \
+    /home/overseer/.local/share /home/overseer/.local/state || true
 
 # Docker-outside-of-Docker: the bind-mounted host socket carries the host's
 # docker gid, which usually won't match the image's `docker` group. Make overseer

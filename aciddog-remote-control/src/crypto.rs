@@ -24,11 +24,18 @@ impl MasterKey {
                     .with_context(|| format!("read master key {}", Path::new(&path).display()))?,
             )
         } else if let Ok(value) = std::env::var("ACIDDOG_REMOTE_MASTER_KEY") {
-            Some(
-                base64::engine::general_purpose::STANDARD
-                    .decode(value.trim())
-                    .context("decode ACIDDOG_REMOTE_MASTER_KEY")?,
-            )
+            // Compose files pass `${VAR:-}` through as an empty string —
+            // treat that the same as unset (keyless/locked mode), not as a
+            // zero-byte key.
+            if value.trim().is_empty() {
+                None
+            } else {
+                Some(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(value.trim())
+                        .context("decode ACIDDOG_REMOTE_MASTER_KEY")?,
+                )
+            }
         } else {
             None
         };
