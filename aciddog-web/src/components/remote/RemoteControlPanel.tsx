@@ -9,6 +9,8 @@ import TranscriptViewer, { type TranscriptListItem } from './TranscriptViewer';
 
 interface Info {
   locked: boolean;
+  /** Why the daemon runs locked despite a configured master key. */
+  key_error?: string | null;
   fingerprint?: string | null;
   public_key?: string;
 }
@@ -267,7 +269,12 @@ export default function RemoteControlPanel(props: { notify: Notify }) {
             <Badge tone={current().locked ? 'danger' : 'success'} dot>
               {current().locked ? 'Locked' : 'Ready'}
             </Badge>
-            <code>{current().fingerprint || 'Configure ACIDDOG_REMOTE_MASTER_KEY_FILE'}</code>
+            <code>
+              {current().fingerprint ||
+                (current().key_error
+                  ? `Invalid ACIDDOG_REMOTE_MASTER_KEY: ${current().key_error}`
+                  : 'Configure ACIDDOG_REMOTE_MASTER_KEY_FILE')}
+            </code>
           </div>
         )}
       </Show>

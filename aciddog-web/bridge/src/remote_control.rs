@@ -59,9 +59,20 @@ async fn raw_call(cfg: &Config, auth: &str, method: &str, params: Value) -> Resu
 
 /// Administrator call (token from `cfg.remote_admin_token`).
 async fn call(cfg: &Config, method: &str, params: Value) -> Result<Value> {
-    let auth = tokio::fs::read_to_string(&cfg.remote_admin_token)
-        .await
-        .with_context(|| format!("read {}", cfg.remote_admin_token.display()))?;
+    let auth = match tokio::fs::read_to_string(&cfg.remote_admin_token).await {
+        Ok(auth) => auth,
+        // The daemon writes the token file early at every startup, so a
+        // missing file means it isn't running at all (e.g. it FATALed at
+        // boot) — say that instead of leaking a confusing file path.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
+            "remote-control daemon is not running — check the container logs \
+             for `remote-control` (its admin token has not been written)"
+        ),
+        Err(error) => {
+            return Err(anyhow::Error::new(error)
+                .context(format!("read {}", cfg.remote_admin_token.display())));
+        }
+    };
     raw_call(cfg, auth.trim(), method, params).await
 }
 

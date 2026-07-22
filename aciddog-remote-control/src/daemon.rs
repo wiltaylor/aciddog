@@ -35,6 +35,11 @@ pub struct Shared {
     pub store: Mutex<Store>,
     pub dirs: Dirs,
     pub admin_token: String,
+    /// Why the daemon is running locked despite a configured master key
+    /// (malformed value / unreadable key file). Surfaced via `info` so the
+    /// Settings UI can explain — a config typo must degrade to locked mode,
+    /// not a crash loop that never writes admin.token.
+    key_error: Option<String>,
     daemon_private: Vec<u8>,
     daemon_public: Vec<u8>,
     public_url: String,
@@ -64,7 +69,13 @@ pub fn run(dirs: Dirs, args: DaemonArgs) -> Result<()> {
                 .unwrap_or_else(|_| "aciddog_remote_control=info".into()),
         )
         .init();
-    let master = MasterKey::from_env()?;
+    let (master, key_error) = match MasterKey::from_env() {
+        Ok(master) => (master, None),
+        Err(error) => {
+            tracing::error!("invalid remote-control master key — running locked: {error:#}");
+            (None, Some(format!("{error:#}")))
+        }
+    };
     let mut store = Store::open(&dirs.database(), master)?;
     let (private, public) = daemon_keys(&mut store)?;
     let admin_token = ensure_admin_token(&dirs)?;
@@ -72,6 +83,7 @@ pub fn run(dirs: Dirs, args: DaemonArgs) -> Result<()> {
         store: Mutex::new(store),
         dirs: dirs.clone(),
         admin_token,
+        key_error,
         daemon_private: private,
         daemon_public: public,
         public_url: args.public_url,
@@ -442,7 +454,7 @@ impl Shared {
         let admin = crypto::token_hash(auth) == crypto::token_hash(&self.admin_token);
         if method == "info" {
             return Ok(
-                json!({"version":env!("CARGO_PKG_VERSION"),"locked":self.store.lock().unwrap().locked(),"fingerprint":if self.daemon_public.is_empty(){None}else{Some(crypto::fingerprint(&self.daemon_public))},"public_key":base64::engine::general_purpose::STANDARD.encode(&self.daemon_public)}),
+                json!({"version":env!("CARGO_PKG_VERSION"),"locked":self.store.lock().unwrap().locked(),"key_error":self.key_error,"fingerprint":if self.daemon_public.is_empty(){None}else{Some(crypto::fingerprint(&self.daemon_public))},"public_key":base64::engine::general_purpose::STANDARD.encode(&self.daemon_public)}),
             );
         }
         if admin {
