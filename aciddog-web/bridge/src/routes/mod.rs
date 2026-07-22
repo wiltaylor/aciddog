@@ -256,6 +256,7 @@ pub fn router(state: AppState) -> Router {
             post(pkg::harness_install_handler),
         )
         .route("/api/pkg/harness/update", post(pkg::harness_update_handler))
+        .route("/api/pkg/harness/job", get(pkg::harness_job_handler))
         .route(
             "/api/pkg/harness/discover_tools",
             post(pkg::discover_tools_handler),

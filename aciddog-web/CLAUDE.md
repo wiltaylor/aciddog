@@ -217,7 +217,10 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `.view-layer` over the workspace view, which stays mounted): the package
   manager, backed by `aciddog-pkg` (`bridge/src/pkg.rs` → `/api/pkg/*`; read
   commands use the CLI's `--json` mode and pass output through, mutations
-  return a sanitized text tail). Panels: Packages
+  return a sanitized text tail — except harness install/update, which run as
+  background jobs: POST returns `{job}` and clients poll
+  `/api/pkg/harness/job?id=` until done/error, so no response outlives a
+  fronting proxy like the Cloudflare tunnel edge ~100s cut). Panels: Packages
   (`src/components/pkg/PackagesPanel.tsx`), Harnesses (install/update the
   agent CLIs), Repositories, and Subscriptions. **Package targets** (settings
   precedence Global < Subscription < Workspace):

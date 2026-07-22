@@ -575,8 +575,45 @@ export const saveRunnerHarnessDefault = (
     mode,
   }).then((result) => result.defaults ?? []);
 
+// Harness install/update are background jobs on the bridge (npm installs run
+// for minutes — the Cloudflare tunnel edge would cut a held response at
+// ~100s). POST returns {job}; poll until it settles so callers still get the
+// old "resolves when the work is done" contract.
+type PkgHarnessJob = {
+  id: string;
+  action: string;
+  harnesses: string[];
+  status: 'running' | 'done' | 'error';
+  output?: string;
+  error?: string;
+};
+
+const pkgHarnessJob = (id: string) =>
+  apiGet<PkgHarnessJob>('/api/pkg/harness/job', { id });
+
+async function awaitPkgHarnessJob(id: string): Promise<{ output: string }> {
+  let misses = 0;
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    let job: PkgHarnessJob;
+    try {
+      job = await pkgHarnessJob(id);
+      misses = 0;
+    } catch (e) {
+      // Tolerate transient poll failures (tunnel blips); a 404 after a few
+      // tries means the bridge restarted and the job is gone.
+      if (++misses >= 5) throw e;
+      continue;
+    }
+    if (job.status === 'done') return { output: job.output ?? '' };
+    if (job.status === 'error') throw new Error(job.error ?? 'harness job failed');
+  }
+}
+
 export const pkgHarnessInstall = (harness: string) =>
-  post<{ output: string }>('/api/pkg/harness/install', { harness });
+  post<{ job: string }>('/api/pkg/harness/install', { harness }).then((r) =>
+    awaitPkgHarnessJob(r.job),
+  );
 
 // Probe a live harness for its real tool list (spawns a headless session
 // server-side on a cheap model; needs the harness to be logged in).
@@ -584,7 +621,9 @@ export const pkgDiscoverTools = (harness: string) =>
   post<{ tools: Record<string, HarnessTool[]> }>('/api/pkg/harness/discover_tools', { harness });
 
 export const pkgHarnessUpdate = (harnesses?: string[]) =>
-  post<{ output: string }>('/api/pkg/harness/update', { harnesses: harnesses ?? [] });
+  post<{ job: string }>('/api/pkg/harness/update', { harnesses: harnesses ?? [] }).then((r) =>
+    awaitPkgHarnessJob(r.job),
+  );
 
 export const pkgRepos = () =>
   apiGet<{ repos: PkgRepo[] }>('/api/pkg/repos', {}).then((r) => r.repos ?? []);

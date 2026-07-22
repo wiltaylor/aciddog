@@ -33,6 +33,30 @@ fn obj(v: Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap_or_default()
 }
 
+/// Harness install/update are background jobs on the bridge ({job} comes
+/// back at once; the work runs for minutes). Poll until the job settles and
+/// return the classic `{output}` shape. An older bridge answers `{output}`
+/// directly — pass that through.
+async fn await_harness_job(ctx: &Ctx, v: Value) -> Result<Value> {
+    let Some(job_id) = v["job"].as_str().map(str::to_owned) else {
+        return Ok(v);
+    };
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let job = ctx
+            .client
+            .get("/api/pkg/harness/job", &[("id", job_id.clone())])
+            .await?;
+        match job["status"].as_str() {
+            Some("done") => return Ok(json!({"output": job["output"]})),
+            Some("error") => {
+                anyhow::bail!("{}", job["error"].as_str().unwrap_or("harness job failed"))
+            }
+            _ => {}
+        }
+    }
+}
+
 pub async fn run(ctx: &Ctx, cmd: PkgCmd) -> Result<()> {
     match cmd {
         PkgCmd::Harness(cmd) => harness(ctx, cmd).await?,
@@ -192,6 +216,7 @@ async fn harness(ctx: &Ctx, cmd: PkgHarnessCmd) -> Result<()> {
                 .client
                 .post_slow("/api/pkg/harness/install", json!({"harness": harness}))
                 .await?;
+            let v = await_harness_job(ctx, v).await?;
             emit(ctx, &v);
         }
         PkgHarnessCmd::Update { harnesses } => {
@@ -199,6 +224,7 @@ async fn harness(ctx: &Ctx, cmd: PkgHarnessCmd) -> Result<()> {
                 .client
                 .post_slow("/api/pkg/harness/update", json!({"harnesses": harnesses}))
                 .await?;
+            let v = await_harness_job(ctx, v).await?;
             emit(ctx, &v);
         }
         PkgHarnessCmd::DiscoverTools { harness } => {

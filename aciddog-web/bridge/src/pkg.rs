@@ -13,8 +13,10 @@
 //! have no cross-process locking).
 //!
 //! Slow ops (harness installs, git clones) get `HERDR_WEB_PKG_TIMEOUT_SECS`
-//! (default 300s). Note the Cloudflare tunnel edge (~100s) may cut very slow
-//! installs when driven through the tunnel; direct/LAN access is unaffected.
+//! (default 300s). Harness install/update run as background jobs (POST
+//! returns a job id, clients poll `/api/pkg/harness/job`) so no HTTP request
+//! outlives a proxy in front of the bridge (the Cloudflare tunnel edge cuts
+//! held responses at ~100s); other slow ops still answer inline.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -515,6 +517,125 @@ pub async fn harnesses_handler(
     Ok(Json(v))
 }
 
+/* --------------------------- async harness jobs --------------------------- */
+
+// Harness installs/updates run npm/vendor installers for minutes — far longer
+// than any proxy in front of the bridge will hold a response open (the
+// Cloudflare tunnel edge cuts at ~100s, which used to surface as 502s in the
+// Settings UI). The POST starts a background job and returns `{job}` at once;
+// clients poll GET /api/pkg/harness/job?id=. In-memory only: a bridge restart
+// forgets jobs (pollers surface that as an error).
+
+#[derive(Clone, serde::Serialize)]
+pub struct HarnessJob {
+    id: String,
+    action: String,
+    /// Empty = every detected harness (update-all).
+    harnesses: Vec<String>,
+    status: String, // running | done | error
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+static HARNESS_JOBS: std::sync::Mutex<Vec<HarnessJob>> = std::sync::Mutex::new(Vec::new());
+const FINISHED_JOBS_KEPT: usize = 16;
+
+/// The job-facing rendering of a PkgError (mirrors the ApiError mapping).
+fn pkg_error_text(e: &PkgError) -> String {
+    match e {
+        PkgError::InvalidInput(m) | PkgError::Timeout(m) => m.clone(),
+        PkgError::NotInstalled(b) => format!("'{b}' is not installed"),
+        PkgError::CliFailed {
+            status: Some(s),
+            stderr,
+        } => format!("aciddog-pkg exited with status {s}: {stderr}"),
+        PkgError::CliFailed {
+            status: None,
+            stderr,
+        } => format!("aciddog-pkg was killed: {stderr}"),
+        PkgError::Fs(_) => "filesystem error".into(),
+    }
+}
+
+/// Register + spawn one harness job. One at a time: the UI disables its
+/// buttons while busy, and concurrent npm installs into the same ~/.local
+/// prefix would only fight over pkg_lock anyway.
+fn start_harness_job(
+    state: &AppState,
+    action: &str,
+    harnesses: Vec<String>,
+    args: Vec<String>,
+) -> Result<String, PkgError> {
+    let id = crate::testrunner::new_run_id("hj");
+    {
+        let mut jobs = HARNESS_JOBS.lock().unwrap();
+        if jobs.iter().any(|j| j.status == "running") {
+            return Err(PkgError::InvalidInput(
+                "a harness install/update is already running — wait for it to finish".into(),
+            ));
+        }
+        let finished = jobs.len().saturating_sub(FINISHED_JOBS_KEPT);
+        jobs.drain(..finished);
+        jobs.push(HarnessJob {
+            id: id.clone(),
+            action: action.to_string(),
+            harnesses,
+            status: "running".into(),
+            output: None,
+            error: None,
+        });
+    }
+    let state = state.clone();
+    let job_id = id.clone();
+    tokio::spawn(async move {
+        let result = async {
+            let _lock = state.pkg_lock.lock().await;
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = run_pkg(&state.cfg, &args, None, slow(&state.cfg)).await?;
+            text_result(out)
+        }
+        .await;
+        invalidate_harness_tools(); // install/update auto-discover tools
+        invalidate_harness_list();
+        let mut jobs = HARNESS_JOBS.lock().unwrap();
+        if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
+            match result {
+                Ok(output) => {
+                    job.status = "done".into();
+                    job.output = Some(output);
+                }
+                Err(e) => {
+                    job.status = "error".into();
+                    job.error = Some(pkg_error_text(&e));
+                }
+            }
+        }
+    });
+    Ok(id)
+}
+
+#[derive(Deserialize)]
+pub struct JobQ {
+    id: String,
+}
+
+/// GET /api/pkg/harness/job?id= — poll a running install/update.
+pub async fn harness_job_handler(
+    _auth: AuthUser,
+    Query(q): Query<JobQ>,
+) -> Result<Json<Value>, ApiError> {
+    let jobs = HARNESS_JOBS.lock().unwrap();
+    let job = jobs
+        .iter()
+        .find(|j| j.id == q.id)
+        .ok_or_else(|| ApiError::not_found("unknown harness job (bridge restarted?)"))?;
+    serde_json::to_value(job)
+        .map(Json)
+        .map_err(|e| ApiError::internal(format!("serialize harness job: {e}")))
+}
+
 #[derive(Deserialize)]
 pub struct HarnessBody {
     harness: String,
@@ -526,18 +647,13 @@ pub async fn harness_install_handler(
     Json(body): Json<HarnessBody>,
 ) -> Result<Json<Value>, ApiError> {
     validate_harness(&body.harness)?;
-    let _lock = state.pkg_lock.lock().await;
-    let out = run_pkg(
-        &state.cfg,
-        &["harness", "install", &body.harness],
-        None,
-        slow(&state.cfg),
-    )
-    .await?;
-    let output = text_result(out)?;
-    invalidate_harness_tools(); // install auto-discovers tools
-    invalidate_harness_list();
-    Ok(Json(json!({ "output": output })))
+    let id = start_harness_job(
+        &state,
+        "install",
+        vec![body.harness.clone()],
+        vec!["harness".into(), "install".into(), body.harness.clone()],
+    )?;
+    Ok(Json(json!({ "job": id })))
 }
 
 /// POST /api/pkg/harness/discover_tools — probe one live harness for its
@@ -580,14 +696,10 @@ pub async fn harness_update_handler(
     for h in &body.harnesses {
         validate_harness(h)?;
     }
-    let mut args = vec!["harness", "update"];
-    args.extend(body.harnesses.iter().map(String::as_str));
-    let _lock = state.pkg_lock.lock().await;
-    let out = run_pkg(&state.cfg, &args, None, slow(&state.cfg)).await?;
-    let output = text_result(out)?;
-    invalidate_harness_tools(); // update auto-discovers tools
-    invalidate_harness_list();
-    Ok(Json(json!({ "output": output })))
+    let mut args: Vec<String> = vec!["harness".into(), "update".into()];
+    args.extend(body.harnesses.iter().cloned());
+    let id = start_harness_job(&state, "update", body.harnesses.clone(), args)?;
+    Ok(Json(json!({ "job": id })))
 }
 
 /// The per-repo credential env for a pkg invocation that may touch the
