@@ -223,12 +223,22 @@ independent.
   `docker-data` volume (dind/sysbox); `just demo-reset` wipes it.
 - **Built-in package repo:** the image ships a **read-only** `builtin`
   package repository (registered with aciddog-pkg on start; it cannot be
-  removed, repointed or modified) containing the **aciddog control skill**.
-  Nothing installs by default — deploy it where it makes sense: install
-  `builtin/aciddog` globally from Settings → Packages, or add a
-  `package "aciddog" {}` block to a workspace, and that workspace's agents
-  can drive aciddog themselves via the `aciddog` CLI: create workspaces,
-  define agents, manage boards, tests, packages and repos.
+  removed, repointed or modified) containing the **aciddog control skill**
+  and the **playwright-cli skill** (vendored fresh from Microsoft's
+  `microsoft/playwright-cli` repo at every image build). Nothing installs by
+  default — deploy them where it makes sense: install `builtin/aciddog` /
+  `builtin/playwright-cli` globally from Settings → Packages, or add
+  `package "aciddog" {}` / `package "playwright-cli" {}` blocks to a
+  workspace. Agents with the aciddog skill can drive aciddog itself (create
+  workspaces, define agents, manage boards, tests, packages and repos);
+  agents with the playwright-cli skill can automate browsers.
+- **Playwright:** the `@playwright/cli` package auto-installs into the
+  persistent home on start (`PLAYWRIGHT_CLI: "0"` skips). **Settings →
+  Playwright** manages the rest: install/update the CLI, and
+  install/update/remove the browser builds it downloads (Chromium and
+  Firefox — their runtime libraries are baked into the image; WebKit is
+  unsupported). Browsers live in `~/.cache/ms-playwright` in the home volume,
+  so they survive restarts and their sizes are shown for cleanup.
 - **Settings (gear icon in the topbar):** the package manager, backed by
   `aciddog-pkg`.
   - **Packages** — search/browse the configured repositories, install,

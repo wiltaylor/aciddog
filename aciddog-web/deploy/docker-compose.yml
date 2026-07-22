@@ -40,6 +40,7 @@ services:
       HARNESS_PI: ${HARNESS_PI:-1}
       HARNESS_OMP: ${HARNESS_OMP:-1}
       HARNESS_AUTO_UPDATE: ${HARNESS_AUTO_UPDATE:-}
+      PLAYWRIGHT_CLI: ${PLAYWRIGHT_CLI:-1}
     # Explicit resolvers: on hosts where /etc/resolv.conf points at a
     # localhost stub (systemd-resolved's 127.0.0.53), the copied config is
     # dead inside the container and cloudflared/dnf/npm all fail. Pin public

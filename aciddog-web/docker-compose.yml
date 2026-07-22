@@ -78,6 +78,9 @@ services:
       HARNESS_COPILOT: "1"       # GitHub Copilot CLI     -> copilot
       HARNESS_PI: "1"            # Pi coding agent        -> pi
       HARNESS_OMP: "1"           # Oh My Pi (omp)         -> omp
+      # Browser automation: install @playwright/cli into the home on start
+      # ("0" skips). Browsers are installed from Settings → Playwright.
+      PLAYWRIGHT_CLI: "1"
       # Also run `aciddog-pkg harness update` on the detected ones each start:
       # HARNESS_AUTO_UPDATE: "1"
       #   escape hatch (space-separated extra npm globals):

@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Blocks,
   Brain,
+  Chrome,
   KeyRound,
   Lock,
   RadioTower,
@@ -14,6 +15,7 @@ import type { createSessionStore } from '../state/session';
 import { createToast, ToastHost } from './taskman/notify';
 import HarnessesPanel from './pkg/HarnessesPanel';
 import PackagesPanel from './pkg/PackagesPanel';
+import PlaywrightPanel from './pkg/PlaywrightPanel';
 import SubscriptionsPanel from './subman/SubscriptionsPanel';
 import GitCredentialsPanel from './gitcred/GitCredentialsPanel';
 import TaskDefaultsPanel from './taskman/TaskDefaultsPanel';
@@ -23,7 +25,14 @@ import RemoteControlPanel from './remote/RemoteControlPanel';
 type Session = ReturnType<typeof createSessionStore>;
 
 export type SettingsPage =
-  'packages' | 'harnesses' | 'subscriptions' | 'gitcreds' | 'taskdefaults' | 'memory' | 'remote';
+  | 'packages'
+  | 'harnesses'
+  | 'playwright'
+  | 'subscriptions'
+  | 'gitcreds'
+  | 'taskdefaults'
+  | 'memory'
+  | 'remote';
 
 // Full-screen Settings: left nav, content on the right. Backed by aciddog-pkg
 // and aciddog-subman through the bridge's /api/pkg/* and /api/subman/* routes.
@@ -65,6 +74,12 @@ export default function Settings(props: {
           >
             <Wrench size={14} strokeWidth={1.5} /> Harnesses
           </a>
+          <a
+            classList={{ 'is-active': page() === 'playwright' }}
+            onClick={() => setPage('playwright')}
+          >
+            <Chrome size={14} strokeWidth={1.5} /> Playwright
+          </a>
           <div class="eyebrow">Accounts</div>
           <a
             classList={{ 'is-active': page() === 'subscriptions' }}
@@ -98,6 +113,9 @@ export default function Settings(props: {
           </Show>
           <Show when={page() === 'harnesses'}>
             <HarnessesPanel notify={notify} />
+          </Show>
+          <Show when={page() === 'playwright'}>
+            <PlaywrightPanel notify={notify} />
           </Show>
           <Show when={page() === 'subscriptions'}>
             <SubscriptionsPanel session={props.session} notify={notify} onClose={props.onClose} />

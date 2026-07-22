@@ -47,6 +47,19 @@ harness HARNESS_COPILOT     copilot
 harness HARNESS_PI          pi
 harness HARNESS_OMP         omp
 
+# --- playwright-cli (browser automation for agents; PLAYWRIGHT_CLI=0 skips) ---
+# Updates are owned by Settings → Playwright; this only installs when absent.
+if enabled PLAYWRIGHT_CLI; then
+    if have playwright-cli; then
+        echo "harness: playwright-cli already present — skipping"
+    else
+        echo "harness: installing @playwright/cli …"
+        npm install -g @playwright/cli \
+            && echo "harness: playwright-cli installed" \
+            || echo "harness: FAILED to install playwright-cli"
+    fi
+fi
+
 # Keep already-installed harnesses current at boot (opt-in).
 if enabled HARNESS_AUTO_UPDATE; then
     echo "harness: updating detected harnesses …"

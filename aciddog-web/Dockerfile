@@ -83,6 +83,18 @@ RUN cargo zigbuild --release -p aciddog-remote-control --bin aciddog-remote-cont
 RUN cargo zigbuild --release -p aciddog-remote-control --bin aciddog-remote-control \
       --target x86_64-pc-windows-gnu
 
+# ---- playwright-cli skill (vendored from Microsoft's upstream) ----
+# Pulled fresh at image build so the read-only builtin package repo always
+# ships the latest skill. The ADD of the GitHub HEAD ref busts the layer
+# cache whenever upstream moves; the `test -f` fails the build loudly if the
+# upstream layout ever changes (never ship an empty package).
+FROM fedora:42 AS pwskill
+RUN dnf -y install git-core && dnf clean all
+ADD https://api.github.com/repos/microsoft/playwright-cli/commits/main /work/upstream-head.json
+RUN git clone --depth 1 https://github.com/microsoft/playwright-cli.git /work/playwright-cli \
+    && git -C /work/playwright-cli rev-parse --short HEAD > /work/skill-rev \
+    && test -f /work/playwright-cli/skills/playwright-cli/SKILL.md
+
 # ---- runtime ----
 # Pinned by release (not :latest) so rebuilds are reproducible-ish. The
 # `curl | sh` installers below (just, uv, starship, compose) are an
@@ -97,6 +109,22 @@ RUN dnf -y install \
       git gh ripgrep sqlite nodejs npm golang rust cargo fastfetch openssh-clients sudo \
       gawk tar gzip xz findutils unzip \
       moby-engine containerd runc fuse-overlayfs iptables-nft \
+    && dnf clean all
+
+# Shared libraries for playwright's downloaded Chromium + Firefox builds
+# (headless and headed under the per-workspace Xvnc desktops). WebKit is
+# deliberately not covered. Curated for Fedora 42; fonts so pages render
+# text. If a future browser bump needs another lib, `ldd
+# ~/.cache/ms-playwright/chromium-*/chrome-linux/chrome | grep "not found"`
+# names it.
+RUN dnf -y install \
+      nss nss-util nspr atk at-spi2-atk at-spi2-core cups-libs \
+      libdrm mesa-libgbm mesa-libEGL mesa-libGL libxkbcommon \
+      libX11 libX11-xcb libxcb libXext libXcomposite libXdamage \
+      libXfixes libXrandr libXtst libXcursor libXi libXrender \
+      libXScrnSaver libXt alsa-lib pango cairo cairo-gobject \
+      gtk3 gdk-pixbuf2 dbus-libs expat glib2 \
+      liberation-fonts google-noto-emoji-fonts \
     && dnf clean all
 
 # Docker Compose v2, from upstream (Fedora's docker-compose package is a broken
@@ -187,7 +215,13 @@ COPY --from=bridge /work/aciddog/target/x86_64-pc-windows-gnu/release/aciddog-re
 # the ownership mismatch.
 COPY aciddog-web/docker/builtin-pkgs/ /usr/local/share/aciddog/pkg-repo/
 COPY aciddog-cli/skills/aciddog/ /usr/local/share/aciddog/pkg-repo/packages/aciddog/skills/aciddog/
-RUN cd /usr/local/share/aciddog/pkg-repo \
+COPY --from=pwskill /work/playwright-cli/skills/playwright-cli/ \
+      /usr/local/share/aciddog/pkg-repo/packages/playwright-cli/skills/playwright-cli/
+COPY --from=pwskill /work/skill-rev /tmp/pwskill-rev
+RUN sed -i "s/__PW_SKILL_REV__/$(cat /tmp/pwskill-rev)/" \
+      /usr/local/share/aciddog/pkg-repo/packages/playwright-cli/package.wcl \
+    && rm /tmp/pwskill-rev \
+    && cd /usr/local/share/aciddog/pkg-repo \
     && git init -q -b main \
     && git add -A \
     && git -c user.name=Aciddog -c user.email=aciddog@localhost \

@@ -22,6 +22,7 @@ mod pkg;
 mod pkg_sync;
 mod pkgcred;
 mod pkgdraft;
+mod playwright;
 mod preview;
 mod remote_control;
 mod routes;

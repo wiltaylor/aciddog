@@ -36,6 +36,7 @@ import type {
   PkgDraftTree,
   PkgGithubOwner,
   PkgGithubRepo,
+  PlaywrightStatus,
   PkgSkillEntry,
   PkgRepo,
   PkgScope,
@@ -625,6 +626,25 @@ export const pkgHarnessUpdate = (harnesses?: string[]) =>
   post<{ job: string }>('/api/pkg/harness/update', { harnesses: harnesses ?? [] }).then((r) =>
     awaitPkgHarnessJob(r.job),
   );
+
+// --- Playwright (Settings → Playwright) ------------------------------------
+// Browser + CLI management; slow ops share the pkg job registry/poller.
+
+export const playwrightStatus = (refresh = false) =>
+  apiGet<PlaywrightStatus>('/api/playwright/status', refresh ? { refresh: 'true' } : {});
+
+export const playwrightCliInstall = () =>
+  post<{ job: string }>('/api/playwright/cli/install', {}).then((r) =>
+    awaitPkgHarnessJob(r.job),
+  );
+
+export const playwrightBrowserInstall = (browser: string) =>
+  post<{ job: string }>('/api/playwright/browser/install', { browser }).then((r) =>
+    awaitPkgHarnessJob(r.job),
+  );
+
+export const playwrightBrowserRemove = (dir: string) =>
+  post<{ removed: string; freed_bytes: number }>('/api/playwright/browser/remove', { dir });
 
 export const pkgRepos = () =>
   apiGet<{ repos: PkgRepo[] }>('/api/pkg/repos', {}).then((r) => r.repos ?? []);

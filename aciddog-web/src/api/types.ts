@@ -867,6 +867,20 @@ export interface PkgGithubOwner {
   kind: 'user' | 'organization';
 }
 
+export interface PlaywrightBrowser {
+  name: string;
+  dir: string;
+  build: string;
+  size_bytes: number;
+}
+
+export interface PlaywrightStatus {
+  cli: { detected: boolean; version?: string | null; binary?: string | null };
+  playwright: { detected: boolean; version?: string | null };
+  browsers_root: string;
+  browsers: PlaywrightBrowser[];
+}
+
 export interface PkgGithubRepo {
   full_name: string;
   name: string;

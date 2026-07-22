@@ -161,8 +161,19 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   repointed (aciddog-pkg ops guards), promoted to, or authored (bridge
   pkgdraft `repo_url` refuses + the draft repos list hides them); the baked
   dir stays root-owned (system-gitconfig safe.directory lets overseer clone
-  it). Package `builtin/aciddog` deploys the aciddog control skill on demand
-  — nothing auto-installs.
+  it). Packages `builtin/aciddog` (control skill) and `builtin/playwright-cli`
+  (vendored from microsoft/playwright-cli by the Dockerfile `pwskill` stage,
+  version stamped `0.1.0+<upstream sha>`) deploy on demand — nothing
+  auto-installs.
+- **Playwright:** `bridge/src/playwright.rs` → `/api/playwright/*` (status =
+  cached CLI version probe + `~/.cache/ms-playwright` dir scan; cli/browser
+  installs run as shared pkg jobs — `pkg::start_job`, polled via
+  `/api/playwright/job` alias of `/api/pkg/harness/job`; browser remove =
+  validated dir deletion). UI `src/components/pkg/PlaywrightPanel.tsx`
+  (Settings → Playwright). `@playwright/cli` boot-installs into `~/.local`
+  via install-harnesses.sh (`PLAYWRIGHT_CLI` env, default on); Chromium +
+  Firefox runtime libs are a dedicated Dockerfile dnf layer (WebKit
+  unsupported).
 - **AI harnesses:** `docker/install-harnesses.sh` (a supervisord one-shot, runs
   as overseer each start) runs `aciddog-pkg harness install <name>` for each
   set `HARNESS_*` env var (claude/codex/copilot/pi/omp), installing

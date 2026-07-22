@@ -338,7 +338,7 @@ fn pkg_bin(cfg: &crate::config::Config) -> Result<PathBuf, PkgError> {
     find_binary("aciddog-pkg").ok_or_else(|| PkgError::NotInstalled("aciddog-pkg".into()))
 }
 
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
 }
 
@@ -363,13 +363,25 @@ pub(crate) async fn run_pkg_env(
     timeout: Duration,
     extra_env: &[(String, String)],
 ) -> Result<std::process::Output, PkgError> {
-    let bin = pkg_bin(cfg)?;
+    run_bin_env(&pkg_bin(cfg)?, args, cwd, timeout, extra_env).await
+}
+
+/// Run an arbitrary pre-resolved binary with the same hermetic setup as the
+/// aciddog-pkg runner (argv-only, ~/.local/bin prepended to PATH,
+/// kill_on_drop, timeout). Shared with the playwright module.
+pub(crate) async fn run_bin_env(
+    bin: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+    timeout: Duration,
+    extra_env: &[(String, String)],
+) -> Result<std::process::Output, PkgError> {
     let dir = cwd.map(Path::to_path_buf).unwrap_or_else(home_dir);
     // Harness detection/version probing and npm-installed harnesses live in
     // ~/.local/bin; make sure the child sees it even if the bridge doesn't.
     let path = std::env::var("PATH").unwrap_or_default();
     let path = format!("{}:{}", home_dir().join(".local/bin").display(), path);
-    let mut cmd = tokio::process::Command::new(&bin);
+    let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
         .current_dir(&dir)
         .env("PATH", path)
@@ -384,7 +396,10 @@ pub(crate) async fn run_pkg_env(
             stderr: e.to_string(),
         }),
         Err(_) => Err(PkgError::Timeout(format!(
-            "aciddog-pkg {} timed out after {}s",
+            "{} {} timed out after {}s",
+            bin.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             args.first().unwrap_or(&""),
             timeout.as_secs()
         ))),
@@ -517,21 +532,26 @@ pub async fn harnesses_handler(
     Ok(Json(v))
 }
 
-/* --------------------------- async harness jobs --------------------------- */
+/* ----------------------------- async pkg jobs ----------------------------- */
 
-// Harness installs/updates run npm/vendor installers for minutes — far longer
-// than any proxy in front of the bridge will hold a response open (the
-// Cloudflare tunnel edge cuts at ~100s, which used to surface as 502s in the
-// Settings UI). The POST starts a background job and returns `{job}` at once;
-// clients poll GET /api/pkg/harness/job?id=. In-memory only: a bridge restart
-// forgets jobs (pollers surface that as an error).
+// Slow package-ish work (harness installs/updates, playwright CLI + browser
+// installs) runs npm/vendor installers for minutes — far longer than any
+// proxy in front of the bridge will hold a response open (the Cloudflare
+// tunnel edge cuts at ~100s, which used to surface as 502s in the Settings
+// UI). The POST starts a background job and returns `{job}` at once; clients
+// poll GET /api/pkg/harness/job?id= (alias /api/playwright/job). In-memory
+// only: a bridge restart forgets jobs (pollers surface that as an error).
 
 #[derive(Clone, serde::Serialize)]
-pub struct HarnessJob {
+pub struct PkgJob {
     id: String,
+    /// harness | playwright — who started it (UI display only).
+    kind: String,
     action: String,
-    /// Empty = every detected harness (update-all).
-    harnesses: Vec<String>,
+    /// What the action targets (harness names, browser names, npm package).
+    /// Serialized as `harnesses` for wire-compat with the original client.
+    #[serde(rename = "harnesses")]
+    subjects: Vec<String>,
     status: String, // running | done | error
     #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<String>,
@@ -539,67 +559,62 @@ pub struct HarnessJob {
     error: Option<String>,
 }
 
-static HARNESS_JOBS: std::sync::Mutex<Vec<HarnessJob>> = std::sync::Mutex::new(Vec::new());
+static PKG_JOBS: std::sync::Mutex<Vec<PkgJob>> = std::sync::Mutex::new(Vec::new());
 const FINISHED_JOBS_KEPT: usize = 16;
 
 /// The job-facing rendering of a PkgError (mirrors the ApiError mapping).
-fn pkg_error_text(e: &PkgError) -> String {
+pub(crate) fn pkg_error_text(e: &PkgError) -> String {
     match e {
         PkgError::InvalidInput(m) | PkgError::Timeout(m) => m.clone(),
         PkgError::NotInstalled(b) => format!("'{b}' is not installed"),
         PkgError::CliFailed {
             status: Some(s),
             stderr,
-        } => format!("aciddog-pkg exited with status {s}: {stderr}"),
+        } => format!("command exited with status {s}: {stderr}"),
         PkgError::CliFailed {
             status: None,
             stderr,
-        } => format!("aciddog-pkg was killed: {stderr}"),
+        } => format!("command was killed: {stderr}"),
         PkgError::Fs(_) => "filesystem error".into(),
     }
 }
 
-/// Register + spawn one harness job. One at a time: the UI disables its
-/// buttons while busy, and concurrent npm installs into the same ~/.local
-/// prefix would only fight over pkg_lock anyway.
-fn start_harness_job(
-    state: &AppState,
+/// Register + spawn one background job. One at a time across kinds: every
+/// caller's work writes the same ~/.local prefix (and takes pkg_lock inside
+/// its future anyway), and the UI disables its buttons while busy.
+pub(crate) fn start_job<F>(
+    kind: &str,
     action: &str,
-    harnesses: Vec<String>,
-    args: Vec<String>,
-) -> Result<String, PkgError> {
+    subjects: Vec<String>,
+    work: F,
+) -> Result<String, PkgError>
+where
+    F: std::future::Future<Output = Result<String, PkgError>> + Send + 'static,
+{
     let id = crate::testrunner::new_run_id("hj");
     {
-        let mut jobs = HARNESS_JOBS.lock().unwrap();
+        let mut jobs = PKG_JOBS.lock().unwrap();
         if jobs.iter().any(|j| j.status == "running") {
             return Err(PkgError::InvalidInput(
-                "a harness install/update is already running — wait for it to finish".into(),
+                "another install/update job is already running — wait for it to finish".into(),
             ));
         }
         let finished = jobs.len().saturating_sub(FINISHED_JOBS_KEPT);
         jobs.drain(..finished);
-        jobs.push(HarnessJob {
+        jobs.push(PkgJob {
             id: id.clone(),
+            kind: kind.to_string(),
             action: action.to_string(),
-            harnesses,
+            subjects,
             status: "running".into(),
             output: None,
             error: None,
         });
     }
-    let state = state.clone();
     let job_id = id.clone();
     tokio::spawn(async move {
-        let result = async {
-            let _lock = state.pkg_lock.lock().await;
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let out = run_pkg(&state.cfg, &args, None, slow(&state.cfg)).await?;
-            text_result(out)
-        }
-        .await;
-        invalidate_harness_tools(); // install/update auto-discover tools
-        invalidate_harness_list();
-        let mut jobs = HARNESS_JOBS.lock().unwrap();
+        let result = work.await;
+        let mut jobs = PKG_JOBS.lock().unwrap();
         if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
             match result {
                 Ok(output) => {
@@ -616,24 +631,44 @@ fn start_harness_job(
     Ok(id)
 }
 
+/// Harness install/update work: run aciddog-pkg under pkg_lock, then bust
+/// the caches (install/update auto-discover tools).
+fn start_harness_job(
+    state: &AppState,
+    action: &str,
+    harnesses: Vec<String>,
+    args: Vec<String>,
+) -> Result<String, PkgError> {
+    let state = state.clone();
+    start_job("harness", action, harnesses, async move {
+        let result = async {
+            let _lock = state.pkg_lock.lock().await;
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = run_pkg(&state.cfg, &args, None, slow(&state.cfg)).await?;
+            text_result(out)
+        }
+        .await;
+        invalidate_harness_tools();
+        invalidate_harness_list();
+        result
+    })
+}
+
 #[derive(Deserialize)]
 pub struct JobQ {
     id: String,
 }
 
-/// GET /api/pkg/harness/job?id= — poll a running install/update.
-pub async fn harness_job_handler(
-    _auth: AuthUser,
-    Query(q): Query<JobQ>,
-) -> Result<Json<Value>, ApiError> {
-    let jobs = HARNESS_JOBS.lock().unwrap();
+/// GET /api/pkg/harness/job?id= (alias /api/playwright/job) — poll a job.
+pub async fn job_handler(_auth: AuthUser, Query(q): Query<JobQ>) -> Result<Json<Value>, ApiError> {
+    let jobs = PKG_JOBS.lock().unwrap();
     let job = jobs
         .iter()
         .find(|j| j.id == q.id)
-        .ok_or_else(|| ApiError::not_found("unknown harness job (bridge restarted?)"))?;
+        .ok_or_else(|| ApiError::not_found("unknown job (bridge restarted?)"))?;
     serde_json::to_value(job)
         .map(Json)
-        .map_err(|e| ApiError::internal(format!("serialize harness job: {e}")))
+        .map_err(|e| ApiError::internal(format!("serialize job: {e}")))
 }
 
 #[derive(Deserialize)]

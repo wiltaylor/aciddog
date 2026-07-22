@@ -8,4 +8,8 @@ repo "builtin" {
   package "aciddog" {
     path = "./packages/aciddog"
   }
+
+  package "playwright-cli" {
+    path = "./packages/playwright-cli"
+  }
 }
