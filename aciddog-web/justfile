@@ -167,7 +167,7 @@ deploy_dir := env("ACIDDOG_DEPLOY_DIR", env("HOME") / ".local/share/aciddog/depl
 
 [private]
 deploy-run +args:
-	uv run --no-project "{{ justfile_directory() }}/deploy/deploy.py" --dir "{{ deploy_dir }}" {{ args }}
+	uv run --no-project "{{ source_directory() }}/deploy/deploy.py" --dir "{{ deploy_dir }}" {{ args }}
 
 # Scaffold the install dir (compose + standalone justfile + .env template), then edit the .env and deploy-up
 [group('deploy')]
