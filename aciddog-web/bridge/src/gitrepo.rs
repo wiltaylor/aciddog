@@ -220,7 +220,32 @@ async fn git_repo(
     }
 }
 
-/// Success output as trimmed stdout; failure as a sanitized CliFailed.
+/// Auth/access-shaped git failures are the user's configuration to fix
+/// (missing, wrong or under-scoped credential), not a server fault — surface
+/// them as InvalidInput with a hint instead of a 5xx that reads like an
+/// outage. Everything else stays CliFailed.
+fn classify_git_failure(command: &str, output: String) -> GitError {
+    const ACCESS_MARKS: &[&str] = &[
+        "could not read Username",
+        "could not read Password",
+        "Authentication failed",
+        "Permission denied",
+        "Repository not found",
+        "Host key verification failed",
+        "terminal prompts disabled",
+    ];
+    if ACCESS_MARKS.iter().any(|mark| output.contains(mark)) {
+        return GitError::InvalidInput(format!(
+            "git {command} was refused access: {output}\nPrivate repositories need a git \
+             credential that can read them — for GitHub tokens that means `repo` scope \
+             (classic) or Contents read access (fine-grained); a read:packages-only token \
+             cannot clone source."
+        ));
+    }
+    GitError::CliFailed(format!("git {command} failed: {output}"))
+}
+
+/// Success output as trimmed stdout; failure as a sanitized, classified error.
 async fn git_ok(
     dir: &Path,
     args: &[&str],
@@ -231,11 +256,10 @@ async fn git_ok(
     if !out.status.success() {
         let mut all = out.stderr;
         all.extend_from_slice(&out.stdout);
-        return Err(GitError::CliFailed(format!(
-            "git {} failed: {}",
+        return Err(classify_git_failure(
             args.first().copied().unwrap_or(""),
-            sanitize_cli_output(&all)
-        )));
+            sanitize_cli_output(&all),
+        ));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -965,6 +989,26 @@ pub(crate) async fn resolve_ticket_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_failures_classify_as_invalid_input_with_hint() {
+        let denied = classify_git_failure(
+            "clone",
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+                .into(),
+        );
+        match denied {
+            GitError::InvalidInput(m) => {
+                assert!(m.contains("refused access"));
+                assert!(m.contains("credential"));
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        let auth = classify_git_failure("fetch", "remote: Authentication failed".into());
+        assert!(matches!(auth, GitError::InvalidInput(_)));
+        let plain = classify_git_failure("clone", "fatal: repository corrupted".into());
+        assert!(matches!(plain, GitError::CliFailed(_)));
+    }
 
     #[test]
     fn git_url_validation() {

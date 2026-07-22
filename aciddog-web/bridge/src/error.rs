@@ -83,8 +83,11 @@ impl From<PkgError> for ApiError {
                 message: m,
             },
             PkgError::NotInstalled(b) => ApiError::not_found(format!("'{b}' is not installed")),
+            // 500, not 502: a failed subprocess is this server's failure to
+            // report — 502 reads as a proxy/tunnel outage and sends people
+            // debugging the wrong layer.
             PkgError::CliFailed { status, stderr } => Self {
-                status: StatusCode::BAD_GATEWAY,
+                status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "pkg_cli_failed".into(),
                 message: match status {
                     Some(s) => format!("aciddog-pkg exited with status {s}: {stderr}"),
@@ -144,8 +147,9 @@ impl From<crate::gitrepo::GitError> for ApiError {
                 code: "git_conflict".into(),
                 message: m,
             },
+            // 500, not 502 — same reasoning as pkg_cli_failed above.
             GitError::CliFailed(m) => Self {
-                status: StatusCode::BAD_GATEWAY,
+                status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "git_cli_failed".into(),
                 message: m,
             },
