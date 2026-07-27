@@ -354,6 +354,11 @@ export const spawnWorkspaceAgent = (
 export const stopWorkspaceAgent = (workspaceId: string, pid: number) =>
   post<void>('/api/workspace/agent/stop', { workspace_id: workspaceId, pid });
 
+// Clear a latched `auth` state once the user has logged the harness back in.
+// Nothing the harness reports unlatches it — that's the point.
+export const clearWorkspaceAgentAuth = (workspaceId: string, pid: number) =>
+  post<void>('/api/workspace/agent/clear_auth', { workspace_id: workspaceId, pid });
+
 export const renameWorkspace = (workspaceId: string, name: string) =>
   post<void>('/api/workspace/rename', { workspace_id: workspaceId, name });
 
@@ -590,8 +595,7 @@ type PkgHarnessJob = {
   error?: string;
 };
 
-const pkgHarnessJob = (id: string) =>
-  apiGet<PkgHarnessJob>('/api/pkg/harness/job', { id });
+const pkgHarnessJob = (id: string) => apiGet<PkgHarnessJob>('/api/pkg/harness/job', { id });
 
 async function awaitPkgHarnessJob(id: string): Promise<{ output: string }> {
   let misses = 0;
@@ -634,9 +638,7 @@ export const playwrightStatus = (refresh = false) =>
   apiGet<PlaywrightStatus>('/api/playwright/status', refresh ? { refresh: 'true' } : {});
 
 export const playwrightCliInstall = () =>
-  post<{ job: string }>('/api/playwright/cli/install', {}).then((r) =>
-    awaitPkgHarnessJob(r.job),
-  );
+  post<{ job: string }>('/api/playwright/cli/install', {}).then((r) => awaitPkgHarnessJob(r.job));
 
 export const playwrightBrowserInstall = (browser: string) =>
   post<{ job: string }>('/api/playwright/browser/install', { browser }).then((r) =>

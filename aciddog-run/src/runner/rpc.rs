@@ -110,12 +110,21 @@ pub async fn dispatch(
                     .and_then(|_| writer.flush())
                     .map_err(|e| RpcError::internal(format!("pty write failed: {e}")))?;
             }
-            let _ = shared.signals_tx.send(StateSignal::Input).await;
+            let _ = shared
+                .signals_tx
+                .send(StateSignal::Input { user: true })
+                .await;
             Ok(json!({"written": bytes.len()}))
         }
         "state.get" => {
             let snap = shared.state_rx.borrow().clone();
             serde_json::to_value(&snap).map_err(|e| RpcError::internal(e.to_string()))
+        }
+        // The user says they've dealt with the login. Nothing else can move a
+        // latched `auth` state: the harness reports itself idle regardless.
+        "state.clear_auth" => {
+            let _ = shared.signals_tx.send(StateSignal::ClearAuth).await;
+            Ok(json!({"cleared": true}))
         }
         "hook.event" => {
             let event = params

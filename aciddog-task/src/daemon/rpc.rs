@@ -777,6 +777,23 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let msg = shared.mutate(|s| s.post_chat(&id, &from, &body))?;
             Ok(json!({"message": msg}))
         }
+        // Chat's own delivery channel: participants poll their cursor instead
+        // of receiving mail, so chat never queues behind mail or ticket work.
+        "chat.pending" => {
+            let workspace = p_str_req(&params, "workspace")?;
+            let participant = p_str_req(&params, "participant")?;
+            let chat = p_str(&params, "chat");
+            let pending =
+                shared.read(|s| s.chat_pending(&workspace, &participant, chat.as_deref()));
+            Ok(json!({"pending": pending}))
+        }
+        "chat.ack" => {
+            let chat = p_str_req(&params, "chat")?;
+            let participant = p_str_req(&params, "participant")?;
+            let message = p_str_req(&params, "message")?;
+            shared.mutate(|s| s.ack_chat(&chat, &participant, &message))?;
+            Ok(json!({"ok": true}))
+        }
         "chat.close" => {
             let id = p_str_req(&params, "id")?;
             let chat = shared.mutate(|s| s.close_chat(&id))?;
@@ -961,47 +978,16 @@ mod tests {
         assert_eq!(pruned["pruned"], 1);
     }
 
-    /// Register a definition mailbox and return its agent id.
-    async fn mailbox_agent(sh: &Shared, workspace: &str, name: &str) -> String {
-        // Reconcile keeps existing mailboxes, so register each definition
-        // with the full cumulative list per workspace in these tests.
-        let existing = dispatch(sh, "agent.list", json!({"workspace": workspace}))
-            .await
-            .unwrap();
-        let mut names: Vec<String> = existing["agents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|a| a["name"].as_str().map(str::to_owned))
-            .collect();
-        names.push(name.to_string());
-        let agents = dispatch(
-            sh,
-            "agent.definitions.reconcile",
-            json!({"workspace": workspace, "definitions": names}),
-        )
-        .await
-        .unwrap();
-        agents["agents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|a| a["name"] == name)
-            .and_then(|a| a["id"].as_str())
-            .unwrap()
-            .to_string()
-    }
-
     #[tokio::test]
-    async fn chat_dispatch_round_trip_with_mail_fanout() {
+    async fn chat_dispatch_round_trip_over_the_pending_cursor() {
         let (_tmp, sh) = shared();
-        let alice = mailbox_agent(&sh, "ws1", "alice").await;
-        let bob = mailbox_agent(&sh, "ws1", "bob").await;
 
+        // Participants are definition names — no mailbox, no agent row.
         let chat = dispatch(
             &sh,
             "chat.create",
-            json!({"workspace": "ws1", "title": "Design review", "participants": [alice, bob]}),
+            json!({"workspace": "ws1", "title": "Design review",
+                   "participants": ["alice", "bob"]}),
         )
         .await
         .unwrap();
@@ -1009,88 +995,93 @@ mod tests {
         assert!(id.starts_with("ch-"), "{id}");
         assert_eq!(chat["chat"]["status"], "open");
 
-        // A user post fans out as mail to every participant.
+        let pending = |participant: &'static str, chat: Option<&'static str>| {
+            let sh = sh.clone();
+            let ws = "ws1";
+            async move {
+                let mut params = json!({"workspace": ws, "participant": participant});
+                if let Some(c) = chat {
+                    params["chat"] = json!(c);
+                }
+                dispatch(&sh, "chat.pending", params).await.unwrap()["pending"]
+                    .as_array()
+                    .cloned()
+                    .unwrap()
+            }
+        };
+
+        // A user post becomes pending for every participant, with no mail.
         let msg = dispatch(&sh, "chat.post", json!({"id": id, "body": "thoughts?"}))
             .await
             .unwrap();
         assert_eq!(msg["message"]["from"], "user");
-        for agent in [&alice, &bob] {
-            let mail = dispatch(
-                &sh,
-                "mail.list",
-                json!({"mailbox": agent, "unread_only": true}),
-            )
-            .await
-            .unwrap();
-            let messages = mail["messages"].as_array().unwrap();
-            assert_eq!(messages.len(), 1, "{agent} should have chat mail");
-            let body = messages[0]["body"].as_str().unwrap();
-            assert!(body.contains(&id), "{body}");
-            assert!(body.contains("thoughts?"), "{body}");
+        let first = msg["message"]["id"].as_str().unwrap().to_string();
+        let unread = dispatch(&sh, "mail.unread", json!({})).await.unwrap();
+        assert_eq!(
+            unread["counts"].as_object().map(|c| c.len()).unwrap_or(0),
+            0,
+            "chat must not touch mailboxes"
+        );
+        for who in ["alice", "bob"] {
+            let p = pending(who, None).await;
+            assert_eq!(p.len(), 1, "{who} should have a pending chat message");
+            assert_eq!(p[0]["chat"], id.as_str());
+            assert_eq!(p[0]["title"], "Design review");
+            assert_eq!(p[0]["message"]["body"], "thoughts?");
         }
 
-        // An agent reply fans out to the other participants only.
+        // Acking advances only that participant's cursor.
+        dispatch(
+            &sh,
+            "chat.ack",
+            json!({"chat": id, "participant": "alice", "message": first}),
+        )
+        .await
+        .unwrap();
+        assert!(pending("alice", None).await.is_empty());
+        assert_eq!(pending("bob", None).await.len(), 1);
+
+        // A participant reply is pending for the others, never for its author.
         dispatch(
             &sh,
             "chat.post",
-            json!({"id": id, "body": "looks good", "from": alice}),
+            json!({"id": id, "body": "looks good", "from": "alice"}),
         )
         .await
         .unwrap();
-        let alice_mail = dispatch(
-            &sh,
-            "mail.list",
-            json!({"mailbox": alice, "unread_only": true}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(alice_mail["messages"].as_array().unwrap().len(), 1);
-        let bob_mail = dispatch(
-            &sh,
-            "mail.list",
-            json!({"mailbox": bob, "unread_only": true}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(bob_mail["messages"].as_array().unwrap().len(), 2);
+        assert!(pending("alice", None).await.is_empty());
+        assert_eq!(pending("bob", None).await.len(), 2);
 
-        // Non-participants cannot post.
+        // Non-participants cannot post or ack.
         let err = dispatch(
             &sh,
             "chat.post",
-            json!({"id": id, "body": "hi", "from": "a-nobody"}),
+            json!({"id": id, "body": "hi", "from": "nobody"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("not a participant"), "{}", err.message);
+        let err = dispatch(
+            &sh,
+            "chat.ack",
+            json!({"chat": id, "participant": "nobody", "message": first}),
         )
         .await
         .unwrap_err();
         assert!(err.message.contains("not a participant"), "{}", err.message);
 
-        // chat.get returns the thread in order.
+        // chat.get returns the thread in order, authored by definition name.
         let got = dispatch(&sh, "chat.get", json!({"id": id})).await.unwrap();
         let messages = got["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0]["body"], "thoughts?");
-        assert_eq!(messages[1]["from"], alice.as_str());
+        assert_eq!(messages[1]["from"], "alice");
 
-        // Close: the chat's undelivered fan-out mail is acked (nobody should
-        // be woken for a closed chat), further posts are refused, and
-        // open_only listing hides it.
+        // Close: delivery stops, further posts are refused, open_only hides it.
         dispatch(&sh, "chat.close", json!({"id": id}))
             .await
             .unwrap();
-        for agent in [&alice, &bob] {
-            let mail = dispatch(
-                &sh,
-                "mail.list",
-                json!({"mailbox": agent, "unread_only": true}),
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                mail["messages"].as_array().unwrap().len(),
-                0,
-                "{agent} should have no unread chat mail after close"
-            );
-        }
+        assert!(pending("bob", None).await.is_empty());
         let err = dispatch(&sh, "chat.post", json!({"id": id, "body": "late"}))
             .await
             .unwrap_err();
@@ -1115,29 +1106,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_create_requires_active_mailboxes() {
+    async fn chat_pending_scopes_to_a_single_chat_for_dedicated_instances() {
         let (_tmp, sh) = shared();
-        // A plain registered agent has no definition mailbox.
-        let reg = dispatch(
+        let make = |title: &'static str| {
+            let sh = sh.clone();
+            async move {
+                dispatch(
+                    &sh,
+                    "chat.create",
+                    json!({"workspace": "ws1", "title": title, "participants": ["alice"]}),
+                )
+                .await
+                .unwrap()["chat"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            }
+        };
+        let a = make("Design review").await;
+        let b = make("Standup").await;
+        dispatch(&sh, "chat.post", json!({"id": a, "body": "one"}))
+            .await
+            .unwrap();
+        dispatch(&sh, "chat.post", json!({"id": b, "body": "two"}))
+            .await
+            .unwrap();
+
+        // A standing (pinned) instance polls every chat it is in…
+        let all = dispatch(
             &sh,
-            "agent.register",
-            json!({"name": "adhoc", "workspace": "ws1"}),
+            "chat.pending",
+            json!({"workspace": "ws1", "participant": "alice"}),
         )
         .await
         .unwrap();
-        let adhoc = reg["agent"]["id"].as_str().unwrap().to_string();
-        let err = dispatch(
+        assert_eq!(all["pending"].as_array().unwrap().len(), 2);
+
+        // …while a dedicated per-chat instance sees only its own channel.
+        let one = dispatch(
             &sh,
-            "chat.create",
-            json!({"workspace": "ws1", "title": "t", "participants": [adhoc]}),
+            "chat.pending",
+            json!({"workspace": "ws1", "participant": "alice", "chat": a}),
         )
         .await
-        .unwrap_err();
-        assert!(
-            err.message.contains("no active definition mailbox"),
-            "{}",
-            err.message
-        );
+        .unwrap();
+        let one = one["pending"].as_array().unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0]["chat"], a.as_str());
+    }
+
+    #[tokio::test]
+    async fn chat_create_validates_participants() {
+        let (_tmp, sh) = shared();
         let err = dispatch(
             &sh,
             "chat.create",
@@ -1150,6 +1170,22 @@ mod tests {
             "{}",
             err.message
         );
+        let err = dispatch(
+            &sh,
+            "chat.create",
+            json!({"workspace": "ws1", "title": "t", "participants": ["alice", "alice"]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("duplicate"), "{}", err.message);
+        let err = dispatch(
+            &sh,
+            "chat.create",
+            json!({"workspace": "ws1", "title": "t", "participants": ["Not A Slug"]}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("invalid name"), "{}", err.message);
     }
 
     #[tokio::test]

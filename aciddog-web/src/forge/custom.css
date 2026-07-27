@@ -864,7 +864,21 @@ body.pane-dragging .pane-frame-head {
 .pane-frame-agent-state {
   display: inline-flex;
   align-items: center;
+  gap: 4px;
   flex: 0 0 auto;
+}
+/* Only shown while an agent is latched on a failed provider login. */
+.pane-frame-auth-clear {
+  padding: 1px 6px;
+  border: 1px solid var(--danger, #d05252);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--danger, #d05252);
+  font-size: 10px;
+  cursor: pointer;
+}
+.pane-frame-auth-clear:hover {
+  background: color-mix(in srgb, var(--danger, #d05252) 15%, transparent);
 }
 
 /* Harness / model / subscription chips in an agent pane's header. */
@@ -3837,11 +3851,50 @@ body.pane-dragging .pane-frame-head {
   white-space: nowrap;
   max-width: 100%;
 }
+/* Chat page: a chat list beside one @forge/chat transcript. Two columns, not
+   the mail page's three — the thread owns the rest of the viewport and
+   ChatView does its own scrolling, so every box below must bound its height. */
+.chat-page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: 18px 20px 24px;
+  min-height: 0;
+  flex: 1;
+}
+.chat-layout {
+  display: grid;
+  grid-template-columns: minmax(220px, 300px) 1fr;
+  gap: var(--sp-4);
+  flex: 1;
+  min-height: 0;
+}
+.chat-thread-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md, 8px);
+  background: var(--bg-1);
+  overflow: hidden;
+}
+.chat-thread-view {
+  flex: 1;
+  min-height: 0;
+}
+.chat-thread-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
 .chat-thread-head {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding-bottom: var(--sp-2);
+  padding: var(--sp-3);
   border-bottom: 1px solid var(--border);
   color: var(--fg-1);
 }
@@ -4330,8 +4383,12 @@ body.pane-dragging .pane-frame-head {
   .attachment-viewer-modal {
     width: calc(100vw - 16px);
   }
-  .mail-layout {
+  .mail-layout,
+  .chat-layout {
     grid-template-columns: 1fr;
+  }
+  .chat-thread-wrap {
+    min-height: 60vh;
   }
   .mail-list {
     flex-direction: row;
@@ -4342,7 +4399,8 @@ body.pane-dragging .pane-frame-head {
     max-height: none;
   }
   .board-page,
-  .mail-page {
+  .mail-page,
+  .chat-page {
     padding: 12px 10px 20px;
   }
 }

@@ -78,6 +78,8 @@ export function agentBadge(state: AgentState): { label: string; tone: BadgeTone 
       return { label: 'subagents', tone: 'neutral' };
     case 'error':
       return { label: 'error', tone: 'danger' };
+    case 'auth':
+      return { label: 'login required', tone: 'danger' };
   }
 }
 

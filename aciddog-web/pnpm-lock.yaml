@@ -23,6 +23,9 @@ importers:
       '@codemirror/view':
         specifier: ^6.43.6
         version: 6.43.6
+      '@forge/chat':
+        specifier: link:../../forge/packages/chat
+        version: link:../../forge/packages/chat
       '@forge/client':
         specifier: link:../../forge/packages/client
         version: link:../../forge/packages/client

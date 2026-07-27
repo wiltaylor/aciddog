@@ -345,7 +345,8 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
 
 fn rules() -> Rules {
     Rules {
-        errors: ["(?i)login\\s+expired\\s*-?\\s*please\\s+run\\s+/login"],
+        errors: ["(?i)disk\\s+quota\\s+exceeded"],
+        auth: [],
         blocked: [],
         busy: [],
         idle: ["❯\\s*$"],
@@ -359,7 +360,7 @@ fn rules() -> Rules {
     let sock = &session.socket;
     assert!(wait_for_state(sock, "idle", Duration::from_secs(5)));
 
-    send_line(sock, "say Login expired - Please run /login");
+    send_line(sock, "say Disk quota exceeded");
     assert!(
         wait_for_state(sock, "error", Duration::from_secs(5)),
         "new output occurrence becomes an error"
@@ -375,7 +376,7 @@ fn rules() -> Rules {
     );
 
     // A genuinely new occurrence must remain detectable.
-    send_line(sock, "say Login expired - Please run /login");
+    send_line(sock, "say Disk quota exceeded");
     assert!(wait_for_state(sock, "error", Duration::from_secs(5)));
     send_line(sock, "exit 0");
 }
@@ -464,6 +465,7 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
 fn rules() -> Rules {
     Rules {
         errors: [],
+        auth: [],
         blocked: ["Do you want"],
         busy: ["esc to interrupt"],
         idle: ["❯\\s*$"],
@@ -1130,7 +1132,10 @@ fn detach_startup_failure_quotes_the_child_error() {
     }
     cmd.env("ACIDDOG_RUN_SUBMAN_BIN", &stub);
     let output = cmd.output().expect("run --detach");
-    assert!(!output.status.success(), "materialize failure must fail the spawn");
+    assert!(
+        !output.status.success(),
+        "materialize failure must fail the spawn"
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("run omp once first"),

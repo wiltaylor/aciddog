@@ -8,6 +8,8 @@ use crate::config::HarnessOverrides;
 pub struct RuleSet {
     /// Occurrence-triggered errors matched against newly emitted PTY text.
     pub output_errors: Vec<Regex>,
+    /// Occurrence-triggered provider auth failures; these latch the session.
+    pub auth_errors: Vec<Regex>,
     pub blocked: Vec<Regex>,
     pub busy: Vec<Regex>,
     pub idle: Vec<Regex>,
@@ -51,6 +53,19 @@ fn finish(mut set: RuleSet, overrides: Option<&HarnessOverrides>) -> RuleSet {
     const SPINNER: &str = "[⠁⠂⠄⡀⢀⠠⠐⠈⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏◐◓◑◒✢✳✶✻✽]";
     set.busy
         .push(Regex::new(&format!(r"^\s*{SPINNER}\s*\S")).unwrap());
+    // Provider auth failures every harness can hit, on top of whatever its
+    // own handler declares. Kept narrow and verbatim-ish: these are matched
+    // against the raw output stream, which also carries the agent's own
+    // prose, and a match latches the session until a human clears it.
+    set.auth_errors.extend(rx(&[
+        r"(?i)login\s+expired",
+        r"(?i)please\s+run\s+/login",
+        r"(?i)invalid\s+api[_\s-]?key",
+        r"(?i)authentication\s+failed",
+        r"(?i)401\s+unauthorized",
+        r"(?i)oauth\s+token\s+(has\s+)?expired",
+        r"(?i)credit\s+balance\s+is\s+too\s+low",
+    ]));
 
     if let Some(o) = overrides {
         if let Some(ms) = o.idle_after_ms {
@@ -94,6 +109,7 @@ pub fn ruleset_from(
     };
     let set = RuleSet {
         output_errors: compile(&rules.errors),
+        auth_errors: compile(&rules.auth),
         blocked: compile(&rules.blocked),
         busy: compile(&rules.busy),
         idle: compile(&rules.idle),
@@ -120,6 +136,7 @@ pub fn ruleset_from(
 pub fn fallback(overrides: Option<&HarnessOverrides>) -> RuleSet {
     let set = RuleSet {
         output_errors: vec![],
+        auth_errors: vec![],
         blocked: rx(&[r"Do you want", r"\[y/N\]", r"\(y/n\)", r"❯\s+1\."]),
         busy: rx(&[r"esc to interrupt"]),
         idle: rx(&[r"[$❯>›]\s*$"]),

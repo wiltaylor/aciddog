@@ -89,7 +89,7 @@ impl From<Plan> for LaunchPlan {
     }
 }
 
-/// The five agent states, mirrored for scripts.
+/// The agent states, mirrored for scripts.
 #[derive(Script, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Idle,
@@ -97,6 +97,8 @@ pub enum State {
     Blocked,
     WaitingSubagents,
     Error,
+    /// Provider login required. Latches until a human resolves it.
+    Auth,
 }
 
 impl From<State> for AgentState {
@@ -107,6 +109,7 @@ impl From<State> for AgentState {
             State::Blocked => AgentState::Blocked,
             State::WaitingSubagents => AgentState::WaitingSubagents,
             State::Error => AgentState::Error,
+            State::Auth => AgentState::Auth,
         }
     }
 }
@@ -148,6 +151,11 @@ pub struct Rules {
     /// visible-screen rules these are occurrence-triggered, so scrollback
     /// and restored terminal buffers cannot replay an old error.
     pub errors: Vec<String>,
+    /// Provider authentication failures (expired login, rejected key,
+    /// exhausted credit). Occurrence-triggered like `errors`, but they latch
+    /// the session into `auth` until a human resolves it — a harness with
+    /// dead credentials keeps reporting itself idle.
+    pub auth: Vec<String>,
     pub blocked: Vec<String>,
     pub busy: Vec<String>,
     pub idle: Vec<String>,

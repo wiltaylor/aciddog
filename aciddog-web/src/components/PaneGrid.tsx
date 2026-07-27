@@ -13,6 +13,7 @@ import {
 } from 'lucide-solid';
 
 import { Badge } from '@forge/ui';
+import { clearWorkspaceAgentAuth } from '../api/client';
 import type { Pane, PaneKind } from '../api/types';
 import type { SessionStore } from '../state/session';
 import { agentBadge, displayPaneId, paneTitle } from '../state/session';
@@ -229,92 +230,132 @@ export default function PaneGrid(props: { session: SessionStore; tabId: string }
             const pane = () => state.panes.find((p) => p.id === paneId);
             const rect = () => rects().get(paneId);
             const mobileShown = () => displayPaneId(state) === paneId;
+            // Bind pane+rect through Show's callback form rather than
+            // asserting them below. A pane can vanish under a mounted leaf
+            // (its agent exited, or a chat closing reaped the instance), and
+            // a child's own reactive read — Terminal's paneId — can run
+            // before Show disposes the subtree.
+            const shown = () => {
+              const p = pane();
+              const r = rect();
+              return p && r ? { pane: p, rect: r } : undefined;
+            };
             return (
-              <Show when={pane() && rect()}>
-                <div
-                  class="pane-box"
-                  data-pane={paneId}
-                  style={
-                    isMobile()
-                      ? { ...fillStyle, display: mobileShown() ? undefined : 'none' }
-                      : boxStyle(rect()!)
-                  }
-                >
+              <Show when={shown()}>
+                {(leaf) => (
                   <div
-                    class="pane-frame"
-                    classList={{ 'is-focused': isActive(paneId) }}
-                    onMouseDown={() => props.session.setActivePane(paneId)}
-                    onFocusIn={() => props.session.setActivePane(paneId)}
+                    class="pane-box"
+                    data-pane={paneId}
+                    style={
+                      isMobile()
+                        ? { ...fillStyle, display: mobileShown() ? undefined : 'none' }
+                        : boxStyle(leaf().rect)
+                    }
                   >
-                    <div class="pane-frame-head" onPointerDown={(e) => startPaneDrag(e, paneId)}>
-                      <span class="pane-frame-kind">
-                        <Show when={pane()!.agent} fallback={<KindIcon kind={pane()!.kind} />}>
-                          <Bot size={13} strokeWidth={1.5} />
-                        </Show>
-                      </span>
-                      <InlineEdit
-                        class="pane-frame-label"
-                        value={paneTitle(state, paneId)}
-                        onRename={(title) => void props.session.renamePane(paneId, title)}
-                      />
-                      <Show when={pane()!.agent}>
-                        <span class="pane-frame-agent-meta col-mono" title="harness">
-                          {pane()!.agent}
-                        </span>
-                        <Show when={pane()!.agent_model}>
-                          <span class="pane-frame-agent-meta col-mono" title="model">
-                            {pane()!.agent_model}
-                          </span>
-                        </Show>
-                        <Show when={pane()!.agent_subscription}>
-                          <span class="pane-frame-agent-meta col-mono" title="subscription account">
-                            {pane()!.agent_subscription}
-                          </span>
-                        </Show>
-                      </Show>
-                      <Show when={pane()!.agent && state.agentStates[paneId]}>
-                        <span class="pane-frame-agent-state">
-                          <Badge tone={agentBadge(state.agentStates[paneId]).tone} dot>
-                            {agentBadge(state.agentStates[paneId]).label}
-                          </Badge>
-                        </span>
-                      </Show>
-                      <span class="pane-frame-actions">
-                        <Show when={pane()!.kind === 'terminal'}>
-                          <button
-                            title="Fit terminal to pane (force PTY resize)"
-                            aria-label="Fit terminal to pane"
-                            onClick={() => fitTerminal(paneId)}
+                    <div
+                      class="pane-frame"
+                      classList={{ 'is-focused': isActive(paneId) }}
+                      onMouseDown={() => props.session.setActivePane(paneId)}
+                      onFocusIn={() => props.session.setActivePane(paneId)}
+                    >
+                      <div class="pane-frame-head" onPointerDown={(e) => startPaneDrag(e, paneId)}>
+                        <span class="pane-frame-kind">
+                          <Show
+                            when={leaf().pane.agent}
+                            fallback={<KindIcon kind={leaf().pane.kind} />}
                           >
-                            <Maximize2 size={13} strokeWidth={1.5} />
-                          </button>
+                            <Bot size={13} strokeWidth={1.5} />
+                          </Show>
+                        </span>
+                        <InlineEdit
+                          class="pane-frame-label"
+                          value={paneTitle(state, paneId)}
+                          onRename={(title) => void props.session.renamePane(paneId, title)}
+                        />
+                        <Show when={leaf().pane.agent}>
+                          <span class="pane-frame-agent-meta col-mono" title="harness">
+                            {leaf().pane.agent}
+                          </span>
+                          <Show when={leaf().pane.agent_model}>
+                            <span class="pane-frame-agent-meta col-mono" title="model">
+                              {leaf().pane.agent_model}
+                            </span>
+                          </Show>
+                          <Show when={leaf().pane.agent_subscription}>
+                            <span
+                              class="pane-frame-agent-meta col-mono"
+                              title="subscription account"
+                            >
+                              {leaf().pane.agent_subscription}
+                            </span>
+                          </Show>
                         </Show>
-                        <button
-                          title="Split right"
-                          aria-label="Split right"
-                          onClick={() => void props.session.split(paneId, 'row')}
-                        >
-                          <PanelRight size={13} strokeWidth={1.5} />
-                        </button>
-                        <button
-                          title="Split down"
-                          aria-label="Split down"
-                          onClick={() => void props.session.split(paneId, 'col')}
-                        >
-                          <PanelBottom size={13} strokeWidth={1.5} />
-                        </button>
-                        <button
-                          title="Close pane"
-                          aria-label="Close pane"
-                          onClick={() => void props.session.removePane(paneId)}
-                        >
-                          <X size={13} strokeWidth={1.5} />
-                        </button>
-                      </span>
+                        <Show when={leaf().pane.agent && state.agentStates[paneId]}>
+                          <span class="pane-frame-agent-state">
+                            <Badge tone={agentBadge(state.agentStates[paneId]).tone} dot>
+                              {agentBadge(state.agentStates[paneId]).label}
+                            </Badge>
+                            {/* Latched on a failed provider login. Typing in
+                                an attached pane clears it too, but a headless
+                                agent shown here has no keyboard of its own. */}
+                            <Show
+                              when={
+                                state.agentStates[paneId] === 'auth' &&
+                                leaf().pane.agent_session_pid
+                              }
+                            >
+                              <button
+                                class="pane-frame-auth-clear"
+                                title="Clear the login warning once the harness can authenticate again"
+                                onClick={() =>
+                                  void clearWorkspaceAgentAuth(
+                                    leaf().pane.workspace_id,
+                                    leaf().pane.agent_session_pid!,
+                                  )
+                                }
+                              >
+                                Logged in
+                              </button>
+                            </Show>
+                          </span>
+                        </Show>
+                        <span class="pane-frame-actions">
+                          <Show when={leaf().pane.kind === 'terminal'}>
+                            <button
+                              title="Fit terminal to pane (force PTY resize)"
+                              aria-label="Fit terminal to pane"
+                              onClick={() => fitTerminal(paneId)}
+                            >
+                              <Maximize2 size={13} strokeWidth={1.5} />
+                            </button>
+                          </Show>
+                          <button
+                            title="Split right"
+                            aria-label="Split right"
+                            onClick={() => void props.session.split(paneId, 'row')}
+                          >
+                            <PanelRight size={13} strokeWidth={1.5} />
+                          </button>
+                          <button
+                            title="Split down"
+                            aria-label="Split down"
+                            onClick={() => void props.session.split(paneId, 'col')}
+                          >
+                            <PanelBottom size={13} strokeWidth={1.5} />
+                          </button>
+                          <button
+                            title="Close pane"
+                            aria-label="Close pane"
+                            onClick={() => void props.session.removePane(paneId)}
+                          >
+                            <X size={13} strokeWidth={1.5} />
+                          </button>
+                        </span>
+                      </div>
+                      <PaneBody session={props.session} pane={leaf().pane} />
                     </div>
-                    <PaneBody session={props.session} pane={pane()!} />
                   </div>
-                </div>
+                )}
               </Show>
             );
           }}

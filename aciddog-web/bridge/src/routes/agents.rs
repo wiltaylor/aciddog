@@ -47,6 +47,9 @@ pub(crate) struct RunnerSession {
     mail_worker: bool,
     #[serde(default)]
     chat: bool,
+    /// The chat a `chat` instance serves; one instance per open chat.
+    #[serde(default)]
+    chat_id: Option<String>,
     state: Option<String>,
     attachments: Option<u64>,
 }
@@ -58,10 +61,13 @@ pub(crate) enum AgentSpawnPurpose<'a> {
     MailWorker {
         agent_id: &'a str,
     },
-    /// Chat-session participant: stays alive (receiving chat fan-out mail
-    /// through the idle mailbox driver) until its last open chat closes,
-    /// when the supervisor reaps it.
-    Chat,
+    /// Dedicated participant instance for one open chat. It registers no task
+    /// identity at all — it can't be assigned a ticket or mail — so chat
+    /// traffic never queues behind the definition's other work. The
+    /// supervisor reaps it when that chat closes.
+    Chat {
+        chat_id: &'a str,
+    },
 }
 
 fn has_pinned_instance(sessions: &[RunnerSession], name: &str) -> bool {
@@ -503,10 +509,10 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
                 continue;
             }
         };
-        // Definitions participating in an open chat session (participants are
-        // mailbox agent ids; map them back to definition names). Non-pinned
-        // participants get an instance for the duration of the chat.
-        let chat_defs: std::collections::HashSet<String> = match crate::taskman::call(
+        // (chat id, participant definition name) for every open chat.
+        // Participants are definition names — chat has its own delivery
+        // channel and needs no mailbox.
+        let open_chats: Vec<(String, String)> = match crate::taskman::call(
             &state.cfg.taskd_sock,
             "chat.list",
             json!({"workspace": workspace.id, "open_only": true}),
@@ -517,45 +523,57 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .flat_map(|chat| chat["participants"].as_array().cloned().unwrap_or_default())
-                .filter_map(|id| {
-                    let id = id.as_str()?;
-                    mailboxes
-                        .iter()
-                        .find(|agent| agent["id"].as_str() == Some(id))
-                        .and_then(|agent| agent["name"].as_str())
-                        .map(str::to_owned)
+                .filter_map(|chat| {
+                    let id = chat["id"].as_str()?.to_owned();
+                    let names = chat["participants"].as_array()?.clone();
+                    Some(
+                        names
+                            .into_iter()
+                            .filter_map(move |name| Some((id.clone(), name.as_str()?.to_owned()))),
+                    )
                 })
+                .flatten()
                 .collect(),
             Err(error) => {
                 tracing::warn!(workspace = %workspace.id, error = ?error, "list open chats");
-                Default::default()
+                Vec::new()
             }
         };
-        for def in defs {
-            if chat_defs.contains(&def.name)
-                && !def.pinned
-                && !live
-                    .iter()
-                    .any(|session| session.agent_name.as_deref() == Some(&def.name))
+        // Pinned participants answer from their standing instance, so they
+        // get no dedicated one; every other participant gets exactly one
+        // instance per chat, independent of its mail and ticket instances.
+        let wanted_chats: Vec<&(String, String)> = open_chats
+            .iter()
+            .filter(|(_, name)| defs.iter().any(|def| def.name == *name && !def.pinned))
+            .collect();
+        for (chat_id, name) in &wanted_chats {
+            let Some(def) = defs.iter().find(|def| def.name == *name) else {
+                continue;
+            };
+            if live
+                .iter()
+                .any(|session| session.chat_id.as_deref() == Some(chat_id))
             {
-                match spawn_agent_definition(
-                    state,
-                    &workspace.id,
-                    &def,
-                    std::path::Path::new(&workspace.root),
-                    AgentSpawnPurpose::Chat,
-                )
-                .await
-                {
-                    Ok(ready) => {
-                        tracing::info!(workspace = %workspace.id, agent = %def.name, pid = ready["pid"].as_u64(), "started chat participant")
-                    }
-                    Err(error) => {
-                        tracing::warn!(workspace = %workspace.id, agent = %def.name, error = ?error, "start chat participant")
-                    }
+                continue;
+            }
+            match spawn_agent_definition(
+                state,
+                &workspace.id,
+                def,
+                std::path::Path::new(&workspace.root),
+                AgentSpawnPurpose::Chat { chat_id },
+            )
+            .await
+            {
+                Ok(ready) => {
+                    tracing::info!(workspace = %workspace.id, agent = %def.name, chat = %chat_id, pid = ready["pid"].as_u64(), "started chat participant")
+                }
+                Err(error) => {
+                    tracing::warn!(workspace = %workspace.id, agent = %def.name, chat = %chat_id, error = ?error, "start chat participant")
                 }
             }
+        }
+        for def in defs {
             if def.pinned && !has_pinned_instance(&live, &def.name) {
                 match spawn_agent_definition(
                     state,
@@ -593,14 +611,14 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
                 supervisor.mail_retries.remove(&retry_key);
                 continue;
             }
-            // Pinned, chat-participant and ordinary definition-owned sessions
-            // already run the same idle mailbox driver; never race them with
-            // a worker.
+            // Pinned and ordinary definition-owned sessions already run the
+            // same idle mailbox driver; never race them with a worker. Chat
+            // instances are exempt — they hold no mailbox identity, so they
+            // neither drain this mailbox nor block a worker for it.
             if def.pinned
-                || chat_defs.contains(&def.name)
-                || live
-                    .iter()
-                    .any(|session| session.agent_name.as_deref() == Some(&def.name))
+                || live.iter().any(|session| {
+                    !session.chat && session.agent_name.as_deref() == Some(&def.name)
+                })
             {
                 continue;
             }
@@ -637,14 +655,16 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
             }
         }
 
-        // Chat-purpose instances whose definition no longer participates in
-        // any open chat have served their duration — reap them.
+        // A chat instance has served its duration once its chat is no longer
+        // one we want an instance for — closed, participant removed, or the
+        // definition became pinned (and now answers from its standing
+        // instance instead).
         for session in &live {
             if session.chat
-                && session
-                    .agent_name
-                    .as_deref()
-                    .is_none_or(|name| !chat_defs.contains(name))
+                && !wanted_chats.iter().any(|(chat_id, name)| {
+                    session.chat_id.as_deref() == Some(chat_id)
+                        && session.agent_name.as_deref() == Some(name)
+                })
             {
                 match stop_runner_session(state, session.pid).await {
                     Ok(()) => {
@@ -994,12 +1014,14 @@ pub(super) async fn workspace_agent_spawn(
 
     // Definition-owned task/mail identities are single-consumer. Reuse a
     // pinned, worker, or manually started instance rather than allowing two
-    // task bridges to drain the same mailbox concurrently.
+    // task bridges to drain the same mailbox concurrently. Chat instances
+    // hold no mailbox identity and are owned by their chat's lifetime, so
+    // they neither conflict nor may be handed out here.
     let _supervisor = state.agent_supervisor.lock().await;
     if let Some(existing) = runner_sessions(&state, &req.workspace_id)
         .await?
         .into_iter()
-        .find(|session| session.agent_name.as_deref() == Some(&def.name))
+        .find(|session| !session.chat && session.agent_name.as_deref() == Some(&def.name))
     {
         return Ok(Json(json!({
             "pid": existing.pid,
@@ -1092,16 +1114,23 @@ pub(crate) async fn spawn_agent_definition(
     if let Some(task) = ticket {
         cmd.env("ACIDDOG_TASK_TASK", task);
     }
+    // `ACIDDOG_CHAT_AGENT` is the definition name a session answers as in
+    // chat; `ACIDDOG_CHAT_ID` narrows it to one channel and makes the session
+    // chat-only (no daemon registration, no mail, no tickets). A pinned
+    // instance gets the name without an id, so it serves every chat it is in
+    // from the instance it already runs.
     match purpose {
         AgentSpawnPurpose::Pinned => {
-            cmd.env("ACIDDOG_PINNED_AGENT", "1");
+            cmd.env("ACIDDOG_PINNED_AGENT", "1")
+                .env("ACIDDOG_CHAT_AGENT", &def.name);
         }
         AgentSpawnPurpose::MailWorker { agent_id } => {
             cmd.env("ACIDDOG_MAIL_WORKER", "1")
                 .env("ACIDDOG_TASK_AGENT", agent_id);
         }
-        AgentSpawnPurpose::Chat => {
-            cmd.env("ACIDDOG_CHAT_AGENT", "1");
+        AgentSpawnPurpose::Chat { chat_id } => {
+            cmd.env("ACIDDOG_CHAT_AGENT", &def.name)
+                .env("ACIDDOG_CHAT_ID", chat_id);
         }
         AgentSpawnPurpose::Manual | AgentSpawnPurpose::Ticket(_) => {}
     }
@@ -1144,10 +1173,9 @@ pub(crate) async fn spawn_agent_definition(
         (Some(task), None) => Some(ticket_prompt(base_prompt.as_deref(), task)),
         (None, _) => base_prompt,
     };
-    let prompt = if matches!(purpose, AgentSpawnPurpose::Chat) {
-        Some(append_prompt(prompt.as_deref(), CHAT_PROMPT))
-    } else {
-        prompt
+    let prompt = match purpose {
+        AgentSpawnPurpose::Chat { .. } => Some(append_prompt(prompt.as_deref(), CHAT_PROMPT)),
+        _ => prompt,
     };
     if let Some(prompt) = &prompt {
         cmd.args(["--prompt", prompt]);
@@ -1262,10 +1290,10 @@ fn remote_prompt(
     Some(append_prompt(base, &instruction))
 }
 
-/// Standing instruction for chat-session participants. The per-message
-/// fan-out mail repeats the reply mechanics with the concrete chat id.
-const CHAT_PROMPT: &str = "You are a participant in one or more chat sessions on this workspace. \
-Chat messages are delivered to your mailbox and injected here automatically; each carries its \
+/// Standing instruction for a dedicated chat participant instance. Each
+/// injected message repeats the reply mechanics with the concrete chat id.
+const CHAT_PROMPT: &str = "You are a participant in a chat session on this workspace. \
+Chat messages are injected here automatically; each carries its \
 chat id. Reply ONLY when you have something genuinely valuable to add — most messages need no \
 reply from you, and staying silent is the correct default. `aciddog-task` is a command-line \
 tool installed on this machine: run it in your shell like any other terminal command — it is \
@@ -1339,6 +1367,57 @@ pub(super) async fn workspace_agent_stop(
     }
     stop_runner_session(&state, req.pid).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Clear a latched `auth` state — the user says the login is sorted. A
+/// headless agent has no terminal to type at, so this is the only way out for
+/// one; nothing the harness reports can unlatch it by design.
+pub(super) async fn workspace_agent_clear_auth(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<AgentStopReq>,
+) -> Result<StatusCode, ApiError> {
+    let known = runner_sessions(&state, &req.workspace_id)
+        .await?
+        .into_iter()
+        .any(|s| s.pid == req.pid);
+    if !known {
+        return Err(ApiError::not_found(format!(
+            "running agent {} in workspace",
+            req.pid
+        )));
+    }
+    session_rpc(req.pid, "state.clear_auth")
+        .await
+        .map_err(|e| ApiError::internal(format!("clear auth on session {}: {e:#}", req.pid)))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// One-shot request on an aciddog-run session socket. The reply is only
+/// awaited to surface transport errors; these methods carry no payload.
+async fn session_rpc(pid: u32, method: &str) -> anyhow::Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let path = crate::agentmon::socket_path(pid);
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::UnixStream::connect(&path),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("connect to {} timed out", path.display()))??;
+    let (read_half, mut write_half) = stream.into_split();
+    write_half
+        .write_all(format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\"}}\n").as_bytes())
+        .await?;
+    let mut lines = BufReader::new(read_half).lines();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+        .await
+        .map_err(|_| anyhow::anyhow!("{method} timed out"))??
+        .ok_or_else(|| anyhow::anyhow!("session closed the connection"))?;
+    let value: Value = serde_json::from_str(&reply)?;
+    if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+        anyhow::bail!("{method} failed: {error}");
+    }
+    Ok(())
 }
 
 /// `aciddog-run stop --session <pid>`. Callers gate on workspace membership.
@@ -1523,6 +1602,7 @@ mod tests {
             pinned,
             mail_worker: false,
             chat: false,
+            chat_id: None,
             state: None,
             attachments: None,
         };

@@ -173,7 +173,7 @@ pub async fn send_chunks(
             tokio::time::sleep(delay).await;
         }
     }
-    let _ = signals_tx.send(StateSignal::Input).await;
+    let _ = signals_tx.send(StateSignal::Input { user: false }).await;
     Ok(written)
 }
 

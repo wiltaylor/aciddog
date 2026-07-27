@@ -57,7 +57,7 @@ pub fn cached_regex(pattern: &str) -> Result<Regex, String> {
 
 fn parse_state(name: &str) -> Result<AgentState, String> {
     serde_json::from_value(serde_json::Value::String(name.to_string())).map_err(|_| {
-        format!("unknown state {name:?} (idle, working, blocked, waiting_subagents, error)")
+        format!("unknown state {name:?} (idle, working, blocked, waiting_subagents, error, auth)")
     })
 }
 
@@ -216,7 +216,7 @@ pub fn keys_module(host: &LateHost) -> Module {
 /// Observe and report the agent state.
 pub fn state_module(host: &LateHost) -> Module {
     let mut m = Module::new("state");
-    m.doc("The agent state: idle, working, blocked, waiting_subagents, error");
+    m.doc("The agent state: idle, working, blocked, waiting_subagents, error, auth");
 
     let h = host.clone();
     m.doc_next("The current state name");

@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use super::emu::Emulator;
 use heuristics::RuleSet;
 
-/// The five externally visible agent states.
+/// The externally visible agent states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentState {
@@ -21,6 +21,13 @@ pub enum AgentState {
     Blocked,
     WaitingSubagents,
     Error,
+    /// The harness cannot talk to its provider until someone logs in again
+    /// (expired OAuth, rejected API key, exhausted credit). Unlike every
+    /// other state this one is *latched*: nothing the harness reports moves
+    /// it, because a harness that can't authenticate happily reports itself
+    /// idle. Only a human clears it — real keyboard input at the terminal,
+    /// or `state.clear_auth`.
+    Auth,
 }
 
 /// Snapshot published on the session's watch channel and returned by
@@ -72,8 +79,14 @@ pub enum StateSignal {
     /// A subagent was spawned (+1) or finished (-1). Claude only, today.
     SubagentDelta { source: String, delta: i64 },
     /// Bytes were sent to the PTY via keys.send or the user's keyboard was
-    /// active while blocked — optimistically unblocks.
-    Input,
+    /// active while blocked — optimistically unblocks. `user` distinguishes
+    /// a real person typing at the terminal from programmatic injection
+    /// (mail/chat delivery, nudges, handler automation): only a person can
+    /// clear a latched auth state, or an injected prompt would silently
+    /// "resolve" a login the user never performed.
+    Input { user: bool },
+    /// The user says the login is sorted — unlatch and re-observe.
+    ClearAuth,
 }
 
 pub struct EngineParams {
@@ -116,6 +129,11 @@ pub async fn engine_loop(
     // resolve. In particular, Claude emits an idle/Stop signal after printing
     // "Login expired", which must not hide the required /login action.
     let mut output_error_active = false;
+    // Auth is the same idea taken further: it latches until a human clears
+    // it. A harness with dead credentials keeps reporting Stop/idle, so
+    // without the latch the badge flickers back to "idle" and the agent looks
+    // healthy while every turn fails.
+    let mut auth_active = false;
 
     let far_future = || Instant::now() + Duration::from_secs(3600);
 
@@ -132,6 +150,16 @@ pub async fn engine_loop(
                 let Some(sig) = sig else { break };
                 match sig {
                     StateSignal::Proposal { source, proposed, detail } => {
+                        if proposed == AgentState::Auth {
+                            auth_active = true;
+                            last_auth = Some((proposed, Instant::now()));
+                            publish(&state_tx, &events_tx, AgentState::Auth, &source, detail);
+                            continue;
+                        }
+                        if auth_active {
+                            tracing::debug!(%source, ?proposed, "ignoring state while login is unresolved");
+                            continue;
+                        }
                         let is_output_error = source == "output:error"
                             && proposed == AgentState::Error;
                         if is_output_error {
@@ -146,7 +174,7 @@ pub async fn engine_loop(
                     }
                     StateSignal::SubagentDelta { source, delta } => {
                         subagents = (subagents + delta).max(0);
-                        if output_error_active {
+                        if output_error_active || auth_active {
                             continue;
                         }
                         let base = last_auth
@@ -157,9 +185,38 @@ pub async fn engine_loop(
                             publish(&state_tx, &events_tx, effective, &source, None);
                         }
                     }
-                    StateSignal::Input => {
+                    StateSignal::ClearAuth => {
+                        if auth_active {
+                            auth_active = false;
+                            last_auth = None;
+                            // Occurrences are watermarked, so the historical
+                            // "please log in" text cannot re-latch us.
+                            publish(
+                                &state_tx,
+                                &events_tx,
+                                AgentState::Working,
+                                "auth:cleared",
+                                None,
+                            );
+                        }
+                    }
+                    StateSignal::Input { user } => {
                         let current = state_tx.borrow().clone();
-                        if output_error_active {
+                        if auth_active {
+                            // Only a person at the keyboard counts as having
+                            // dealt with the login; injected prompts do not.
+                            if user {
+                                auth_active = false;
+                                last_auth = None;
+                                publish(
+                                    &state_tx,
+                                    &events_tx,
+                                    AgentState::Working,
+                                    "input:auth-recovery",
+                                    None,
+                                );
+                            }
+                        } else if output_error_active {
                             output_error_active = false;
                             last_auth = None;
                             // The user is acting on the terminal error
@@ -192,6 +249,14 @@ pub async fn engine_loop(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 let now = Instant::now();
+                // A latched login outranks every screen observation: the
+                // harness redraws its ordinary idle prompt underneath the
+                // error, and that must not read as healthy.
+                if auth_active {
+                    scan_at = None;
+                    quiesced = true;
+                    continue;
+                }
                 if scan_at.is_some_and(|at| now >= at) {
                     scan_at = None;
                     let view = scan(&emu, &params.rules);
@@ -311,6 +376,106 @@ pub fn publish(
 mod tests {
     use super::*;
 
+    /// Spin the engine and hand back the signal sender + state receiver.
+    fn engine(rules: RuleSet) -> (mpsc::Sender<StateSignal>, watch::Receiver<StateSnapshot>) {
+        let emu = Arc::new(Mutex::new(Emulator::new(24, 80, 0)));
+        let (state_tx, state_rx) = watch::channel(StateSnapshot::initial());
+        let (events_tx, _keep) = broadcast::channel(16);
+        let (signals_tx, signals_rx) = mpsc::channel(16);
+        let (activity_tx, activity_rx) = watch::channel(std::time::Instant::now());
+        std::mem::forget((events_tx.clone(), activity_tx));
+        tokio::spawn(engine_loop(
+            EngineParams {
+                rules,
+                trust_blocked_from_hooks: true,
+            },
+            emu,
+            signals_rx,
+            activity_rx,
+            state_tx,
+            events_tx,
+        ));
+        (signals_tx, state_rx)
+    }
+
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    async fn propose(tx: &mpsc::Sender<StateSignal>, source: &str, proposed: AgentState) {
+        tx.send(StateSignal::Proposal {
+            source: source.into(),
+            proposed,
+            detail: None,
+        })
+        .await
+        .unwrap();
+        settle().await;
+    }
+
+    /// An unauthenticated harness keeps reporting itself idle, so `auth`
+    /// latches: nothing but a human moves it.
+    #[tokio::test]
+    async fn auth_latches_until_a_human_clears_it() {
+        let (tx, rx) = engine(heuristics::fallback(None));
+
+        propose(&tx, "output:auth", AgentState::Auth).await;
+        assert_eq!(rx.borrow().state, AgentState::Auth);
+
+        // Hook traffic cannot dislodge it, however authoritative.
+        for reported in [AgentState::Idle, AgentState::Working, AgentState::Blocked] {
+            propose(&tx, "hook:claude:Stop", reported).await;
+            assert_eq!(
+                rx.borrow().state,
+                AgentState::Auth,
+                "{reported:?} must not clear a latched login"
+            );
+        }
+
+        // Neither can injected input — mail/chat delivery and nudges all
+        // arrive this way, and none of them logged anybody in.
+        tx.send(StateSignal::Input { user: false }).await.unwrap();
+        settle().await;
+        assert_eq!(rx.borrow().state, AgentState::Auth);
+
+        // A person typing at the terminal does.
+        tx.send(StateSignal::Input { user: true }).await.unwrap();
+        settle().await;
+        assert_eq!(rx.borrow().state, AgentState::Working);
+        assert_eq!(rx.borrow().source, "input:auth-recovery");
+
+        // …and afterwards ordinary reporting owns the state again.
+        propose(&tx, "hook:claude:Stop", AgentState::Idle).await;
+        assert_eq!(rx.borrow().state, AgentState::Idle);
+    }
+
+    #[tokio::test]
+    async fn clear_auth_unlatches_without_touching_the_terminal() {
+        let (tx, rx) = engine(heuristics::fallback(None));
+
+        propose(&tx, "output:auth", AgentState::Auth).await;
+        assert_eq!(rx.borrow().state, AgentState::Auth);
+
+        tx.send(StateSignal::ClearAuth).await.unwrap();
+        settle().await;
+        assert_eq!(rx.borrow().state, AgentState::Working);
+        assert_eq!(rx.borrow().source, "auth:cleared");
+
+        propose(&tx, "hook:claude:Stop", AgentState::Idle).await;
+        assert_eq!(rx.borrow().state, AgentState::Idle);
+    }
+
+    /// A headless agent has no terminal to type at, so ClearAuth is the only
+    /// route — and it must be a no-op when nothing is latched.
+    #[tokio::test]
+    async fn clear_auth_is_inert_when_not_latched() {
+        let (tx, rx) = engine(heuristics::fallback(None));
+        propose(&tx, "hook:claude:Stop", AgentState::Idle).await;
+        tx.send(StateSignal::ClearAuth).await.unwrap();
+        settle().await;
+        assert_eq!(rx.borrow().state, AgentState::Idle);
+    }
+
     #[tokio::test]
     async fn input_starts_recovery_from_an_output_error() {
         let emu = Arc::new(Mutex::new(Emulator::new(24, 80, 0)));
@@ -355,7 +520,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(state_rx.borrow().state, AgentState::Error);
 
-        signals_tx.send(StateSignal::Input).await.unwrap();
+        signals_tx
+            .send(StateSignal::Input { user: true })
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(state_rx.borrow().state, AgentState::Working);
         assert_eq!(state_rx.borrow().source, "input:error-recovery");

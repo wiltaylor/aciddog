@@ -36,6 +36,7 @@ enum State {
     Blocked,
     WaitingSubagents,
     Error,
+    Auth,
 }
 
 enum Signal {
@@ -70,6 +71,7 @@ impl Value {
 
 struct Rules {
     errors: List[string],
+    auth: List[string],
     blocked: List[string],
     busy: List[string],
     idle: List[string],
@@ -129,7 +131,7 @@ mod keys {
     fn paste(a0: string) -> Result[unit, string]
 }
 
-/// The agent state: idle, working, blocked, waiting_subagents, error
+/// The agent state: idle, working, blocked, waiting_subagents, error, auth
 mod state {
     /// The current state name
     fn get() -> Result[string, string]

@@ -18,7 +18,8 @@ aciddog-run sessions              # list running sessions
 aciddog-run attach                # reattach (current directory, else newest)
 aciddog-run attach --session 1234 # attach a specific session
 aciddog-run rpc screen.get        # the rendered screen as JSON
-aciddog-run rpc state.get         # idle | working | blocked | waiting_subagents | error
+aciddog-run rpc state.get         # idle | working | blocked | waiting_subagents | error | auth
+aciddog-run rpc state.clear_auth  # the login is sorted; unlatch `auth`
 aciddog-run rpc state.subscribe --follow            # stream state changes (NDJSON)
 aciddog-run rpc keys.send '{"input":[{"text":"fix the bug"},{"key":"Enter"}]}'
 aciddog-run rpc scrollback.get '{"lines":200}'

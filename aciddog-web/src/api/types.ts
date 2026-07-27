@@ -65,7 +65,10 @@ export interface Tab {
 }
 
 // Live agent states reported by aciddog-run.
-export type AgentState = 'idle' | 'working' | 'blocked' | 'waiting_subagents' | 'error';
+// 'auth' is latched: the harness can't reach its provider (expired login,
+// rejected key, exhausted credit) and no harness signal clears it — only the
+// user, by typing at the terminal or via /api/workspace/agent/clear_auth.
+export type AgentState = 'idle' | 'working' | 'blocked' | 'waiting_subagents' | 'error' | 'auth';
 
 export interface Pane {
   id: string;
@@ -97,6 +100,10 @@ export interface RunnerSession {
   agent_name?: string | null;
   pinned: boolean;
   mail_worker: boolean;
+  // Dedicated chat-participant instance, and the chat it serves. One per open
+  // chat; it holds no mailbox/task identity.
+  chat?: boolean;
+  chat_id?: string | null;
   state: AgentState | null;
   attachments: number | null;
 }
@@ -721,9 +728,10 @@ export interface TaskMessage {
   archived_at?: string | null;
 }
 
-// A multi-agent chat session on a workspace. Participants are the daemon
-// agent ids of definition mailboxes; every posted message fans out to them
-// as ordinary mail.
+// A multi-agent chat session on a workspace. Participants are agent
+// *definition* names: chat is its own delivery channel (a per-participant
+// cursor over the thread), so no mailbox is involved and a definition with
+// its mailbox disabled can still take part.
 export interface TaskChat {
   id: string;
   workspace: string;
@@ -737,7 +745,7 @@ export interface TaskChat {
 export interface TaskChatMessage {
   id: string;
   chat: string;
-  // 'user' or a participant agent id.
+  // 'user' or a participant definition name.
   from: string;
   body: string;
   sent_at: string;

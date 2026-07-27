@@ -1217,9 +1217,10 @@ pub async fn chat_get_handler(
 }
 
 /// Create a chat session. Body: `{workspace, title, participants}` where
-/// participants are agent *definition names* — the browser talks defs, the
-/// daemon wants their mailbox agent ids. Only `mailbox`-enabled definitions
-/// can participate (chat delivery rides the mailbox path).
+/// participants are agent *definition names* — chat has its own delivery
+/// channel keyed by definition name, so no mailbox is required and the
+/// daemon needs no id mapping. The daemon can't see workspace.wcl, so
+/// definition existence is checked here.
 pub async fn chat_create_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -1241,51 +1242,19 @@ pub async fn chat_create_handler(
         .unwrap_or_default();
     let defs = crate::routes::agent_defs(&state, workspace)?;
     for name in &names {
-        let def = defs.iter().find(|def| def.name == *name).ok_or_else(|| {
-            ApiError::bad_request(format!("no agent definition '{name}' in this workspace"))
-        })?;
-        if !def.mailbox {
+        if !defs.iter().any(|def| def.name == *name) {
             return Err(ApiError::bad_request(format!(
-                "agent definition '{name}' has its mailbox disabled and cannot join chats"
+                "no agent definition '{name}' in this workspace"
             )));
         }
     }
-    // Ensure the definition mailboxes exist before resolving names to ids —
-    // a fresh workspace may not have had a supervisor pass yet.
-    let mailbox_names = defs
-        .iter()
-        .filter(|def| def.mailbox)
-        .map(|def| def.name.clone())
-        .collect::<Vec<_>>();
-    let mailboxes = call(
-        &state.cfg.taskd_sock,
-        "agent.definitions.reconcile",
-        json!({"workspace": workspace, "definitions": mailbox_names}),
-    )
-    .await?;
-    let participants = names
-        .iter()
-        .map(|name| {
-            mailboxes["agents"]
-                .as_array()
-                .and_then(|agents| {
-                    agents.iter().find(|agent| {
-                        agent["name"].as_str() == Some(name)
-                            && agent["mailbox_status"].as_str() == Some("active")
-                    })
-                })
-                .and_then(|agent| agent["id"].as_str())
-                .map(str::to_owned)
-                .ok_or_else(|| ApiError::internal(format!("no mailbox for definition '{name}'")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let result = proxy(
         &state,
         "chat.create",
         json!({
             "workspace": workspace,
             "title": body.get("title").cloned().unwrap_or_default(),
-            "participants": participants,
+            "participants": names,
         }),
     )
     .await?;

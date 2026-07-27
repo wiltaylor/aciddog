@@ -115,7 +115,7 @@ impl ScriptHost for SessionIoHost {
         // Nudge the state engine like keys.send does: input while blocked
         // usually answers the question. try_send: never block a runtime
         // thread; a dropped nudge self-corrects on the next signal.
-        let _ = self.signals_tx.try_send(StateSignal::Input);
+        let _ = self.signals_tx.try_send(StateSignal::Input { user: false });
         Ok(())
     }
 

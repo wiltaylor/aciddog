@@ -94,11 +94,13 @@ one trigger — `schedule` (5-field cron, local time) or `every` (`"15m"|"2h"|
 | `POST /api/task/chat/create` | `chat create <TITLE> -w … --agent <DEF>...` |
 | `POST /api/task/chat/post\|close` | `chat post <ID> <BODY>` / `chat close <ID>` |
 
-`chat create` participants are mailbox-enabled agent definition names. Every
-posted message fans out as mail to all participants except the author; pinned
-participants answer from their standing instance, others are spun up for the
-duration of the chat and stopped on `chat close`. Agents reply with
-`aciddog-task chat post` (unix socket) only when they have something to add.
+`chat create` participants are agent definition names — any definition, with
+or without a mailbox. Chat is its own delivery channel (a per-participant
+cursor over the thread), so chat traffic never queues behind a definition's
+mail or ticket work. Every non-pinned participant gets a dedicated instance
+per chat, stopped on `chat close`; pinned ones answer from their standing
+instance. Agents reply with `aciddog-task chat post` (unix socket) only when
+they have something to add.
 
 ## Files, git, repos, credentials
 

@@ -32,10 +32,14 @@ pub struct SessionEntry {
     /// Temporary definition-owned instance whose only job is draining mail.
     #[serde(default)]
     pub mail_worker: bool,
-    /// Chat-session participant spawned for the duration of an open chat;
-    /// the bridge supervisor stops it when its last chat closes.
+    /// Chat-session participant spawned for the duration of one open chat;
+    /// the bridge supervisor stops it when that chat closes.
     #[serde(default)]
     pub chat: bool,
+    /// The chat this participant instance serves. One instance per open chat,
+    /// independent of the definition's mail/ticket instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
 }
 
 pub fn socket_path(dirs: &Dirs, pid: u32) -> PathBuf {

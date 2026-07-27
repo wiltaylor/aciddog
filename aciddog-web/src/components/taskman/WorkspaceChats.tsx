@@ -7,19 +7,24 @@ import {
   onMount,
   Show,
 } from 'solid-js';
-import { MessagesSquare, Plus, Send, Square, User, X } from 'lucide-solid';
+import { MessagesSquare, Plus, Square, User, X } from 'lucide-solid';
 
+import { ChatComposer, ChatView } from '@forge/chat';
+import type { ChatItem, ChatParticipant } from '@forge/chat';
 import { Badge, Button } from '@forge/ui';
 import { taskChatClose, taskChatCreate, taskChatPost, workspaceAgents } from '../../api/client';
 import type { TaskChat } from '../../api/types';
 import { taskman } from '../../state/taskman';
 import { OfflineHint, ToastHost, createToast } from './notify';
 
-// The active workspace's chat sessions: multi-agent conversations. Every
-// message posted fans out (as mail) to all participating agent definitions;
-// pinned participants answer from their standing instance, others get an
-// instance spun up for the duration of the chat. Agents reply only when they
-// have something to add, so quiet threads are normal.
+// The active workspace's chat sessions: multi-agent conversations between the
+// user and workspace agent definitions. Chat is its own delivery channel —
+// each participant reads the thread through its own cursor, never a mailbox —
+// so any definition can take part and chat never queues behind that
+// definition's mail or ticket work. Every non-pinned participant gets a
+// dedicated instance per chat, reaped when the chat closes; pinned ones
+// answer from their standing instance. Agents reply only when they have
+// something to add, so quiet threads are normal.
 export default function WorkspaceChats() {
   const state = taskman.state;
   const { notify, toast } = createToast();
@@ -32,17 +37,60 @@ export default function WorkspaceChats() {
   const closedChats = createMemo(() => state.chats.filter((c) => c.status === 'closed'));
   const selected = createMemo(() => state.chats.find((c) => c.id === state.chatId) ?? null);
 
-  // Definition mailboxes carry stable ids; resolve them to names for display.
-  const agentName = (actor: string) => {
-    if (actor === 'user') return 'you';
-    return state.allAgents.find((a) => a.id === actor)?.name ?? actor;
-  };
+  // Participants and message authors are definition names already; only the
+  // human needs relabelling.
+  const agentName = (actor: string) => (actor === 'user' ? 'you' : actor);
 
-  const send = async () => {
+  // Live participant instances, for the presence dot. Chat instances hold no
+  // daemon identity, so their liveness comes from the runner session list
+  // rather than the agent registry: one session per (chat, definition).
+  const [sessions, { refetch: refetchSessions }] = createResource(
+    () => state.workspace,
+    (ws) => workspaceAgents(ws).then((r) => r.sessions),
+  );
+  createEffect(() => {
+    // Opening or closing a chat spawns/reaps instances; resync presence.
+    void state.chatId;
+    void openChats().length;
+    void refetchSessions();
+  });
+
+  const participants = createMemo<ChatParticipant[]>(() => {
     const chat = selected();
-    const body = draft().trim();
-    if (!chat || chat.status !== 'open' || !body) return;
-    const sent = await taskman.mutate(() => taskChatPost(chat.id, body));
+    const live = sessions() ?? [];
+    return [
+      { id: 'user', name: 'you' },
+      ...(chat?.participants ?? []).map((name) => {
+        // A pinned participant answers from its standing instance; everyone
+        // else has one dedicated to this chat.
+        const session = live.find(
+          (s) => s.agent_name === name && (s.chat_id === chat?.id || s.pinned),
+        );
+        // A participant latched on a failed login is running but mute — it
+        // must not read as healthy.
+        const status: ChatParticipant['status'] = !session
+          ? 'neutral'
+          : session.state === 'auth'
+            ? 'danger'
+            : 'success';
+        return { id: name, name, status };
+      }),
+    ];
+  });
+
+  const items = createMemo<ChatItem[]>(() =>
+    state.chatThread.map((msg) => ({
+      id: msg.id,
+      author: msg.from,
+      at: msg.sent_at,
+      text: msg.body,
+    })),
+  );
+
+  const send = async (body: string) => {
+    const chat = selected();
+    if (!chat || chat.status !== 'open' || !body.trim()) return;
+    const sent = await taskman.mutate(() => taskChatPost(chat.id, body.trim()));
     if (sent) setDraft('');
   };
 
@@ -55,7 +103,7 @@ export default function WorkspaceChats() {
   };
 
   return (
-    <div class="mail-page">
+    <div class="chat-page">
       <Show when={state.error}>
         <div class="main-error taskman-error">
           <span>{state.error}</span>
@@ -70,7 +118,7 @@ export default function WorkspaceChats() {
         </div>
       </Show>
       <Show when={state.available} fallback={<OfflineHint />}>
-        <div class="mail-layout">
+        <div class="chat-layout">
           <div class="mail-list">
             <div class="chat-list-head">
               <div class="eyebrow">Chats</div>
@@ -109,7 +157,7 @@ export default function WorkspaceChats() {
             </Show>
           </div>
 
-          <div class="mail-thread-wrap">
+          <div class="chat-thread-wrap">
             <Show when={selected()} fallback={<div class="empty">Select a chat.</div>}>
               {(chat) => (
                 <>
@@ -117,8 +165,13 @@ export default function WorkspaceChats() {
                     <MessagesSquare size={14} strokeWidth={1.5} />
                     <span class="chat-thread-title">{chat().title}</span>
                     <span class="chat-thread-members">
-                      <For each={chat().participants}>
-                        {(id) => <Badge tone="neutral">{agentName(id)}</Badge>}
+                      <For each={participants().slice(1)}>
+                        {(p) => (
+                          <Badge tone={p.status ?? 'neutral'} dot>
+                            {p.name}
+                            <Show when={p.status === 'danger'}> · login</Show>
+                          </Badge>
+                        )}
                       </For>
                     </span>
                     <Show
@@ -130,37 +183,31 @@ export default function WorkspaceChats() {
                       </Button>
                     </Show>
                   </div>
-                  <div class="mail-thread">
-                    <Show when={state.chatThread.length === 0}>
-                      <div class="empty">
+                  <Show
+                    when={state.chatThread.length > 0}
+                    fallback={
+                      <div class="empty chat-thread-empty">
                         No messages yet. Agents reply only when they have something to add.
                       </div>
-                    </Show>
-                    <For each={state.chatThread}>
-                      {(msg) => (
-                        <div class="mail-msg" classList={{ 'is-user': msg.from === 'user' }}>
-                          <div class="mail-msg-head">
-                            <span class="mail-msg-from">{agentName(msg.from)}</span>
-                            <span class="col-mono mail-msg-at">{msg.sent_at}</span>
-                          </div>
-                          <div class="mail-msg-body">{msg.body}</div>
-                        </div>
-                      )}
-                    </For>
-                  </div>
+                    }
+                  >
+                    {/* `room` shows an avatar + name per author — this is a
+                        multi-agent thread, not a 1:1. */}
+                    <ChatView
+                      class="chat-thread-view"
+                      items={items()}
+                      participants={participants()}
+                      self="user"
+                      variant="room"
+                    />
+                  </Show>
                   <Show when={chat().status === 'open'}>
-                    <div class="mail-compose">
-                      <input
-                        class="finput mail-compose-input"
-                        placeholder="Message all participants…"
-                        value={draft()}
-                        onInput={(e) => setDraft(e.currentTarget.value)}
-                        onKeyDown={(e) => e.key === 'Enter' && void send()}
-                      />
-                      <Button variant="secondary" size="sm" icon={Send} onClick={() => void send()}>
-                        Send
-                      </Button>
-                    </div>
+                    <ChatComposer
+                      value={draft()}
+                      onChange={setDraft}
+                      onSend={(text) => void send(text)}
+                      placeholder="Message all participants…"
+                    />
                   </Show>
                 </>
               )}
@@ -200,18 +247,16 @@ function ChatRows(props: {
   );
 }
 
-// Title + participant picker. Participants are agent definitions with an
-// enabled mailbox (chat delivery rides the mailbox path).
-function NewChatForm(props: { onDone: (createdId: string | null) => void }) {
+// Title + participant picker. Every agent definition is eligible — chat needs
+// no mailbox — so this lists them all.
+export function NewChatForm(props: { onDone: (createdId: string | null) => void }) {
   const [title, setTitle] = createSignal('');
   const [picked, setPicked] = createSignal<string[]>([]);
   const [busy, setBusy] = createSignal(false);
   const workspace = () => taskman.state.workspace;
 
   const [agents] = createResource(workspace, (ws) => workspaceAgents(ws));
-  const candidates = createMemo(() =>
-    (agents()?.defs ?? []).filter((def) => def.mailbox !== false),
-  );
+  const candidates = createMemo(() => agents()?.defs ?? []);
 
   // Definitions may change under the form; drop picks that disappeared.
   createEffect(() => {
@@ -248,11 +293,7 @@ function NewChatForm(props: { onDone: (createdId: string | null) => void }) {
       <div class="chat-new-agents">
         <Show
           when={candidates().length > 0}
-          fallback={
-            <div class="chat-new-hint">
-              No mailbox-enabled agent definitions in this workspace yet.
-            </div>
-          }
+          fallback={<div class="chat-new-hint">No agent definitions in this workspace yet.</div>}
         >
           <For each={candidates()}>
             {(def) => (

@@ -19,6 +19,16 @@ pub fn identity() -> String {
         .unwrap_or_else(|| ACTOR_USER.to_string())
 }
 
+/// Who a chat message is from. Chat participants are agent-*definition*
+/// names, not agent ids — a chat instance carries its definition name in
+/// `ACIDDOG_CHAT_AGENT` and has no task identity at all.
+fn chat_identity() -> String {
+    std::env::var("ACIDDOG_CHAT_AGENT")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| ACTOR_USER.to_string())
+}
+
 /// The workspace (board) from the environment, when set.
 fn env_workspace() -> Option<String> {
     std::env::var("ACIDDOG_TASK_WORKSPACE")
@@ -1003,7 +1013,7 @@ fn run_chat(cmd: ChatCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
         ChatCmd::Post { id, body } => {
             let result = client.call(
                 "chat.post",
-                json!({"id": id, "body": body, "from": identity()}),
+                json!({"id": id, "body": body, "from": chat_identity()}),
             )?;
             done(json_out, &result, || {
                 println!(

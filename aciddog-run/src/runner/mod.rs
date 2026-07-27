@@ -275,7 +275,10 @@ fn run_host(
         .unwrap_or_default();
     let pinned = std::env::var("ACIDDOG_PINNED_AGENT").is_ok_and(|value| value == "1");
     let mail_worker = std::env::var("ACIDDOG_MAIL_WORKER").is_ok_and(|value| value == "1");
-    let chat = std::env::var("ACIDDOG_CHAT_AGENT").is_ok_and(|value| value == "1");
+    let chat_id = task_activation
+        .as_ref()
+        .and_then(|act| act.chat_only.clone());
+    let chat = chat_id.is_some();
     let task_meta = taskbridge::SessionMeta {
         harness: harness.to_string(),
         cwd: session_cwd.clone(),
@@ -283,8 +286,11 @@ fn run_host(
         run_socket: socket_path.display().to_string(),
         definition: params.agent_name.map(str::to_owned),
     };
+    // A dedicated chat instance deliberately has no daemon identity: nothing
+    // can address it a ticket or mail, so chat never competes with them.
     let task_agent_id = task_activation
         .as_ref()
+        .filter(|act| act.chat_only.is_none())
         .and_then(|act| taskbridge::register_blocking(act, &task_meta));
     if task_activation
         .as_ref()
@@ -312,8 +318,10 @@ fn run_host(
     ) {
         taskbridge::attach_chat_log_blocking(task, capture.id());
     }
-    if let Some(id) = &task_agent_id {
-        envs.push(("ACIDDOG_TASK_AGENT".to_string(), id.clone()));
+    // A chat instance gets no ACIDDOG_TASK_AGENT — it has no mailbox identity
+    // — but still needs the socket and workspace so `aciddog-task chat post`
+    // works from inside the harness (it posts as ACIDDOG_CHAT_AGENT).
+    if task_agent_id.is_some() || chat {
         envs.push((
             "ACIDDOG_TASK_SOCKET".to_string(),
             taskbridge::daemon_socket().display().to_string(),
@@ -322,6 +330,9 @@ fn run_host(
         if let Some(ws) = task_activation.as_ref().and_then(|a| a.workspace.clone()) {
             envs.push(("ACIDDOG_TASK_WORKSPACE".to_string(), ws));
         }
+    }
+    if let Some(id) = &task_agent_id {
+        envs.push(("ACIDDOG_TASK_AGENT".to_string(), id.clone()));
         if let Some(task) = task_activation.as_ref().and_then(|a| a.task.clone()) {
             envs.push(("ACIDDOG_TASK_TASK".to_string(), task));
         }
@@ -423,6 +434,7 @@ fn run_host(
             pinned,
             mail_worker,
             chat,
+            chat_id: chat_id.clone(),
         },
     )?;
     let _registry_guard = RegistryGuard {
@@ -439,12 +451,29 @@ fn run_host(
         let signals_tx = signals_tx.clone();
         let mut output_errors =
             state::output_errors::OutputErrorDetector::new(rules.output_errors.clone());
+        // Separate watermarks: an auth failure and an ordinary error are
+        // different conditions and must not consume each other's occurrence.
+        let mut auth_errors =
+            state::output_errors::OutputErrorDetector::new(rules.auth_errors.clone());
         std::thread::spawn(move || {
             let mut buf = [0u8; 16384];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        // Auth first: it latches, and "login expired" also
+                        // trips generic error patterns on some harnesses.
+                        if let Some(message) = auth_errors.push(&buf[..n]) {
+                            tracing::warn!(%message, "provider authentication failed; latching until the login is resolved");
+                            let _ = signals_tx.blocking_send(state::StateSignal::Proposal {
+                                source: "output:auth".into(),
+                                proposed: state::AgentState::Auth,
+                                detail: Some(serde_json::json!({
+                                    "kind": "auth_required",
+                                    "message": message,
+                                })),
+                            });
+                        }
                         if let Some(message) = output_errors.push(&buf[..n]) {
                             let _ = signals_tx.blocking_send(state::StateSignal::Proposal {
                                 source: "output:error".into(),

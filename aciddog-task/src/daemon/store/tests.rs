@@ -1210,6 +1210,58 @@ fn v2_state_migrates_in_place() {
 }
 
 #[test]
+fn v5_chats_migrate_from_mailbox_ids_to_definition_names() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = tmp.path().join("state.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "version": 5,
+            "seq": 3,
+            "boards": [{"id": "ws1", "workspace": "ws1", "name": "Main",
+                        "created_at": "2026-01-01T00:00:00Z"}],
+            "default_columns": [],
+            "columns": [],
+            "agents": [
+                {"id": "a-alice", "name": "alice", "definition": "alice",
+                 "mailbox_status": "active", "workspace": "ws1", "status": "offline",
+                 "registered_at": "2026-01-01T00:00:00Z", "last_seen_at": "2026-01-01T00:00:00Z"},
+                {"id": "a-bob", "name": "bob", "definition": "bob",
+                 "mailbox_status": "active", "workspace": "ws1", "status": "offline",
+                 "registered_at": "2026-01-01T00:00:00Z", "last_seen_at": "2026-01-01T00:00:00Z"}
+            ],
+            "tasks": [],
+            "messages": [],
+            "chats": [{
+                "id": "ch-1", "workspace": "ws1", "title": "Design review",
+                "participants": ["a-alice", "a-bob"], "status": "open",
+                "created_at": "2026-01-01T00:00:00Z"
+            }],
+            "chat_messages": [
+                {"id": "cm-1", "chat": "ch-1", "from": "user", "body": "thoughts?",
+                 "sent_at": "2026-01-01T00:00:00Z"},
+                {"id": "cm-2", "chat": "ch-1", "from": "a-alice", "body": "looks good",
+                 "sent_at": "2026-01-01T00:00:01Z"}
+            ],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let s = Store::load_or_init(&path).unwrap();
+    assert_eq!(s.seq(), 3, "state kept, not reset");
+    assert!(!path.with_extension("json.bak").exists());
+
+    let chat = s.chat("ch-1").unwrap();
+    assert_eq!(chat.participants, vec!["alice", "bob"]);
+    assert_eq!(s.chat_messages("ch-1")[1].from, "alice");
+    // History already went out as mail under the old model, so every cursor
+    // starts at the newest message rather than replaying the backlog.
+    assert!(s.chat_pending("ws1", "alice", None).is_empty());
+    assert!(s.chat_pending("ws1", "bob", None).is_empty());
+}
+
+#[test]
 fn task_owned_registration_claims_and_conditionally_releases() {
     let (_tmp, mut s) = store_ws1();
     let task = s

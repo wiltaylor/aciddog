@@ -17,6 +17,7 @@ struct MockDaemon {
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     mail: Arc<Mutex<Vec<Value>>>,
     tasks: Arc<Mutex<Vec<Value>>>,
+    chat: Arc<Mutex<Vec<Value>>>,
 }
 
 impl MockDaemon {
@@ -29,16 +30,18 @@ impl MockDaemon {
             calls: Arc::new(Mutex::new(Vec::new())),
             mail: Arc::new(Mutex::new(Vec::new())),
             tasks: Arc::new(Mutex::new(Vec::new())),
+            chat: Arc::new(Mutex::new(Vec::new())),
         };
-        let calls = Arc::clone(&daemon.calls);
-        let mail = Arc::clone(&daemon.mail);
-        let tasks = Arc::clone(&daemon.tasks);
+        let state = MockState {
+            calls: Arc::clone(&daemon.calls),
+            mail: Arc::clone(&daemon.mail),
+            tasks: Arc::clone(&daemon.tasks),
+            chat: Arc::clone(&daemon.chat),
+        };
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let calls = Arc::clone(&calls);
-                let mail = Arc::clone(&mail);
-                let tasks = Arc::clone(&tasks);
-                std::thread::spawn(move || serve_conn(stream, calls, mail, tasks));
+                let state = state.clone();
+                std::thread::spawn(move || serve_conn(stream, state));
             }
         });
         daemon
@@ -69,12 +72,21 @@ impl MockDaemon {
     }
 }
 
-fn serve_conn(
-    stream: UnixStream,
+#[derive(Clone)]
+struct MockState {
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     mail: Arc<Mutex<Vec<Value>>>,
     tasks: Arc<Mutex<Vec<Value>>>,
-) {
+    chat: Arc<Mutex<Vec<Value>>>,
+}
+
+fn serve_conn(stream: UnixStream, state: MockState) {
+    let MockState {
+        calls,
+        mail,
+        tasks,
+        chat,
+    } = state;
     let mut writer = match stream.try_clone() {
         Ok(w) => w,
         Err(_) => return,
@@ -110,6 +122,24 @@ fn serve_conn(
                     .retain(|m| !acked.iter().any(|id| m["id"] == id.as_str()));
                 json!({"acked": acked.len()})
             }
+            "chat.pending" => {
+                // Honour the single-chat scoping a dedicated instance asks for.
+                let only = params["chat"].as_str().map(str::to_owned);
+                let pending: Vec<Value> = chat
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|p| only.as_deref().is_none_or(|c| p["chat"] == c))
+                    .cloned()
+                    .collect();
+                json!({"pending": pending})
+            }
+            "chat.ack" => {
+                chat.lock()
+                    .unwrap()
+                    .retain(|p| p["message"]["id"] != params["message"]);
+                json!({"ok": true})
+            }
             "task.list" => json!({"tasks": tasks.lock().unwrap().clone()}),
             "column.list" => json!({"columns": [
                 {"id": "c-in-progress", "board": "ws1", "name": "In Progress",
@@ -140,6 +170,20 @@ fn start_session(daemon: &MockDaemon) -> TestSession {
 }
 
 fn start_session_mode(daemon: &MockDaemon, mail_worker: bool) -> TestSession {
+    start_session_opts(daemon, mail_worker, None)
+}
+
+/// A dedicated chat instance: `ACIDDOG_CHAT_ID` scoped, and deliberately
+/// launched *without* `--task-agent` — it must never register an identity.
+fn start_chat_session(daemon: &MockDaemon, chat_id: &str) -> TestSession {
+    start_session_opts(daemon, false, Some(chat_id))
+}
+
+fn start_session_opts(
+    daemon: &MockDaemon,
+    mail_worker: bool,
+    chat_id: Option<&str>,
+) -> TestSession {
     let tmp = tempfile::tempdir().expect("tempdir");
     let base = tmp.path();
     for sub in ["rt", "cfg", "cache", "data", "state"] {
@@ -177,14 +221,14 @@ runner {{
         .expect("openpty");
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_aciddog-run"));
-    cmd.args([
-        "--config",
-        config_path.to_str().unwrap(),
-        "run",
-        "fake",
-        "--task-agent",
-        "tester",
-    ]);
+    cmd.args(["--config", config_path.to_str().unwrap(), "run", "fake"]);
+    match chat_id {
+        Some(id) => {
+            cmd.env("ACIDDOG_CHAT_AGENT", "tester");
+            cmd.env("ACIDDOG_CHAT_ID", id);
+        }
+        None => cmd.args(["--task-agent", "tester"]),
+    }
     cmd.env("ACIDDOG_RUN_RUNTIME_DIR", base.join("rt"));
     cmd.env("ACIDDOG_RUN_CONFIG_DIR", base.join("cfg"));
     cmd.env("ACIDDOG_RUN_CACHE_DIR", base.join("cache"));
@@ -221,6 +265,64 @@ runner {{
         _reader_thread: reader_thread,
         _tmp: tmp,
         socket,
+    }
+}
+
+/// A dedicated chat instance delivers its channel's messages and acks them —
+/// without ever registering a task identity, reading mail or listing tasks.
+/// That absence is the whole point: ticket and mail work cannot stall chat.
+#[test]
+fn chat_instance_delivers_without_a_task_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = MockDaemon::start(&tmp.path().join("taskd"));
+    daemon.chat.lock().unwrap().push(json!({
+        "chat": "ch-mine", "title": "Design review",
+        "message": {"id": "cm-1", "chat": "ch-mine", "from": "user",
+                    "body": "what do we think?", "sent_at": "2026-01-01T00:00:00Z"}
+    }));
+    // A message in a chat this instance does not serve must be left alone.
+    daemon.chat.lock().unwrap().push(json!({
+        "chat": "ch-other", "title": "Standup",
+        "message": {"id": "cm-2", "chat": "ch-other", "from": "user",
+                    "body": "not mine", "sent_at": "2026-01-01T00:00:01Z"}
+    }));
+
+    let _session = start_chat_session(&daemon, "ch-mine");
+    assert!(
+        daemon.wait_for("chat.ack", Duration::from_secs(30)),
+        "chat message was never delivered and acked"
+    );
+
+    let acked = daemon.call_params("chat.ack").unwrap();
+    assert_eq!(acked["chat"], "ch-mine");
+    assert_eq!(acked["message"], "cm-1");
+    assert_eq!(
+        acked["participant"], "tester",
+        "acks are keyed by definition name, not an agent id"
+    );
+
+    let pending = daemon.call_params("chat.pending").unwrap();
+    assert_eq!(pending["participant"], "tester");
+    assert_eq!(pending["workspace"], "ws1");
+    assert_eq!(
+        pending["chat"], "ch-mine",
+        "a dedicated instance polls only its own channel"
+    );
+    assert!(
+        daemon
+            .chat
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p["chat"] == "ch-other"),
+        "another chat's message must not be consumed"
+    );
+
+    for method in ["agent.register", "mail.list", "task.list"] {
+        assert!(
+            !daemon.saw(method),
+            "a chat instance must not call {method}: it holds no task identity"
+        );
     }
 }
 

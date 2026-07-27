@@ -681,17 +681,40 @@ mod tests {
     }
 
     #[test]
-    fn claude_declares_login_expiry_as_a_stream_error() {
+    fn claude_declares_login_expiry_as_an_auth_failure() {
         let set = embedded("claude").ruleset(None);
-        assert_eq!(set.output_errors.len(), 1);
-        let mut detector = crate::runner::state::output_errors::OutputErrorDetector::new(
-            set.output_errors.clone(),
-        );
+        let mut detector =
+            crate::runner::state::output_errors::OutputErrorDetector::new(set.auth_errors.clone());
         assert!(
             detector
                 .push("Login expired · Please run /login".as_bytes())
-                .is_some()
+                .is_some(),
+            "an expired login must latch the session into `auth`, not a generic error"
         );
+        // Ordinary prose must not: a latch costs a human to clear.
+        let mut detector =
+            crate::runner::state::output_errors::OutputErrorDetector::new(set.auth_errors.clone());
+        assert!(
+            detector
+                .push("I read the login handler and it looks fine".as_bytes())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn shared_auth_patterns_apply_to_every_harness() {
+        for harness in ["claude", "codex", "copilot", "pi", "omp"] {
+            let set = embedded(harness).ruleset(None);
+            let mut detector = crate::runner::state::output_errors::OutputErrorDetector::new(
+                set.auth_errors.clone(),
+            );
+            assert!(
+                detector
+                    .push("API Error: 401 Unauthorized".as_bytes())
+                    .is_some(),
+                "{harness} should latch on a 401"
+            );
+        }
     }
 
     #[test]

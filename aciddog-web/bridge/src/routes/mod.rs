@@ -112,6 +112,10 @@ pub fn router(state: AppState) -> Router {
             "/api/workspace/agent/stop",
             post(agents::workspace_agent_stop),
         )
+        .route(
+            "/api/workspace/agent/clear_auth",
+            post(agents::workspace_agent_clear_auth),
+        )
         .route("/api/chatlogs", get(crate::chatlogs::list_handler))
         .route("/api/chatlogs/read", get(crate::chatlogs::read_handler))
         .route("/api/chatlogs/asset", get(crate::chatlogs::asset_handler))

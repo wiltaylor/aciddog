@@ -236,7 +236,13 @@ fn rules() -> Rules {
         // Stream-level rather than visible-screen detection: after /login,
         // the old message may remain in scrollback or a restored TUI buffer
         // and must not put the session back into error.
-        errors: ["(?i)login\\s+expired\\s*-?\\s*please\\s+run\\s+/login"],
+        errors: [],
+        // Latches the session until a human logs in again — Claude keeps
+        // emitting Stop/idle after printing this.
+        auth: [
+            "(?i)login\\s+expired\\s*-?\\s*please\\s+run\\s+/login",
+            "(?i)/login\\s+to\\s+(re)?authenticate",
+        ],
         // Structural rows only. Dialog-question prose ("Do you want",
         // "Would you like", "Allow …?") also appears in the assistant's own
         // replies, which on a small headless screen sit inside the scan

@@ -133,6 +133,10 @@ fn map_hook_event(event: string, payload: Value) -> Option[Signal] {
 fn rules() -> Rules {
     Rules {
         errors: [],
+        auth: [
+            "(?i)you\\s+are\\s+not\\s+(logged|signed)\\s+in",
+            "(?i)run\\s+`?codex\\s+login`?",
+        ],
         // Codex draws its selectors with › (not ❯): trust dialog and the
         // /model picker both carry `› N.` rows.
         blocked: ["Allow command\\?", "Yes.*No", "press enter to approve", "[❯›]\\s+\\d+\\."],

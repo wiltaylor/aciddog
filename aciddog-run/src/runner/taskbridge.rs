@@ -66,20 +66,43 @@ pub struct Activation {
     /// Present only for instances launched from a ticket assignment.
     pub task: Option<String>,
     pub mail_worker: bool,
+    /// Agent-*definition* name this session answers as in chat. Chat has its
+    /// own delivery channel keyed by definition name, so this is set
+    /// independently of any task identity.
+    pub chat_agent: Option<String>,
+    /// The single chat a dedicated instance serves. `Some` means this session
+    /// is chat-only: it never registers with the daemon, never reads mail and
+    /// never picks up a ticket, so chat can't stall behind that work. `None`
+    /// with a `chat_agent` set is a standing (pinned) instance, which polls
+    /// every chat its definition takes part in.
+    pub chat_only: Option<String>,
     pub nudge_interval: Duration,
     pub max_nudges: u32,
 }
 
 pub fn activation(flag: Option<&str>, cfg: &TaskConfig) -> Option<Activation> {
-    let env_id = std::env::var("ACIDDOG_TASK_AGENT")
-        .ok()
-        .filter(|v| !v.is_empty());
-    let workspace = std::env::var("ACIDDOG_TASK_WORKSPACE")
-        .ok()
-        .filter(|v| !v.is_empty());
-    let task = std::env::var("ACIDDOG_TASK_TASK")
-        .ok()
-        .filter(|v| !v.is_empty());
+    let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+    let workspace = env("ACIDDOG_TASK_WORKSPACE");
+    let chat_agent = env("ACIDDOG_CHAT_AGENT");
+    let chat_only = env("ACIDDOG_CHAT_ID");
+    let nudge_interval = Duration::from_millis(cfg.nudge_interval_ms);
+    // A dedicated chat instance has no task identity at all — deliberately,
+    // so ticket and mail work never queue ahead of a waiting human.
+    if chat_only.is_some() {
+        return Some(Activation {
+            env_id: None,
+            name: None,
+            workspace,
+            task: None,
+            mail_worker: false,
+            chat_agent,
+            chat_only,
+            nudge_interval,
+            max_nudges: cfg.max_nudges,
+        });
+    }
+    let env_id = env("ACIDDOG_TASK_AGENT");
+    let task = env("ACIDDOG_TASK_TASK");
     let mail_worker = std::env::var("ACIDDOG_MAIL_WORKER").is_ok_and(|value| value == "1");
     let name = flag.map(str::to_owned).or_else(|| {
         if cfg.enabled {
@@ -97,7 +120,9 @@ pub fn activation(flag: Option<&str>, cfg: &TaskConfig) -> Option<Activation> {
         workspace,
         task,
         mail_worker,
-        nudge_interval: Duration::from_millis(cfg.nudge_interval_ms),
+        chat_agent,
+        chat_only: None,
+        nudge_interval,
         max_nudges: cfg.max_nudges,
     })
 }
@@ -272,6 +297,9 @@ struct DaemonConn {
 /// Registration + event subscription + the idle driver. Reconnects with a
 /// long retry when the daemon is away; exits with the session.
 pub async fn run(mut bridge: Bridge) {
+    if bridge.activation.chat_only.is_some() {
+        return run_chat_only(bridge).await;
+    }
     let socket = daemon_socket();
     let mut warned = false;
     let mut driver = Driver::new(&bridge);
@@ -343,8 +371,41 @@ pub async fn run(mut bridge: Bridge) {
                 }
             }
             if wake {
-                driver.drive(&socket, &agent_id, &bridge).await;
+                driver.drive(&socket, Some(&agent_id), &bridge).await;
             }
+        }
+    }
+}
+
+/// A dedicated chat instance: no registration, no mail, no tickets — just the
+/// chat cursor for its one channel. Nothing here needs a persistent daemon
+/// connection, so a daemon restart costs at most one poll interval.
+async fn run_chat_only(mut bridge: Bridge) {
+    let socket = daemon_socket();
+    let mut driver = Driver::new(&bridge);
+    let mut tick = tokio::time::interval(POLL_TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if session_exited(&bridge.exited_rx) {
+            return;
+        }
+        let mut wake = false;
+        tokio::select! {
+            res = bridge.state_rx.changed() => {
+                if res.is_err() {
+                    return;
+                }
+                driver.on_state_change(bridge.state_rx.borrow().state);
+            }
+            _ = tick.tick() => wake = true,
+            _ = bridge.exited_rx.changed() => {
+                if session_exited(&bridge.exited_rx) {
+                    return;
+                }
+            }
+        }
+        if wake {
+            driver.drive(&socket, None, &bridge).await;
         }
     }
 }
@@ -479,12 +540,20 @@ struct Driver {
     nudge_interval: Duration,
     max_nudges: u32,
     mail_worker: bool,
-    in_flight_mail: Option<InFlightMail>,
+    in_flight: Option<InFlight>,
 }
 
-struct InFlightMail {
-    id: String,
+/// An injected message awaiting completion. It stays undelivered until the
+/// harness has accepted the prompt, worked and returned idle, so a session
+/// that dies mid-flight is safely redelivered by its replacement.
+struct InFlight {
+    ack: Ack,
     saw_working: bool,
+}
+
+enum Ack {
+    Mail { id: String },
+    Chat { chat: String, message: String },
 }
 
 impl Driver {
@@ -496,17 +565,17 @@ impl Driver {
             nudge_interval: bridge.activation.nudge_interval,
             max_nudges: bridge.activation.max_nudges,
             mail_worker: bridge.activation.mail_worker,
-            in_flight_mail: None,
+            in_flight: None,
         }
     }
 
     fn on_state_change(&mut self, state: AgentState) {
         self.last_state_change = tokio::time::Instant::now();
         if state != AgentState::Idle {
-            // The agent went back to work — the nudge (or mail) landed.
+            // The agent went back to work — the nudge (or message) landed.
             self.nudge_count = 0;
-            if let Some(mail) = &mut self.in_flight_mail {
-                mail.saw_working = true;
+            if let Some(flight) = &mut self.in_flight {
+                flight.saw_working = true;
             }
         }
     }
@@ -515,7 +584,7 @@ impl Driver {
         self.last_injection.is_none_or(|t| t.elapsed() >= gate)
     }
 
-    async fn drive(&mut self, socket: &PathBuf, agent_id: &str, bridge: &Bridge) {
+    async fn drive(&mut self, socket: &PathBuf, agent_id: Option<&str>, bridge: &Bridge) {
         if bridge.state_rx.borrow().state != AgentState::Idle {
             return;
         }
@@ -523,22 +592,46 @@ impl Driver {
             return; // let the tick re-check once settled
         }
 
-        // A message stays unread until the harness has accepted its prompt,
-        // worked, and returned idle. If the session dies before this point it
-        // is safely redelivered by the replacement instance.
-        if let Some(mail) = &self.in_flight_mail {
-            if !mail.saw_working {
+        // A message stays undelivered until the harness has accepted its
+        // prompt, worked, and returned idle. If the session dies before this
+        // point it is safely redelivered by the replacement instance.
+        if let Some(flight) = &self.in_flight {
+            if !flight.saw_working {
                 return;
             }
-            let id = mail.id.clone();
-            if let Err(e) = call_once(socket, "mail.ack", json!({"ids": [id]})).await {
-                tracing::warn!("mail.ack failed: {e:#}");
+            let acked = match &flight.ack {
+                Ack::Mail { id } => call_once(socket, "mail.ack", json!({"ids": [id]})).await,
+                Ack::Chat { chat, message } => {
+                    let participant = bridge.activation.chat_agent.clone().unwrap_or_default();
+                    call_once(
+                        socket,
+                        "chat.ack",
+                        json!({"chat": chat, "participant": participant, "message": message}),
+                    )
+                    .await
+                }
+            };
+            if let Err(e) = acked {
+                tracing::warn!("ack failed: {e:#}");
                 return;
             }
-            self.in_flight_mail = None;
+            self.in_flight = None;
         }
 
-        // 1. Unread mail is delivered first (and always resets the nudge cap).
+        // 1. Chat first: a person is waiting on the other end, and chat rides
+        //    its own cursor rather than the mailbox, so it is never blocked
+        //    by this session's mail or ticket work.
+        if self.drive_chat(socket, bridge).await {
+            return;
+        }
+
+        // Everything below is mailbox/ticket work, which needs a registered
+        // task identity. A dedicated chat instance has none by design.
+        let Some(agent_id) = agent_id else {
+            return;
+        };
+
+        // 2. Unread mail is delivered next (and always resets the nudge cap).
         let mail = call_once(
             socket,
             "mail.list",
@@ -561,8 +654,8 @@ impl Driver {
                 .await
             {
                 if let Some(id) = message["id"].as_str() {
-                    self.in_flight_mail = Some(InFlightMail {
-                        id: id.to_string(),
+                    self.in_flight = Some(InFlight {
+                        ack: Ack::Mail { id: id.to_string() },
                         // Submission itself begins the work cycle. Native
                         // hooks normally report Working as well, but simple
                         // harnesses may accept and finish between snapshots;
@@ -643,6 +736,52 @@ impl Driver {
         }
     }
 
+    /// Deliver the oldest chat message this session hasn't seen. Returns true
+    /// when it injected (or should not fall through to mail/ticket work this
+    /// tick). A dedicated instance polls one chat; a standing instance polls
+    /// every chat its definition takes part in.
+    async fn drive_chat(&mut self, socket: &PathBuf, bridge: &Bridge) -> bool {
+        let (Some(participant), Some(workspace)) = (
+            bridge.activation.chat_agent.as_deref(),
+            bridge.activation.workspace.as_deref(),
+        ) else {
+            return false;
+        };
+        let mut params = json!({"workspace": workspace, "participant": participant});
+        if let Some(chat) = &bridge.activation.chat_only {
+            params["chat"] = json!(chat);
+        }
+        let pending = match call_once(socket, "chat.pending", params).await {
+            Ok(v) => v["pending"].as_array().cloned().unwrap_or_default(),
+            Err(e) => {
+                tracing::debug!("chat.pending failed: {e:#}");
+                return false;
+            }
+        };
+        let Some(entry) = pending.first() else {
+            return false;
+        };
+        if !self.gate_passed(MAIL_GATE) {
+            return true;
+        }
+        if self.inject(bridge, &format_chat_prompt(entry)).await {
+            if let (Some(chat), Some(message)) =
+                (entry["chat"].as_str(), entry["message"]["id"].as_str())
+            {
+                self.in_flight = Some(InFlight {
+                    ack: Ack::Chat {
+                        chat: chat.to_string(),
+                        message: message.to_string(),
+                    },
+                    saw_working: true,
+                });
+            }
+            self.last_injection = Some(tokio::time::Instant::now());
+            self.nudge_count = 0;
+        }
+        true
+    }
+
     /// Bracketed-paste the text, then Enter. Re-checks idleness immediately
     /// before touching the PTY (the user may have started typing).
     async fn inject(&self, bridge: &Bridge, text: &str) -> bool {
@@ -668,6 +807,25 @@ impl Driver {
             }
         }
     }
+}
+
+/// The prompt one pending chat message is injected as. `aciddog-task` is a
+/// shell CLI, not a harness command — agents reliably mistake it otherwise.
+fn format_chat_prompt(entry: &Value) -> String {
+    let chat = entry["chat"].as_str().unwrap_or("?");
+    format!(
+        "[chat {chat}: \"{title}\"] New message from {from}:\n{body}\n\n\
+         You are a participant in this chat. Reply ONLY if you have something \
+         genuinely valuable to add — most messages need no reply from you, and \
+         staying silent is the correct default. To reply, run this shell \
+         command: `aciddog-task chat post {chat} \"<message>\"` (`aciddog-task` \
+         is a CLI tool installed on this machine, not a chat command or \
+         function — replies typed as plain text are not delivered). To read \
+         the thread: `aciddog-task chat show {chat}`.",
+        title = entry["title"].as_str().unwrap_or("?"),
+        from = entry["message"]["from"].as_str().unwrap_or("?"),
+        body = entry["message"]["body"].as_str().unwrap_or(""),
+    )
 }
 
 fn format_mail_prompt(messages: &[Value]) -> String {

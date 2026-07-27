@@ -15,6 +15,7 @@ import {
   attachWorkspaceAgent,
   repoInfo,
   spawnWorkspaceAgent,
+  clearWorkspaceAgentAuth,
   stopWorkspaceAgent,
   workspaceAgents,
 } from '../api/client';
@@ -183,6 +184,23 @@ export default function WorkspaceAgents(props: {
     }
   };
 
+  // The agent is latched on a failed provider login. Nothing it reports can
+  // clear that — the user logs in (in an attached terminal, or by fixing the
+  // subscription) and tells us here.
+  const clearAuth = async (pid: number) => {
+    const workspace = state.activeWorkspaceId;
+    if (!workspace) return;
+    markBusy(`pid:${pid}`, true);
+    try {
+      await clearWorkspaceAgentAuth(workspace, pid);
+      await load();
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      markBusy(`pid:${pid}`, false);
+    }
+  };
+
   const instanceRow = (agent: RunnerSession, extra?: { harness?: boolean }) => {
     const badge = () =>
       agent.state ? agentBadge(agent.state) : { label: 'online', tone: 'neutral' as const };
@@ -213,6 +231,17 @@ export default function WorkspaceAgents(props: {
           {new Date(agent.started_at).toLocaleTimeString()}
         </span>
         <span class="agent-instance-actions">
+          <Show when={agent.state === 'auth'}>
+            <Button
+              size="sm"
+              variant="primary"
+              title="Clear the login warning once the harness can authenticate again"
+              disabled={busy().has(`pid:${agent.pid}`)}
+              onClick={() => void clearAuth(agent.pid)}
+            >
+              Logged in
+            </Button>
+          </Show>
           <Button size="sm" variant="secondary" onClick={() => void attach(agent)}>
             <Cable size={13} /> {attachedPane(agent.pid) ? 'Open' : 'Attach'}
           </Button>

@@ -71,6 +71,10 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
 fn rules() -> Rules {
     Rules {
         errors: [],
+        auth: [
+            "(?i)not\\s+signed\\s+in\\s+to\\s+github",
+            "(?i)run\\s+`?/login`?\\s+to\\s+sign\\s+in",
+        ],
         blocked: ["Do you want", "Allow .*\\?", "❯\\s+1\\.", "\\(y\\)es"],
         busy: ["[Ee]sc to cancel", "Working on it"],
         // The composer has no `>` prompt; its hint row is the stable

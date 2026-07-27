@@ -301,17 +301,23 @@ pub enum ChatStatus {
     Closed,
 }
 
-/// A multi-agent conversation on a workspace. Posting a message fans it out
-/// as mail to every participant except the author, so agents receive chat
-/// traffic through their ordinary mailbox delivery.
+/// A multi-agent conversation on a workspace. Chat is its own delivery
+/// channel: each participant carries a read cursor over the thread and
+/// instances poll `chat.pending`/`chat.ack`. Nothing here touches a mailbox,
+/// so a definition needs no mailbox to take part and chat traffic never
+/// queues behind the definition's mail or ticket work.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatSession {
     pub id: String,
     /// The web workspace this chat belongs to.
     pub workspace: String,
     pub title: String,
-    /// Agent ids of the definition mailboxes participating in this chat.
+    /// Workspace agent-definition names participating in this chat.
     pub participants: Vec<String>,
+    /// Participant name → id of the last chat message delivered to it.
+    /// Absent = nothing delivered yet, so the whole thread is pending.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub delivered: std::collections::BTreeMap<String, String>,
     pub status: ChatStatus,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,7 +329,7 @@ pub struct ChatMessage {
     pub id: String,
     /// The chat session this message belongs to.
     pub chat: String,
-    /// `"user"` or a participant agent id.
+    /// `"user"` or a participant definition name.
     pub from: String,
     pub body: String,
     pub sent_at: String,

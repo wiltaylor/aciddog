@@ -52,8 +52,11 @@ aciddog mail inbox --json           # the user's inbox; ack with: aciddog mail a
 ```
 
 Session `state` values: `idle | working | blocked | waiting_subagents |
-error` (null before the monitor connects). A `blocked` agent usually asked a
-task question or sent mail. To see an agent's actual screen:
+error | auth` (null before the monitor connects). A `blocked` agent usually
+asked a task question or sent mail. `auth` means the harness cannot reach its
+provider (expired login, rejected key, exhausted credit); it is *latched* —
+nothing the harness reports clears it, only the user typing in an attached
+pane or `POST /api/workspace/agent/clear_auth`. To see an agent's actual screen:
 
 ```sh
 aciddog state --json | jq '[.panes[] | select(.agent != null) | {id, workspace_id, agent, agent_state}]'
@@ -66,8 +69,9 @@ Headless (pane-less) instances can be attached first:
 ## 2b. Run a chat session across several agents
 
 ```sh
-# Participants are mailbox-enabled agent definitions. Pinned defs answer from
-# their standing instance; the rest are spun up for the chat's duration.
+# Participants are agent definitions — a mailbox is not required. Pinned defs
+# answer from their standing instance; every other participant gets its own
+# instance for this chat, independent of its mail and ticket work.
 CH=$(aciddog chat create "Release planning" -w "$WS" \
   --agent coder --agent reviewer --json | jq -r .chat.id)
 aciddog chat post "$CH" "What's left before we can cut 1.4?"

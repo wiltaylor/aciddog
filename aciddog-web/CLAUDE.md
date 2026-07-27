@@ -41,7 +41,7 @@ env prefix is a legacy naming choice).
     <child-pid>.sock` — path mirrored from aciddog-run/src/dirs.rs; never read
     the registry json, it's written before the socket binds), subscribes to
     `state.changed`, and mirrors states (idle|working|blocked|
-    waiting_subagents|error) into `Pane.agent_state` + `agent_state` bus
+    waiting_subagents|error|auth) into `Pane.agent_state` + `agent_state` bus
     events via `Sessions::set_agent_state`. Task lifetime is tied to the
     PTY's exit watch — no JoinHandle bookkeeping.
   - `bridge/src/sessions/pty.rs` — one `PtySession` per terminal pane
