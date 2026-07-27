@@ -1,0 +1,13 @@
+# The vmlab agent skill, vendored at image build time from
+# github.com/VMLabDev/vmlab (.claude/skills/vmlab) at the *same* release tag as
+# the vmlab binary on PATH, so the docs and the CLI never drift. The version is
+# stamped by the Dockerfile with that release's version.
+package "vmlab" {
+  version     = "__VMLAB_VER__"
+  description = "Declarative QEMU/KVM VM labs: labs and virtual networks in WCL, disk templates built locally or over OCI registries, guest automation in wscript"
+
+  skill "vmlab" {
+    path        = "./skills/vmlab"
+    description = "Build and drive vmlab VM labs with the vmlab CLI"
+  }
+}

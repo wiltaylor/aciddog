@@ -12,4 +12,8 @@ repo "builtin" {
   package "playwright-cli" {
     path = "./packages/playwright-cli"
   }
+
+  package "vmlab" {
+    path = "./packages/vmlab"
+  }
 }

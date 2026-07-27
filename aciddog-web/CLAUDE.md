@@ -152,7 +152,8 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
 - OS user **`overseer`**; `/home/overseer` is a **named volume** (files +
   agent configs persist; pane layout is in-memory and resets). Dev tools
   (dnf): `git gh ripgrep nodejs npm golang rust cargo fastfetch`; standalone
-  installers to `/usr/local/bin`: `just`, `uv`, `bun`, `starship`.
+  installers to `/usr/local/bin`: `just`, `uv`, `bun`, `starship`, `vmlab` +
+  `vmlab-web`.
 - **Built-in package repo:** `docker/builtin-pkgs/` (repo.wcl + package.wcl
   skeleton) is assembled into a git repo at `/usr/local/share/aciddog/
   pkg-repo` during the image build (the skill source is copied in from
@@ -162,10 +163,11 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   repointed (aciddog-pkg ops guards), promoted to, or authored (bridge
   pkgdraft `repo_url` refuses + the draft repos list hides them); the baked
   dir stays root-owned (system-gitconfig safe.directory lets overseer clone
-  it). Packages `builtin/aciddog` (control skill) and `builtin/playwright-cli`
+  it). Packages `builtin/aciddog` (control skill), `builtin/playwright-cli`
   (vendored from microsoft/playwright-cli by the Dockerfile `pwskill` stage,
-  version stamped `0.1.0+<upstream sha>`) deploy on demand — nothing
-  auto-installs.
+  version stamped `0.1.0+<upstream sha>`) and `builtin/vmlab` (vendored from
+  VMLabDev/vmlab by the `vmlab` stage, version stamped with the release
+  version) deploy on demand — nothing auto-installs.
 - **Playwright:** `bridge/src/playwright.rs` → `/api/playwright/*` (status =
   cached CLI version probe + `~/.cache/ms-playwright` dir scan; cli/browser
   installs run as shared pkg jobs — `pkg::start_job`, polled via
@@ -175,6 +177,20 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   via install-harnesses.sh (`PLAYWRIGHT_CLI` env, default on); Chromium +
   Firefox runtime libs are a dedicated Dockerfile dnf layer (WebKit
   unsupported).
+- **vmlab:** the Dockerfile `vmlab` stage resolves the newest entry of
+  `api.github.com/repos/VMLabDev/vmlab/releases` (**pre-releases included** —
+  `/releases/latest` skips them and vmlab only ships alphas), downloads the
+  `vmlab`/`vmlab-web` x86_64 assets into `/usr/local/bin` (same dir on
+  purpose: vmlab-web spawns vmlab as a sibling) and clones the repo at that
+  same tag for `.claude/skills/vmlab` → the `builtin/vmlab` package, so skill
+  and binary never drift. Its QEMU/KVM dependency set is a dedicated dnf layer
+  (Fedora equivalents of vmlab's own Containerfile list; vmlab's firmware
+  probe already knows `/usr/share/edk2/...`). Compose passes `/dev/kvm` +
+  `/dev/net/tun` and adds `CAP_BPF`/`CAP_NET_ADMIN`, `VMLAB_FASTPATH` (default
+  `auto`) picks the eBPF fast path. Not shipped (built from source in vmlab's
+  own image): the micro-VM guest asset (`/usr/share/vmlab/guest/`) and the
+  config-weave guest binaries — so container blocks and `playbook {}` blocks
+  don't work here.
 - **AI harnesses:** `docker/install-harnesses.sh` (a supervisord one-shot, runs
   as overseer each start) runs `aciddog-pkg harness install <name>` for each
   set `HARNESS_*` env var (claude/codex/copilot/pi/omp), installing

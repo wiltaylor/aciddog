@@ -95,6 +95,27 @@ RUN git clone --depth 1 https://github.com/microsoft/playwright-cli.git /work/pl
     && git -C /work/playwright-cli rev-parse --short HEAD > /work/skill-rev \
     && test -f /work/playwright-cli/skills/playwright-cli/SKILL.md
 
+# ---- vmlab (CLI + web UI binaries, and the vmlab agent skill) ----
+# vmlab ships pre-release only for now, so resolve the newest entry of the full
+# release list — the API's /releases/latest skips pre-releases. The ADD of that
+# list busts the layer cache when a new release lands. The skill is cloned at
+# the *same* tag, so the docs an agent reads always match the binary on PATH.
+# Linux x86_64 is the only prebuilt target vmlab publishes.
+FROM fedora:42 AS vmlab
+RUN dnf -y install git-core jq && dnf clean all
+ADD https://api.github.com/repos/VMLabDev/vmlab/releases /work/releases.json
+RUN set -eu; \
+    tag="$(jq -r '.[0].tag_name // empty' /work/releases.json)"; \
+    [ -n "$tag" ] || { echo "cannot resolve a vmlab release" >&2; exit 1; }; \
+    ver="${tag#v}"; printf '%s' "$ver" > /work/vmlab-ver; \
+    echo "vmlab release: $tag"; \
+    base="https://github.com/VMLabDev/vmlab/releases/download/$tag"; \
+    curl -fsSL -o /work/vmlab     "$base/vmlab-$ver-linux-x86_64"; \
+    curl -fsSL -o /work/vmlab-web "$base/vmlab-web-$ver-linux-x86_64"; \
+    chmod +x /work/vmlab /work/vmlab-web; \
+    git clone --depth 1 --branch "$tag" https://github.com/VMLabDev/vmlab.git /work/src; \
+    test -f /work/src/.claude/skills/vmlab/SKILL.md
+
 # ---- runtime ----
 # Pinned by release (not :latest) so rebuilds are reproducible-ish. The
 # `curl | sh` installers below (just, uv, starship, compose) are an
@@ -159,6 +180,18 @@ RUN case "$(uname -m)" in aarch64) a=arm64 ;; *) a=amd64 ;; esac \
     && chmod +x /usr/local/bin/cloudflared \
     && cloudflared --version
 
+# vmlab's QEMU/KVM runtime (mirrors the package set in VMLabDev/vmlab's own
+# Containerfile, translated Debian -> Fedora): system emulators + firmware,
+# swtpm, OCR, the userspace NAT stack, ISO/floppy/squashfs tooling, and the SMB
+# server behind host<->guest shares. vmlab's firmware probe already knows
+# Fedora's /usr/share/edk2/... layout, so nothing needs pointing at it.
+RUN dnf -y install \
+      qemu-system-x86-core qemu-system-aarch64-core qemu-system-riscv-core \
+      qemu-img edk2-ovmf edk2-aarch64 edk2-riscv64 seabios-bin \
+      swtpm swtpm-tools tesseract passt \
+      squashfs-tools xorriso mtools dosfstools samba \
+    && dnf clean all
+
 # starship prompt (binary + enable it for every interactive bash).
 RUN curl -sS https://starship.rs/install.sh | sh -s -- -y -b /usr/local/bin \
     && starship --version
@@ -197,6 +230,13 @@ COPY --from=bridge /work/aciddog/target/aarch64-unknown-linux-musl/release/acidd
 COPY --from=bridge /work/aciddog/target/x86_64-pc-windows-gnu/release/aciddog-remote-control.exe \
       /usr/local/share/aciddog/endpoint/windows-x86_64/aciddog-remote-control.exe
 
+# vmlab + its web UI server. Both in the same directory on purpose: vmlab-web
+# spawns `vmlab` for the supervisor/lab daemons and locates it as a sibling.
+# The version probes are the build-time smoke test — a bad download or a
+# missing shared library fails the layer instead of the first `vmlab up`.
+COPY --from=vmlab /work/vmlab /work/vmlab-web /usr/local/bin/
+RUN vmlab --version && vmlab-web --version
+
 # Built-in package repository: the aciddog control skill packaged for
 # aciddog-pkg. Assembled here (manifest skeleton + the skill source) and
 # committed, because `aciddog-pkg repo add` clones — it needs a real git repo
@@ -210,9 +250,14 @@ COPY aciddog-cli/skills/aciddog/ /usr/local/share/aciddog/pkg-repo/packages/acid
 COPY --from=pwskill /work/playwright-cli/skills/playwright-cli/ \
       /usr/local/share/aciddog/pkg-repo/packages/playwright-cli/skills/playwright-cli/
 COPY --from=pwskill /work/skill-rev /tmp/pwskill-rev
+COPY --from=vmlab /work/src/.claude/skills/vmlab/ \
+      /usr/local/share/aciddog/pkg-repo/packages/vmlab/skills/vmlab/
+COPY --from=vmlab /work/vmlab-ver /tmp/vmlab-ver
 RUN sed -i "s/__PW_SKILL_REV__/$(cat /tmp/pwskill-rev)/" \
       /usr/local/share/aciddog/pkg-repo/packages/playwright-cli/package.wcl \
-    && rm /tmp/pwskill-rev \
+    && sed -i "s/__VMLAB_VER__/$(cat /tmp/vmlab-ver)/" \
+      /usr/local/share/aciddog/pkg-repo/packages/vmlab/package.wcl \
+    && rm /tmp/pwskill-rev /tmp/vmlab-ver \
     && cd /usr/local/share/aciddog/pkg-repo \
     && git init -q -b main \
     && git add -A \

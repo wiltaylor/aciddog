@@ -223,15 +223,18 @@ independent.
   `docker-data` volume (dind/sysbox); `just demo-reset` wipes it.
 - **Built-in package repo:** the image ships a **read-only** `builtin`
   package repository (registered with aciddog-pkg on start; it cannot be
-  removed, repointed or modified) containing the **aciddog control skill**
-  and the **playwright-cli skill** (vendored fresh from Microsoft's
-  `microsoft/playwright-cli` repo at every image build). Nothing installs by
-  default — deploy them where it makes sense: install `builtin/aciddog` /
-  `builtin/playwright-cli` globally from Settings → Packages, or add
-  `package "aciddog" {}` / `package "playwright-cli" {}` blocks to a
-  workspace. Agents with the aciddog skill can drive aciddog itself (create
-  workspaces, define agents, manage boards, tests, packages and repos);
-  agents with the playwright-cli skill can automate browsers.
+  removed, repointed or modified) containing the **aciddog control skill**,
+  the **playwright-cli skill** (vendored fresh from Microsoft's
+  `microsoft/playwright-cli` repo at every image build) and the **vmlab
+  skill** (vendored from `VMLabDev/vmlab` at the same release the bundled
+  `vmlab` binary comes from). Nothing installs by default — deploy them where
+  it makes sense: install `builtin/aciddog` / `builtin/playwright-cli` /
+  `builtin/vmlab` globally from Settings → Packages, or add
+  `package "aciddog" {}` / `package "playwright-cli" {}` /
+  `package "vmlab" {}` blocks to a workspace. Agents with the aciddog skill
+  can drive aciddog itself (create workspaces, define agents, manage boards,
+  tests, packages and repos); agents with the playwright-cli skill can
+  automate browsers; agents with the vmlab skill can build and drive VM labs.
 - **Playwright:** the `@playwright/cli` package auto-installs into the
   persistent home on start (`PLAYWRIGHT_CLI: "0"` skips). **Settings →
   Playwright** manages the rest: install/update the CLI, and
@@ -239,6 +242,27 @@ independent.
   Firefox — their runtime libraries are baked into the image; WebKit is
   unsupported). Browsers live in `~/.cache/ms-playwright` in the home volume,
   so they survive restarts and their sizes are shown for cleanup.
+- **vmlab (VM labs):** the `vmlab` and `vmlab-web` binaries are baked into the
+  image at `/usr/local/bin`, always from the **newest** release of
+  [VMLabDev/vmlab](https://github.com/VMLabDev/vmlab/releases) —
+  pre-releases included, since that is all vmlab publishes today — together
+  with the QEMU/KVM runtime it needs (system emulators, EDK2/SeaBIOS firmware,
+  swtpm, passt, xorriso/mtools/squashfs, samba, tesseract). Labs and their
+  template store live under the persistent home volume, so they survive
+  restarts. Caveats:
+  - The compose files pass `/dev/kvm` and `/dev/net/tun` through and add
+    `CAP_BPF`/`CAP_NET_ADMIN` (matching vmlab's own compose). **The host must
+    have both devices** — on a machine without `/dev/kvm`, drop the two
+    `devices:` lines or the container will not start. Without KVM vmlab falls
+    back to TCG emulation, and without the fast path (`VMLAB_FASTPATH`) to its
+    userspace network fabric.
+  - **x86_64 only** — vmlab publishes no aarch64 build, so an arm64 image
+    build fails on this layer. The published image is `linux/amd64`.
+  - Two vmlab features that its own image builds from source are **not**
+    included: container micro-VM blocks (need the guest kernel/initramfs asset
+    under `/usr/share/vmlab/guest/`) and `playbook {}` blocks (need the
+    config-weave guest binaries in `~/.local/share/config-weave/bin`). Regular
+    VM labs are unaffected.
 - **Settings (gear icon in the topbar):** the package manager, backed by
   `aciddog-pkg`.
   - **Packages** — search/browse the configured repositories, install,

@@ -48,6 +48,7 @@ STRIP_PREFIXES = (
     "DOCKER_MODE",
     "GHCR_",
     "PLAYWRIGHT_",
+    "VMLAB_",
 )
 ENDPOINT_TASK = "aciddog-remote-endpoint"
 

@@ -41,6 +41,8 @@ services:
       HARNESS_OMP: ${HARNESS_OMP:-1}
       HARNESS_AUTO_UPDATE: ${HARNESS_AUTO_UPDATE:-}
       PLAYWRIGHT_CLI: ${PLAYWRIGHT_CLI:-1}
+      # vmlab's eBPF/AF_XDP network fast path: auto | off | sockmap | afxdp.
+      VMLAB_FASTPATH: ${VMLAB_FASTPATH:-auto}
     # Explicit resolvers: on hosts where /etc/resolv.conf points at a
     # localhost stub (systemd-resolved's 127.0.0.53), the copied config is
     # dead inside the container and cloudflared/dnf/npm all fail. Pin public
@@ -57,6 +59,16 @@ services:
     # DOCKER_MODE=dind (default) runs a full docker daemon inside. sysbox/dood
     # need compose-level edits — see the dev compose in the repo.
     privileged: true
+    # vmlab: KVM acceleration plus the eBPF network fast path. Granted
+    # explicitly so vmlab works regardless of DOCKER_MODE. The host must have
+    # both devices — remove the `devices:` lines on a machine without
+    # /dev/kvm, or the container won't start.
+    devices:
+      - "/dev/kvm:/dev/kvm"
+      - "/dev/net/tun:/dev/net/tun"
+    cap_add:
+      - BPF
+      - NET_ADMIN
     # Reap zombies (PID 1 init).
     init: true
     shm_size: "256m"

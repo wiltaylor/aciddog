@@ -85,6 +85,11 @@ services:
       # HARNESS_AUTO_UPDATE: "1"
       #   escape hatch (space-separated extra npm globals):
       # HARNESS_EXTRA_NPM: "some-cli another-cli"
+      # --- vmlab (VM labs) -------------------------------------------------
+      # eBPF/AF_XDP network fast path: auto | off | sockmap | afxdp. vmlab
+      # probes at startup and falls back to its userspace network fabric when
+      # the kernel/permissions don't allow it.
+      VMLAB_FASTPATH: "auto"
     volumes:
       # Persist the overseer user's home (your files/projects + agent configs).
       - overseer-home:/home/overseer
@@ -101,6 +106,18 @@ services:
     # DOCKER_MODE=sysbox: unprivileged DinD via Sysbox (install sysbox-runc on
     # the host). Comment out `privileged: true` above and uncomment:
     # runtime: sysbox-runc
+    # --- vmlab ---------------------------------------------------------------
+    # KVM acceleration plus the eBPF network fast path (vmlab's own compose).
+    # Granted explicitly rather than leaning on DOCKER_MODE=dind's privileged
+    # flag, so vmlab keeps working under sysbox/dood/off too. The host must
+    # actually have these devices — drop the two `devices:` lines on a machine
+    # without /dev/kvm, or the container won't start.
+    devices:
+      - "/dev/kvm:/dev/kvm"
+      - "/dev/net/tun:/dev/net/tun"
+    cap_add:
+      - BPF
+      - NET_ADMIN
     # Reap zombies (PID 1 init) — replaces tini, which Fedora doesn't package.
     init: true
     shm_size: "256m"
