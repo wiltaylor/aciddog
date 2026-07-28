@@ -12,6 +12,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+/// Harnesses that announce their own session id (hooks for claude/codex, the
+/// extension for pi/omp). Copilot has neither — its transcript filename is
+/// the id, which the ingest loop bootstraps from a cwd match instead.
+fn reports_session_id(harness: &str) -> bool {
+    matches!(harness, "claude" | "codex" | "pi" | "omp")
+}
+
 pub struct Start<'a> {
     pub harness: &'a str,
     pub cwd: &'a str,
@@ -111,7 +118,14 @@ fn run_capture(bundle: PathBuf, meta: Metadata, rx: mpsc::Receiver<i32>) {
     let mut offsets = HashMap::<PathBuf, u64>::new();
     let mut copied = HashMap::<PathBuf, String>::new();
     let exit_code = loop {
-        ingest(&bundle, &meta, &mut out, &mut seq, &mut offsets, &mut copied);
+        ingest(
+            &bundle,
+            &meta,
+            &mut out,
+            &mut seq,
+            &mut offsets,
+            &mut copied,
+        );
         write_manifest(&bundle, &meta, "active", seq, None, None);
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(code) => break code,
@@ -122,7 +136,14 @@ fn run_capture(bundle: PathBuf, meta: Metadata, rx: mpsc::Receiver<i32>) {
     // Native clients commonly flush their final assistant/tool records just
     // before exit. A short final drain catches them without delaying shutdown.
     thread::sleep(Duration::from_millis(250));
-    ingest(&bundle, &meta, &mut out, &mut seq, &mut offsets, &mut copied);
+    ingest(
+        &bundle,
+        &meta,
+        &mut out,
+        &mut seq,
+        &mut offsets,
+        &mut copied,
+    );
     let ended_ms = now_ms();
     append(
         &mut out,
@@ -150,10 +171,28 @@ fn ingest(
     offsets: &mut HashMap<PathBuf, u64>,
     copied: &mut HashMap<PathBuf, String>,
 ) {
-    for path in native_candidates(meta) {
-        if !source_belongs(&path, meta) {
-            continue;
-        }
+    // Every session in a workspace shares its cwd, so cwd alone cannot tell
+    // two concurrent agents apart — attributing by cwd made each capture tail
+    // every sibling's transcript and log all of them. Wait for the harness's
+    // own session id instead; offsets stay untouched while we hold, so
+    // nothing is lost when it lands.
+    let native = meta.native_session.lock().ok().and_then(|id| id.clone());
+    let native = native.as_deref();
+    let candidates: Vec<PathBuf> = native_candidates(meta)
+        .into_iter()
+        .filter(|path| source_belongs(path, meta, native))
+        .collect();
+    // No id, no records — deliberately with no timeout and no "only one
+    // candidate so it must be mine" shortcut. An idle agent has not created
+    // its own transcript yet, so the sole candidate in the workspace is a
+    // *sibling's* file; every relaxation of this rule ends with one agent's
+    // conversation in another's log. The id arrives with the first hook, so
+    // the only run that logs nothing is one with hooks switched off — which
+    // has already given up agent state tracking for the same reason.
+    if native.is_none() && reports_session_id(&meta.harness) {
+        return;
+    }
+    for path in candidates {
         // Copilot has no hook/extension channel to announce its session id,
         // but its transcript filename IS the id (`session-state/<uuid>.jsonl`)
         // and this loop just proved the file belongs to this session.
@@ -191,7 +230,7 @@ fn ingest(
             let Ok(raw) = serde_json::from_str::<Value>(line.trim_end()) else {
                 continue;
             };
-            if !belongs_to_session(&raw, meta) {
+            if !belongs_to_session(&raw, meta, native) {
                 continue;
             }
             *seq += 1;
@@ -231,7 +270,18 @@ fn native_candidates(meta: &Metadata) -> Vec<PathBuf> {
     found
 }
 
-fn source_belongs(path: &Path, meta: &Metadata) -> bool {
+/// Does this native transcript belong to our session? With the harness's own
+/// session id known, that is an exact question — the file is named for it
+/// (claude `<id>.jsonl`, copilot `<id>/events.jsonl`) or its records carry it.
+/// Without one we can only fall back to matching the cwd, which every session
+/// in the workspace shares.
+fn source_belongs(path: &Path, meta: &Metadata, native: Option<&str>) -> bool {
+    let named_for = |name: Option<&std::ffi::OsStr>| {
+        name.and_then(|s| s.to_str()) == native && native.is_some()
+    };
+    if named_for(path.file_stem()) || named_for(path.parent().and_then(|p| p.file_name())) {
+        return true;
+    }
     let Ok(file) = File::open(path) else {
         return false;
     };
@@ -240,14 +290,25 @@ fn source_belongs(path: &Path, meta: &Metadata) -> bool {
         let Ok(raw) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if let Some(id) = native
+            && let Some(found) = session_id(&raw)
+        {
+            return found == id;
+        }
         if let Some(cwd) = find_string(&raw, &["cwd", "directory", "workingDirectory"]) {
             saw_cwd = true;
-            if Path::new(cwd) == Path::new(&meta.cwd) {
+            if Path::new(cwd) == Path::new(&meta.cwd) && native.is_none() {
                 return true;
             }
         }
     }
-    !saw_cwd
+    // A file that never names a session we could compare against is only ours
+    // when we have nothing better to go on.
+    native.is_none() && !saw_cwd
+}
+
+fn session_id(raw: &Value) -> Option<&str> {
+    find_string(raw, &["sessionId", "session_id"])
 }
 
 fn collect_jsonl(dir: &Path, after_ms: u128, out: &mut Vec<PathBuf>) {
@@ -271,7 +332,13 @@ fn collect_jsonl(dir: &Path, after_ms: u128, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn belongs_to_session(raw: &Value, meta: &Metadata) -> bool {
+fn belongs_to_session(raw: &Value, meta: &Metadata, native: Option<&str>) -> bool {
+    // A record naming a session settles it outright — a sibling agent's
+    // records can reach an accepted file (claude writes sub-agent turns with
+    // their own id) and must not be folded into this transcript.
+    if let (Some(id), Some(found)) = (native, session_id(raw)) {
+        return found == id;
+    }
     // Once a candidate is fresh, keep records lacking cwd (most continuation
     // records do). Explicitly different cwd values are rejected.
     let cwd = find_string(raw, &["cwd", "directory", "workingDirectory"]);
@@ -418,6 +485,9 @@ fn write_manifest(
         "started_at": iso_from_ms(meta.started_ms),
         "ended_at": ended_ms.map(iso_from_ms), "status": status,
         "events": events, "exit_code": exit_code,
+        // The harness session these records were scoped to; absent means the
+        // capture never learned one and fell back to cwd attribution.
+        "native_session": meta.native_session.lock().ok().and_then(|id| id.clone()),
     });
     let tmp = bundle.join("manifest.json.tmp");
     if fs::write(&tmp, serde_json::to_vec_pretty(&value).unwrap_or_default()).is_ok() {
@@ -436,4 +506,72 @@ fn iso_from_ms(ms: u128) -> String {
     chrono::DateTime::from_timestamp_millis(ms.min(i64::MAX as u128) as i64)
         .unwrap_or_default()
         .to_rfc3339()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(native: Option<&str>) -> Metadata {
+        Metadata {
+            id: "chat-1-2".into(),
+            harness: "claude".into(),
+            cwd: "/work/ws".into(),
+            agent: None,
+            task: None,
+            pid: 2,
+            started_ms: 0,
+            native_session: std::sync::Arc::new(std::sync::Mutex::new(native.map(str::to_owned))),
+        }
+    }
+
+    #[test]
+    fn records_are_scoped_to_the_session_id_when_one_is_known() {
+        let m = meta(Some("aaa"));
+        let mine = json!({"sessionId": "aaa", "cwd": "/work/ws", "type": "user"});
+        let sibling = json!({"sessionId": "bbb", "cwd": "/work/ws", "type": "user"});
+        assert!(belongs_to_session(&mine, &m, Some("aaa")));
+        // Same cwd, same file even — a sibling agent's turn is still not ours.
+        assert!(!belongs_to_session(&sibling, &m, Some("aaa")));
+        // Continuation records carrying neither id nor cwd stay.
+        assert!(belongs_to_session(
+            &json!({"type": "assistant"}),
+            &m,
+            Some("aaa")
+        ));
+    }
+
+    #[test]
+    fn without_a_session_id_attribution_falls_back_to_cwd() {
+        let m = meta(None);
+        assert!(belongs_to_session(&json!({"cwd": "/work/ws"}), &m, None));
+        assert!(!belongs_to_session(&json!({"cwd": "/elsewhere"}), &m, None));
+        // The id is ignored when we have none of our own to compare it to.
+        assert!(belongs_to_session(
+            &json!({"sessionId": "bbb", "cwd": "/work/ws"}),
+            &m,
+            None
+        ));
+    }
+
+    #[test]
+    fn transcript_files_are_matched_by_session_id_then_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = meta(Some("aaa"));
+        let write = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            fs::write(&p, body).unwrap();
+            p
+        };
+        // Claude names the file for the session, so the name alone settles it.
+        let ours = write("aaa.jsonl", "{\"cwd\":\"/work/ws\"}\n");
+        let theirs = write(
+            "bbb.jsonl",
+            "{\"sessionId\":\"bbb\",\"cwd\":\"/work/ws\"}\n",
+        );
+        assert!(source_belongs(&ours, &m, Some("aaa")));
+        // Same workspace, different session: the old cwd-only rule took it.
+        assert!(!source_belongs(&theirs, &m, Some("aaa")));
+        assert!(source_belongs(&theirs, &meta(None), None));
+    }
 }
