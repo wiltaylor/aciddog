@@ -923,20 +923,11 @@ body.pane-dragging .pane-frame-head {
   display: none;
 }
 
-/* Correction to @forge/chat, applied to every ChatView in the app.
-   `.fchat-bubble` caps itself at `min(640px, 85%)`, but its containing block
-   is shrink-to-fit — sized *from* the bubble — so the percentage feeds on its
-   own result: a one-word message gets clamped narrower than the word and
-   breaks mid-character ("test" → "te"/"st"), and a long one settles at 85% of
-   85%. Cap the column instead, whose width comes from the group grid, and let
-   the bubble fill it. */
-.fchat-msg-blocks {
-  max-width: min(640px, 85%);
-}
-.fchat-bubble {
-  max-width: 100%;
-}
-/* ChatComposer sizes its textarea by writing an inline height from
+/* Correction to @forge/chat, applied to every ChatView in the app — still
+   outstanding upstream, unlike the bubble-width cap, which now lives on
+   `.fchat-msg` in the package itself.
+
+   ChatComposer sizes its textarea by writing an inline height from
    scrollHeight, once, in an effect. A composer that mounts inside a
    display:none subtree — every pane belonging to a background tab — measures
    zero and stays pinned at `height: 0px` until the first keystroke re-runs it.
