@@ -1,5 +1,12 @@
 name: CI
 
+# The bridge is a forge-server app and the SPA links the @forge/* packages, so
+# both reach the framework through relative paths into a SIBLING forge checkout
+# (Cargo `../../../forge`, pnpm `link:../../forge`). Every job therefore checks
+# this repo out as `aciddog/` with forge beside it — the same layout the
+# Dockerfile and the dev compose use. Without it even `cargo metadata` fails,
+# so no Rust job gets as far as running anything.
+
 on:
   push:
     branches: [main]
@@ -9,37 +16,82 @@ jobs:
   web:
     name: Frontend (tsc, eslint, prettier, vitest, build)
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: aciddog-web
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      # forge is public today, so the default token works; FORGE_REPO_TOKEN
+      # (a PAT with read access to wiltaylor/forge) takes over automatically
+      # if the repo ever goes private.
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
+      # Pinned rather than read from a package.json: there is no longer one at
+      # the workspace root now that the repo sits in a subdirectory.
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: aciddog-web/package-lock.json
-      - run: npm ci
-      - run: npx tsc --noEmit
-      - run: npm run lint
-      - run: npm run format:check
-      - run: npm run test
-      - run: npx vite build
+          cache: pnpm
+          cache-dependency-path: |
+            aciddog/aciddog-web/pnpm-lock.yaml
+            forge/pnpm-lock.yaml
+      # forge gitignores dist/ and the @forge/* exports point into it, so the
+      # linked packages have to be built first — the Dockerfile's `forgepkgs`
+      # stage does exactly this.
+      - name: Build the linked @forge/* packages
+        working-directory: forge
+        run: |
+          pnpm install --filter "./packages/**"
+          pnpm --filter "./packages/**" run build
+      - name: Install
+        working-directory: aciddog/aciddog-web
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        working-directory: aciddog/aciddog-web
+        run: pnpm exec tsc --noEmit
+      - name: Lint
+        working-directory: aciddog/aciddog-web
+        run: pnpm run lint
+      - name: Format check
+        working-directory: aciddog/aciddog-web
+        run: pnpm run format:check
+      - name: Test
+        working-directory: aciddog/aciddog-web
+        run: pnpm run test
+      - name: Build
+        working-directory: aciddog/aciddog-web
+        run: pnpm exec vite build
 
   bridge:
     name: Bridge (fmt, clippy, cargo test)
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: aciddog-web/bridge
+        working-directory: aciddog/aciddog-web/bridge
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: .
+          workspaces: aciddog
+      # rust-embed resolves ../dist at compile time and refuses a missing
+      # folder. The SPA is the web job's business; the bridge only needs the
+      # directory to exist.
+      - run: mkdir -p ../dist
       - run: cargo fmt --check
       - run: cargo clippy -p aciddog-bridge --all-targets -- -D warnings
       - run: cargo test -p aciddog-bridge
@@ -49,15 +101,22 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: aciddog-run
+        working-directory: aciddog/aciddog-run
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: .
+          workspaces: aciddog
       - run: cargo fmt -p aciddog-run --check
       - run: cargo clippy -p aciddog-run --all-targets -- -D warnings
       - run: cargo test -p aciddog-run
@@ -68,12 +127,24 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: aciddog
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aciddog
       - run: cargo fmt -p aciddog-remote-control --check
       - run: cargo clippy -p aciddog-remote-control --all-targets -- -D warnings
       - run: cargo test -p aciddog-remote-control
@@ -92,15 +163,22 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: aciddog-pkg
+        working-directory: aciddog/aciddog-pkg
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: .
+          workspaces: aciddog
       - run: cargo fmt -p aciddog-pkg --check
       - run: cargo clippy -p aciddog-pkg --all-targets -- -D warnings
       - run: cargo test -p aciddog-pkg
@@ -110,15 +188,22 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: aciddog-cli
+        working-directory: aciddog/aciddog-cli
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: .
+          workspaces: aciddog
       - run: cargo fmt -p aciddog-cli --check
       - run: cargo clippy -p aciddog-cli --all-targets -- -D warnings
       - run: cargo test -p aciddog-cli

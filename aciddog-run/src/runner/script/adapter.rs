@@ -840,7 +840,13 @@ mod tests {
         for name in ["pi", "omp"] {
             // Bare model ids get provider-qualified: they would otherwise
             // resolve credential-blind across every provider the tool knows.
-            let p = plan_sub(&embedded(name), tmp.path(), &[], "gpt-5.6-luna", "openai-codex");
+            let p = plan_sub(
+                &embedded(name),
+                tmp.path(),
+                &[],
+                "gpt-5.6-luna",
+                "openai-codex",
+            );
             let i = p.args.iter().position(|a| a == "--model").unwrap();
             assert_eq!(p.args[i + 1], "openai-codex/gpt-5.6-luna", "{name}");
 
@@ -858,7 +864,11 @@ mod tests {
             // User model flags win.
             let user = vec!["--model".to_string(), "user-pick".to_string()];
             let p = plan_sub(&embedded(name), tmp.path(), &user, "other", "anthropic");
-            assert_eq!(p.args.iter().filter(|a| *a == "--model").count(), 1, "{name}");
+            assert_eq!(
+                p.args.iter().filter(|a| *a == "--model").count(),
+                1,
+                "{name}"
+            );
             let i = p.args.iter().position(|a| a == "--model").unwrap();
             assert_eq!(p.args[i + 1], "user-pick", "{name}");
 

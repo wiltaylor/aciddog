@@ -80,7 +80,9 @@ pub fn resolve_subscription(harness: &str, spec: &str) -> Result<(String, String
     let out = std::process::Command::new(&bin)
         .args(["list", "--json"])
         .output()
-        .map_err(|e| anyhow::anyhow!("failed to run '{bin}' (is aciddog-subman installed?): {e}"))?;
+        .map_err(|e| {
+            anyhow::anyhow!("failed to run '{bin}' (is aciddog-subman installed?): {e}")
+        })?;
     if !out.status.success() {
         anyhow::bail!(
             "aciddog-subman list failed: {}",
@@ -407,10 +409,20 @@ fn subman_materialize(
 ) -> Result<BTreeMap<String, String>> {
     let bin = subman_bin();
     let out = std::process::Command::new(&bin)
-        .args(["materialize", provider, name, "--harness", harness, "--json", "--dir"])
+        .args([
+            "materialize",
+            provider,
+            name,
+            "--harness",
+            harness,
+            "--json",
+            "--dir",
+        ])
         .arg(dir)
         .output()
-        .map_err(|e| anyhow::anyhow!("failed to run '{bin}' (is aciddog-subman installed?): {e}"))?;
+        .map_err(|e| {
+            anyhow::anyhow!("failed to run '{bin}' (is aciddog-subman installed?): {e}")
+        })?;
     if !out.status.success() {
         anyhow::bail!(
             "aciddog-subman materialize {provider} {name} --harness {harness} failed: {}",
@@ -492,9 +504,9 @@ pub fn materialize(
             (marker, Layout::V2)
         }
         Some(mut marker) if marker.is_v2() => {
-            let harness_live = live.iter().any(|lease| {
-                lease.harness.as_deref() == Some(harness) || lease.harness.is_none()
-            });
+            let harness_live = live
+                .iter()
+                .any(|lease| lease.harness.as_deref() == Some(harness) || lease.harness.is_none());
             let subtree = dir.join(harness);
             if !marker.env_by_harness.contains_key(harness) || !subtree.exists() {
                 // Lazy per-harness materialization into the live workspace.
@@ -578,7 +590,13 @@ impl CredSession {
         // token. Sibling sessions keep using the same files throughout.
         let persisted = match self.layout {
             Layout::V1 => collect(&self.provider, &self.name, &self.dir),
-            Layout::V2 => sync_ws(&self.provider, &self.name, &self.dir, Some(&self.harness), true),
+            Layout::V2 => sync_ws(
+                &self.provider,
+                &self.name,
+                &self.dir,
+                Some(&self.harness),
+                true,
+            ),
         };
         let _ = std::fs::remove_file(lease_path(&self.dir, self.pid));
         let live = live_leases(&self.dir, None);
@@ -626,7 +644,10 @@ fn watch_spec(harness: &str) -> Option<(&'static str, &'static [&'static str])> 
         "pi" => Some(("pi/.pi/agent", &["auth.json"])),
         // omp's credentials live inside its sqlite db; WAL/SHM churn is
         // filtered downstream by sync's content comparison.
-        "omp" => Some(("omp/.omp/agent", &["agent.db", "agent.db-wal", "agent.db-shm"])),
+        "omp" => Some((
+            "omp/.omp/agent",
+            &["agent.db", "agent.db-wal", "agent.db-shm"],
+        )),
         _ => None,
     }
 }
@@ -685,9 +706,7 @@ pub fn spawn_watcher(session: &CredSession) -> Option<SyncWatcher> {
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
                 }
                 let Some(since) = pending_since else { continue };
-                if since.elapsed() < QUIET
-                    || last_sync.is_some_and(|at| at.elapsed() < FLOOR)
-                {
+                if since.elapsed() < QUIET || last_sync.is_some_and(|at| at.elapsed() < FLOOR) {
                     continue;
                 }
                 pending_since = None;
