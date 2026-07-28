@@ -79,12 +79,16 @@ fn save_config(dirs: &Dirs, cfg: &EndpointConfig) -> Result<()> {
     crypto::write_private(&dirs.endpoint_config(), &serde_json::to_vec_pretty(cfg)?)
 }
 
+// systemd is the Linux install path only; Windows registers a scheduled task
+// instead, so both of these are unix-gated or they read as dead code there.
+#[cfg(unix)]
 const SERVICE_NAME: &str = "aciddog-endpoint.service";
 
 /// Render the systemd unit for a persistent `endpoint connect`. Pure so the
 /// content is unit-testable. `run_as` adds a `User=` line: a system unit
 /// installed via sudo must still connect as the invoking user, whose home
 /// holds the pairing config.
+#[cfg(unix)]
 fn systemd_unit(exec: &str, run_as: Option<&str>, system_scope: bool) -> String {
     let mut unit = String::from(
         "[Unit]\nDescription=aciddog remote-control endpoint\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\n",
@@ -454,7 +458,7 @@ where
     bail!("connection ended")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::systemd_unit;
 
