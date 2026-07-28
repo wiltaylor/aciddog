@@ -429,7 +429,14 @@ body {
   align-items: center;
   gap: 8px;
 }
+/* These carry a label, unlike the icon-only `+` in the tab strip that
+   `.tab-add` is sized for — undo its fixed 26px square, or the text renders
+   outside the button's own border. */
 .canvas-empty-adds .tab-add {
+  width: auto;
+  height: auto;
+  flex: none;
+  white-space: nowrap;
   gap: 6px;
   padding: 6px 10px;
   font-size: 12px;
@@ -879,6 +886,109 @@ body.pane-dragging .pane-frame-head {
 }
 .pane-frame-auth-clear:hover {
   background: color-mix(in srgb, var(--danger, #d05252) 15%, transparent);
+}
+
+/* Chat / terminal switch in an agent pane's header. */
+.pane-frame-view {
+  display: inline-flex;
+  gap: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  overflow: hidden;
+  margin-right: 4px;
+}
+.pane-frame-view button {
+  border-radius: 0;
+}
+.pane-frame-view button.is-active {
+  background: var(--bg-3);
+  color: var(--fg-0);
+}
+
+/* Agent pane body: the two views stacked, one hidden. The terminal stays
+   mounted behind the chat so its socket and scrollback survive the switch. */
+.pane-agent-body {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.pane-agent-slot {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.pane-agent-slot.is-hidden {
+  display: none;
+}
+
+/* Correction to @forge/chat, applied to every ChatView in the app.
+   `.fchat-bubble` caps itself at `min(640px, 85%)`, but its containing block
+   is shrink-to-fit — sized *from* the bubble — so the percentage feeds on its
+   own result: a one-word message gets clamped narrower than the word and
+   breaks mid-character ("test" → "te"/"st"), and a long one settles at 85% of
+   85%. Cap the column instead, whose width comes from the group grid, and let
+   the bubble fill it. */
+.fchat-msg-blocks {
+  max-width: min(640px, 85%);
+}
+.fchat-bubble {
+  max-width: 100%;
+}
+/* ChatComposer sizes its textarea by writing an inline height from
+   scrollHeight, once, in an effect. A composer that mounts inside a
+   display:none subtree — every pane belonging to a background tab — measures
+   zero and stays pinned at `height: 0px` until the first keystroke re-runs it.
+   A floor of one row can't be overridden by that stale inline height, and
+   stops applying the moment the textarea legitimately grows. The 4px is the
+   textarea's own `padding: 2px 0`; the em keeps it correct when the font size
+   changes at narrow widths. */
+.fchat-composer textarea {
+  min-height: calc(var(--lh-snug) * 1em + 4px);
+}
+
+/* The agent transcript, skinned as a forge chat channel. ChatView does its
+   own scrolling, so every box above it has to bound its height. */
+.agent-chat {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-1);
+}
+.agent-chat-view {
+  flex: 1;
+  min-height: 0;
+}
+.agent-chat-error {
+  margin: 8px 10px 0;
+}
+.agent-chat-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  text-align: center;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.agent-chat-fallback {
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-1);
+  font-size: 12px;
+  cursor: pointer;
+}
+.agent-chat-fallback:hover {
+  border-color: var(--border-strong);
+  color: var(--fg-0);
 }
 
 /* Harness / model / subscription chips in an agent pane's header. */
@@ -3040,7 +3150,9 @@ body.pane-dragging .pane-frame-head {
 .task-tag-swatch { width: 10px; height: 10px; border-radius: 50%; border: 1px solid currentColor; }
 .task-default-divider { height: 1px; background: var(--border); margin: var(--sp-4) 0; }
 
-/* Detail drawer over the board. */
+/* Detail drawer over the board. The shell never scrolls: the title row stays
+   pinned and `.task-detail-body` owns the scrolling, so the worklog inside it
+   can flex to the bottom of the drawer before anything overflows. */
 .task-detail {
   position: fixed;
   top: 48px;
@@ -3048,13 +3160,22 @@ body.pane-dragging .pane-frame-head {
   bottom: 0;
   width: min(440px, 100vw);
   z-index: 40;
-  overflow-y: auto;
+  overflow: hidden;
   background: var(--bg-1);
   border-left: 1px solid var(--border-strong);
-  padding: 14px 16px 24px;
+  padding: 14px 16px 0;
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
+}
+.task-detail-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding-bottom: 24px;
 }
 .task-detail-loading {
   color: var(--fg-2);
@@ -3087,16 +3208,32 @@ body.pane-dragging .pane-frame-head {
   gap: 8px;
   font-size: 12px;
   color: var(--fg-2);
+  /* The column select is as wide as its longest description; wrap rather
+     than push the Block button past the drawer edge. */
+  flex-wrap: wrap;
+}
+.task-detail-meta .task-select {
+  min-width: 0;
+  flex: 0 1 auto;
 }
 .task-detail-section {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex: 0 0 auto;
 }
-.task-detail-foot {
-  margin-top: auto;
-  padding-top: var(--sp-3);
-  border-top: 1px solid var(--border-subtle);
+/* Takes whatever height the sections above leave, down to the worklog list's
+   own min-height — past that the body scrolls. */
+.task-detail-worklog {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.task-detail-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 0 0 auto;
 }
 .task-textarea {
   width: 100%;
@@ -3157,7 +3294,8 @@ body.pane-dragging .pane-frame-head {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 220px;
+  flex: 1;
+  min-height: 140px;
   overflow-y: auto;
 }
 .task-worklog-entry {
@@ -4669,6 +4807,27 @@ body.pane-dragging .pane-frame-head {
   /* No hover on touch: keep row actions visible. */
   .tree-row .tree-actions {
     display: inline-flex;
+  }
+  /* The agent chat is the point of the phone layout: give the composer a
+     thumb-sized target and let tool payloads use the full width. */
+  .agent-chat .fchat-composer textarea {
+    font-size: 16px; /* below 16px iOS zooms the viewport on focus */
+  }
+  .agent-chat .fchat-composer-send {
+    min-width: 40px;
+    min-height: 40px;
+  }
+  .agent-chat .fchat-tool-body {
+    font-size: 11px;
+  }
+  /* Drop the avatar column for the 36px of width — the author name is still
+     on the meta row. Collapse the grid track with it, or the message body
+     auto-places into the 28px gutter column and wraps to one character. */
+  .agent-chat .fchat-group {
+    grid-template-columns: 1fr;
+  }
+  .agent-chat .fchat-group-gutter {
+    display: none;
   }
 }
 

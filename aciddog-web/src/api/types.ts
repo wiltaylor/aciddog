@@ -626,6 +626,10 @@ export interface ChatLogManifest {
   status: 'active' | 'complete';
   events: number;
   exit_code?: number | null;
+  /** The harness session these records are scoped to. Null means the capture
+   *  never learned one and fell back to cwd attribution — which cannot tell
+   *  two agents in one workspace apart. */
+  native_session?: string | null;
 }
 
 export interface ChatLogRecord {

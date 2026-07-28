@@ -58,6 +58,10 @@ export interface SessionState {
   // Live agent state per agent pane, fed by `agent_state` events and seeded
   // from the snapshot (late joiners converge on refetch).
   agentStates: Record<string, AgentState>;
+  // How each agent pane is being shown. Client-side only, and absent means
+  // 'chat' — the transcript reads better than the raw TUI, especially on a
+  // phone, and the terminal is one toggle away.
+  agentViews: Record<string, 'chat' | 'terminal'>;
   features: { desktop: boolean; preview: boolean };
   previewDefaultUrl: string;
   // Public Cloudflare tunnel URL from /api/health ('' → no tunnel).
@@ -129,6 +133,7 @@ export function createSessionStore() {
     highlightPaneId: null,
     externalUrl: null,
     agentStates: {},
+    agentViews: {},
     features: { desktop: false, preview: false },
     previewDefaultUrl: '',
     tunnelUrl: '',
@@ -235,6 +240,10 @@ export function createSessionStore() {
 
   function setActivePane(paneId: string | null) {
     setState('activePaneId', paneId);
+  }
+
+  function setAgentView(paneId: string, view: 'chat' | 'terminal') {
+    setState('agentViews', paneId, view);
   }
 
   function clearError() {
@@ -537,6 +546,7 @@ export function createSessionStore() {
     commitRatio,
     updatePaneUrl,
     setActivePane,
+    setAgentView,
     clearError,
     reportError,
     dismissExternalUrl,

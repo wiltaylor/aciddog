@@ -1387,15 +1387,58 @@ pub(super) async fn workspace_agent_clear_auth(
             req.pid
         )));
     }
-    session_rpc(req.pid, "state.clear_auth")
+    session_rpc(req.pid, "state.clear_auth", Value::Null)
         .await
         .map_err(|e| ApiError::internal(format!("clear auth on session {}: {e:#}", req.pid)))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+pub(super) struct AgentInputReq {
+    workspace_id: String,
+    pid: u32,
+    text: String,
+}
+
+/// Send a message to a running agent. The harness only ever reads its stdin,
+/// so "sending" is typing: the text goes in as a bracketed paste (multi-line
+/// input must not submit line by line) followed by Enter a beat later, which
+/// gives the TUI a tick to take the paste before it sees the newline. Works
+/// for headless agents too — aciddog-run owns the PTY either way.
+pub(super) async fn workspace_agent_input(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<AgentInputReq>,
+) -> Result<StatusCode, ApiError> {
+    if req.text.trim().is_empty() {
+        return Err(ApiError::bad_request("agent input text is empty"));
+    }
+    let known = runner_sessions(&state, &req.workspace_id)
+        .await?
+        .into_iter()
+        .any(|s| s.pid == req.pid);
+    if !known {
+        return Err(ApiError::not_found(format!(
+            "running agent {} in workspace",
+            req.pid
+        )));
+    }
+    session_rpc(
+        req.pid,
+        "keys.send",
+        json!({
+            "input": [{"paste": req.text}, {"key": "Enter"}],
+            "delay_ms": 60,
+        }),
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("send input to session {}: {e:#}", req.pid)))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// One-shot request on an aciddog-run session socket. The reply is only
-/// awaited to surface transport errors; these methods carry no payload.
-async fn session_rpc(pid: u32, method: &str) -> anyhow::Result<()> {
+/// awaited to surface transport errors; the results themselves are discarded.
+async fn session_rpc(pid: u32, method: &str, params: Value) -> anyhow::Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let path = crate::agentmon::socket_path(pid);
     let stream = tokio::time::timeout(
@@ -1405,8 +1448,12 @@ async fn session_rpc(pid: u32, method: &str) -> anyhow::Result<()> {
     .await
     .map_err(|_| anyhow::anyhow!("connect to {} timed out", path.display()))??;
     let (read_half, mut write_half) = stream.into_split();
+    let mut request = json!({"jsonrpc": "2.0", "id": 1, "method": method});
+    if !params.is_null() {
+        request["params"] = params;
+    }
     write_half
-        .write_all(format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\"}}\n").as_bytes())
+        .write_all(format!("{request}\n").as_bytes())
         .await?;
     let mut lines = BufReader::new(read_half).lines();
     let reply = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())

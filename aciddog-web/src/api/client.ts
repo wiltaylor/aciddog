@@ -359,6 +359,11 @@ export const stopWorkspaceAgent = (workspaceId: string, pid: number) =>
 export const clearWorkspaceAgentAuth = (workspaceId: string, pid: number) =>
   post<void>('/api/workspace/agent/clear_auth', { workspace_id: workspaceId, pid });
 
+// Type a message at a running agent: the bridge pastes it into the session's
+// PTY and presses Enter. Headless agents accept it too.
+export const agentInput = (workspaceId: string, pid: number, text: string) =>
+  post<void>('/api/workspace/agent/input', { workspace_id: workspaceId, pid, text });
+
 export const renameWorkspace = (workspaceId: string, name: string) =>
   post<void>('/api/workspace/rename', { workspace_id: workspaceId, name });
 

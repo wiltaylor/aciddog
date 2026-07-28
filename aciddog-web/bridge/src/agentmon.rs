@@ -2,11 +2,14 @@
 //! into the session model (badge in the UI, `agent_state` bus events).
 //!
 //! aciddog-run exposes newline-delimited JSON-RPC 2.0 on a per-session unix
-//! socket keyed by the runner's pid — which is exactly the PTY child the
-//! bridge spawned. The socket binds a beat after the process starts (harness
-//! adapters may materialize assets first), so we poll-connect with backoff
-//! rather than watching the registry file (which is written *before* the
-//! socket binds and therefore proves nothing).
+//! socket keyed by the *session host's* pid. For an `attach:` pane that pid
+//! comes from the spec, but `aciddog-run run` forks before it binds anything
+//! — the PTY child we spawned is only the first attach client, and the
+//! session host is its child — so a spawned pane's pid has to be resolved
+//! from the process tree first. The socket then binds a beat later still
+//! (harness adapters may materialize assets first), so we poll-connect with
+//! backoff rather than watching the registry file (which is written *before*
+//! the socket binds and therefore proves nothing).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -52,7 +55,14 @@ pub async fn monitor(
     sessions: Arc<Sessions>,
     mut exited: watch::Receiver<bool>,
 ) {
-    let path = socket_path(child_pid);
+    let Some(session_pid) = resolve_session_pid(child_pid, &mut exited).await else {
+        tracing::warn!(pane = %pane_id, child_pid, "no aciddog-run session appeared; state untracked");
+        return;
+    };
+    // Publish it: the frontend reaches the session's chat log and input route
+    // by pid, and for a spawned pane this is the first time anyone knows it.
+    sessions.set_agent_session_pid(&pane_id, session_pid);
+    let path = socket_path(session_pid);
     let mut budget = CONNECT_BUDGET;
     loop {
         let Some(stream) = connect_with_backoff(&path, budget, &mut exited).await else {
@@ -65,6 +75,51 @@ pub async fn monitor(
             FollowEnd::Disconnected => budget = RECONNECT_BUDGET,
         }
     }
+}
+
+/// Which pid owns the session socket for this PTY child: the child itself if
+/// it never forked (an `attach:` pane's pid arrives pre-resolved and lands
+/// here trivially), else whichever of its children registered one. Polls
+/// because the fork, the registry write and the bind all happen after the
+/// spawn returns.
+async fn resolve_session_pid(child_pid: u32, exited: &mut watch::Receiver<bool>) -> Option<u32> {
+    let deadline = tokio::time::Instant::now() + CONNECT_BUDGET;
+    let mut delay = Duration::from_millis(50);
+    loop {
+        if *exited.borrow() {
+            return None;
+        }
+        if socket_path(child_pid).exists() {
+            return Some(child_pid);
+        }
+        if let Some(pid) = child_pids(child_pid)
+            .into_iter()
+            .find(|pid| socket_path(*pid).exists())
+        {
+            return Some(pid);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = exited.changed() => {}
+        }
+        delay = (delay * 2).min(Duration::from_millis(500));
+    }
+}
+
+/// Direct children of `pid`, from procfs. Empty on any platform or kernel
+/// config that doesn't expose it — the caller just keeps polling until its
+/// budget runs out.
+fn child_pids(pid: u32) -> Vec<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        .map(|s| {
+            s.split_ascii_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 async fn connect_with_backoff(

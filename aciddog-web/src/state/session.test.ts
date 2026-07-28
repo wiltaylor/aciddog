@@ -41,6 +41,7 @@ const baseState = (over: Partial<SessionState> = {}): SessionState => ({
   highlightPaneId: null,
   externalUrl: null,
   agentStates: {},
+  agentViews: {},
   features: { desktop: false, preview: false },
   previewDefaultUrl: '',
   tunnelUrl: '',

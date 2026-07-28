@@ -243,342 +243,352 @@ export default function TaskDetail(props: {
             <X size={16} strokeWidth={1.5} />
           </button>
         </div>
-        <div class="task-detail-meta">
-          <span class="col-mono">{task()!.id}</span>
-          <Badge tone={column()?.id === doneId() ? 'success' : 'info'}>
-            {column()?.name ?? '?'}
-          </Badge>
-          <Show when={task()!.queued_at}>
-            <Badge tone="neutral">queued</Badge>
-          </Show>
-          <Show when={moveTargets().length > 0}>
-            <select
-              class="task-select"
-              value=""
-              onInput={(e) => {
-                const to = e.currentTarget.value;
-                if (to) void run(() => taskMove(task()!.id, to), 'Task moved');
-              }}
-            >
-              <option value="">Move to…</option>
-              <For each={moveTargets()}>
-                {(c) => (
-                  <option value={c.id}>
-                    {c.name}
-                    {c.description ? ` — ${c.description}` : ''}
-                  </option>
-                )}
-              </For>
-            </select>
-          </Show>
-          <Show when={!task()!.blocked}>
-            <Button
-              variant="ghost"
-              size="sm"
-              icon={OctagonPause}
-              onClick={() => setShowBlockInput((v) => !v)}
-            >
-              Block
-            </Button>
-          </Show>
-        </div>
-
-        <Show when={showBlockInput() && !task()!.blocked}>
-          <div class="task-detail-section">
-            <div class="eyebrow">Block task</div>
-            <div class="task-assign-row">
-              <Input
-                placeholder="Reason (optional)"
-                value={blockReason()}
-                onInput={(e) => setBlockReason(e.currentTarget.value)}
-              />
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() =>
-                  void run(
-                    () => taskBlock(task()!.id, blockReason().trim() || undefined),
-                    'Task blocked',
-                  ).then(() => {
-                    setShowBlockInput(false);
-                    setBlockReason('');
-                  })
-                }
-              >
-                Block
-              </Button>
-            </div>
-          </div>
-        </Show>
-
-        <Show when={task()!.blocked || (task()!.questions ?? []).length > 0}>
-          <div class="task-detail-section task-blocked-section">
-            <div class="eyebrow">{task()!.blocked ? 'Blocked' : 'Questions'}</div>
-            <Show when={task()!.blocked}>
-              <div class="task-blocked-info">
-                <Badge tone="warning">
-                  <OctagonPause size={11} /> blocked
-                </Badge>
-                <span class="task-blocked-reason">{task()!.blocked!.reason}</span>
-                <span class="col-mono task-blocked-by">
-                  by {actorName(task()!.blocked!.by)} at {task()!.blocked!.at}
-                </span>
-              </div>
+        <div class="task-detail-body">
+          <div class="task-detail-meta">
+            <span class="col-mono">{task()!.id}</span>
+            <Badge tone={column()?.id === doneId() ? 'success' : 'info'}>
+              {column()?.name ?? '?'}
+            </Badge>
+            <Show when={task()!.queued_at}>
+              <Badge tone="neutral">queued</Badge>
             </Show>
-            <div class="task-assign-row">
-              <Show when={openQuestions().length > 0}>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon={MessageCircleQuestion}
-                  onClick={() => setShowQuestions(true)}
-                >
-                  Answer questions ({openQuestions().length})
-                </Button>
-              </Show>
-              <Show when={openQuestions().length === 0 && answeredQuestions().length > 0}>
-                <Button variant="ghost" size="sm" onClick={() => setShowQuestions(true)}>
-                  Review answers ({answeredQuestions().length})
-                </Button>
-              </Show>
-              <Show when={task()!.blocked && openQuestions().length === 0}>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => void run(() => taskUnblock(task()!.id), 'Task unblocked')}
-                >
-                  Unblock
-                </Button>
-              </Show>
-            </div>
-          </div>
-        </Show>
-
-        <div class="task-detail-section">
-          <div class="eyebrow">Assignee</div>
-          <Show
-            when={assignee()}
-            fallback={
-              <div class="task-assign-row">
-                <select
-                  class="task-select"
-                  value={assignTarget()}
-                  onInput={(e) => setAssignTarget(e.currentTarget.value)}
-                >
-                  <option value="">Choose an agent…</option>
-                  <For each={assignableAgents()}>
-                    {(a) => (
-                      <option value={a.name}>
-                        {a.name} · {a.harness}
-                      </option>
-                    )}
-                  </For>
-                </select>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  disabled={!assignTarget() || launching()}
-                  onClick={() => void assign()}
-                >
-                  {launching() ? 'Launching…' : 'Launch & assign'}
-                </Button>
-                <Show when={agentDefs.error()}>
-                  <small>Couldn't load agents: {agentDefs.error()}</small>
-                </Show>
-              </div>
-            }
-          >
-            <div class="task-assign-row">
-              <span>@{assignee()!.definition ?? assignee()!.name}</span>
+            <Show when={moveTargets().length > 0}>
+              <select
+                class="task-select"
+                value=""
+                onInput={(e) => {
+                  const to = e.currentTarget.value;
+                  if (to) void run(() => taskMove(task()!.id, to), 'Task moved');
+                }}
+              >
+                <option value="">Move to…</option>
+                <For each={moveTargets()}>
+                  {(c) => (
+                    <option value={c.id}>
+                      {c.name}
+                      {c.description ? ` — ${c.description}` : ''}
+                    </option>
+                  )}
+                </For>
+              </select>
+            </Show>
+            <Show when={!task()!.blocked}>
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => void run(() => taskUnassign(task()!.id), 'Task unassigned')}
+                icon={OctagonPause}
+                onClick={() => setShowBlockInput((v) => !v)}
               >
-                Unassign
+                Block
               </Button>
-            </div>
-          </Show>
-        </div>
+            </Show>
+          </div>
 
-        <div class="task-detail-section">
-          <div class="eyebrow">Repository &amp; tags</div>
-          <label class="task-repo-select">
-            <GitBranch size={13} strokeWidth={1.5} />
-            <select
-              class="task-select"
-              value={repository()}
-              onInput={(e) => {
-                setRepository(e.currentTarget.value);
-                setMetadataDirty(true);
-              }}
-            >
-              <option value="">No repository</option>
-              <For each={repos()}>{(repo) => <option value={repo.name}>{repo.name}</option>}</For>
-            </select>
-          </label>
-          <Show when={assignedWorktree()}>
-            <div class="task-worktree-assignment">
-              <GitBranch size={13} strokeWidth={1.5} />
-              <span>Assigned worktree</span>
-              <code>
-                {repository()}/.tree/{assignedWorktree()}
-              </code>
-              <small>Created on first pickup if it does not exist.</small>
-            </div>
-          </Show>
-          <div class="task-tag-picker">
-            <For each={state.tags}>
-              {(tag) => (
-                <button
-                  type="button"
-                  classList={{ 'is-selected': tags().includes(tag.id) }}
-                  onClick={() => toggleTag(tag.id)}
+          <Show when={showBlockInput() && !task()!.blocked}>
+            <div class="task-detail-section">
+              <div class="eyebrow">Block task</div>
+              <div class="task-assign-row">
+                <Input
+                  placeholder="Reason (optional)"
+                  value={blockReason()}
+                  onInput={(e) => setBlockReason(e.currentTarget.value)}
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() =>
+                    void run(
+                      () => taskBlock(task()!.id, blockReason().trim() || undefined),
+                      'Task blocked',
+                    ).then(() => {
+                      setShowBlockInput(false);
+                      setBlockReason('');
+                    })
+                  }
                 >
-                  <TagChip tag={tag} />
-                </button>
-              )}
-            </For>
-          </div>
-          <Show when={metadataDirty()}>
-            <Button variant="secondary" size="sm" onClick={() => void saveEdits()}>
-              Save metadata
-            </Button>
-          </Show>
-        </div>
-
-        <div class="task-detail-section">
-          <div class="eyebrow">Description</div>
-          <textarea
-            class="task-textarea"
-            rows={5}
-            placeholder="What needs doing, context, links…"
-            value={desc()}
-            onInput={(e) => {
-              setDesc(e.currentTarget.value);
-              setDescDirty(true);
-            }}
-          />
-          <Show when={descDirty() || titleDirty()}>
-            <Button variant="secondary" size="sm" onClick={() => void saveEdits()}>
-              Save
-            </Button>
-          </Show>
-        </div>
-
-        <AttachmentsSection
-          task={task()!}
-          cache={attachmentCache}
-          notify={props.notify}
-          run={run}
-          onOpen={setViewing}
-        />
-
-        <div class="task-detail-section">
-          <div class="eyebrow">Subtasks</div>
-          <For each={children()}>
-            {(sub) => (
-              <div class="task-subtask" onClick={() => void taskman.openTask(sub.id)}>
-                <CornerDownRight size={12} strokeWidth={1.5} />
-                <span class="task-subtask-title">{sub.title}</span>
-                <Badge tone={sub.column === doneId() ? 'success' : 'neutral'}>
-                  {state.columns.find((c) => c.id === sub.column)?.name ?? sub.column}
-                </Badge>
+                  Block
+                </Button>
               </div>
-            )}
-          </For>
-          <div class="task-assign-row">
-            <Input
-              placeholder="Add a subtask"
-              value={subTitle()}
-              onInput={(e: InputEvent) => setSubTitle((e.currentTarget as HTMLInputElement).value)}
-              onKeyDown={(e: KeyboardEvent) => e.key === 'Enter' && void addSubtask()}
-            />
-            <Button variant="ghost" size="sm" onClick={() => void addSubtask()}>
-              Add
+            </div>
+          </Show>
+
+          <Show when={task()!.blocked || (task()!.questions ?? []).length > 0}>
+            <div class="task-detail-section task-blocked-section">
+              <div class="eyebrow">{task()!.blocked ? 'Blocked' : 'Questions'}</div>
+              <Show when={task()!.blocked}>
+                <div class="task-blocked-info">
+                  <Badge tone="warning">
+                    <OctagonPause size={11} /> blocked
+                  </Badge>
+                  <span class="task-blocked-reason">{task()!.blocked!.reason}</span>
+                  <span class="col-mono task-blocked-by">
+                    by {actorName(task()!.blocked!.by)} at {task()!.blocked!.at}
+                  </span>
+                </div>
+              </Show>
+              <div class="task-assign-row">
+                <Show when={openQuestions().length > 0}>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={MessageCircleQuestion}
+                    onClick={() => setShowQuestions(true)}
+                  >
+                    Answer questions ({openQuestions().length})
+                  </Button>
+                </Show>
+                <Show when={openQuestions().length === 0 && answeredQuestions().length > 0}>
+                  <Button variant="ghost" size="sm" onClick={() => setShowQuestions(true)}>
+                    Review answers ({answeredQuestions().length})
+                  </Button>
+                </Show>
+                <Show when={task()!.blocked && openQuestions().length === 0}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void run(() => taskUnblock(task()!.id), 'Task unblocked')}
+                  >
+                    Unblock
+                  </Button>
+                </Show>
+              </div>
+            </div>
+          </Show>
+
+          {/* Kept at the top: on a long task these would otherwise sit past the
+            end of the worklog and need scrolling to reach. */}
+          <div class="task-detail-actions">
+            <Show when={otherBoards().length > 0 || otherWorkspaces().length > 0}>
+              <select
+                class="task-select"
+                value=""
+                title="Move this task (and its subtasks) to another board — it lands in the target's first column, unassigned"
+                onInput={(e) => {
+                  const target = e.currentTarget.value;
+                  if (target) void reassign(target);
+                }}
+              >
+                <option value="">Move to board…</option>
+                <Show when={otherBoards().length > 0}>
+                  <optgroup label="This workspace">
+                    <For each={otherBoards()}>
+                      {(b) => <option value={`board:${b.id}`}>{b.name}</option>}
+                    </For>
+                  </optgroup>
+                </Show>
+                <Show when={otherWorkspaces().length > 0}>
+                  <optgroup label="Workspaces">
+                    <For each={otherWorkspaces()}>
+                      {(w) => <option value={`ws:${w.id}`}>{w.name}</option>}
+                    </For>
+                  </optgroup>
+                </Show>
+              </select>
+            </Show>
+            <Button variant="danger" size="sm" icon={Trash2} onClick={() => void remove()}>
+              Delete task
             </Button>
           </div>
-        </div>
 
-        <div class="task-detail-section">
-          <div class="eyebrow">Worklog</div>
-          <div class="task-worklog">
-            <For each={task()!.worklog}>
-              {(entry) => (
-                <div class="task-worklog-entry">
-                  <span class="col-mono task-worklog-at">{entry.at}</span>
-                  <span class="task-worklog-author">{actorName(entry.author)}</span>
-                  <span class="task-worklog-text">{entry.text}</span>
-                  <Show when={entry.attachment?.kind === 'chat_log'}>
-                    <button
-                      class="chatlog-worklog-link"
-                      onClick={() => props.onOpenChatLog?.(entry.attachment!.id)}
-                    >
-                      Review log <ExternalLink size={11} />
-                    </button>
+          <div class="task-detail-section">
+            <div class="eyebrow">Assignee</div>
+            <Show
+              when={assignee()}
+              fallback={
+                <div class="task-assign-row">
+                  <select
+                    class="task-select"
+                    value={assignTarget()}
+                    onInput={(e) => setAssignTarget(e.currentTarget.value)}
+                  >
+                    <option value="">Choose an agent…</option>
+                    <For each={assignableAgents()}>
+                      {(a) => (
+                        <option value={a.name}>
+                          {a.name} · {a.harness}
+                        </option>
+                      )}
+                    </For>
+                  </select>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={!assignTarget() || launching()}
+                    onClick={() => void assign()}
+                  >
+                    {launching() ? 'Launching…' : 'Launch & assign'}
+                  </Button>
+                  <Show when={agentDefs.error()}>
+                    <small>Couldn't load agents: {agentDefs.error()}</small>
                   </Show>
-                  <Show when={entry.attachment?.kind === 'file' ? entry.attachment : undefined}>
-                    {(att) => (
-                      <button
-                        class="chatlog-worklog-link"
-                        onClick={() => {
-                          const found = (task()!.attachments ?? []).find((a) => a.id === att().id);
-                          if (found) setViewing(found);
-                          else props.notify('danger', 'Attachment no longer exists');
-                        }}
-                      >
-                        <Paperclip size={11} /> {att().name}
-                      </button>
-                    )}
-                  </Show>
+                </div>
+              }
+            >
+              <div class="task-assign-row">
+                <span>@{assignee()!.definition ?? assignee()!.name}</span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => void run(() => taskUnassign(task()!.id), 'Task unassigned')}
+                >
+                  Unassign
+                </Button>
+              </div>
+            </Show>
+          </div>
+
+          <div class="task-detail-section">
+            <div class="eyebrow">Repository &amp; tags</div>
+            <label class="task-repo-select">
+              <GitBranch size={13} strokeWidth={1.5} />
+              <select
+                class="task-select"
+                value={repository()}
+                onInput={(e) => {
+                  setRepository(e.currentTarget.value);
+                  setMetadataDirty(true);
+                }}
+              >
+                <option value="">No repository</option>
+                <For each={repos()}>{(repo) => <option value={repo.name}>{repo.name}</option>}</For>
+              </select>
+            </label>
+            <Show when={assignedWorktree()}>
+              <div class="task-worktree-assignment">
+                <GitBranch size={13} strokeWidth={1.5} />
+                <span>Assigned worktree</span>
+                <code>
+                  {repository()}/.tree/{assignedWorktree()}
+                </code>
+                <small>Created on first pickup if it does not exist.</small>
+              </div>
+            </Show>
+            <div class="task-tag-picker">
+              <For each={state.tags}>
+                {(tag) => (
+                  <button
+                    type="button"
+                    classList={{ 'is-selected': tags().includes(tag.id) }}
+                    onClick={() => toggleTag(tag.id)}
+                  >
+                    <TagChip tag={tag} />
+                  </button>
+                )}
+              </For>
+            </div>
+            <Show when={metadataDirty()}>
+              <Button variant="secondary" size="sm" onClick={() => void saveEdits()}>
+                Save metadata
+              </Button>
+            </Show>
+          </div>
+
+          <div class="task-detail-section">
+            <div class="eyebrow">Description</div>
+            <textarea
+              class="task-textarea"
+              rows={5}
+              placeholder="What needs doing, context, links…"
+              value={desc()}
+              onInput={(e) => {
+                setDesc(e.currentTarget.value);
+                setDescDirty(true);
+              }}
+            />
+            <Show when={descDirty() || titleDirty()}>
+              <Button variant="secondary" size="sm" onClick={() => void saveEdits()}>
+                Save
+              </Button>
+            </Show>
+          </div>
+
+          <AttachmentsSection
+            task={task()!}
+            cache={attachmentCache}
+            notify={props.notify}
+            run={run}
+            onOpen={setViewing}
+          />
+
+          <div class="task-detail-section">
+            <div class="eyebrow">Subtasks</div>
+            <For each={children()}>
+              {(sub) => (
+                <div class="task-subtask" onClick={() => void taskman.openTask(sub.id)}>
+                  <CornerDownRight size={12} strokeWidth={1.5} />
+                  <span class="task-subtask-title">{sub.title}</span>
+                  <Badge tone={sub.column === doneId() ? 'success' : 'neutral'}>
+                    {state.columns.find((c) => c.id === sub.column)?.name ?? sub.column}
+                  </Badge>
                 </div>
               )}
             </For>
+            <div class="task-assign-row">
+              <Input
+                placeholder="Add a subtask"
+                value={subTitle()}
+                onInput={(e: InputEvent) =>
+                  setSubTitle((e.currentTarget as HTMLInputElement).value)
+                }
+                onKeyDown={(e: KeyboardEvent) => e.key === 'Enter' && void addSubtask()}
+              />
+              <Button variant="ghost" size="sm" onClick={() => void addSubtask()}>
+                Add
+              </Button>
+            </div>
           </div>
-          <div class="task-assign-row">
-            <Input
-              placeholder="Add a worklog note"
-              value={logText()}
-              onInput={(e: InputEvent) => setLogText((e.currentTarget as HTMLInputElement).value)}
-              onKeyDown={(e: KeyboardEvent) => e.key === 'Enter' && void appendLog()}
-            />
-            <Button variant="ghost" size="sm" onClick={() => void appendLog()}>
-              Log
-            </Button>
-          </div>
-        </div>
 
-        <div class="task-detail-foot">
-          <Show when={otherBoards().length > 0 || otherWorkspaces().length > 0}>
-            <select
-              class="task-select"
-              value=""
-              title="Move this task (and its subtasks) to another board — it lands in the target's first column, unassigned"
-              onInput={(e) => {
-                const target = e.currentTarget.value;
-                if (target) void reassign(target);
-              }}
-            >
-              <option value="">Move to board…</option>
-              <Show when={otherBoards().length > 0}>
-                <optgroup label="This workspace">
-                  <For each={otherBoards()}>
-                    {(b) => <option value={`board:${b.id}`}>{b.name}</option>}
-                  </For>
-                </optgroup>
-              </Show>
-              <Show when={otherWorkspaces().length > 0}>
-                <optgroup label="Workspaces">
-                  <For each={otherWorkspaces()}>
-                    {(w) => <option value={`ws:${w.id}`}>{w.name}</option>}
-                  </For>
-                </optgroup>
-              </Show>
-            </select>
-          </Show>
-          <Button variant="danger" size="sm" icon={Trash2} onClick={() => void remove()}>
-            Delete task
-          </Button>
+          {/* Last section in the body, and the one that claims whatever height
+            is left over — see `.task-detail-worklog` in custom.css. */}
+          <div class="task-detail-section task-detail-worklog">
+            <div class="eyebrow">Worklog</div>
+            <div class="task-worklog">
+              <For each={task()!.worklog}>
+                {(entry) => (
+                  <div class="task-worklog-entry">
+                    <span class="col-mono task-worklog-at">{entry.at}</span>
+                    <span class="task-worklog-author">{actorName(entry.author)}</span>
+                    <span class="task-worklog-text">{entry.text}</span>
+                    <Show when={entry.attachment?.kind === 'chat_log'}>
+                      <button
+                        class="chatlog-worklog-link"
+                        onClick={() => props.onOpenChatLog?.(entry.attachment!.id)}
+                      >
+                        Review log <ExternalLink size={11} />
+                      </button>
+                    </Show>
+                    <Show when={entry.attachment?.kind === 'file' ? entry.attachment : undefined}>
+                      {(att) => (
+                        <button
+                          class="chatlog-worklog-link"
+                          onClick={() => {
+                            const found = (task()!.attachments ?? []).find(
+                              (a) => a.id === att().id,
+                            );
+                            if (found) setViewing(found);
+                            else props.notify('danger', 'Attachment no longer exists');
+                          }}
+                        >
+                          <Paperclip size={11} /> {att().name}
+                        </button>
+                      )}
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </div>
+            <div class="task-assign-row">
+              <Input
+                placeholder="Add a worklog note"
+                value={logText()}
+                onInput={(e: InputEvent) => setLogText((e.currentTarget as HTMLInputElement).value)}
+                onKeyDown={(e: KeyboardEvent) => e.key === 'Enter' && void appendLog()}
+              />
+              <Button variant="ghost" size="sm" onClick={() => void appendLog()}>
+                Log
+              </Button>
+            </div>
+          </div>
         </div>
 
         <Show when={showQuestions()}>

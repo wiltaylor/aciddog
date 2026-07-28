@@ -10,6 +10,7 @@ import {
   Globe,
   Copy,
   Check,
+  Plus,
   Settings as SettingsIcon,
 } from 'lucide-solid';
 import { createSignal } from 'solid-js';
@@ -477,6 +478,21 @@ function Dashboard() {
                 </div>
               )}
             </For>
+            {/* A workspace is allowed to have no tabs at all — closing the
+                last one leaves it empty rather than conjuring a replacement. */}
+            <Show when={workspaceView() === 'workspace' && workspaceTabs().length === 0}>
+              <div class="view-layer" style={{ display: 'flex' }}>
+                {/* Same shape as PaneGrid's own empty-tab prompt. */}
+                <div class="canvas-empty">
+                  <span>No tabs open in this workspace.</span>
+                  <div class="canvas-empty-adds">
+                    <button class="tab-add" onClick={() => void session.addTab()}>
+                      <Plus size={14} strokeWidth={1.5} /> New tab
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </Show>
           </div>
         </div>
       </main>

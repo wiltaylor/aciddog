@@ -832,24 +832,16 @@ impl Sessions {
             (doomed, ws_id, ws_now_empty)
         };
         self.kill_panes(&doomed);
-        if ws_now_empty {
-            if self.workspace_base.is_some() {
-                let tab = self.create_tab(&ws_id, Some("shell".into()))?;
-                let _ = self.open_pane(OpenPane {
-                    tab_id: tab,
-                    kind: PaneKind::Terminal,
-                    cwd: None,
-                    url: None,
-                    target: None,
-                    agent: None,
-                    subman_login: None,
-                });
-                return Ok(());
-            }
-            // Legacy transient mode: the last tab closes the workspace.
+        // Legacy transient mode: the last tab closes the workspace.
+        if ws_now_empty && self.workspace_base.is_none() {
             let _ = self.close_workspace(&ws_id);
             return Ok(());
         }
+        // A persistent workspace is allowed to sit with no tabs at all; the UI
+        // offers to open one. Conjuring a replacement here used to spawn a tab
+        // and a PTY *inside* the close request, so its `state_changed` events
+        // raced the close's own refetch and the client could settle on the tab
+        // it had just closed — a blank canvas that no later refresh repaired.
         self.emit_state_changed("tab_closed");
         Ok(())
     }
@@ -1117,6 +1109,25 @@ impl Sessions {
             "agent_state",
             serde_json::json!({ "pane_id": pane_id, "state": state }),
         );
+    }
+
+    /// Record the aciddog-run session a freshly spawned agent pane ended up
+    /// owning. `attach:` panes know theirs from the spec, but `aciddog-run
+    /// run` forks — the session host is the PTY child's child — so the
+    /// monitor resolves it and reports it back here. Clients need it to reach
+    /// the session's chat log and to send it messages.
+    pub fn set_agent_session_pid(&self, pane_id: &str, pid: u32) {
+        {
+            let mut s = self.state.lock().unwrap();
+            let Some(pane) = s.panes.iter_mut().find(|p| p.id == pane_id) else {
+                return;
+            };
+            if pane.agent.is_none() || pane.agent_session_pid == Some(pid) {
+                return;
+            }
+            pane.agent_session_pid = Some(pid);
+        }
+        self.emit_state_changed("agent_session_pid");
     }
 
     /// Record an agent pane's session metadata (model/subscription from the
@@ -2074,6 +2085,29 @@ mod tests {
             s.snapshot().panes[0].agent_state.as_deref(),
             Some("blocked")
         );
+    }
+
+    #[test]
+    fn set_agent_session_pid_records_the_resolved_session() {
+        let s = make();
+        let _ws = s.create_workspace(None, None).unwrap();
+        let term = s.snapshot().panes[0].id.clone();
+
+        // Non-agent pane: ignored (nothing else may claim the field).
+        s.set_agent_session_pid(&term, 4242);
+        assert!(s.snapshot().panes[0].agent_session_pid.is_none());
+        // Vanished pane: no panic.
+        s.set_agent_session_pid("p-gone", 4242);
+
+        {
+            let mut st = s.state.lock().unwrap();
+            st.panes.iter_mut().find(|p| p.id == term).unwrap().agent = Some("claude".into());
+        }
+        // The monitor reports the pid it resolved from the process tree.
+        s.set_agent_session_pid(&term, 4242);
+        assert_eq!(s.snapshot().panes[0].agent_session_pid, Some(4242));
+        s.set_agent_session_pid(&term, 4242); // idempotent
+        assert_eq!(s.snapshot().panes[0].agent_session_pid, Some(4242));
     }
 
     #[test]

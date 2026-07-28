@@ -19,6 +19,14 @@ export const fitTerminal = (paneId: string) => fitters.get(paneId)?.();
 // transient drops reconnect 500ms→8s; a shell exit stays closed (the
 // state refresh removes the pane); an expired token forces re-login.
 export default function Terminal(props: { paneId: string }) {
+  // Captured once, deliberately. A pane's id never changes, and the cleanup
+  // below runs while the pane is being torn down — by then `props.paneId`
+  // resolves through a pane that no longer exists and throws. A throw inside
+  // a cleanup breaks Solid's update cycle, which used to freeze the entire
+  // session UI (stale tabs, new panes never appearing) on closing the last
+  // tab. Nothing in here may touch `props` after mount.
+  // eslint-disable-next-line solid/reactivity -- see above
+  const paneId = props.paneId;
   let term: TerminalApi | undefined;
   let disposed = false;
   let exited = false;
@@ -43,19 +51,18 @@ export default function Terminal(props: { paneId: string }) {
     if (s === 'closed' || s === 'error') scheduleReconnect();
   };
 
-  // eslint-disable-next-line solid/reactivity -- pane ids are immutable for a pane's lifetime
-  fitters.set(props.paneId, () => term?.fit());
+  fitters.set(paneId, () => term?.fit());
   onCleanup(() => {
     disposed = true;
     if (retryTimer != null) clearTimeout(retryTimer);
-    fitters.delete(props.paneId);
+    fitters.delete(paneId);
   });
 
   return (
     <div class="terminal-host">
       <ForgeTerminal
         // Evaluated per connect attempt, so a refreshed token is picked up.
-        url={termSocketUrl(props.paneId)}
+        url={termSocketUrl(paneId)}
         mode="local"
         toolbar={false}
         height="100%"
