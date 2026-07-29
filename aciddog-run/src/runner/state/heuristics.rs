@@ -45,6 +45,22 @@ fn rx(pats: &[&str]) -> Vec<Regex> {
         .collect()
 }
 
+/// Provider-session failure conditions shared by every harness. On their own
+/// these are *not* latch-worthy — any subprocess can print them — so they only
+/// ever appear paired with [`AUTH_DIRECTIVE`].
+const AUTH_CONDITION: &str = r"(?:login\s+expired|invalid\s+api[_\s-]?key|oauth\s+token\s+(?:has\s+)?expired|credit\s+balance\s+is\s+too\s+low)";
+
+/// The actionable half of a harness auth banner: an instruction to log in
+/// again. Tool output that merely reports someone else's 401 does not carry
+/// one of these.
+const AUTH_DIRECTIVE: &str =
+    r"(?:/login\b|please\s+run\b|log\s+in\s+again|sign\s+in\s+again|re-?authenticate)";
+
+/// Characters allowed between the two halves. The detector normalises the PTY
+/// stream to spaced ASCII, so this is a plain character run; keep it short
+/// enough that the halves must belong to the same message.
+const AUTH_GAP: usize = 60;
+
 /// Shared finishing pass: the spinner pattern all these TUIs use, then
 /// config-file overrides on top.
 fn finish(mut set: RuleSet, overrides: Option<&HarnessOverrides>) -> RuleSet {
@@ -54,17 +70,28 @@ fn finish(mut set: RuleSet, overrides: Option<&HarnessOverrides>) -> RuleSet {
     set.busy
         .push(Regex::new(&format!(r"^\s*{SPINNER}\s*\S")).unwrap());
     // Provider auth failures every harness can hit, on top of whatever its
-    // own handler declares. Kept narrow and verbatim-ish: these are matched
-    // against the raw output stream, which also carries the agent's own
-    // prose, and a match latches the session until a human clears it.
+    // own handler declares.
+    //
+    // The governing rule: a pattern may only latch if it matches text a
+    // *harness* emits about *its own* provider session. These are matched
+    // against the raw output stream, which carries the agent's own prose and
+    // the stdout of every command it runs — not just harness chrome — and a
+    // match latches the session until a human clears it. A condition on its
+    // own ("401 Unauthorized", "authentication failed") is something any
+    // subprocess can print: git, curl, psql, a test fixture, `aciddog status`
+    // against an auth-enabled bridge, or the agent simply discussing a login
+    // error. So each condition below must co-occur with an actionable login
+    // directive, close enough that the two halves are necessarily the same
+    // message.
+    //
+    // Either order: harnesses print "Login expired · Please run /login" as
+    // often as "Please run /login — your OAuth token has expired".
+    let condition_first = format!("(?i){AUTH_CONDITION}.{{0,{AUTH_GAP}}}{AUTH_DIRECTIVE}");
+    let directive_first = format!("(?i){AUTH_DIRECTIVE}.{{0,{AUTH_GAP}}}{AUTH_CONDITION}");
     set.auth_errors.extend(rx(&[
-        r"(?i)login\s+expired",
         r"(?i)please\s+run\s+/login",
-        r"(?i)invalid\s+api[_\s-]?key",
-        r"(?i)authentication\s+failed",
-        r"(?i)401\s+unauthorized",
-        r"(?i)oauth\s+token\s+(has\s+)?expired",
-        r"(?i)credit\s+balance\s+is\s+too\s+low",
+        condition_first.as_str(),
+        directive_first.as_str(),
     ]));
 
     if let Some(o) = overrides {

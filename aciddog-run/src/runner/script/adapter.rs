@@ -703,6 +703,11 @@ mod tests {
 
     #[test]
     fn shared_auth_patterns_apply_to_every_harness() {
+        // The shared list must reach every harness on top of its own `auth`
+        // rules — but only for text a harness authors about its own provider
+        // session, i.e. a condition carrying a login directive. A bare
+        // "401 Unauthorized" used to latch here; see
+        // `generic_auth_prose_in_command_output_does_not_latch`.
         for harness in ["claude", "codex", "copilot", "pi", "omp"] {
             let set = embedded(harness).ruleset(None);
             let mut detector = crate::runner::state::output_errors::OutputErrorDetector::new(
@@ -710,9 +715,109 @@ mod tests {
             );
             assert!(
                 detector
-                    .push("API Error: 401 Unauthorized".as_bytes())
+                    .push("Invalid API key · Please run /login".as_bytes())
                     .is_some(),
-                "{harness} should latch on a 401"
+                "{harness} should latch on a harness-authored auth banner"
+            );
+        }
+    }
+
+    /// The reported bug: an agent that merely *prints* auth-error prose — the
+    /// stdout of its own tooling, a git failure, a log grep — must not latch
+    /// the session into `auth`. A false latch masks the real state of a
+    /// healthy agent and costs a human to clear.
+    #[test]
+    fn generic_auth_prose_in_command_output_does_not_latch() {
+        // Verbatim from `aciddog-cli`: what any agent sees when it runs
+        // `aciddog status` against an auth-enabled bridge with no token.
+        const CLI_401: &str = "error: 401 Unauthorized: unauthorized: invalid credentials \
+                               or token — run: aciddog login <user>\r\n";
+        let benign = [
+            CLI_401,
+            "fatal: Authentication failed for 'https://github.com/acme/repo.git'\r\n",
+            "curl: (22) The requested URL returned error: 401 Unauthorized\r\n",
+            "the test fixture returns 401 Unauthorized so the retry path is covered\r\n",
+            "INVALID_API_KEY=set-me in .env.example\r\n",
+            "psql: error: connection to server failed: authentication failed for user \"app\"\r\n",
+        ];
+
+        let mut sets: Vec<_> = ["claude", "codex", "copilot", "pi", "omp"]
+            .iter()
+            .map(|h| ((*h).to_string(), embedded(h).ruleset(None)))
+            .collect();
+        sets.push((
+            "fallback".to_string(),
+            crate::runner::state::heuristics::fallback(None),
+        ));
+
+        for (harness, set) in &sets {
+            for text in benign {
+                let mut detector = crate::runner::state::output_errors::OutputErrorDetector::new(
+                    set.auth_errors.clone(),
+                );
+                assert_eq!(
+                    detector.push(text.as_bytes()),
+                    None,
+                    "{harness} must not latch on ordinary command output: {text:?}"
+                );
+            }
+
+            // The whole batch replayed through one detector — a busy session
+            // emitting all of it in sequence still keeps its live state.
+            let mut detector = crate::runner::state::output_errors::OutputErrorDetector::new(
+                set.auth_errors.clone(),
+            );
+            for text in benign {
+                assert_eq!(detector.push(text.as_bytes()), None, "{harness}");
+            }
+        }
+    }
+
+    /// The other half of the trade: the shared list still catches a real
+    /// provider failure, because the harness pairs the condition with a
+    /// directive to log in again.
+    #[test]
+    fn harness_authored_auth_banners_still_latch() {
+        let banners = [
+            // Condition + the directive Claude actually prints.
+            "Login expired · Please run /login",
+            "Invalid API key · Please run /login",
+            // Condition + a directive other than `/login`: the pairing, not
+            // the standalone `please run /login` pattern, is what catches it.
+            "OAuth token has expired — log in again to continue",
+            "Your credit balance is too low; sign in again once topped up",
+            // Directive first.
+            "Please run /login — the configured credential is an invalid API key",
+        ];
+        for harness in ["claude", "codex", "copilot", "pi", "omp"] {
+            let set = embedded(harness).ruleset(None);
+            for banner in banners {
+                let mut detector = crate::runner::state::output_errors::OutputErrorDetector::new(
+                    set.auth_errors.clone(),
+                );
+                assert!(
+                    detector.push(banner.as_bytes()).is_some(),
+                    "{harness} should latch on {banner:?}"
+                );
+            }
+        }
+
+        // Per-harness banners are declared by the handlers and are unchanged.
+        let cases = [
+            (
+                "codex",
+                "You are not logged in. Run `codex login` to continue.",
+            ),
+            ("copilot", "You are not signed in to GitHub."),
+        ];
+        for (harness, banner) in cases {
+            let set = embedded(harness).ruleset(None);
+            let mut detector = crate::runner::state::output_errors::OutputErrorDetector::new(
+                set.auth_errors.clone(),
+            );
+            assert!(
+                detector.push(banner.as_bytes()).is_some(),
+                "{harness} should latch on its own banner {banner:?}"
             );
         }
     }
