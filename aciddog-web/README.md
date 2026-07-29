@@ -428,7 +428,23 @@ git commit .forge-rev        # the bump is a normal aciddog commit
 
 `forge-bump` refuses any commit that is not reachable from a branch on
 `wiltaylor/forge`, so a forge commit you have not pushed yet can never be
-pinned — that is the failure this pin exists to prevent.
+pinned — that is the failure this pin exists to prevent. It asks
+`wiltaylor/forge` directly rather than the sibling checkout's `origin`, so a
+commit pushed only to a fork is refused too; CI cannot fetch that either.
+
+The other half of the guard is `just forge-pin-audit`, which `just check` runs
+for you:
+
+```sh
+just forge-pin-audit         # every workflow's forge checkout carries the pin
+```
+
+Every job that needs forge writes its own `actions/checkout` step, so a job
+added on `main` while your branch is in flight rebases cleanly past the pin and
+silently floats on `forge@main` again. The audit fails the build when any step
+checking `wiltaylor/forge` out lacks `ref: ${{ needs.forge-rev.outputs.rev }}`
+or sits in a job without `needs: forge-rev`. It runs in CI too, so it lands
+before the merge rather than after.
 
 ## Layout
 

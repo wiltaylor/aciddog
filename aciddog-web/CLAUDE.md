@@ -678,11 +678,24 @@ versioned, an old aciddog commit still names the forge tree that built it.
 - `just forge-bump [rev]` — repoint the pin (default `main`) and commit
   `.forge-rev`. It **refuses a commit that is not reachable from a branch on
   `wiltaylor/forge`**, which is what stops the "green locally, red on main"
-  class of failure: an unpushed forge commit can never be pinned.
+  class of failure: an unpushed forge commit can never be pinned. It asks
+  `wiltaylor/forge` itself, not the sibling checkout's `origin` — on a fork
+  those differ, and "pushed to my fork" is not a pin CI can fetch.
+- `just forge-pin-audit` — fails if **any** step in **any**
+  `.github/workflows/*.yml` checks `wiltaylor/forge` out without
+  `ref: ${{ needs.forge-rev.outputs.rev }}`, or whose job omits
+  `needs: forge-rev`. It runs in `just check` and in ci.yml's `forge-rev` job,
+  so a PR adding a job that floats on forge@main is red before it merges.
+  Every forge checkout is hand-written and git sees no conflict when a new one
+  lands beside a branch that pinned the rest — which is exactly how five jobs
+  once came out unpinned after a clean rebase (t-06828b0bd0b8).
 
 Never write a forge SHA anywhere else — the pin is only useful while it is the
 only copy. Implementation: `scripts/forge-rev.sh`, tested by
-`scripts/forge-rev.test.sh` (`just forge-rev-test`, no network).
+`scripts/forge-rev.test.sh` (`just forge-rev-test`, no network). The audit is
+`bash`+`awk` because it has to run on a bare runner, so it refuses to report a
+workflow clean once it stops recognising its shape rather than passing it by
+default.
 
 ## The CSS orphan check (`scripts/css-orphan-check.mjs`)
 

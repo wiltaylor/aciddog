@@ -5,10 +5,15 @@
 #
 # The headline case is `bump refuses an unpushed commit` — that guard is why
 # this ticket exists (t-b689a31dc819), so it must not be able to rot silently.
+# `audit-workflows` is the same idea one level up (t-06828b0bd0b8): it is what
+# stops a newly added job from checking forge out unpinned, so its own failure
+# modes are exercised against SYNTHETIC workflow files. Pointing those cases at
+# the repo's real workflows would pass vacuously the moment the tree is correct.
 set -uo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 subject=$script_dir/forge-rev.sh
+repo_root=$(dirname -- "$script_dir")
 
 # Isolate from the developer's git config; commits need an identity.
 export GIT_CONFIG_NOSYSTEM=1
@@ -134,6 +139,47 @@ new_fork_fixture() {
 }
 
 write_pin() { printf '# comment header\n%s\n' "$1" >"$pin"; }
+
+# A directory of synthetic workflows for `audit-workflows`.
+new_workflow_fixture() { wf=$(mktemp -d "$tmp_root/workflows.XXXXXX"); }
+
+pinned_ref='          ref: ${{ needs.forge-rev.outputs.rev }}'
+
+# A workflow shaped like the real ones: a `forge-rev` job publishing the pin,
+# and a `builder` job that checks forge out. $2 is the builder's `needs:` block
+# and $3 the `ref:` line inside its forge checkout; either may be empty, which
+# is exactly how a job written in ignorance of the pin looks.
+write_workflow() {
+	local file=$1 needs=$2 ref=$3
+	{
+		printf 'name: synthetic\n'
+		printf 'on: [push]\n'
+		printf 'jobs:\n'
+		printf '  forge-rev:\n'
+		printf '    runs-on: ubuntu-latest\n'
+		printf '    outputs:\n'
+		printf '      rev: ${{ steps.pin.outputs.rev }}\n'
+		printf '    steps:\n'
+		printf '      - id: pin\n'
+		printf '        run: scripts/forge-rev.sh read\n'
+		printf '  builder:\n'
+		printf '    runs-on: ubuntu-latest\n'
+		[ -z "$needs" ] || printf '%s\n' "$needs"
+		printf '    steps:\n'
+		printf '      - uses: actions/checkout@v4\n'
+		printf '        with:\n'
+		printf '          path: aciddog\n'
+		printf '      - uses: actions/checkout@v4\n'
+		printf '        with:\n'
+		printf '          repository: wiltaylor/forge\n'
+		[ -z "$ref" ] || printf '%s\n' "$ref"
+		printf '          path: forge\n'
+	} >"$file"
+}
+
+# Where the forge checkout sits, so the reported line number is asserted
+# against the file rather than against a count kept in step with it by hand.
+forge_line() { grep -n 'repository: wiltaylor/forge' "$1" | head -1 | cut -d: -f1; }
 
 # --- read ------------------------------------------------------------------
 
@@ -312,6 +358,114 @@ run sync
 expect_ok
 expect_output 'origin cannot serve it'
 expect_eq "$(git -C "$work" rev-parse HEAD)" "$upstream_only"
+
+# --- audit-workflows: the pin has to stay complete as jobs are added -------
+
+start "the audit passes this repo's own workflows, seeing every forge checkout"
+# Cross-checked against a plain grep rather than a hardcoded 12: a legitimately
+# added (and properly pinned) job must not turn this red.
+run audit-workflows
+expect_ok
+expect_output 'every one pinned to .forge-rev'
+real_checkouts=$(cat "$repo_root"/.github/workflows/*.yml 2>/dev/null |
+	grep -c -E '^[[:space:]]*repository:[[:space:]]*wiltaylor/forge' || true)
+[ "$real_checkouts" -gt 0 ] || fail 'the repo has no forge checkouts to audit — check the grep'
+expect_output "ok — $real_checkouts forge checkout(s)"
+
+start 'the audit fails a forge checkout with no ref, naming file, job and line'
+new_workflow_fixture
+write_workflow "$wf/ci.yml" '' ''
+run audit-workflows "$wf"
+expect_fail
+expect_output "ci.yml:$(forge_line "$wf/ci.yml"): job \`builder\`"
+expect_output 'WITHOUT the pin'
+expect_output 'ref: ${{ needs.forge-rev.outputs.rev }}' # says how to fix it
+expect_output 'needs: forge-rev'
+
+start 'the audit fails a pinned checkout whose job does not declare needs: forge-rev'
+new_workflow_fixture
+write_workflow "$wf/ci.yml" '' "$pinned_ref"
+run audit-workflows "$wf"
+expect_fail
+expect_output "ci.yml:$(forge_line "$wf/ci.yml"): job \`builder\`"
+expect_output 'does not declare `needs: forge-rev`'
+
+start 'the audit accepts the scalar, flow-list and block-list needs forms'
+for needs_form in '    needs: forge-rev' \
+	'    needs: [web, forge-rev]' \
+	$'    needs:\n      - web\n      - forge-rev'; do
+	new_workflow_fixture
+	write_workflow "$wf/ci.yml" "$needs_form" "$pinned_ref"
+	run audit-workflows "$wf"
+	expect_ok
+	expect_output 'ok — 1 forge checkout(s) across 1 workflow file(s)'
+done
+
+start 'the audit rejects a ref that is not the pin expression'
+# A hand-inlined SHA is the tempting shortcut, and a renamed output is the
+# rebase hazard; both leave the checkout unpinned in practice.
+for bad_ref in '          ref: 9f6bf7954348c1a1eb7c7075cd119104541da66a' \
+	'          ref: ${{ needs.forge-rev.outputs.sha }}' \
+	'          ref: main'; do
+	new_workflow_fixture
+	write_workflow "$wf/ci.yml" '    needs: forge-rev' "$bad_ref"
+	run audit-workflows "$wf"
+	expect_fail
+	expect_output 'WITHOUT the pin'
+done
+
+start 'the audit does not read `needs: forge-review` as `needs: forge-rev`'
+new_workflow_fixture
+write_workflow "$wf/ci.yml" '    needs: forge-review' "$pinned_ref"
+run audit-workflows "$wf"
+expect_fail
+expect_output 'does not declare `needs: forge-rev`'
+
+start 'the audit covers every workflow in the directory, not the first one'
+new_workflow_fixture
+write_workflow "$wf/ci.yml" '    needs: forge-rev' "$pinned_ref"
+write_workflow "$wf/docker-image.yaml" '    needs: forge-rev' '' # .yaml too
+run audit-workflows "$wf"
+expect_fail
+expect_output 'docker-image.yaml'
+expect_output 'WITHOUT the pin'
+
+# The scanner must not be able to quietly become a no-op: one that matches
+# nothing reports success forever, which is worse than having none at all.
+
+start 'the audit fails when the glob matches no workflow file'
+new_workflow_fixture
+run audit-workflows "$wf"
+expect_fail
+expect_output 'no workflow files in'
+printf 'not a workflow\n' >"$wf/README.md"
+run audit-workflows "$wf"
+expect_fail
+run audit-workflows "$wf/nowhere"
+expect_fail
+expect_output 'no workflow directory at'
+
+start 'the audit fails loudly on a file it can no longer parse'
+new_workflow_fixture
+# Same content, indented four spaces per level — legal YAML that the structural
+# pass does not follow. It must demand a look, not report the file clean.
+{
+	printf 'name: reindented\non: [push]\njobs:\n'
+	printf '    builder:\n        runs-on: ubuntu-latest\n        needs: forge-rev\n'
+	printf '        steps:\n            - uses: actions/checkout@v4\n'
+	printf '              with:\n                  repository: wiltaylor/forge\n'
+	printf '                  ref: ${{ needs.forge-rev.outputs.rev }}\n'
+} >"$wf/ci.yml"
+run audit-workflows "$wf"
+expect_fail
+expect_output 'the scan understood 0'
+
+start 'the audit fails when no workflow checks forge out at all'
+new_workflow_fixture
+printf 'name: empty\non: [push]\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n' >"$wf/ci.yml"
+run audit-workflows "$wf"
+expect_fail
+expect_output 'no forge checkout found'
 
 # --- misc ------------------------------------------------------------------
 

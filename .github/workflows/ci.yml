@@ -43,6 +43,13 @@ jobs:
       - name: Test the forge-rev tooling
         working-directory: aciddog
         run: scripts/forge-rev.test.sh
+      # The pin is only worth as much as its weakest checkout: this fails the
+      # PR if any job in any workflow checks forge out without it. It lives
+      # here rather than in a job of its own so docker-image.yml is covered by
+      # the same run — and so the failure lands before the merge, not after.
+      - name: Every forge checkout carries the pin
+        working-directory: aciddog
+        run: scripts/forge-rev.sh audit-workflows
 
   web:
     name: Frontend (tsc, eslint, prettier, vitest, build)

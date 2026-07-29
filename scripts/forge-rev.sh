@@ -8,10 +8,11 @@
 # truth for the forge commit this tree builds against: CI checks forge out at
 # that SHA and the recipes below hold the local sibling checkout to it.
 #
-#   forge-rev.sh read        print the pinned SHA (used by the workflows)
-#   forge-rev.sh check       fail if the sibling checkout is not at the pin
-#   forge-rev.sh sync        move the sibling checkout onto the pin
-#   forge-rev.sh bump [rev]  repoint .forge-rev at a PUBLISHED forge commit
+#   forge-rev.sh read              print the pinned SHA (used by the workflows)
+#   forge-rev.sh check             fail if the sibling checkout is not at the pin
+#   forge-rev.sh sync              move the sibling checkout onto the pin
+#   forge-rev.sh bump [rev]        repoint .forge-rev at a PUBLISHED forge commit
+#   forge-rev.sh audit-workflows   fail if any workflow checks forge out unpinned
 #
 # Test hooks, unset in normal use: ACIDDOG_FORGE_REV_FILE overrides the
 # .forge-rev path, ACIDDOG_FORGE_DIR overrides the sibling checkout,
@@ -32,6 +33,8 @@ FORGE_DIR=${ACIDDOG_FORGE_DIR:-$(dirname -- "$repo_root")/forge}
 # sibling checkout. On a fork-based sibling those differ, and proving a SHA
 # against the fork would bless a pin CI cannot resolve.
 FORGE_REMOTE=${ACIDDOG_FORGE_REMOTE:-https://github.com/wiltaylor/forge.git}
+
+WORKFLOW_DIR=$repo_root/.github/workflows
 
 say() { printf 'forge-rev: %s\n' "$*"; }
 note() { printf '%s\n' "$*"; }
@@ -233,16 +236,258 @@ cmd_bump() {
 	note "  Commit $REV_FILE, and run \`just forge-sync\` to build against it."
 }
 
+# The structural pass behind `audit-workflows`. Emits tab-separated records so
+# every word the user reads lives in the shell below:
+#
+#   CHECKOUT <file> <line> <job> <ok|no-ref|no-needs>
+#   FILE     <file> <textual matches> <parsed checkouts>
+#
+# There is no YAML parser here on purpose: this runs from `just check` and from
+# a bare CI runner, where yq/jq/PyYAML are all absent. The property is textual
+# and the file shape is uniform, and the FILE record is what keeps that honest
+# — see the `textual` counter.
+workflow_scan_awk() {
+	cat <<'AWK'
+BEGIN { OFS = "\t"; prev = "" }
+
+# Whole-word, so `needs: forge-review` is not read as `needs: forge-rev`.
+# Written as a normalise-then-match rather than an anchored alternation because
+# this has to behave the same under mawk, which is what `awk` is on the runners.
+function names_forge_rev(s,   t) {
+	t = " " s " "
+	gsub(/[^-A-Za-z0-9_]/, " ", t)
+	return t ~ / forge-rev /
+}
+
+# A step ends when the next one starts or its job does. Bank it rather than
+# judging it: `needs:` is allowed to sit below `steps:` in the same job, so
+# job_needs is not final until the job is.
+function close_step() {
+	if (step_open && step_forge) {
+		pend_n++
+		pend_line[pend_n] = forge_line
+		pend_ref[pend_n] = step_ref
+	}
+	step_open = 0; step_forge = 0; step_ref = 0
+}
+
+function close_job(f,   i, status) {
+	close_step()
+	for (i = 1; i <= pend_n; i++) {
+		parsed++
+		if (!pend_ref[i]) status = "no-ref"
+		else if (!job_needs) status = "no-needs"
+		else status = "ok"
+		print "CHECKOUT", f, pend_line[i], job, status
+	}
+	pend_n = 0
+	in_steps = 0; in_needs = 0; step_indent = -1
+}
+
+function close_file(f) {
+	close_job(f)
+	print "FILE", f, textual, parsed
+}
+
+# The two properties, wherever in the step they appear — including on the dash
+# line itself, which is legal for a one-line step.
+function step_line_checks(s) {
+	if (s ~ /repository:[ \t]*['"]?wiltaylor\/forge/) { step_forge = 1; forge_line = FNR }
+	if (s ~ /ref:[ \t]*['"]?\$\{\{[ \t]*needs\.forge-rev\.outputs\.rev[ \t]*\}\}/) step_ref = 1
+}
+
+FNR == 1 {
+	if (prev != "") close_file(prev)
+	prev = FILENAME
+	textual = 0; parsed = 0; pend_n = 0
+	in_jobs = 0; in_steps = 0; in_needs = 0; step_indent = -1
+	job = ""; job_needs = 0
+	step_open = 0; step_forge = 0; step_ref = 0; forge_line = 0
+}
+
+{
+	line = $0
+	sub(/\r$/, "", line)
+	if (line ~ /^[ \t]*$/) next
+
+	# Counted before any structural understanding of the file, so a reformat
+	# the pass below stops following shows up as textual > parsed and fails
+	# loudly, instead of greening a file the scanner no longer reads.
+	if (line !~ /^[ \t]*#/ && line ~ /repository:[ \t]*['"]?wiltaylor\/forge/) textual++
+	if (line ~ /^[ \t]*#/) next
+
+	indent = match(line, /[^ ]/) - 1
+
+	if (indent == 0) {
+		close_job(prev)
+		in_jobs = (line ~ /^jobs:[ \t]*(#.*)?$/)
+		job = ""
+		next
+	}
+	if (!in_jobs) next
+
+	if (indent == 2) {
+		close_job(prev)
+		job = ""
+		if (line ~ /^  [A-Za-z0-9_-]+:[ \t]*(#.*)?$/) {
+			job = line
+			sub(/^ +/, "", job)
+			sub(/:.*$/, "", job)
+			job_needs = 0
+		}
+		next
+	}
+	if (job == "") next
+
+	# A step item, wherever the list is indented: `steps:` fixes the level on
+	# the first dash it sees, so both the 4- and 6-space styles parse.
+	if (in_steps && line ~ /^ +- /) {
+		if (step_indent < 0) step_indent = indent
+		if (indent == step_indent) {
+			close_step()
+			step_open = 1
+			step_line_checks(line)
+			next
+		}
+	}
+
+	if (indent == 4) {
+		close_step()
+		in_steps = 0; in_needs = 0; step_indent = -1
+		if (line ~ /^    needs:/) {
+			in_needs = 1
+			# Scalar and flow-list forms are settled here; the block-list form
+			# is picked up from the dashes below.
+			if (names_forge_rev(line)) job_needs = 1
+		} else if (line ~ /^    steps:[ \t]*(#.*)?$/) {
+			in_steps = 1
+		}
+		next
+	}
+
+	if (in_needs) {
+		if (line ~ /^ +- / && names_forge_rev(line)) job_needs = 1
+		next
+	}
+	if (!step_open) next
+	step_line_checks(line)
+}
+
+END { if (prev != "") close_file(prev) }
+AWK
+}
+
+# Fail if any workflow checks wiltaylor/forge out without taking its ref from
+# the pin. The pin was correct when it was written; nothing made it stay that
+# way, and a job added on main while a branch was in flight rebased cleanly
+# straight past it once already (t-b689a31dc819).
+cmd_audit_workflows() {
+	local dir=${1:-$WORKFLOW_DIR}
+	[ -d "$dir" ] || die \
+		"no workflow directory at $dir" \
+		"  The audit has nothing to read. If the workflows moved, point it at" \
+		"  them — finding nothing is not the same as finding nothing wrong."
+
+	# A glob, never the two filenames that exist today: a third workflow that
+	# checks forge out has to be caught, or this recreates the very bug it is
+	# here to stop, one level up.
+	local files=() f
+	for f in "$dir"/*.yml "$dir"/*.yaml; do
+		if [ -f "$f" ]; then files+=("$f"); fi
+	done
+	[ ${#files[@]} -gt 0 ] || die \
+		"no workflow files in $dir" \
+		"  Matched *.yml and *.yaml and found none. A scanner that silently" \
+		"  reads nothing reports success forever, so this counts as a failure."
+
+	local prog scan
+	prog=$(workflow_scan_awk)
+	scan=$(awk "$prog" "${files[@]}") || die \
+		"the workflow scan did not run" \
+		"  awk failed over: ${files[*]}"
+
+	local problems=0 checkouts=0 nfiles=0
+	local kind file line job status rel
+	while IFS=$'\t' read -r kind file line job status; do
+		rel=${file#"$repo_root/"}
+		case $kind in
+		CHECKOUT)
+			checkouts=$((checkouts + 1))
+			case $status in
+			ok) ;;
+			no-ref)
+				problems=$((problems + 1))
+				{
+					printf 'forge-rev: %s:%s: job `%s` checks out wiltaylor/forge WITHOUT the pin\n' "$rel" "$line" "$job"
+					printf '  it floats on forge@main, which is what .forge-rev exists to stop.\n'
+					printf '  add to that checkout step:  ref: ${{ needs.forge-rev.outputs.rev }}\n'
+					printf '  and to the job:             needs: forge-rev\n'
+				} >&2
+				;;
+			no-needs)
+				problems=$((problems + 1))
+				{
+					printf 'forge-rev: %s:%s: job `%s` pins the forge checkout but does not declare `needs: forge-rev`\n' "$rel" "$line" "$job"
+					printf '  the ref expression resolves to an empty string without it, so the\n'
+					printf '  checkout floats on forge@main just the same.\n'
+					printf '  add to the job:  needs: forge-rev\n'
+				} >&2
+				;;
+			*)
+				problems=$((problems + 1))
+				printf 'forge-rev: %s:%s: unrecognised scan status `%s`\n' "$rel" "$line" "$status" >&2
+				;;
+			esac
+			;;
+		FILE)
+			# `line` holds the textual match count, `job` the parsed one.
+			nfiles=$((nfiles + 1))
+			if [ "$line" != "$job" ]; then
+				problems=$((problems + 1))
+				{
+					printf 'forge-rev: %s: %s line(s) name wiltaylor/forge as a `repository:` but the scan understood %s\n' "$rel" "$line" "$job"
+					printf '  the file has been reshaped into something this audit no longer\n'
+					printf '  parses (a flow mapping, an anchor, an unexpected indent). Refusing\n'
+					printf '  to report it clean — teach the scanner in scripts/forge-rev.sh.\n'
+				} >&2
+			fi
+			say "$rel — $job forge checkout(s)"
+			;;
+		esac
+	done <<<"$scan"
+
+	if [ "$checkouts" -eq 0 ]; then
+		problems=$((problems + 1))
+		{
+			printf 'forge-rev: no forge checkout found in any of the %s workflow file(s)\n' "$nfiles"
+			printf '  Either they stopped checking forge out — in which case this audit\n'
+			printf '  and the .forge-rev pin want removing together — or the scan no\n'
+			printf '  longer recognises them. Both need a human.\n'
+		} >&2
+	fi
+
+	[ "$problems" -eq 0 ] || die \
+		"$problems problem(s) above — the forge pin is not enforced across $dir" \
+		"  Every step that checks wiltaylor/forge out has to take its ref from" \
+		"  the .forge-rev pin, or CI silently builds against forge@main again." \
+		"  Background: aciddog-web/CLAUDE.md, 'The forge revision pin'."
+
+	say "ok — $checkouts forge checkout(s) across $nfiles workflow file(s), every one pinned to .forge-rev"
+}
+
 usage() {
 	cat >&2 <<'EOF'
-usage: forge-rev.sh <read|check|sync|bump [rev]>
+usage: forge-rev.sh <read|check|sync|bump [rev]|audit-workflows [dir]>
 
-  read         print the SHA pinned in .forge-rev
-  check        fail if the sibling forge checkout is not at the pin
-  sync         move the sibling forge checkout onto the pin
-  bump [rev]   repoint .forge-rev at a published forge commit (default: main)
+  read                    print the SHA pinned in .forge-rev
+  check                   fail if the sibling forge checkout is not at the pin
+  sync                    move the sibling forge checkout onto the pin
+  bump [rev]              repoint .forge-rev at a published forge commit (default: main)
+  audit-workflows [dir]   fail if any workflow checks forge out without the pin
+                          (default: .github/workflows)
 
-Normally reached as `just forge-check` / `just forge-sync` / `just forge-bump`.
+Normally reached as `just forge-check` / `just forge-sync` / `just forge-bump` /
+`just forge-pin-audit`.
 EOF
 	exit 2
 }
@@ -254,6 +499,10 @@ sync) cmd_sync ;;
 bump)
 	shift
 	cmd_bump "$@"
+	;;
+audit-workflows)
+	shift
+	cmd_audit_workflows "$@"
 	;;
 *) usage ;;
 esac

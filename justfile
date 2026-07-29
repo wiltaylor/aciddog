@@ -32,6 +32,11 @@ main:
 # `link:`, Cargo `path`), so nothing in the dependency graph carries a
 # revision. `.forge-rev` is the single source of truth for which forge commit
 # this tree builds against; CI checks forge out at exactly that SHA.
+#
+# `forge-pin-audit` is what keeps that true as jobs are added: it fails if any
+# workflow checks forge out without taking its ref from the pin. Git cannot see
+# that class of mistake — a new job with an unpinned checkout rebases cleanly
+# past a branch that pinned everything else.
 
 forge_rev_sh := justfile_directory() / "scripts/forge-rev.sh"
 forge_rev_test_sh := justfile_directory() / "scripts/forge-rev.test.sh"
@@ -56,6 +61,11 @@ forge-sync:
 forge-bump rev='main':
 	@{{ forge_rev_sh }} bump {{ rev }}
 
+# Fail if any workflow checks forge out without the .forge-rev pin
+[group('forge')]
+forge-pin-audit:
+	@{{ forge_rev_sh }} audit-workflows
+
 # Test the forge-rev tooling (throwaway local repo, no network)
 [group('forge')]
 forge-rev-test:
@@ -65,8 +75,8 @@ forge-rev-test:
 
 # Run every project's full check gate
 [group('quality')]
-check: forge-rev-test aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-web::check aciddog-cli::check
+check: forge-rev-test forge-pin-audit aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-web::check aciddog-cli::check
 
 # Run every project's tests
 [group('test')]
-test: forge-rev-test aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-web::test aciddog-cli::test
+test: forge-rev-test forge-pin-audit aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-web::test aciddog-cli::test
