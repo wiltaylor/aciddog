@@ -340,7 +340,10 @@ mod tests {
             workspace_for_path(&roots, Path::new("/work/one/repo")),
             Some("inner")
         );
-        assert_eq!(workspace_for_path(&roots, Path::new("/work/other")), Some("outer"));
+        assert_eq!(
+            workspace_for_path(&roots, Path::new("/work/other")),
+            Some("outer")
+        );
     }
 
     fn board(id: &str, workspace: &str, name: &str) -> BoardRow {
