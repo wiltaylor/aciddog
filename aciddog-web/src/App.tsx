@@ -184,10 +184,11 @@ function Dashboard() {
     const ws = activeWorkspace();
     if (ws && !ws.repos.some((r) => r.name === repo)) selectView('workspace');
   });
-  // The active workspace's root as a plain string. Every /api/state refetch
-  // replaces the store wholesale, so `activeWorkspace()` hands out a fresh
-  // proxy each time; memoising the string itself gives value equality, so the
-  // Files sub-page only re-roots when the workspace really changed.
+  // The active workspace's root as a plain string. Keying the Files sub-page
+  // on the root itself gives it value equality, so a background /api/state
+  // refetch can never re-root it — only a real workspace change can. (Don't
+  // key on `activeWorkspace()`: that leans on doRefresh's reconcile() keeping
+  // the proxy identity stable, and a re-root drops the tree and open file.)
   const activeWorkspaceRoot = createMemo(() => activeWorkspace()?.root ?? null);
   const activeTab = createMemo(() => state.tabs.find((t) => t.id === state.activeTabId));
   const workspaceTabs = createMemo(() =>

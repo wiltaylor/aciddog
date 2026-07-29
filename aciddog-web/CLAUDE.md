@@ -261,8 +261,9 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   workspace-scope deploys use the same confinement (`files::resolve`).
   The same component is the sidebar's **Files** subnav entry (above the repo
   entries), rendered by App.tsx as a `.main-body.is-index` sub-page rooted at
-  `Workspace.root` — `keyed` on the root *string* so a `state_changed`
-  refetch's fresh store proxies don't re-root it. Read-only, and the tree
+  `Workspace.root` — `keyed` on the root *string*, whose value equality keeps
+  a background `state_changed` refetch from re-rooting the tree and dropping
+  the open file. Read-only, and the tree
   shows the root as it is on disk (nested repo checkouts and `.tree/`
   worktrees included); repo concepts — checkout selector, branch strip,
   worktree/fetch/pull actions, code review — stay in `RepoView.tsx`.
