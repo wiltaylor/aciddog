@@ -290,20 +290,23 @@ const WORKSPACE_VAR_PREFIX: &str = "ACIDDOG_WS_GIT";
 /// coexist, and a host no repo names is left to the human's and the
 /// system's own ssh config rather than forced onto a workspace key.
 ///
-/// A repo that would land on a hostname another block already claims —
-/// whether it differs in its key, its user or its port — is separated by an
-/// ssh `Host` alias plus a `url.<alias url>.insteadOf` git config rewrite.
-/// Block identity is the hostname alone because that is what ssh matches on
-/// (see [`gitcred::ensure_workspace_ssh_config`]). Aliases appear only on
-/// that collision, so the common one-repo-per-host case keeps literal URLs.
+/// Repos that agree on endpoint *and* key share one block. When a hostname
+/// ends up carrying more than one block, **every** repo on that hostname is
+/// moved to an `aciddog-<ws>-<repo>` alias — see [`ssh_blocks`] for why none
+/// may keep the bare hostname — each with a `url.<alias url>.insteadOf` git
+/// config rewrite. A hostname with a single block keeps its literal name and
+/// needs no rewrite, which is the overwhelmingly common case.
 pub fn workspace_cred_env(
     gitcred_dir: &Path,
     workspace_id: &str,
     repos: &[RepoDef],
 ) -> Vec<(String, String)> {
     let mut https: Vec<(String, String)> = Vec::new();
-    let mut hosts: Vec<gitcred::SshHost> = Vec::new();
-    let mut rewrites: Vec<(String, String)> = Vec::new();
+    // One entry per usable ssh repo, in workspace.wcl order. Blocks can only
+    // be decided once every repo has been seen (a collision late in the list
+    // retroactively aliases the first repo on that host), so this pass only
+    // collects.
+    let mut ssh: Vec<(&RepoDef, SshTarget, PathBuf)> = Vec::new();
     for repo in repos {
         let Some(cred_name) = repo.credential.as_deref() else {
             continue; // no credential = ambient auth, exactly as before
@@ -334,51 +337,11 @@ pub fn workspace_cred_env(
                     tracing::warn!(repo = %repo.name, credential = %cred_name, "ssh credential on a non-ssh url; skipping");
                     continue;
                 };
-                // Identical endpoint AND key => this repo already has a
-                // block. Reuse it, and repeat its rewrite if it is an alias
-                // (its URL still has to reach that alias).
-                if let Some(existing) = hosts.iter().find(|h| {
-                    h.host == target.host
-                        && h.user.as_deref() == target.user.as_deref()
-                        && h.port == target.port
-                        && h.key == cred.secret_path
-                }) {
-                    if let Some(alias) = &existing.alias {
-                        rewrites.push((
-                            format!("url.{}.insteadOf", target.with_host(alias)),
-                            repo.url.clone(),
-                        ));
-                    }
-                    continue;
-                }
-                // Anything else on a hostname we already emitted a block for
-                // needs an alias. Block identity is the HOSTNAME alone,
-                // because that is what an ssh_config `Host` pattern matches:
-                // two blocks of the same name are *merged* by ssh (first
-                // value wins per keyword, except IdentityFile, which is a
-                // list and appends), so a second block differing only in
-                // User or Port would leak that Port onto the first repo and
-                // offer both keys to both. One `Host` block per name is the
-                // invariant; an extra alias in a rare case is the price.
-                let mut alias = None;
-                if hosts.iter().any(|h| h.host == target.host) {
-                    let name = format!("aciddog-{workspace_id}-{}", sanitize_alias(&repo.name));
-                    rewrites.push((
-                        format!("url.{}.insteadOf", target.with_host(&name)),
-                        repo.url.clone(),
-                    ));
-                    alias = Some(name);
-                }
-                hosts.push(gitcred::SshHost {
-                    alias,
-                    user: target.user.clone(),
-                    host: target.host.clone(),
-                    port: target.port,
-                    key: cred.secret_path.clone(),
-                });
+                ssh.push((repo, target, cred.secret_path.clone()));
             }
         }
     }
+    let (hosts, mut rewrites) = ssh_blocks(workspace_id, &ssh);
     // Write the config before emitting anything that depends on it: if the
     // write fails, the rewrites would point at aliases nothing resolves, so
     // they are dropped along with GIT_SSH_COMMAND and the session falls back
@@ -407,6 +370,94 @@ pub fn workspace_cred_env(
         env.push(("GIT_SSH_COMMAND".into(), command));
     }
     env
+}
+
+/// Group the workspace's ssh repos into `Host` blocks, aliasing where a
+/// hostname is contested, and return the blocks plus the URL rewrites that
+/// point each aliased repo at its block.
+///
+/// Repos agreeing on `(user, host, port)` *and* key share one block. Two
+/// rules then decide the block names, and both are about what ssh actually
+/// does with a config file rather than what the file looks like:
+///
+/// 1. A `Host` pattern matches on the **hostname alone**, and ssh *merges*
+///    two blocks sharing a name — first value wins per keyword, except
+///    `IdentityFile`, which is a list and appends. So blocks differing only
+///    in user or port still cannot share a name: the second would drag its
+///    `Port` onto the first repo and offer both keys to both.
+/// 2. When a hostname carries more than one block, **none** of them may keep
+///    the bare hostname — every repo on it is aliased. Leaving one plain
+///    `Host <hostname>` block behind is not enough, because a system config
+///    using `Match final` (Red Hat family ships one: `50-redhat.conf` opens
+///    with `Match final all`, and this project's own container is Fedora)
+///    makes ssh parse the whole configuration a **second** time with
+///    `HostName` already resolved — on that pass `Host <hostname>` matches a
+///    connection that began as an alias and appends its `IdentityFile`. With
+///    nothing named after the real host, the second pass matches nothing and
+///    the isolation holds. A hostname carrying a *single* block is safe: it
+///    merely re-matches itself and ssh dedupes.
+///
+/// So aliases stay confined to genuinely contested hostnames, and the
+/// common one-repo-per-host case keeps its literal name and no rewrite.
+fn ssh_blocks(
+    workspace_id: &str,
+    entries: &[(&RepoDef, SshTarget, PathBuf)],
+) -> (Vec<gitcred::SshHost>, Vec<(String, String)>) {
+    let mut hosts: Vec<gitcred::SshHost> = Vec::new();
+    // Per block: the repo that introduced it (names its alias, so the name
+    // is stable against reordering later repos) and, per entry, its block.
+    let mut owner: Vec<&str> = Vec::new();
+    let mut block_of: Vec<usize> = Vec::new();
+    for (repo, target, key) in entries {
+        let found = hosts.iter().position(|h| {
+            h.host == target.host
+                && h.user.as_deref() == target.user.as_deref()
+                && h.port == target.port
+                && h.key == *key
+        });
+        block_of.push(found.unwrap_or_else(|| {
+            hosts.push(gitcred::SshHost {
+                alias: None,
+                user: target.user.clone(),
+                host: target.host.clone(),
+                port: target.port,
+                key: key.clone(),
+            });
+            owner.push(&repo.name);
+            hosts.len() - 1
+        }));
+    }
+    let contested: Vec<bool> = {
+        let mut per_host: HashMap<&str, usize> = HashMap::new();
+        for h in &hosts {
+            *per_host.entry(h.host.as_str()).or_default() += 1;
+        }
+        hosts
+            .iter()
+            .map(|h| per_host[h.host.as_str()] > 1)
+            .collect()
+    };
+    for (i, host) in hosts.iter_mut().enumerate() {
+        if contested[i] {
+            host.alias = Some(format!(
+                "aciddog-{workspace_id}-{}",
+                sanitize_alias(owner[i])
+            ));
+        }
+    }
+    // Every repo whose block is aliased needs its URL pointed there —
+    // including the one that introduced the block, and including repos that
+    // merely reuse it. Emitted in workspace.wcl order.
+    let mut rewrites = Vec::new();
+    for ((repo, target, _), &block) in entries.iter().zip(&block_of) {
+        if let Some(alias) = &hosts[block].alias {
+            rewrites.push((
+                format!("url.{}.insteadOf", target.with_host(alias)),
+                repo.url.clone(),
+            ));
+        }
+    }
+    (hosts, rewrites)
 }
 
 /// A repo name reduced to what an ssh_config `Host` alias may contain. The
@@ -1430,36 +1481,51 @@ mod tests {
             ],
         );
         let text = std::fs::read_to_string(tmp.path().join("ssh/ws1.config")).unwrap();
+        let key_a = format!("{}", tmp.path().join("key-a/secret").display());
         let key_b = format!("{}", tmp.path().join("key-b/secret").display());
-        // The first key keeps the literal host; the second gets an alias
-        // block pointing back at the real host.
-        assert!(text.contains("\nHost github.com\n  HostName github.com\n"));
+        // github.com is contested, so NOTHING is named after it — the first
+        // repo is aliased too. A block keeping the bare hostname would be
+        // re-matched under a `Match final` system config and would append its
+        // key to the other alias (see gitrepo::ssh_blocks).
+        assert!(!text.contains("\nHost github.com\n"));
+        assert!(text.contains(&format!(
+            "\nHost aciddog-ws1-first\n  HostName github.com\n  User git\n  IdentityFile \"{key_a}\""
+        )));
         assert!(text.contains(&format!(
             "\nHost aciddog-ws1-second\n  HostName github.com\n  User git\n  IdentityFile \"{key_b}\""
         )));
         assert_eq!(text.matches("\nHost ").count(), 3); // 2 blocks + `Host *`
 
         // The rewrites ride in the same GIT_CONFIG_* set the https helpers
-        // would use — that counter is one global slot per process.
-        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "2");
+        // would use — that counter is one global slot per process — and come
+        // in workspace.wcl order, one per repo including the block's owner.
+        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "3");
         assert_eq!(
             get(&env, "GIT_CONFIG_KEY_0").unwrap(),
-            "url.git@aciddog-ws1-second:o/b.git.insteadOf"
+            "url.git@aciddog-ws1-first:o/a.git.insteadOf"
         );
         assert_eq!(
             get(&env, "GIT_CONFIG_VALUE_0").unwrap(),
-            "git@github.com:o/b.git"
+            "git@github.com:o/a.git"
         );
         assert_eq!(
             get(&env, "GIT_CONFIG_KEY_1").unwrap(),
-            "url.git@aciddog-ws1-second:o/c.git.insteadOf"
+            "url.git@aciddog-ws1-second:o/b.git.insteadOf"
         );
         assert_eq!(
             get(&env, "GIT_CONFIG_VALUE_1").unwrap(),
+            "git@github.com:o/b.git"
+        );
+        // The third repo shares the second's block, so it is rewritten onto
+        // that same alias rather than getting a block of its own.
+        assert_eq!(
+            get(&env, "GIT_CONFIG_KEY_2").unwrap(),
+            "url.git@aciddog-ws1-second:o/c.git.insteadOf"
+        );
+        assert_eq!(
+            get(&env, "GIT_CONFIG_VALUE_2").unwrap(),
             "git@github.com:o/c.git"
         );
-        // The unaliased repo is left alone.
-        assert!(env.iter().all(|(_, v)| v != "git@github.com:o/a.git"));
     }
 
     /// An ssh_config `Host` pattern matches on the HOSTNAME alone, and ssh
@@ -1468,7 +1534,9 @@ mod tests {
     /// differs from an existing block only in its port or its user still
     /// needs its own alias: emitting a second `Host <same name>` block would
     /// leak that block's Port onto the first repo and offer both keys to
-    /// both. One `Host` block per name is the invariant these two assert.
+    /// both. And once a hostname is contested, *neither* repo may keep the
+    /// bare name — a `Match final` system config re-matches it against the
+    /// alias' resolved HostName. These assert both halves.
     #[test]
     fn workspace_cred_env_aliases_a_same_host_repo_differing_only_in_port() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1483,27 +1551,36 @@ mod tests {
             ],
         );
         let text = std::fs::read_to_string(tmp.path().join("ssh/ws1.config")).unwrap();
-        // Two blocks with DISTINCT names — never two `Host h.example`.
+        // Two blocks, DISTINCT names, and nothing named after the real host.
         assert_eq!(text.matches("\nHost ").count(), 3); // 2 blocks + `Host *`
-        assert_eq!(text.matches("\nHost h.example\n").count(), 1);
+        assert!(!text.contains("\nHost h.example\n"));
+        assert!(text.contains("\nHost aciddog-ws1-first\n  HostName h.example\n  User git\n"));
         assert!(text.contains(
             "\nHost aciddog-ws1-second\n  HostName h.example\n  User git\n  Port 2222\n"
         ));
         // The scp-style repo's block carries no Port, so it keeps ssh's
         // default 22 rather than being dragged to the other repo's server.
-        let plain = text
+        let first_block = text
             .split("\nHost ")
-            .find(|b| b.starts_with("h.example\n"))
+            .find(|b| b.starts_with("aciddog-ws1-first\n"))
             .unwrap();
-        assert!(!plain.contains("Port"), "{plain}");
-        // Only the aliased repo is rewritten.
-        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "1");
+        assert!(!first_block.contains("Port"), "{first_block}");
+        // Both repos are rewritten, in workspace.wcl order.
+        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "2");
         assert_eq!(
             get(&env, "GIT_CONFIG_KEY_0").unwrap(),
-            "url.ssh://git@aciddog-ws1-second:2222/o/b.git.insteadOf"
+            "url.git@aciddog-ws1-first:o/a.git.insteadOf"
         );
         assert_eq!(
             get(&env, "GIT_CONFIG_VALUE_0").unwrap(),
+            "git@h.example:o/a.git"
+        );
+        assert_eq!(
+            get(&env, "GIT_CONFIG_KEY_1").unwrap(),
+            "url.ssh://git@aciddog-ws1-second:2222/o/b.git.insteadOf"
+        );
+        assert_eq!(
+            get(&env, "GIT_CONFIG_VALUE_1").unwrap(),
             "ssh://git@h.example:2222/o/b.git"
         );
     }
@@ -1522,15 +1599,20 @@ mod tests {
         );
         let text = std::fs::read_to_string(tmp.path().join("ssh/ws1.config")).unwrap();
         assert_eq!(text.matches("\nHost ").count(), 3); // 2 blocks + `Host *`
-        assert_eq!(text.matches("\nHost h.example\n").count(), 1);
-        assert!(text.contains("\nHost h.example\n  HostName h.example\n  User git\n"));
+        assert!(!text.contains("\nHost h.example\n"));
+        assert!(text.contains("\nHost aciddog-ws1-first\n  HostName h.example\n  User git\n"));
         assert!(text.contains("\nHost aciddog-ws1-second\n  HostName h.example\n  User deploy\n"));
+        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "2");
         assert_eq!(
             get(&env, "GIT_CONFIG_KEY_0").unwrap(),
+            "url.git@aciddog-ws1-first:o/a.git.insteadOf"
+        );
+        assert_eq!(
+            get(&env, "GIT_CONFIG_KEY_1").unwrap(),
             "url.deploy@aciddog-ws1-second:o/b.git.insteadOf"
         );
         assert_eq!(
-            get(&env, "GIT_CONFIG_VALUE_0").unwrap(),
+            get(&env, "GIT_CONFIG_VALUE_1").unwrap(),
             "deploy@h.example:o/b.git"
         );
     }
@@ -1551,10 +1633,111 @@ mod tests {
             ],
         );
         let text = std::fs::read_to_string(tmp.path().join("ssh/ws1.config")).unwrap();
-        assert_eq!(text.matches("\nHost github.com\n").count(), 1);
+        assert!(!text.contains("\nHost github.com\n"));
         assert_eq!(text.matches("\nHost ").count(), 3);
+        assert!(text.contains("\nHost aciddog-ws1-first\n  HostName github.com\n"));
         assert!(text.contains("\nHost aciddog-ws1-second\n  HostName github.com\n"));
-        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "1");
+        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "2");
+    }
+
+    /// End to end, on the file `workspace_cred_env` really writes: ask the
+    /// real `ssh` what each repo resolves to. This is the guard that would
+    /// have caught the `Match final` leak — on the Red Hat family (this
+    /// project's own container is Fedora) `/etc/ssh/ssh_config.d/50-redhat.
+    /// conf` opens with `Match final all`, which makes ssh re-parse the whole
+    /// configuration with `HostName` resolved, so a block named after a real
+    /// host matches connections that began at an alias and APPENDS its key.
+    /// The leaked key lands second, so only counting `identityfile` sees it.
+    /// Skips only when `ssh` is absent; a config ssh rejects fails the test.
+    #[test]
+    fn ssh_resolves_each_repo_to_exactly_its_own_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cred(tmp.path(), "key-a", "ssh_key", None, "A\n");
+        write_cred(tmp.path(), "key-b", "ssh_key", None, "B\n");
+        let env = workspace_cred_env(
+            tmp.path(),
+            "ws1",
+            &[
+                // Contested hostname: three blocks, all aliased.
+                repo("first", "git@h.example:o/a.git", Some("key-a")),
+                repo("second", "ssh://git@h.example:2222/o/b.git", Some("key-a")),
+                repo("third", "deploy@h.example:o/c.git", Some("key-b")),
+                // Uncontested: keeps its literal name and no rewrite.
+                repo("solo", "git@solo.example:o/d.git", Some("key-b")),
+            ],
+        );
+        let cfg = tmp.path().join("ssh/ws1.config");
+        assert_eq!(
+            get(&env, "GIT_SSH_COMMAND").unwrap(),
+            format!("ssh -F '{}'", cfg.display())
+        );
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let resolve = |host: &str| -> Option<Vec<String>> {
+            let out = match std::process::Command::new("ssh")
+                .arg("-F")
+                .arg(&cfg)
+                .args(["-G", host])
+                .env("HOME", &home)
+                .stdin(std::process::Stdio::null())
+                .output()
+            {
+                Ok(out) => out,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(e) => panic!("running ssh: {e}"),
+            };
+            assert!(
+                out.status.success(),
+                "ssh rejected the generated config ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Some(
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::to_string)
+                    .collect(),
+            )
+        };
+        let Some(first) = resolve("aciddog-ws1-first") else {
+            return; // no ssh on PATH
+        };
+        let keys = |lines: &[String]| -> Vec<String> {
+            lines
+                .iter()
+                .filter_map(|l| l.strip_prefix("identityfile ").map(str::to_string))
+                .collect()
+        };
+        let field = |lines: &[String], k: &str| {
+            lines
+                .iter()
+                .find_map(|l| l.strip_prefix(&format!("{k} ")).map(str::to_string))
+        };
+        let key_a = tmp.path().join("key-a/secret").display().to_string();
+        let key_b = tmp.path().join("key-b/secret").display().to_string();
+
+        // Every repo gets EXACTLY its own key — never a second one appended.
+        assert_eq!(keys(&first), vec![key_a.clone()], "{first:?}");
+        assert_eq!(field(&first, "hostname").as_deref(), Some("h.example"));
+        assert_eq!(field(&first, "port").as_deref(), Some("22"));
+
+        let second = resolve("aciddog-ws1-second").unwrap();
+        assert_eq!(keys(&second), vec![key_a.clone()], "{second:?}");
+        assert_eq!(field(&second, "port").as_deref(), Some("2222"));
+
+        let third = resolve("aciddog-ws1-third").unwrap();
+        assert_eq!(keys(&third), vec![key_b.clone()], "{third:?}");
+        assert_eq!(field(&third, "user").as_deref(), Some("deploy"));
+
+        // The uncontested host keeps its literal name and is equally isolated
+        // (its block simply re-matches itself on the second pass; ssh dedupes).
+        let solo = resolve("solo.example").unwrap();
+        assert_eq!(keys(&solo), vec![key_b], "{solo:?}");
+
+        // And nothing is named after the contested host at all, so the second
+        // pass has nothing to re-match.
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(!text.contains("\nHost h.example\n"));
     }
 
     #[test]
@@ -1572,18 +1755,23 @@ mod tests {
                 repo("second", "git@github.com:o/b.git", Some("key-b")),
             ],
         );
-        // One set: two helper entries for the https repo, then the rewrite.
+        // One set: two helper entries for the https repo, then both rewrites
+        // (github.com is contested, so both ssh repos are aliased).
         assert_eq!(
             env.iter().filter(|(k, _)| k == "GIT_CONFIG_COUNT").count(),
             1
         );
-        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "3");
+        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "4");
         assert_eq!(
             get(&env, "GIT_CONFIG_KEY_0").unwrap(),
             "credential.https://github.com/you/web.git.helper"
         );
         assert_eq!(
             get(&env, "GIT_CONFIG_KEY_2").unwrap(),
+            "url.git@aciddog-ws1-first:o/a.git.insteadOf"
+        );
+        assert_eq!(
+            get(&env, "GIT_CONFIG_KEY_3").unwrap(),
             "url.git@aciddog-ws1-second:o/b.git.insteadOf"
         );
         assert_eq!(get(&env, "ACIDDOG_WS_GIT_PASS_0").unwrap(), "tok-123");

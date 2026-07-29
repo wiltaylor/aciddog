@@ -301,9 +301,17 @@ fn ssh_value_ok(s: &str) -> bool {
 /// block**, because a bare `Include` after a `Host` block is scoped to that
 /// block and skipped for every other host. A missing include target is not
 /// an error.
-/// (Accepted wart: `IdentityFile` is a list keyword, so a user block for one
-/// of our hosts appends its key *after* ours — ours is offered first and
-/// theirs is only a fallback. OpenSSH cannot reset the list.)
+///
+/// Accepted wart: `IdentityFile` is a list keyword, so an *included* block
+/// matching one of our hosts appends its key *after* ours — ours is offered
+/// first and theirs is only a fallback, and OpenSSH cannot reset the list.
+/// That is why the includes cannot be assumed inert: on a system config
+/// using `Match final` (the Red Hat family ships one) ssh re-parses the
+/// whole file with `HostName` resolved, so a block named after a real host
+/// can match a connection that began at an alias. `gitrepo::ssh_blocks`
+/// keeps our own blocks out of that reach by aliasing *every* repo on a
+/// contested hostname; only the user's and the system's own blocks can
+/// still append.
 pub fn ensure_workspace_ssh_config(
     base: &Path,
     workspace_id: &str,
@@ -753,11 +761,15 @@ mod tests {
         )
         .unwrap();
 
-        // The alias carries a non-default Port, so this also guards the
-        // regression where a second block on the SAME `Host` name leaked its
-        // Port onto the first repo (ssh merges same-named blocks).
+        // The shape `gitrepo::ssh_blocks` actually emits: an uncontested host
+        // keeps its literal name, and a contested one has EVERY repo aliased
+        // — nothing is named `github.com`. The second alias carries a
+        // non-default Port, so this also guards the regression where a block
+        // sharing a `Host` name leaked its Port onto the other repo.
+        let mut first = ssh_host(Some("aciddog-ws1-first"), Some("git"), "github.com", None);
+        first.key = PathBuf::from("/keys/first");
         let mut second = ssh_host(
-            Some("aciddog-ws1-internal"),
+            Some("aciddog-ws1-second"),
             Some("git"),
             "github.com",
             Some(2222),
@@ -767,7 +779,7 @@ mod tests {
             &base,
             "ws1",
             &[
-                ssh_host(None, Some("git"), "github.com", None),
+                first,
                 ssh_host(None, Some("git"), "gitlab.internal", None),
                 second,
             ],
@@ -802,7 +814,7 @@ mod tests {
                     .collect(),
             )
         };
-        let Some(github) = resolve("github.com") else {
+        let Some(gitlab) = resolve("gitlab.internal") else {
             return; // no ssh on PATH — §9 covers this manually
         };
         let first = |lines: &[String], key: &str| {
@@ -810,40 +822,39 @@ mod tests {
                 .iter()
                 .find_map(|l| l.strip_prefix(&format!("{key} ")).map(str::to_string))
         };
-
-        // Each host resolves its OWN key — the bug this replaces resolved the
-        // first workspace key for every host.
-        assert_eq!(
-            first(&github, "identityfile").as_deref(),
-            Some("/keys/github.com")
-        );
-        // ...and ONLY its own: `IdentityFile` is a list keyword, so a second
-        // block sharing this block's name would append its key here instead
-        // of standing alone.
-        assert_eq!(
-            github
+        // `IdentityFile` is a LIST keyword, so "which key" is not enough —
+        // an extra block reaching this host would APPEND rather than replace,
+        // and the first entry would still look right. Count as well as read.
+        let keys = |lines: &[String]| -> Vec<String> {
+            lines
                 .iter()
-                .filter(|l| l.starts_with("identityfile "))
-                .count(),
-            1,
-            "{github:?}"
-        );
-        // The alias' Port must not leak onto the plain block — the two are
-        // separate `Host` names precisely so this stays the default.
-        assert_eq!(first(&github, "port").as_deref(), Some("22"));
-        let gitlab = resolve("gitlab.internal").unwrap();
+                .filter_map(|l| l.strip_prefix("identityfile ").map(str::to_string))
+                .collect()
+        };
+
+        // Each host resolves its OWN key, and ONLY its own — the bug this
+        // replaces resolved the first workspace key for every host.
+        assert_eq!(keys(&gitlab), vec!["/keys/gitlab.internal"]);
+        // Both aliases on the contested host stay isolated. This is the
+        // assertion that catches a `Match final` system config re-matching a
+        // block named after the real host against an alias' resolved
+        // HostName: the leaked key lands SECOND, so only the count sees it.
+        let first_alias = resolve("aciddog-ws1-first").unwrap();
         assert_eq!(
-            first(&gitlab, "identityfile").as_deref(),
-            Some("/keys/gitlab.internal")
+            first(&first_alias, "hostname").as_deref(),
+            Some("github.com")
         );
-        // The alias: same real host, its own key and its own port.
-        let alias = resolve("aciddog-ws1-internal").unwrap();
-        assert_eq!(first(&alias, "hostname").as_deref(), Some("github.com"));
+        assert_eq!(keys(&first_alias), vec!["/keys/first"]);
+        // ...and its port stays the default, i.e. the other alias' Port 2222
+        // did not bleed across.
+        assert_eq!(first(&first_alias, "port").as_deref(), Some("22"));
+        let second_alias = resolve("aciddog-ws1-second").unwrap();
         assert_eq!(
-            first(&alias, "identityfile").as_deref(),
-            Some("/keys/second")
+            first(&second_alias, "hostname").as_deref(),
+            Some("github.com")
         );
-        assert_eq!(first(&alias, "port").as_deref(), Some("2222"));
+        assert_eq!(keys(&second_alias), vec!["/keys/second"]);
+        assert_eq!(first(&second_alias, "port").as_deref(), Some("2222"));
 
         // A host no repo names falls through to the human's own config (the
         // `Host *` + `Include` block) and is NOT forced onto a workspace key.

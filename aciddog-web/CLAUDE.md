@@ -396,16 +396,29 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   system one is where crypto-policies and GSSAPI settings live. Block
   identity is the **hostname alone**, because that is what an ssh_config
   `Host` pattern matches and ssh *merges* two same-named blocks (first value
-  wins per keyword, except `IdentityFile`, which is a list and appends). So
-  any repo landing on a hostname another block already claims — different
-  key, user *or* port — is split off with a `Host aciddog-<ws>-<repo>` alias
-  plus a `url.<alias url>.insteadOf` rewrite riding in the same
-  `GIT_CONFIG_*` set; aliases appear only on that collision, so the common
-  case keeps literal URLs. Regenerated on every env
+  wins per keyword, except `IdentityFile`, which is a list and appends). Repos
+  agreeing on `(user, host, port)` *and* key share a block; when a hostname
+  ends up carrying more than one, **every** repo on it moves to a
+  `Host aciddog-<ws>-<repo>` alias with a `url.<alias url>.insteadOf` rewrite
+  riding in the same `GIT_CONFIG_*` set. Leaving one block on the bare
+  hostname is *not* safe: a system config using `Match final` (the Red Hat
+  family ships one, and this project's own container is Fedora) makes ssh
+  parse the whole file a **second** time with `HostName` resolved, so that
+  block re-matches a connection that began at an alias and appends its key —
+  key isolation silently lost, own key first so auth still succeeds and
+  nothing looks wrong. With nothing named after the real host the second pass
+  matches nothing; a hostname with a *single* block is fine, since it merely
+  re-matches itself and ssh dedupes. Aliases are therefore confined to
+  genuinely contested hostnames — the common one-repo-per-host case keeps its
+  literal name and no rewrite (`gitrepo::ssh_blocks` owns all of this).
+  Regenerated on every env
   build, so the file always matches the env pointing at it — nothing else
   reads it. Credentials are fixed at spawn: a
   rotated credential reaches a session on its next spawn. Repos an agent
-  clones itself, and repos with no `credential`, keep ambient auth.
+  clones itself, and repos with no `credential`, keep ambient auth — on an
+  uncontested host such a clone still picks up that host's block, but on a
+  contested one nothing is named after the real host, so it falls through to
+  ambient auth rather than silently getting one of the two keys.
   Branch review diffs live in files.rs: `/api/git/branch_status` +
   `/api/git/branch_diff` (working tree vs merge-base with the default branch,
   untracked included). Headless agent spawns take `repo`/`worktree`/
