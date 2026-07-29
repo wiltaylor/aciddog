@@ -4942,6 +4942,26 @@ body.pane-dragging .pane-frame-head {
   padding: 8px 9px;
 }
 
+/* Settings → Update: the preflight report and the live run log.
+   Deliberately not `.test-run-log`: that one is a flex child of the tests
+   page and carries its margins, where these two sit inside a padded Card. A
+   self-update run is a multi-minute cargo build, so the height is capped and
+   the box scrolls — unbounded, one run would push the History card off the
+   screen. UpdatePanel keeps the view pinned to the bottom while it is already
+   there, which is what makes a capped box readable live. */
+.update-log {
+  max-height: 320px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--fg-2);
+  background: var(--bg-1);
+  font: 10px/1.5 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* Packages: promote-upstream modal (reuses the taskman modal shell). */
 .pkg-promote-files {
   display: flex;

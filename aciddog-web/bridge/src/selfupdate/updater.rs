@@ -419,6 +419,20 @@ async fn wait_health(port: u16, timeout_secs: u64) -> bool {
 
 /* ---------------------------------- swap --------------------------------- */
 
+/// The reference of the candidate the updater currently has staged.
+///
+/// The field is `image_ref`, which is what `aciddog-updater`'s `Staged`
+/// serialises (it carries no serde rename) and what every other consumer
+/// already reads — the CLI, `types.ts` and the Update panel. Reading `ref`
+/// here instead silently produced `to_ref: None` on the *primary* Phase 2
+/// path — stage a candidate, then swap onto it with no explicit reference —
+/// so the audit mail said `image: <old> -> (unknown)` and the run history
+/// showed no target at all. The explicit-reference path was unaffected, which
+/// is exactly why it went unnoticed.
+fn staged_image_ref(status: &Value) -> Option<String> {
+    status["staged"]["image_ref"].as_str().map(str::to_owned)
+}
+
 /// Drain, then swap. The response is 202 and this container stops existing
 /// shortly afterwards; the run is finished by the bridge that boots in its
 /// place (see [`confirm_on_boot`]).
@@ -453,9 +467,7 @@ pub async fn start_swap(
 
     let run = state.updates.begin(UpdateKind::Image, false, actor)?;
     let from_ref = status["pin"].as_str().map(str::to_owned);
-    let to_ref = image_ref
-        .clone()
-        .or_else(|| status["staged"]["ref"].as_str().map(str::to_owned));
+    let to_ref = image_ref.clone().or_else(|| staged_image_ref(&status));
     state.updates.set_details(&run.id, |run| {
         run.from_ref = from_ref.clone();
         run.to_ref = to_ref.clone();
@@ -783,6 +795,39 @@ mod tests {
         // Neither knowable: say so rather than guessing an outcome.
         assert_eq!(settled_outcome(Some("old"), "").0, "error");
         assert_eq!(settled_outcome(None, "new").0, "error");
+    }
+
+    /// The swap path has to name the image it is swapping to, or the audit
+    /// trail the ticket asks for loses the one fact that matters. This asserts
+    /// the exact key `aciddog-updater` puts on the wire — see
+    /// `aciddog-updater/src/state.rs`, whose own test pins the same name from
+    /// the other side, so a rename cannot pass both.
+    #[test]
+    fn the_staged_candidate_is_read_by_the_name_the_updater_sends() {
+        // A status payload shaped the way the sidecar serialises it.
+        let status = json!({
+            "pin": "old",
+            "staged": {
+                "image_ref": "ghcr.io/wiltaylor/aciddog-web:abc1234",
+                "repository": "ghcr.io/wiltaylor/aciddog-web",
+                "pin": "abc1234",
+                "preflight_ok": true,
+            },
+        });
+        assert_eq!(
+            staged_image_ref(&status).as_deref(),
+            Some("ghcr.io/wiltaylor/aciddog-web:abc1234")
+        );
+
+        // `ref` is the name this used to read, and nothing has ever sent it.
+        // Accepting it again would hide the same bug behind a passing test.
+        let wrong = json!({ "staged": { "ref": "ghcr.io/wiltaylor/aciddog-web:abc1234" } });
+        assert_eq!(staged_image_ref(&wrong), None);
+
+        // Nothing staged is not an error here — the caller has already
+        // decided whether that is allowed.
+        assert_eq!(staged_image_ref(&json!({ "staged": Value::Null })), None);
+        assert_eq!(staged_image_ref(&json!({})), None);
     }
 
     #[test]

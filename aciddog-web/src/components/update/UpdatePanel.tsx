@@ -1,4 +1,4 @@
-import { createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { createEffect, createSignal, For, on, onCleanup, onMount, Show } from 'solid-js';
 import { CircleCheck, History, PackageCheck, RefreshCw, Undo2, Upload } from 'lucide-solid';
 
 import { Badge, Button, Card, Input } from '@forge/ui';
@@ -60,6 +60,22 @@ export default function UpdatePanel(props: {
   const [followed, setFollowed] = createSignal<string | null>(null);
 
   let timer: ReturnType<typeof setTimeout> | undefined;
+
+  // The log box is height-capped, so it has to follow the tail on its own or a
+  // ten-minute build would show its first twenty lines forever. Same rule as
+  // the tests page: follow while the reader is already at the bottom, and stop
+  // the moment they scroll up to read something.
+  let logEl: HTMLPreElement | undefined;
+  let pinned = true;
+  const onLogScroll = () => {
+    if (!logEl) return;
+    pinned = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 24;
+  };
+  createEffect(
+    on(log, () => {
+      if (logEl && pinned) logEl.scrollTop = logEl.scrollHeight;
+    }),
+  );
 
   const active = () => status()?.active ?? null;
   const source = () => status()?.source;
@@ -353,7 +369,7 @@ export default function UpdatePanel(props: {
           </table>
 
           <Show when={staged()?.preflight_report}>
-            <pre class="test-log">{staged()?.preflight_report}</pre>
+            <pre class="update-log">{staged()?.preflight_report}</pre>
           </Show>
 
           <div class="plug-actions" style={{ 'margin-top': '0.75rem' }}>
@@ -434,7 +450,9 @@ export default function UpdatePanel(props: {
 
       <Show when={followed()}>
         <Card title={`Run ${followed()}`}>
-          <pre class="test-log">{log() || 'waiting for output…'}</pre>
+          <pre class="update-log" ref={logEl} onScroll={onLogScroll}>
+            {log() || 'waiting for output…'}
+          </pre>
         </Card>
       </Show>
 

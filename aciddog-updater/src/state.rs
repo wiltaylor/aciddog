@@ -130,6 +130,32 @@ pub fn save(dir: &Path, state: &State) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// `Staged` is a wire type: the bridge reads it out of `status` to record
+    /// which image a swap is heading for, and the CLI and the web UI render it.
+    /// None of them can see this struct, so a field rename here is a silent
+    /// break on all three — it already cost the swap path its audit trail once.
+    /// The bridge pins the same name from its side
+    /// (`selfupdate::updater::tests::the_staged_candidate_is_read_by_the_name_the_updater_sends`).
+    #[test]
+    fn the_staged_record_keeps_the_field_names_its_consumers_read() {
+        let staged = Staged {
+            image_ref: "ghcr.io/wiltaylor/aciddog-web:abc1234".into(),
+            repository: "ghcr.io/wiltaylor/aciddog-web".into(),
+            pin: "abc1234".into(),
+            digest: None,
+            preflight_ok: true,
+            preflight_report: "PASS bridge answers /api/health".into(),
+            staged_at: 1,
+            actor: "user".into(),
+        };
+        let wire = serde_json::to_value(&staged).unwrap();
+        assert_eq!(wire["image_ref"], "ghcr.io/wiltaylor/aciddog-web:abc1234");
+        assert_eq!(wire["preflight_ok"], true);
+        assert_eq!(wire["pin"], "abc1234");
+        // The bridge once looked for `ref`, and nothing ever sent it.
+        assert!(wire.get("ref").is_none());
+    }
+
     #[test]
     fn a_pending_swap_survives_a_restart() {
         let temp = tempfile::tempdir().unwrap();
