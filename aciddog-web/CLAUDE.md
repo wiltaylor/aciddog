@@ -529,6 +529,16 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   editor, repos and agent-definition CRUD; `WorkspaceAgents.tsx` keeps
   instance spawn/attach/stop. Mutations POST through `client.ts` task
   helpers; the bridge stamps `from`/`author` = `user` on mail/worklog writes.
+  The topbar **notification bell** (`components/NotificationBell.tsx`) derives
+  its entries live from that same store — unread user mail, blocked/error
+  agents, cards asking questions or assigned to the user — so there is no
+  server-side "read" state to clear for most of them. Its `×`/Clear all
+  therefore hide locally, by entry key, in `state/notifDismiss.ts`
+  (localStorage, capped); a key is dropped again once its condition stops
+  holding, so the same condition recurring notifies afresh, and a key whose
+  subject isn't currently loaded is kept rather than judged (that is what
+  makes a dismissal survive a reload or a board switch). Mail is the
+  exception: dismissing it also `ackUser`s, so the sidebar badge agrees.
 - **Workspace test runner** (sidebar → Tests): long-running suites (e2e/UI
   runs) not tied to a task, declared as `test "<name>" { command repo? dir?
   timeout? env? }` blocks in

@@ -1,8 +1,9 @@
-import { createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { createEffect, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import type { Component } from 'solid-js';
-import { AlertTriangle, Bell, CircleHelp, Mail, OctagonX, UserRound } from 'lucide-solid';
+import { AlertTriangle, Bell, CircleHelp, Mail, OctagonX, UserRound, X } from 'lucide-solid';
 
 import type { TaskItem } from '../api/types';
+import { addDismissed, loadDismissed, pruneDismissed, saveDismissed } from '../state/notifDismiss';
 import { doneColumnId, taskman, unansweredQuestions } from '../state/taskman';
 
 // Everything currently waiting on the user, one entry per item:
@@ -17,6 +18,9 @@ interface Entry {
   title: string;
   detail?: string;
   go: () => void;
+  // Mail has a real server-side ack, so hiding it locally alone would leave
+  // the sidebar Mail badge disagreeing with the bell.
+  mailId?: string;
 }
 
 export default function NotificationBell(props: {
@@ -77,7 +81,10 @@ export default function NotificationBell(props: {
     return null;
   };
 
-  const entries = (): Entry[] => {
+  // Every entry the bell has to say something about, dismissed or not. The
+  // dismissal bookkeeping below reads this, not the filtered list: an entry
+  // that is still here is a condition that still holds.
+  const rawEntries = (): Entry[] => {
     const out: Entry[] = [];
     // Agents stuck in blocked/error, most urgent first.
     for (const a of state.allAgents) {
@@ -109,9 +116,54 @@ export default function NotificationBell(props: {
         title: `Mail from ${agentName(m.from)}`,
         detail: snippet(m.body),
         go: () => props.onOpenMail(ws),
+        mailId: m.id,
       });
     }
     return out;
+  };
+
+  const [dismissed, setDismissed] = createSignal(loadDismissed());
+
+  // Can we currently see what an entry key is about? Only then does its
+  // absence from the live set mean the condition has passed — otherwise the
+  // subject just isn't loaded (first render after a reload) or isn't in view
+  // (a card on another board), and the dismissal must be left alone.
+  const observable = (key: string): boolean => {
+    if (key.startsWith('agent-')) return state.allAgents.some((a) => a.id === key.slice(6));
+    if (key.startsWith('mail-')) return state.userInbox.some((m) => m.id === key.slice(5));
+    // task-q- / task-b- / task-u-
+    if (key.startsWith('task-')) return state.tasks.some((t) => t.id === key.slice(7));
+    return false;
+  };
+
+  // Let a resolved condition notify again if it comes back, and keep the
+  // stored set from growing without bound.
+  createEffect(() => {
+    const live = new Set(rawEntries().map((e) => e.key));
+    const kept = pruneDismissed(dismissed(), live, observable);
+    if (kept.length !== dismissed().length) {
+      setDismissed(kept);
+      saveDismissed(kept);
+    }
+  });
+
+  const hide = (entries: Entry[]) => {
+    if (entries.length === 0) return;
+    const next = addDismissed(
+      dismissed(),
+      entries.map((e) => e.key),
+    );
+    setDismissed(next);
+    saveDismissed(next);
+    // Local-only for agents and cards: dismissing must never stop an agent
+    // (finished tickets reap their own instances) or touch a card.
+    const mail = entries.map((e) => e.mailId).filter((id): id is string => !!id);
+    if (mail.length > 0) void taskman.ackUser(mail);
+  };
+
+  const entries = (): Entry[] => {
+    const hidden = new Set(dismissed());
+    return rawEntries().filter((e) => !hidden.has(e.key));
   };
   const count = () => entries().length;
 
@@ -133,6 +185,11 @@ export default function NotificationBell(props: {
         <div class="notif-panel">
           <div class="notif-head">
             <span class="eyebrow">Notifications</span>
+            <Show when={count() > 0}>
+              <button class="notif-clear" onClick={() => hide(entries())}>
+                Clear all
+              </button>
+            </Show>
           </div>
           <Show
             when={count() > 0}
@@ -140,23 +197,38 @@ export default function NotificationBell(props: {
           >
             <For each={entries()}>
               {(entry) => (
-                <button
-                  class="notif-entry"
-                  onClick={() => {
-                    setOpen(false);
-                    entry.go();
-                  }}
-                >
-                  <span class={`notif-icon is-${entry.tone}`}>
-                    <entry.icon size={14} strokeWidth={1.5} />
-                  </span>
-                  <span class="notif-text">
-                    <span class="notif-title">{entry.title}</span>
-                    <Show when={entry.detail}>
-                      <span class="notif-detail">{entry.detail}</span>
-                    </Show>
-                  </span>
-                </button>
+                <div class="notif-entry">
+                  <button
+                    class="notif-go"
+                    onClick={() => {
+                      setOpen(false);
+                      entry.go();
+                    }}
+                  >
+                    <span class={`notif-icon is-${entry.tone}`}>
+                      <entry.icon size={14} strokeWidth={1.5} />
+                    </span>
+                    <span class="notif-text">
+                      <span class="notif-title">{entry.title}</span>
+                      <Show when={entry.detail}>
+                        <span class="notif-detail">{entry.detail}</span>
+                      </Show>
+                    </span>
+                  </button>
+                  <button
+                    class="notif-x"
+                    title="Dismiss"
+                    aria-label={`Dismiss: ${entry.title}`}
+                    onClick={(e) => {
+                      // Never navigate — the row's own button is the only
+                      // thing that opens where the interaction happens.
+                      e.stopPropagation();
+                      hide([entry]);
+                    }}
+                  >
+                    <X size={12} strokeWidth={1.5} />
+                  </button>
+                </div>
               )}
             </For>
           </Show>
