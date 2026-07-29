@@ -74,6 +74,15 @@ body {
 .chat-box.is-reasoning header { border-bottom: 0; }
 .chat-box.is-reasoning pre { color: var(--fg-3); font-style: italic; border-top: 1px dashed var(--border); }
 .chat-note { align-self: center; color: var(--fg-3); font: 10px var(--font-mono); text-transform: uppercase; }
+/* Chat-log archive embedded in workspace settings: the full two-pane browser
+   needs a bounded height inside the scrolling settings page. */
+.ws-chatlogs-embed {
+  height: min(480px, 60vh);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
 @media (max-width: 720px) { .chatlogs-page { grid-template-columns: 1fr; overflow-y: auto; } .chatlogs-index { max-height: 34vh; border-right: 0; border-bottom: 1px solid var(--border); } .chatlogs-detail { min-height: 60vh; } .chatlog-event { grid-template-columns: 18px 74px minmax(0, 1fr); } }
 
 /* ----- tests (workspace test runner) ------------------------------------ */
@@ -1533,6 +1542,10 @@ body.pane-dragging .pane-frame-head {
   padding-top: var(--sp-2);
 }
 .remote-machine-row span { flex: 1; }
+/* Status badges in machine rows must not stretch like the info spans do. */
+.remote-machine-row .fbadge {
+  flex: 0 0 auto;
+}
 .remote-pair-code { display: flex; gap: var(--sp-2); align-items: flex-start; }
 .remote-pair-code code { flex: 1; overflow-wrap: anywhere; padding: var(--sp-2); background: var(--bg-0); border-radius: var(--r-sm); }
 .remote-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-3); }
