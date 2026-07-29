@@ -228,6 +228,112 @@ body {
   color: var(--fg-2);
 }
 
+/* Topbar notification bell: badge count on the button, dropdown panel of
+   everything currently waiting on the user (mail, blocked agents, cards). */
+.notif-bell {
+  position: relative;
+  display: inline-flex;
+}
+.notif-bell .ftopbar-icon-btn {
+  position: relative;
+}
+.notif-bell .ftopbar-icon-btn.is-active {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.notif-count {
+  position: absolute;
+  top: 1px;
+  right: 0;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+}
+.notif-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 70;
+  width: 320px;
+  max-height: 60vh;
+  overflow-y: auto;
+  background: var(--bg-1);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--r-lg, 8px);
+}
+.notif-head {
+  position: sticky;
+  top: 0;
+  padding: 8px 12px 6px;
+  background: var(--bg-1);
+  border-bottom: 1px solid var(--border);
+}
+.notif-empty {
+  padding: 16px 12px;
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.notif-entry {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle, var(--border));
+  background: transparent;
+  color: var(--fg-1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.notif-entry:last-child {
+  border-bottom: 0;
+}
+.notif-entry:hover {
+  background: var(--bg-2);
+  color: var(--fg-0);
+}
+.notif-icon {
+  flex: 0 0 auto;
+  display: inline-flex;
+  margin-top: 1px;
+}
+.notif-icon.is-info {
+  color: var(--info-fg);
+}
+.notif-icon.is-warning {
+  color: var(--warning-fg);
+}
+.notif-icon.is-danger {
+  color: var(--danger-fg);
+}
+.notif-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.notif-title {
+  font-size: 12px;
+}
+.notif-detail {
+  font-size: 11px;
+  color: var(--fg-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ----- inline rename ---------------------------------------------------- */
 .inline-edit-input {
   font: inherit;
