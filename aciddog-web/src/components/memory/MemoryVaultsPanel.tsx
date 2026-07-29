@@ -1,11 +1,13 @@
 import { createSignal, For, onMount } from 'solid-js';
-import { Brain, Plus, Trash2 } from 'lucide-solid';
+import { Brain, Network, Plus, Trash2 } from 'lucide-solid';
 import { Badge, Button, Input } from '@forge/ui';
 import { createMemoryVault, deleteMemoryVault, memoryVaults } from '../../api/client';
 import type { MemoryVault } from '../../api/types';
 
 export default function MemoryVaultsPanel(props: {
   notify: (tone: 'success' | 'danger', text: string) => void;
+  /** Open a vault in the graph viewer (an App-level overlay above Settings). */
+  onOpenVault?: (vault: MemoryVault) => void;
 }) {
   const [vaults, setVaults] = createSignal<MemoryVault[]>([]);
   const [name, setName] = createSignal('');
@@ -59,6 +61,9 @@ export default function MemoryVaultsPanel(props: {
               <Brain size={14} />
               <strong>{v.name}</strong>
               <Badge tone="neutral">global</Badge>
+              <Button size="sm" variant="ghost" onClick={() => props.onOpenVault?.(v)}>
+                <Network size={13} /> Open
+              </Button>
               <Button size="sm" variant="ghost" onClick={() => void remove(v)}>
                 <Trash2 size={13} /> Delete
               </Button>

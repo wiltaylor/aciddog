@@ -8,6 +8,10 @@ import { createClient } from '@forge/client';
 
 import type {
   AgentDef,
+  MemoryGraph,
+  MemoryLink,
+  MemoryNode,
+  MemorySearchHit,
   MemoryVault,
   OverviewSnapshot,
   AvailablePackage,
@@ -240,6 +244,58 @@ export const deleteMemoryVault = (
     scope,
     ...(workspaceId ? { workspace_id: workspaceId } : {}),
   });
+
+// --- vault contents (the graph viewer) ------------------------------------
+// Every route names its vault by scoped selector (`global/<name>` or
+// `workspace/<name>`) plus, for the workspace scope, the workspace it belongs
+// to — two workspaces may hold same-named vaults and the bridge refuses to
+// guess. `VaultTarget` is that pair, carried around by the viewer.
+export interface VaultTarget {
+  vault: string;
+  workspaceId?: string;
+}
+const vaultParams = (target: VaultTarget) => ({
+  vault: target.vault,
+  ...(target.workspaceId ? { workspace_id: target.workspaceId } : {}),
+});
+
+export const memoryGraph = (target: VaultTarget) =>
+  apiGet<MemoryGraph>('/api/memory/graph', vaultParams(target));
+
+export const memoryNode = (target: VaultTarget, name: string) =>
+  apiGet<MemoryNode>('/api/memory/node', { ...vaultParams(target), name });
+
+// Create-or-update. `newName` renames; omit it to leave the name alone.
+export const saveMemoryNode = (
+  target: VaultTarget,
+  name: string,
+  content: string,
+  newName?: string,
+) =>
+  post<{ node: MemoryNode; created: boolean }>('/api/memory/node/save', {
+    ...vaultParams(target),
+    name,
+    content,
+    ...(newName && newName !== name ? { new_name: newName } : {}),
+  });
+
+// Deleting a node takes its links with it (the vault schema cascades).
+export const deleteMemoryNode = (target: VaultTarget, name: string) =>
+  post<{ removed: boolean }>('/api/memory/node/delete', { ...vaultParams(target), name });
+
+export const addMemoryLink = (target: VaultTarget, link: MemoryLink) =>
+  post<MemoryLink>('/api/memory/link/add', { ...vaultParams(target), ...link });
+
+export const deleteMemoryLink = (target: VaultTarget, link: MemoryLink) =>
+  post<{ removed: boolean }>('/api/memory/link/delete', { ...vaultParams(target), ...link });
+
+// The daemon's hybrid search (lexical FTS5 + local vectors) over one vault.
+export const searchMemory = (target: VaultTarget, q: string, limit = 20) =>
+  apiGet<{ results: MemorySearchHit[] }>('/api/memory/search', {
+    ...vaultParams(target),
+    q,
+    limit: String(limit),
+  }).then((r) => r.results);
 
 export const deleteAgentDef = (workspaceId: string, name: string) =>
   post<{ defs: AgentDef[] }>('/api/workspace/agent_def/delete', {

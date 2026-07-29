@@ -21,6 +21,7 @@ import GitCredentialsPanel from './gitcred/GitCredentialsPanel';
 import TaskDefaultsPanel from './taskman/TaskDefaultsPanel';
 import MemoryVaultsPanel from './memory/MemoryVaultsPanel';
 import RemoteControlPanel from './remote/RemoteControlPanel';
+import type { MemoryVault } from '../api/types';
 
 type Session = ReturnType<typeof createSessionStore>;
 
@@ -42,6 +43,9 @@ export default function Settings(props: {
   session: Session;
   onClose: () => void;
   initialPage?: SettingsPage;
+  /** Raised by the Global vaults panel; App.tsx renders the graph viewer as a
+   *  sibling layer ABOVE this overlay, so closing it lands back here. */
+  onOpenVault?: (vault: MemoryVault) => void;
 }) {
   const [page, setPage] = createSignal<SettingsPage>(props.initialPage ?? 'packages');
   const { notify, toast } = createToast();
@@ -127,7 +131,7 @@ export default function Settings(props: {
             <TaskDefaultsPanel notify={notify} />
           </Show>
           <Show when={page() === 'memory'}>
-            <MemoryVaultsPanel notify={notify} />
+            <MemoryVaultsPanel notify={notify} onOpenVault={props.onOpenVault} />
           </Show>
           <Show when={page() === 'remote'}>
             <RemoteControlPanel notify={notify} />

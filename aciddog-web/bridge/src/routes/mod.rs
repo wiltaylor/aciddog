@@ -204,6 +204,15 @@ pub fn router(state: AppState) -> Router {
             "/api/memory/vault/delete",
             post(vaults::memory_vault_delete),
         )
+        // Vault contents, for the graph viewer (Settings → Global vaults and
+        // Workspace Settings → Vaults). Installation-wide in policy.rs.
+        .route("/api/memory/graph", get(vaults::memory_graph))
+        .route("/api/memory/node", get(vaults::memory_node))
+        .route("/api/memory/node/save", post(vaults::memory_node_save))
+        .route("/api/memory/node/delete", post(vaults::memory_node_delete))
+        .route("/api/memory/link/add", post(vaults::memory_link_add))
+        .route("/api/memory/link/delete", post(vaults::memory_link_delete))
+        .route("/api/memory/search", get(vaults::memory_search))
         .route("/api/tab/create", post(panes::tab_create))
         .route("/api/tab/close", post(panes::tab_close))
         .route("/api/tab/rename", post(panes::tab_rename))

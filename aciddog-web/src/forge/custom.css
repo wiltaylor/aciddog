@@ -495,6 +495,11 @@ body {
   overflow: hidden;
   padding: 0;
   min-height: 0;
+  /* Containing block for the vault viewer, which is a full-area overlay
+     stacked above <Settings> rather than another flex child beside it. Every
+     other absolutely positioned descendant already has a nearer positioned
+     ancestor (.pane-canvas, .pane-frame, the menus), so nothing else moves. */
+  position: relative;
 }
 .main-error {
   display: flex;
@@ -5441,4 +5446,268 @@ body.pane-dragging .pane-frame-head {
   gap: 8px;
   width: 100%;
   cursor: pointer;
+}
+
+/* ----- memory vault graph viewer --------------------------------------- */
+/* A full-screen `.view-layer` sibling of <Settings> inside `.app-main`. It
+   renders ABOVE Settings, because one of its two entry points (Settings →
+   Global vaults) is itself an overlay while the other (Workspace Settings →
+   Vaults) lives inside the app-workspace wrapper. Closing it leaves both
+   untouched. (Written without the leading dot on purpose: css-orphan-check
+   counts any `.token` a loaded sheet mentions as a definition, comments
+   included, and that class is deliberately baselined as unstyled.) */
+.vault-graph-view {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-0);
+  padding: 16px 24px 0;
+}
+.vault-graph-view .settings-topbar {
+  flex-wrap: wrap;
+}
+.vault-graph-view .settings-topbar h1 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.vault-graph-counts {
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.vault-graph-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  color: var(--fg-3);
+}
+.vault-graph-search .ws-add-input {
+  width: 220px;
+}
+.vault-graph-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.vault-graph-notice {
+  padding: 6px 12px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 4px);
+  background: var(--bg-1);
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.vault-graph-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 12px;
+  padding-bottom: 16px;
+}
+.vault-graph-canvas {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 4px);
+  background: var(--bg-1);
+  cursor: grab;
+  touch-action: none;
+}
+.vault-graph-canvas:active {
+  cursor: grabbing;
+}
+.vault-graph-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-3);
+  font-size: 13px;
+}
+.vault-graph-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+}
+
+/* Edges: directed, relation-labelled, brightened for the selected node. */
+.vault-edge line {
+  stroke: var(--border);
+  stroke-width: 1.5;
+}
+.vault-edge.is-active line {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+.vault-arrow-head {
+  fill: var(--border);
+}
+.vault-edge.is-active .vault-arrow-head {
+  fill: var(--accent);
+}
+.vault-edge-label {
+  fill: var(--fg-3);
+  font-size: 10px;
+  pointer-events: none;
+}
+.vault-edge.is-active .vault-edge-label {
+  fill: var(--fg-1);
+}
+
+/* Nodes: search hits are highlighted rather than filtering the rest away, so
+   the user keeps the surrounding graph as context. */
+.vault-node {
+  cursor: pointer;
+}
+.vault-node circle {
+  fill: var(--bg-2, var(--bg-1));
+  stroke: var(--border-strong, var(--border));
+  stroke-width: 1.5;
+}
+.vault-node:hover circle {
+  stroke: var(--fg-2);
+}
+.vault-node.is-match circle {
+  fill: var(--warning-bg, var(--bg-2));
+  stroke: var(--warning, var(--accent));
+  stroke-width: 2;
+}
+.vault-node.is-selected circle {
+  fill: var(--accent-bg);
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+.vault-node.is-pinned circle {
+  stroke-dasharray: 3 2;
+}
+.vault-node-label {
+  fill: var(--fg-1);
+  font-size: 11px;
+  pointer-events: none;
+}
+.vault-node.is-selected .vault-node-label {
+  fill: var(--fg-0);
+}
+
+/* ----- vault inspector -------------------------------------------------- */
+.vault-inspector {
+  flex: 0 0 320px;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 4px);
+  background: var(--bg-1);
+}
+.vault-inspector-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.vault-inspector-head h3 {
+  margin: 0;
+  font-size: 13px;
+  flex: 1;
+}
+.vault-inspector-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.vault-inspector-meta,
+.vault-inspector-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--fg-3);
+}
+.vault-inspector-links {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--border-subtle, var(--border));
+  padding-top: 10px;
+}
+.vault-inspector-links-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.vault-inspector-links-head h4 {
+  margin: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.vault-link-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border-subtle, var(--border));
+  border-radius: var(--radius-sm, 4px);
+}
+.vault-link-select {
+  width: 100%;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 4px);
+  background: var(--bg-0);
+  color: var(--fg-1);
+  font: inherit;
+  font-size: 12px;
+}
+.vault-link-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.vault-link-peer {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-1);
+}
+
+@media (max-width: 768px) {
+  .vault-graph-view {
+    padding: 12px 12px 0;
+  }
+  /* No room for a side-by-side inspector: the graph shrinks and the panel
+     sits under it, the way PaneGrid drops to one pane at a time. */
+  .vault-graph-body {
+    flex-direction: column;
+  }
+  .vault-graph-canvas {
+    flex: 1 1 55%;
+  }
+  .vault-inspector {
+    flex: 1 1 45%;
+  }
+  .vault-graph-search {
+    margin-left: 0;
+    width: 100%;
+  }
+  .vault-graph-search .ws-add-input {
+    flex: 1;
+    width: auto;
+  }
 }

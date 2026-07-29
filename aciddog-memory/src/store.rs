@@ -22,6 +22,23 @@ struct RegistryFile {
     capabilities: Vec<Capability>,
 }
 
+/// Who is asking for a node/link operation.
+///
+/// Agents present a capability token issued by `session.issue`, which names
+/// the vaults they may touch and whether they may write. The daemon's **admin**
+/// token has no grants at all — it resolves a vault by selector the way
+/// `vault.remove` does and may read and write any of them. That is what lets
+/// the web bridge, which holds only the admin token, back a human-facing vault
+/// viewer without minting itself a capability per request.
+#[derive(Clone, Copy, Debug)]
+pub enum Caller<'a> {
+    /// An agent's issued capability token.
+    Capability(&'a str),
+    /// The admin token, optionally narrowing `workspace/<name>` selectors to
+    /// one workspace (the shape `vault.remove` already uses).
+    Admin { workspace: Option<&'a str> },
+}
+
 pub struct Store {
     dirs: Dirs,
     registry: RegistryFile,
@@ -181,7 +198,21 @@ impl Store {
             .context("invalid or expired memory capability")
     }
 
-    fn authorized(&self, token: &str, selector: &str, write: bool) -> Result<(&VaultMeta, Access)> {
+    /// Resolve `selector` to a vault for `caller`, refusing a write the caller
+    /// is not entitled to. The admin token resolves by selector alone and is
+    /// always allowed to write.
+    fn authorized(
+        &self,
+        caller: Caller<'_>,
+        selector: &str,
+        write: bool,
+    ) -> Result<(&VaultMeta, Access)> {
+        let token = match caller {
+            Caller::Admin { workspace } => {
+                return Ok((self.resolve_admin(selector, workspace)?, Access::Write));
+            }
+            Caller::Capability(token) => token,
+        };
         let cap = self.capability(token)?;
         let candidates: Vec<_> = cap
             .grants
@@ -237,9 +268,15 @@ impl Store {
         }
     }
 
-    pub fn add_node(&self, token: &str, vault: &str, name: &str, content: &str) -> Result<Node> {
+    pub fn add_node(
+        &self,
+        caller: Caller<'_>,
+        vault: &str,
+        name: &str,
+        content: &str,
+    ) -> Result<Node> {
         validate_name(name)?;
-        let (vault, _) = self.authorized(token, vault, true)?;
+        let (vault, _) = self.authorized(caller, vault, true)?;
         let embedding = self.embedder.embed(&format!("{name}\n{content}"), false)?;
         let connection = open_db(Path::new(&vault.path))?;
         let id = Uuid::new_v4().to_string();
@@ -255,13 +292,13 @@ impl Store {
         get_node_db(&connection, name)
     }
 
-    pub fn get_node(&self, token: &str, vault: &str, name: &str) -> Result<Node> {
-        let (vault, _) = self.authorized(token, vault, false)?;
+    pub fn get_node(&self, caller: Caller<'_>, vault: &str, name: &str) -> Result<Node> {
+        let (vault, _) = self.authorized(caller, vault, false)?;
         get_node_db(&open_db(Path::new(&vault.path))?, name)
     }
 
-    pub fn list_nodes(&self, token: &str, vault: &str) -> Result<Vec<Node>> {
-        let (vault, _) = self.authorized(token, vault, false)?;
+    pub fn list_nodes(&self, caller: Caller<'_>, vault: &str) -> Result<Vec<Node>> {
+        let (vault, _) = self.authorized(caller, vault, false)?;
         let connection = open_db(Path::new(&vault.path))?;
         let mut statement = connection
             .prepare("SELECT id,name,content,created_at,updated_at FROM nodes ORDER BY name")?;
@@ -272,13 +309,13 @@ impl Store {
 
     pub fn edit_node(
         &self,
-        token: &str,
+        caller: Caller<'_>,
         vault: &str,
         name: &str,
         new_name: Option<&str>,
         content: Option<&str>,
     ) -> Result<Node> {
-        let (vault, _) = self.authorized(token, vault, true)?;
+        let (vault, _) = self.authorized(caller, vault, true)?;
         let connection = open_db(Path::new(&vault.path))?;
         let old = get_node_db(&connection, name)?;
         let new_name = new_name.unwrap_or(&old.name);
@@ -302,8 +339,8 @@ impl Store {
         get_node_db(&connection, new_name)
     }
 
-    pub fn remove_node(&self, token: &str, vault: &str, name: &str) -> Result<()> {
-        let (vault, _) = self.authorized(token, vault, true)?;
+    pub fn remove_node(&self, caller: Caller<'_>, vault: &str, name: &str) -> Result<()> {
+        let (vault, _) = self.authorized(caller, vault, true)?;
         let connection = open_db(Path::new(&vault.path))?;
         let rowid: Option<i64> = connection
             .query_row("SELECT rowid FROM nodes WHERE name=?1", [name], |r| {
@@ -323,14 +360,14 @@ impl Store {
 
     pub fn add_link(
         &self,
-        token: &str,
+        caller: Caller<'_>,
         vault: &str,
         source: &str,
         relation: &str,
         target: &str,
     ) -> Result<Link> {
         validate_relation(relation)?;
-        let (vault, _) = self.authorized(token, vault, true)?;
+        let (vault, _) = self.authorized(caller, vault, true)?;
         let connection = open_db(Path::new(&vault.path))?;
         let source_id: String = connection
             .query_row("SELECT id FROM nodes WHERE name=?1", [source], |r| r.get(0))
@@ -351,13 +388,13 @@ impl Store {
 
     pub fn remove_link(
         &self,
-        token: &str,
+        caller: Caller<'_>,
         vault: &str,
         source: &str,
         relation: &str,
         target: &str,
     ) -> Result<()> {
-        let (vault, _) = self.authorized(token, vault, true)?;
+        let (vault, _) = self.authorized(caller, vault, true)?;
         let connection = open_db(Path::new(&vault.path))?;
         let changed = connection.execute("DELETE FROM links WHERE source_id=(SELECT id FROM nodes WHERE name=?1) AND target_id=(SELECT id FROM nodes WHERE name=?2) AND relation=?3", params![source,target,relation])?;
         if changed == 0 {
@@ -368,25 +405,55 @@ impl Store {
 
     pub fn links(
         &self,
-        token: &str,
+        caller: Caller<'_>,
         vault: &str,
         node: &str,
         direction: &str,
     ) -> Result<Vec<Link>> {
-        let (vault, _) = self.authorized(token, vault, false)?;
+        let (vault, _) = self.authorized(caller, vault, false)?;
         let connection = open_db(Path::new(&vault.path))?;
         links_db(&connection, node, direction)
     }
 
+    /// The whole vault in one read: every node and every link.
+    ///
+    /// `traverse` only reaches the connected component of its start node, and
+    /// `link.list` needs a node to ask about — neither can show an isolated
+    /// node or a second component, which is exactly what a graph view has to
+    /// draw. One connection, one pass.
+    pub fn graph(&self, caller: Caller<'_>, vault: &str) -> Result<Value> {
+        let (vault, _) = self.authorized(caller, vault, false)?;
+        let connection = open_db(Path::new(&vault.path))?;
+        let mut statement = connection
+            .prepare("SELECT id,name,content,created_at,updated_at FROM nodes ORDER BY name")?;
+        let nodes = statement
+            .query_map([], node_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut statement = connection.prepare(
+            "SELECT s.name,t.name,l.relation FROM links l JOIN nodes s ON s.id=l.source_id \
+             JOIN nodes t ON t.id=l.target_id ORDER BY s.name,l.relation,t.name",
+        )?;
+        let links = statement
+            .query_map([], |r| {
+                Ok(Link {
+                    source: r.get(0)?,
+                    target: r.get(1)?,
+                    relation: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"vault": vault.selector(), "nodes": nodes, "links": links}))
+    }
+
     pub fn traverse(
         &self,
-        token: &str,
+        caller: Caller<'_>,
         vault: &str,
         start: &str,
         direction: &str,
         depth: usize,
     ) -> Result<Value> {
-        let (vault, _) = self.authorized(token, vault, false)?;
+        let (vault, _) = self.authorized(caller, vault, false)?;
         let connection = open_db(Path::new(&vault.path))?;
         get_node_db(&connection, start)?;
         let mut seen = HashSet::from([start.to_string()]);
@@ -415,19 +482,23 @@ impl Store {
 
     pub fn search(
         &self,
-        token: &str,
+        caller: Caller<'_>,
         vault_selector: Option<&str>,
         query: &str,
         limit: usize,
     ) -> Result<Vec<Value>> {
-        let cap = self.capability(token)?;
-        let vaults: Vec<_> = if let Some(selector) = vault_selector {
-            vec![self.authorized(token, selector, false)?.0]
-        } else {
-            cap.grants
+        let vaults: Vec<_> = match (vault_selector, caller) {
+            (Some(selector), _) => vec![self.authorized(caller, selector, false)?.0],
+            // "every vault I can reach" only means something for a capability;
+            // the admin token can reach all of them, and searching the whole
+            // installation is not a thing any caller has asked for.
+            (None, Caller::Admin { .. }) => bail!("a vault selector is required"),
+            (None, Caller::Capability(token)) => self
+                .capability(token)?
+                .grants
                 .iter()
                 .filter_map(|g| self.registry.vaults.iter().find(|v| v.id == g.vault_id))
-                .collect()
+                .collect(),
         };
         let query_vector = self.embedder.embed(query, true)?;
         let mut output = Vec::new();
@@ -624,6 +695,11 @@ fn validate_relation(v: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::embed::TestEmbedder;
+    /// These tests all exercise the agent side; the admin side is covered
+    /// end-to-end through `dispatch` in daemon.rs.
+    fn cap(token: &str) -> Caller<'_> {
+        Caller::Capability(token)
+    }
     fn setup() -> (tempfile::TempDir, Store, String) {
         let temp = tempfile::tempdir().unwrap();
         let dirs = Dirs {
@@ -649,20 +725,21 @@ mod tests {
     #[test]
     fn graph_crud_and_hard_delete() {
         let (_t, s, token) = setup();
-        s.add_node(&token, "notes", "alpha", "first").unwrap();
-        s.add_node(&token, "notes", "beta", "second").unwrap();
-        s.add_link(&token, "notes", "alpha", "related-to", "beta")
+        s.add_node(cap(&token), "notes", "alpha", "first").unwrap();
+        s.add_node(cap(&token), "notes", "beta", "second").unwrap();
+        s.add_link(cap(&token), "notes", "alpha", "related-to", "beta")
             .unwrap();
         assert_eq!(
-            s.traverse(&token, "notes", "alpha", "both", 2).unwrap()["nodes"]
+            s.traverse(cap(&token), "notes", "alpha", "both", 2)
+                .unwrap()["nodes"]
                 .as_array()
                 .unwrap()
                 .len(),
             2
         );
-        s.remove_node(&token, "notes", "beta").unwrap();
+        s.remove_node(cap(&token), "notes", "beta").unwrap();
         assert!(
-            s.links(&token, "notes", "alpha", "both")
+            s.links(cap(&token), "notes", "alpha", "both")
                 .unwrap()
                 .is_empty()
         );
@@ -670,8 +747,8 @@ mod tests {
     #[test]
     fn read_only_is_enforced() {
         let (_t, mut s, token) = setup();
-        s.add_node(&token, "notes", "alpha", "first").unwrap();
-        let cap = s
+        s.add_node(cap(&token), "notes", "alpha", "first").unwrap();
+        let reader = s
             .issue(
                 "reader".into(),
                 "ws".into(),
@@ -679,16 +756,22 @@ mod tests {
                 3600,
             )
             .unwrap();
-        assert!(s.get_node(&cap.token, "notes", "alpha").is_ok());
-        assert!(s.remove_node(&cap.token, "notes", "alpha").is_err());
+        assert!(s.get_node(cap(&reader.token), "notes", "alpha").is_ok());
+        assert!(s.remove_node(cap(&reader.token), "notes", "alpha").is_err());
     }
     #[test]
     fn hybrid_search_finds_nodes() {
         let (_t, s, token) = setup();
-        s.add_node(&token, "notes", "rust", "ownership and borrowing")
+        s.add_node(cap(&token), "notes", "rust", "ownership and borrowing")
             .unwrap();
-        assert_eq!(s.search(&token, None, "ownership", 10).unwrap().len(), 1);
-        assert_eq!(s.search(&token, None, "ownership?", 10).unwrap().len(), 1);
+        assert_eq!(
+            s.search(cap(&token), None, "ownership", 10).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            s.search(cap(&token), None, "ownership?", 10).unwrap().len(),
+            1
+        );
     }
 
     #[test]
@@ -698,7 +781,7 @@ mod tests {
             .create_vault("secret", VaultScope::Global, None, None)
             .unwrap();
         assert!(
-            s.get_node(&token, &secret.selector(), "anything")
+            s.get_node(cap(&token), &secret.selector(), "anything")
                 .unwrap_err()
                 .to_string()
                 .contains("not accessible")
@@ -710,7 +793,7 @@ mod tests {
     #[test]
     fn schema_migration_stamps_old_vaults_and_refuses_newer() {
         let (_t, s, token) = setup();
-        s.add_node(&token, "notes", "alpha", "first").unwrap();
+        s.add_node(cap(&token), "notes", "alpha", "first").unwrap();
         let path = PathBuf::from(&s.vaults()[0].path);
         // A pre-versioning vault: same tables, user_version never stamped.
         open_db(&path)
@@ -731,7 +814,7 @@ mod tests {
             .unwrap();
         let err = open_db(&path).unwrap_err().to_string();
         assert!(err.contains("newer than this build"), "{err}");
-        assert!(s.get_node(&token, "notes", "alpha").is_err());
+        assert!(s.get_node(cap(&token), "notes", "alpha").is_err());
     }
 
     #[test]

@@ -48,6 +48,9 @@ import RepoView from './components/RepoView';
 import FileBrowser from './components/FileBrowser';
 import WorkspaceChatLogs from './components/WorkspaceChatLogs';
 import WorkspaceTests from './components/tests/WorkspaceTests';
+import VaultGraphView from './components/memory/VaultGraphView';
+import type { VaultViewerTarget } from './components/memory/VaultGraphView';
+import type { MemoryVault } from './api/types';
 import { testsStore } from './state/tests';
 
 function externalHost(url: string): string {
@@ -133,7 +136,27 @@ function Shell() {
     setSettingsPage(page);
     setSettingsOpen(true);
   };
-  const overlayOpen = () => settingsOpen();
+  // The memory vault being viewed, or null when the viewer is closed. One
+  // signal serves both entry points (Settings → Global vaults, Workspace
+  // Settings → Vaults), which sit at *different* layers: the first is itself
+  // an overlay, the second is a workspaceView inside `.app-workspace`. So the
+  // viewer renders above <Settings> and closing it only clears this signal —
+  // routing the close through selectView() would force-close Settings and
+  // strand a user who came from the global list.
+  const [vaultView, setVaultView] = createSignal<VaultViewerTarget | null>(null);
+  const openVault = (vault: MemoryVault) =>
+    setVaultView({
+      vault: `${vault.scope}/${vault.name}`,
+      name: vault.name,
+      scope: vault.scope,
+      ...(vault.scope === 'workspace' && state.activeWorkspaceId
+        ? { workspaceId: state.activeWorkspaceId }
+        : {}),
+    });
+  // What puts `display: none` on `.app-workspace` so terminal/VNC/iframe state
+  // survives underneath. The vault viewer must be in here too, or the
+  // workspace view renders behind it.
+  const overlayOpen = () => settingsOpen() || vaultView() !== null;
   // Keep the taskman store live for the sidebar unread badges + board views,
   // and point it at the active workspace's board.
   onMount(() => void taskman.start());
@@ -384,7 +407,13 @@ function Shell() {
             session={session}
             onClose={() => setSettingsOpen(false)}
             initialPage={settingsPage()}
+            onOpenVault={openVault}
           />
+        </Show>
+        {/* Above <Settings>, and keyed on the vault so switching vaults
+            remounts with a fresh graph instead of reusing the old layout. */}
+        <Show when={vaultView()} keyed>
+          {(target) => <VaultGraphView target={target} onClose={() => setVaultView(null)} />}
         </Show>
         {/* The workspace view stays mounted under the overlay so VNC/iframe/
             terminal state survives a visit to Settings. */}
@@ -502,6 +531,7 @@ function Shell() {
                 session={session}
                 page={wsSettingsPage()}
                 onPage={setWsSettingsPage}
+                onOpenVault={openVault}
               />
             </Show>
             {/* The workspace root itself. Keyed on the root path so switching

@@ -28,6 +28,7 @@ import TagsSection from './workspace-settings/TagsSection';
 import TestDefsSection from './workspace-settings/TestDefsSection';
 import WorkspaceVaultsSection from './workspace-settings/WorkspaceVaultsSection';
 import { ToastHost, createToast } from './taskman/notify';
+import type { MemoryVault } from '../api/types';
 
 // The workspace settings sub-pages, one section shown at a time (the global
 // Settings pattern). App.tsx owns the selection so other views can deep-link
@@ -52,6 +53,9 @@ export default function WorkspaceSettings(props: {
   session: SessionStore;
   page: WorkspaceSettingsPage;
   onPage: (page: WorkspaceSettingsPage) => void;
+  /** Raised by the Vaults section; App.tsx opens the graph viewer over this
+   *  page, leaving it mounted so closing returns the user right back here. */
+  onOpenVault?: (vault: MemoryVault) => void;
 }) {
   const state = props.session.state;
   const { notify, toast } = createToast();
@@ -124,7 +128,11 @@ export default function WorkspaceSettings(props: {
                 <WorkspacePackagesSection session={props.session} workspace={w()} notify={notify} />
               </Show>
               <Show when={props.page === 'vaults'}>
-                <WorkspaceVaultsSection workspaceId={w().id} notify={notify} />
+                <WorkspaceVaultsSection
+                  workspaceId={w().id}
+                  notify={notify}
+                  onOpenVault={props.onOpenVault}
+                />
               </Show>
               <Show when={props.page === 'agents'}>
                 <AgentDefsSection workspaceId={w().id} notify={notify} />

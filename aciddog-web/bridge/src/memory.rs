@@ -74,6 +74,152 @@ pub async fn remove_global(cfg: &Config, name: &str) -> Result<Value> {
     .await
 }
 
+/* --- vault contents ------------------------------------------------------
+ *
+ * The daemon splits its RPCs into admin methods (`vault.*`, `session.*`) and
+ * agent methods (`memory.*`, `link.*`, `search`). The bridge holds only the
+ * admin token, which used to be refused on the second half; the daemon now
+ * accepts it there too, resolving the vault by selector + `workspace` the way
+ * `vault.remove` does. So these are plain `admin_call`s — no capability is
+ * minted, and nothing lands in the registry that `revoke_agent` walks.
+ *
+ * `workspace` narrows a `workspace/<name>` selector to one workspace; two
+ * workspaces may hold same-named vaults, and the daemon refuses to guess.
+ */
+
+fn scoped(vault: &str, workspace: Option<&str>, extra: Value) -> Value {
+    let mut params = json!({ "vault": vault });
+    if let Some(workspace) = workspace {
+        params["workspace"] = json!(workspace);
+    }
+    if let Value::Object(fields) = extra {
+        for (key, value) in fields {
+            params[key] = value;
+        }
+    }
+    params
+}
+
+/// Every node and link in one vault — isolated nodes and disjoint components
+/// included, which is what a graph view has to draw.
+pub async fn graph(cfg: &Config, vault: &str, workspace: Option<&str>) -> Result<Value> {
+    admin_call(cfg, "memory.graph", scoped(vault, workspace, json!({}))).await
+}
+
+pub async fn node_get(
+    cfg: &Config,
+    vault: &str,
+    workspace: Option<&str>,
+    name: &str,
+) -> Result<Value> {
+    admin_call(
+        cfg,
+        "memory.get",
+        scoped(vault, workspace, json!({ "name": name })),
+    )
+    .await
+}
+
+pub async fn node_add(
+    cfg: &Config,
+    vault: &str,
+    workspace: Option<&str>,
+    name: &str,
+    content: &str,
+) -> Result<Value> {
+    admin_call(
+        cfg,
+        "memory.add",
+        scoped(vault, workspace, json!({"name": name, "content": content})),
+    )
+    .await
+}
+
+pub async fn node_edit(
+    cfg: &Config,
+    vault: &str,
+    workspace: Option<&str>,
+    name: &str,
+    new_name: Option<&str>,
+    content: &str,
+) -> Result<Value> {
+    let mut extra = json!({"name": name, "content": content});
+    if let Some(new_name) = new_name {
+        extra["new_name"] = json!(new_name);
+    }
+    admin_call(cfg, "memory.edit", scoped(vault, workspace, extra)).await
+}
+
+pub async fn node_remove(
+    cfg: &Config,
+    vault: &str,
+    workspace: Option<&str>,
+    name: &str,
+) -> Result<Value> {
+    admin_call(
+        cfg,
+        "memory.remove",
+        scoped(vault, workspace, json!({ "name": name })),
+    )
+    .await
+}
+
+pub async fn link_add(
+    cfg: &Config,
+    vault: &str,
+    workspace: Option<&str>,
+    source: &str,
+    relation: &str,
+    target: &str,
+) -> Result<Value> {
+    admin_call(
+        cfg,
+        "link.add",
+        scoped(
+            vault,
+            workspace,
+            json!({"source": source, "relation": relation, "target": target}),
+        ),
+    )
+    .await
+}
+
+pub async fn link_remove(
+    cfg: &Config,
+    vault: &str,
+    workspace: Option<&str>,
+    source: &str,
+    relation: &str,
+    target: &str,
+) -> Result<Value> {
+    admin_call(
+        cfg,
+        "link.remove",
+        scoped(
+            vault,
+            workspace,
+            json!({"source": source, "relation": relation, "target": target}),
+        ),
+    )
+    .await
+}
+
+/// The daemon's hybrid search (FTS5 + local vectors) over one vault.
+pub async fn search(
+    cfg: &Config,
+    vault: &str,
+    workspace: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Result<Value> {
+    admin_call(
+        cfg,
+        "search",
+        scoped(vault, workspace, json!({"query": query, "limit": limit})),
+    )
+    .await
+}
+
 pub async fn issue(cfg: &Config, workspace: &str, def: &AgentDef) -> Result<Option<String>> {
     if def.vaults.is_empty() {
         return Ok(None);

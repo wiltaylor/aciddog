@@ -253,6 +253,37 @@ export interface MemoryVault {
   path: string;
 }
 
+// --- vault contents (the graph viewer) ------------------------------------
+// Mirrors aciddog-memory's `Node`/`Link` wire types. Links are directed and
+// carry a relation; a node is identified by its name, which is unique per
+// vault and is therefore also what links refer to.
+export interface MemoryNode {
+  id: string;
+  name: string;
+  content: string;
+  created_at: string;
+  updated_at: string;
+}
+export interface MemoryLink {
+  source: string;
+  relation: string;
+  target: string;
+}
+// A whole vault in one fetch — isolated nodes and disjoint components
+// included, which `traverse` structurally cannot show.
+export interface MemoryGraph {
+  vault: string;
+  nodes: MemoryNode[];
+  links: MemoryLink[];
+}
+export interface MemorySearchHit {
+  vault: string;
+  node: MemoryNode;
+  score: number;
+  lexical_score: number | null;
+  semantic_score: number | null;
+}
+
 export interface WorkspaceAgentsResponse {
   defs: AgentDef[];
   scripts: ScriptDef[];

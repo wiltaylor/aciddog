@@ -196,10 +196,27 @@ pub(crate) fn rule_for(path: &str) -> Rule {
         }
 
         // --- installation-wide, spelled out so the table documents itself -
+        //
+        // The `/api/memory/*` content routes are deliberately Global, not
+        // Workspace(WorkspaceId), even though they carry a `workspace_id`.
+        // They reach a vault through the daemon's ADMIN token, which has no
+        // grants: classifying them Workspace would let any agent holding a
+        // workspace API grant read and write every vault in that workspace,
+        // bypassing the per-vault capability grants in its `workspace.wcl`
+        // entirely. They exist for the human viewer in the web UI; an agent
+        // reaches its own vaults through `aciddog-memory` with the capability
+        // it was actually granted.
         "/api/workspace/create"
         | "/api/workspace/close"
         | "/api/memory/vault/create"
         | "/api/memory/vault/delete"
+        | "/api/memory/graph"
+        | "/api/memory/node"
+        | "/api/memory/node/save"
+        | "/api/memory/node/delete"
+        | "/api/memory/link/add"
+        | "/api/memory/link/delete"
+        | "/api/memory/search"
         | "/api/task/defaults"
         | "/api/task/agents"
         | "/api/task/mailboxes"
@@ -617,6 +634,32 @@ mod tests {
         }
     }
 
+    /// The vault-content routes carry a `workspace_id`, which makes
+    /// `Workspace(WorkspaceId)` the tempting classification — and the wrong
+    /// one. They reach the daemon with its grantless ADMIN token, so a
+    /// workspace-scoped agent allowed through would read and write every vault
+    /// in its workspace regardless of the per-vault grants in workspace.wcl.
+    #[test]
+    fn vault_contents_are_global_not_workspace_scoped() {
+        for path in [
+            "/api/memory/graph",
+            "/api/memory/node",
+            "/api/memory/node/save",
+            "/api/memory/node/delete",
+            "/api/memory/link/add",
+            "/api/memory/link/delete",
+            "/api/memory/search",
+        ] {
+            assert_eq!(rule_for(path), Rule::Global, "{path}");
+        }
+        // The vault *list* stays workspace-scoped: it only names vaults, and
+        // an agent legitimately discovers what its workspace has.
+        assert_eq!(
+            rule_for("/api/memory/vaults"),
+            Rule::Workspace(Carrier::WorkspaceId)
+        );
+    }
+
     #[test]
     fn workspace_routes_name_their_carrier() {
         assert_eq!(
@@ -963,6 +1006,8 @@ mod tests {
             "/api/subman/switch",
             "/api/gitcred/save",
             "/api/task/defaults",
+            "/api/memory/node/save",
+            "/api/memory/link/add",
         ] {
             assert_eq!(
                 h.post(path, Some(&token), serde_json::json!({})).await,
@@ -970,6 +1015,18 @@ mod tests {
                 "{path}"
             );
         }
+        // …including for its OWN workspace: naming a vault it was never
+        // granted is exactly what these routes must not let it do.
+        let (status, _) = h
+            .get(
+                &format!(
+                    "/api/memory/graph?vault=workspace/secrets&workspace_id={}",
+                    h.workspaces[0]
+                ),
+                Some(&token),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         // Fail-closed: a route the table has never heard of.
         let (status, _) = h.get("/api/brand/new/thing", Some(&token)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);

@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  addMemoryLink,
+  deleteMemoryLink,
   fetchState,
+  memoryGraph,
   getAuthToken,
   openPane,
   pkgDraftItemRead,
@@ -14,7 +17,9 @@ import {
   pkgDraftSkillTree,
   pkgInstall,
   saveAgentDef,
+  saveMemoryNode,
   saveRunnerHarnessDefault,
+  searchMemory,
   setAuthToken,
   setUnauthorizedHandler,
   termSocketUrl,
@@ -299,5 +304,70 @@ describe('termSocketUrl', () => {
     const url = termSocketUrl('p1');
     expect(url).toMatch(/^ws(s)?:\/\//);
     expect(url).toContain('/api/term/p1?token=se%2Bcret');
+  });
+});
+
+// The vault-viewer routes all carry the same shape: a scoped selector, plus
+// `workspace_id` only when the vault is workspace-scoped.
+describe('memory vault contents', () => {
+  const okFetch = (body: unknown) => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(JSON.stringify(body), { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  };
+
+  it('puts the selector in the query for reads, with the workspace when scoped', async () => {
+    const fetchMock = okFetch({ vault: 'workspace/notes', nodes: [], links: [] });
+    await memoryGraph({ vault: 'workspace/notes', workspaceId: 'ws1' });
+    expect(String(fetchMock.mock.calls[0][0])).toBe(
+      '/api/memory/graph?vault=workspace%2Fnotes&workspace_id=ws1',
+    );
+  });
+
+  it('omits workspace_id for a global vault', async () => {
+    const fetchMock = okFetch({ vault: 'global/notes', nodes: [], links: [] });
+    await memoryGraph({ vault: 'global/notes' });
+    expect(String(fetchMock.mock.calls[0][0])).toBe('/api/memory/graph?vault=global%2Fnotes');
+  });
+
+  it('sends new_name only when the name actually changed', async () => {
+    const fetchMock = okFetch({ node: {}, created: false });
+    await saveMemoryNode({ vault: 'global/notes' }, 'alpha', 'body', 'alpha');
+    expect(JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body))).toEqual({
+      vault: 'global/notes',
+      name: 'alpha',
+      content: 'body',
+    });
+
+    await saveMemoryNode({ vault: 'global/notes' }, 'alpha', 'body', 'renamed');
+    expect(JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body))).toMatchObject({
+      name: 'alpha',
+      new_name: 'renamed',
+    });
+  });
+
+  it('sends the link triple with the vault on add and delete', async () => {
+    const fetchMock = okFetch({ removed: true });
+    const link = { source: 'alpha', relation: 'related-to', target: 'beta' };
+    await addMemoryLink({ vault: 'workspace/notes', workspaceId: 'ws1' }, link);
+    await deleteMemoryLink({ vault: 'workspace/notes', workspaceId: 'ws1' }, link);
+    for (const call of fetchMock.mock.calls) {
+      expect(JSON.parse(String((call[1] as RequestInit).body))).toEqual({
+        vault: 'workspace/notes',
+        workspace_id: 'ws1',
+        ...link,
+      });
+    }
+    expect(String(fetchMock.mock.calls[0][0])).toBe('/api/memory/link/add');
+    expect(String(fetchMock.mock.calls[1][0])).toBe('/api/memory/link/delete');
+  });
+
+  it('unwraps the search results array', async () => {
+    const hit = { vault: 'global/notes', node: { name: 'alpha' }, score: 0.9 };
+    okFetch({ results: [hit] });
+    await expect(searchMemory({ vault: 'global/notes' }, 'alpha', 5)).resolves.toEqual([hit]);
   });
 });
