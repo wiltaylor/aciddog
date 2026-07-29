@@ -31,13 +31,16 @@ export default function NotificationBell(props: {
   const [open, setOpen] = createSignal(false);
   let root: HTMLDivElement | undefined;
 
-  // Close on any click outside the bell/panel.
+  // Close on any click outside the bell/panel. Captured, so the containment
+  // test still sees the clicked node: Solid delegates onClick to the document
+  // too, and a handler that removes its own row (dismiss) would otherwise have
+  // detached the target by the time this ran, reading as a click outside.
   onMount(() => {
     const onDocClick = (e: MouseEvent) => {
       if (open() && root && !root.contains(e.target as Node)) setOpen(false);
     };
-    document.addEventListener('click', onDocClick);
-    onCleanup(() => document.removeEventListener('click', onDocClick));
+    document.addEventListener('click', onDocClick, true);
+    onCleanup(() => document.removeEventListener('click', onDocClick, true));
   });
 
   const state = taskman.state;
