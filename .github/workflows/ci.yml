@@ -173,6 +173,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy -p aciddog-bridge --all-targets -- -D warnings
       - run: cargo test -p aciddog-bridge
+      # The self-update restart helper is shell, and it is the one component
+      # nothing else can rescue — it runs while the bridge is down. Stubs
+      # stand in for supervisorctl and curl, so this needs no container.
+      - run: ../docker/selfupdate-helper.test.sh
 
   aciddog-run:
     name: aciddog-run (fmt, clippy, cargo test)
@@ -384,6 +388,36 @@ jobs:
       # the three that links, so this step needs the C++ toolchain libs that
       # fmt and clippy do not. ubuntu-latest ships them.
       - run: cargo test -p aciddog-memory
+
+  aciddog-updater:
+    name: aciddog-updater (fmt, clippy, cargo test)
+    runs-on: ubuntu-latest
+    needs: forge-rev
+    defaults:
+      run:
+        working-directory: aciddog/aciddog-updater
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          ref: ${{ needs.forge-rev.outputs.rev }}
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aciddog
+      - run: cargo fmt -p aciddog-updater --check
+      - run: cargo clippy -p aciddog-updater --all-targets -- -D warnings
+      # No docker on the runner and none needed: the tests cover the reference
+      # allowlist, the .env repinning and the pending-swap deadline, which is
+      # every decision the sidecar makes before it shells out.
+      - run: cargo test -p aciddog-updater
 
   aciddog-merge:
     name: aciddog-merge (fmt, clippy, cargo test)
