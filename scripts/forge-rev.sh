@@ -291,8 +291,21 @@ function close_file(f) {
 
 # The two properties, wherever in the step they appear — including on the dash
 # line itself, which is legal for a one-line step.
+#
+# The repository match ends at the end of the VALUE, not just at the end of
+# `wiltaylor/forge`, so a sibling repo like wiltaylor/forge-docs is not ordered
+# to carry a pin that has nothing to do with it. The terminator has to admit a
+# trailing comment and a flow mapping (`with: { repository: wiltaylor/forge,
+# ref: … }`) as well as end-of-line, or tightening it would trade a wrong
+# demand for a silent miss — the far worse of the two. Kept in one function
+# because the textual tripwire below uses the same expression, and the two
+# drifting apart would fire that tripwire on a file that is perfectly fine.
+function forge_repository_line(s) {
+	return s ~ /repository:[ \t]*['"]?wiltaylor\/forge['"]?([ \t,}].*)?$/
+}
+
 function step_line_checks(s) {
-	if (s ~ /repository:[ \t]*['"]?wiltaylor\/forge/) { step_forge = 1; forge_line = FNR }
+	if (forge_repository_line(s)) { step_forge = 1; forge_line = FNR }
 	if (s ~ /ref:[ \t]*['"]?\$\{\{[ \t]*needs\.forge-rev\.outputs\.rev[ \t]*\}\}/) step_ref = 1
 }
 
@@ -313,7 +326,7 @@ FNR == 1 {
 	# Counted before any structural understanding of the file, so a reformat
 	# the pass below stops following shows up as textual > parsed and fails
 	# loudly, instead of greening a file the scanner no longer reads.
-	if (line !~ /^[ \t]*#/ && line ~ /repository:[ \t]*['"]?wiltaylor\/forge/) textual++
+	if (line !~ /^[ \t]*#/ && forge_repository_line(line)) textual++
 	if (line ~ /^[ \t]*#/) next
 
 	indent = match(line, /[^ ]/) - 1
@@ -339,6 +352,15 @@ FNR == 1 {
 	}
 	if (job == "") next
 
+	# An entry of a `needs:` block sequence. YAML lets those dashes sit at the
+	# key's own indentation as well as under it, and the two mean the same
+	# thing, so this runs before the indent-4 branch below can mistake the
+	# flush spelling for a job key and drop it.
+	if (in_needs && line ~ /^ +- /) {
+		if (names_forge_rev(line)) job_needs = 1
+		next
+	}
+
 	# A step item, wherever the list is indented: `steps:` fixes the level on
 	# the first dash it sees, so both the 4- and 6-space styles parse.
 	if (in_steps && line ~ /^ +- /) {
@@ -357,7 +379,7 @@ FNR == 1 {
 		if (line ~ /^    needs:/) {
 			in_needs = 1
 			# Scalar and flow-list forms are settled here; the block-list form
-			# is picked up from the dashes below.
+			# is picked up from the dashes, above.
 			if (names_forge_rev(line)) job_needs = 1
 		} else if (line ~ /^    steps:[ \t]*(#.*)?$/) {
 			in_steps = 1
@@ -365,10 +387,7 @@ FNR == 1 {
 		next
 	}
 
-	if (in_needs) {
-		if (line ~ /^ +- / && names_forge_rev(line)) job_needs = 1
-		next
-	}
+	if (in_needs) next
 	if (!step_open) next
 	step_line_checks(line)
 }

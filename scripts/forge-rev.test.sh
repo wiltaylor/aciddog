@@ -391,9 +391,14 @@ expect_output "ci.yml:$(forge_line "$wf/ci.yml"): job \`builder\`"
 expect_output 'does not declare `needs: forge-rev`'
 
 start 'the audit accepts the scalar, flow-list and block-list needs forms'
+# Both spellings of the block list: YAML lets the dashes sit under the key or
+# at its own indentation, and they mean the same thing. Failing the flush one
+# would order the author to add a line already three lines above — a false
+# alarm on a correct file, which is how a guard gets switched off.
 for needs_form in '    needs: forge-rev' \
 	'    needs: [web, forge-rev]' \
-	$'    needs:\n      - web\n      - forge-rev'; do
+	$'    needs:\n      - web\n      - forge-rev' \
+	$'    needs:\n    - web\n    - forge-rev'; do
 	new_workflow_fixture
 	write_workflow "$wf/ci.yml" "$needs_form" "$pinned_ref"
 	run audit-workflows "$wf"
@@ -413,6 +418,37 @@ for bad_ref in '          ref: 9f6bf7954348c1a1eb7c7075cd119104541da66a' \
 	expect_fail
 	expect_output 'WITHOUT the pin'
 done
+
+start 'the audit finds the forge checkout however the repository is spelled'
+# Quotes, a trailing comment and a one-line flow mapping all name the same
+# repository. Missing one would be a SILENT pass, so each is pinned down here —
+# and `wiltaylor/forge-docs` is a different repository that must not be ordered
+# to carry this pin. The counter in the summary is the assertion: four, not
+# three (a missed spelling) and not five (forge-docs swept in).
+new_workflow_fixture
+spelling_n=0
+{
+	printf 'name: spellings\non: [push]\njobs:\n'
+	printf '  forge-rev:\n    runs-on: ubuntu-latest\n'
+	for spelling in "          repository: wiltaylor/forge" \
+		"          repository: 'wiltaylor/forge'" \
+		"          repository: wiltaylor/forge  # the framework"; do
+		spelling_n=$((spelling_n + 1))
+		printf '  job%s:\n    runs-on: ubuntu-latest\n    needs: forge-rev\n' "$spelling_n"
+		printf '    steps:\n      - uses: actions/checkout@v4\n        with:\n'
+		printf '%s\n%s\n' "$spelling" "$pinned_ref"
+	done
+	printf '  flowmap:\n    runs-on: ubuntu-latest\n    needs: forge-rev\n'
+	printf '    steps:\n'
+	printf '      - uses: actions/checkout@v4\n'
+	printf '        with: { repository: wiltaylor/forge, ref: "${{ needs.forge-rev.outputs.rev }}" }\n'
+	printf '  other-repo:\n    runs-on: ubuntu-latest\n'
+	printf '    steps:\n      - uses: actions/checkout@v4\n        with:\n'
+	printf '          repository: wiltaylor/forge-docs\n          path: docs\n'
+} >"$wf/ci.yml"
+run audit-workflows "$wf"
+expect_ok
+expect_output 'ok — 4 forge checkout(s)'
 
 start 'the audit does not read `needs: forge-review` as `needs: forge-rev`'
 new_workflow_fixture
