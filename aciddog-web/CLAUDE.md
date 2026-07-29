@@ -379,9 +379,25 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `gitcred::git_config_env`, also behind `pkgcred::git_env` — each caller
   passes its own var prefix, `ACIDDOG_WS_GIT_*` here, because
   `GIT_CONFIG_COUNT` is one global slot per process and two sets must never
-  meet in one child), or `GIT_SSH_COMMAND` for ssh keys — which, being
-  process-global, only fits one key per workspace (first wins + a warning;
-  t-729b4e7e1ebf tracks the general fix). Credentials are fixed at spawn: a
+  meet in one child). ssh keys can't ride there (`GIT_SSH_COMMAND` is one
+  process-global var with no per-URL scoping), so they get a **generated
+  per-workspace ssh_config** instead — `gitcred::ensure_workspace_ssh_config`
+  writes `<gitcred_dir>/ssh/<workspace id>.config` (0600, dir 0700, the same
+  atomic `write_private` as the secrets, key **paths** only) with one `Host`
+  block per repo host naming its own `IdentityFile`, and
+  `GIT_SSH_COMMAND = ssh -F <that file>`. Any number of keys therefore
+  coexist, and a host no repo names keeps the human's own config instead of
+  being forced onto a workspace key. The file ends with `Host *` +
+  `Include ~/.ssh/config` — **last** (ssh keeps the first value it obtains,
+  so our blocks win) and **inside a `Host *` block** (a bare `Include` is
+  scoped to the preceding `Host` and skipped for the rest) — because `-F`
+  otherwise discards the human's config wholesale. Two repos on one
+  `(user, host, port)` wanting *different* keys are split by a
+  `Host aciddog-<ws>-<repo>` alias plus a `url.<alias url>.insteadOf` rewrite
+  riding in the same `GIT_CONFIG_*` set; aliases appear only on that
+  collision, so the common case keeps literal URLs. Regenerated on every env
+  build, so the file always matches the env pointing at it — nothing else
+  reads it. Credentials are fixed at spawn: a
   rotated credential reaches a session on its next spawn. Repos an agent
   clones itself, and repos with no `credential`, keep ambient auth.
   Branch review diffs live in files.rs: `/api/git/branch_status` +

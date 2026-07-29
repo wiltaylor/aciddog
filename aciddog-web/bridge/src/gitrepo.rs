@@ -117,6 +117,82 @@ pub(crate) fn parse_git_url(s: &str) -> Result<String, GitError> {
     )))
 }
 
+/// The ssh endpoint a remote URL points at. `path` keeps the separator that
+/// introduced it (`/…` for `ssh://`, nothing for scp-style), so an aliased
+/// URL can be rebuilt by swapping the host alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SshTarget {
+    pub user: Option<String>,
+    pub host: String,
+    pub port: Option<u16>,
+    path: String,
+    /// scp-style `user@host:path` rather than `ssh://…`.
+    scp: bool,
+}
+
+impl SshTarget {
+    /// The same URL with `host` replaced by an ssh_config `Host` alias — the
+    /// right-hand side of a `url.<this>.insteadOf = <original>` rewrite. The
+    /// port stays where it was: the alias block repeats it anyway, so either
+    /// spelling resolves the same.
+    pub(crate) fn with_host(&self, alias: &str) -> String {
+        let user = self
+            .user
+            .as_ref()
+            .map(|u| format!("{u}@"))
+            .unwrap_or_default();
+        if self.scp {
+            return format!("{user}{alias}:{}", self.path);
+        }
+        let port = self.port.map(|p| format!(":{p}")).unwrap_or_default();
+        format!("ssh://{user}{alias}{port}{}", self.path)
+    }
+}
+
+/// Split an ssh remote URL into `(user, host, port, path)`. Accepts exactly
+/// the two ssh forms [`parse_git_url`] does — `ssh://[user@]host[:port]/path`
+/// and scp-style `user@host:path` — and returns `None` for anything else
+/// (https, local paths, garbage), which is the "not an ssh host" answer.
+pub(crate) fn parse_ssh_url(s: &str) -> Option<SshTarget> {
+    if parse_git_url(s).is_err() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("ssh://") {
+        let (authority, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let (user, hostport) = match authority.rsplit_once('@') {
+            Some((u, h)) => (Some(u.to_string()), h),
+            None => (None, authority),
+        };
+        let (host, port) = match hostport.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p.parse::<u16>().ok()?)),
+            None => (hostport, None),
+        };
+        if host.is_empty() {
+            return None;
+        }
+        return Some(SshTarget {
+            user,
+            host: host.to_string(),
+            port,
+            path: path.to_string(),
+            scp: false,
+        });
+    }
+    // scp-style: the regex in parse_git_url guarantees both separators.
+    let (user, rest) = s.split_once('@')?;
+    let (host, path) = rest.split_once(':')?;
+    Some(SshTarget {
+        user: Some(user.to_string()),
+        host: host.to_string(),
+        port: None,
+        path: path.to_string(),
+        scp: true,
+    })
+}
+
 /* ------------------------------- runner ---------------------------------- */
 
 /// A credential prepared for one git invocation: env vars only (secrets never
@@ -206,13 +282,26 @@ const WORKSPACE_VAR_PREFIX: &str = "ACIDDOG_WS_GIT";
 /// fatal: an agent that starts without credentials beats an agent that does
 /// not start.
 ///
-/// Known limitation: `GIT_SSH_COMMAND` is process-global and cannot be
-/// scoped per URL, so a workspace declaring two or more repos on *different*
-/// ssh keys only gets the first (the rest are warned about). t-729b4e7e1ebf
-/// tracks the general fix (a generated per-workspace ssh_config).
-pub fn workspace_cred_env(gitcred_dir: &Path, repos: &[RepoDef]) -> Vec<(String, String)> {
+/// ssh repos cannot be scoped per URL through `GIT_SSH_COMMAND` — it is one
+/// process-global env var — so they are scoped through a *generated
+/// ssh_config* instead ([`gitcred::ensure_workspace_ssh_config`]): one `Host`
+/// block per repo host naming that repo's own key, and
+/// `GIT_SSH_COMMAND = ssh -F <that file>`. Any number of keys therefore
+/// coexist, and a host no repo names is left to the human's `~/.ssh/config`
+/// rather than forced onto a workspace key.
+///
+/// Two repos on the same `(user, host, port)` wanting *different* keys are
+/// separated by an ssh `Host` alias plus a `url.<alias url>.insteadOf` git
+/// config rewrite. Aliases appear only on that collision, so the common
+/// one-key-per-host case keeps literal URLs.
+pub fn workspace_cred_env(
+    gitcred_dir: &Path,
+    workspace_id: &str,
+    repos: &[RepoDef],
+) -> Vec<(String, String)> {
     let mut https: Vec<(String, String)> = Vec::new();
-    let mut ssh: Option<(String, String)> = None; // (key path, GIT_SSH_COMMAND)
+    let mut hosts: Vec<gitcred::SshHost> = Vec::new();
+    let mut rewrites: Vec<(String, String)> = Vec::new();
     for repo in repos {
         let Some(cred_name) = repo.credential.as_deref() else {
             continue; // no credential = ambient auth, exactly as before
@@ -232,30 +321,99 @@ pub fn workspace_cred_env(gitcred_dir: &Path, repos: &[RepoDef]) -> Vec<(String,
             }
             CredKind::SshKey => {
                 let key = cred.secret_path.display().to_string();
-                if key.contains('\'') {
+                // The path is quoted into both GIT_SSH_COMMAND (shell-ish)
+                // and the config file (ssh_config quoting), so neither quote
+                // may appear in it.
+                if key.contains('\'') || key.contains('"') {
                     tracing::warn!(repo = %repo.name, credential = %cred_name, "credential path contains a quote; skipping");
                     continue;
                 }
-                match &ssh {
-                    Some((first, _)) if *first != key => {
-                        tracing::warn!(repo = %repo.name, credential = %cred_name, "GIT_SSH_COMMAND is process-global; keeping the first ssh key and ignoring this one");
+                let Some(target) = parse_ssh_url(&repo.url) else {
+                    tracing::warn!(repo = %repo.name, credential = %cred_name, "ssh credential on a non-ssh url; skipping");
+                    continue;
+                };
+                let same_endpoint = |h: &gitcred::SshHost| {
+                    h.user.as_deref() == target.user.as_deref()
+                        && h.host == target.host
+                        && h.port == target.port
+                };
+                // Same endpoint AND same key => this repo already has a
+                // block. Reuse it, and repeat its rewrite if it is an alias.
+                if let Some(existing) = hosts
+                    .iter()
+                    .find(|h| same_endpoint(h) && h.key == cred.secret_path)
+                {
+                    if let Some(alias) = &existing.alias {
+                        rewrites.push((
+                            format!("url.{}.insteadOf", target.with_host(alias)),
+                            repo.url.clone(),
+                        ));
                     }
-                    Some(_) => {} // same key, nothing to add
-                    None => {
-                        let command = format!(
-                            "ssh -i '{key}' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
-                        );
-                        ssh = Some((key, command));
-                    }
+                    continue;
                 }
+                // Same endpoint, different key => the plain `Host <host>`
+                // block is taken, so this one needs an alias and a rewrite.
+                let mut alias = None;
+                if hosts.iter().any(same_endpoint) {
+                    let name = format!("aciddog-{workspace_id}-{}", sanitize_alias(&repo.name));
+                    rewrites.push((
+                        format!("url.{}.insteadOf", target.with_host(&name)),
+                        repo.url.clone(),
+                    ));
+                    alias = Some(name);
+                }
+                hosts.push(gitcred::SshHost {
+                    alias,
+                    user: target.user.clone(),
+                    host: target.host.clone(),
+                    port: target.port,
+                    key: cred.secret_path.clone(),
+                });
             }
         }
     }
-    let mut env = gitcred::git_config_env(gitcred_dir, &https, WORKSPACE_VAR_PREFIX);
-    if let Some((_, command)) = ssh {
+    // Write the config before emitting anything that depends on it: if the
+    // write fails, the rewrites would point at aliases nothing resolves, so
+    // they are dropped along with GIT_SSH_COMMAND and the session falls back
+    // to ambient ssh. Never fatal — an agent that starts beats one that
+    // doesn't.
+    let mut ssh_command = None;
+    if !hosts.is_empty() {
+        match gitcred::ensure_workspace_ssh_config(gitcred_dir, workspace_id, &hosts) {
+            Ok(path) => {
+                let path = path.display().to_string();
+                if path.contains('\'') {
+                    tracing::warn!(workspace = %workspace_id, "ssh config path contains a quote; skipping ssh credentials");
+                    rewrites.clear();
+                } else {
+                    ssh_command = Some(format!("ssh -F '{path}'"));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(workspace = %workspace_id, "could not write the workspace ssh config: {e:?}");
+                rewrites.clear();
+            }
+        }
+    }
+    let mut env = gitcred::git_config_env(gitcred_dir, &https, WORKSPACE_VAR_PREFIX, &rewrites);
+    if let Some(command) = ssh_command {
         env.push(("GIT_SSH_COMMAND".into(), command));
     }
     env
+}
+
+/// A repo name reduced to what an ssh_config `Host` alias may contain.
+fn sanitize_alias(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(32)
+        .collect()
 }
 
 /// Run `git -C <dir> …` with the credential env layered over a hermetic
@@ -1097,6 +1255,7 @@ mod tests {
         write_cred(tmp.path(), "up", "user_pass", Some("alice"), "pw-456");
         let env = workspace_cred_env(
             tmp.path(),
+            "ws1",
             &[
                 repo("core", "https://github.com/you/core.git", Some("gh")),
                 repo("extra", "https://git.example.com/extra.git", Some("up")),
@@ -1128,10 +1287,47 @@ mod tests {
         assert!(env.iter().all(|(k, v)| k.starts_with("ACIDDOG_WS_GIT_")
             || (!v.contains("tok-123") && !v.contains("pw-456"))));
         // No credentials at all -> nothing injected, ambient auth as before.
-        assert!(
-            workspace_cred_env(tmp.path(), &[repo("plain", "https://x.example/p", None)])
-                .is_empty()
+        assert!(workspace_cred_env(
+            tmp.path(),
+            "ws1",
+            &[repo("plain", "https://x.example/p", None)]
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn ssh_urls_split_into_user_host_port() {
+        let t = parse_ssh_url("ssh://git@host.example/p.git").unwrap();
+        assert_eq!(t.user.as_deref(), Some("git"));
+        assert_eq!(t.host, "host.example");
+        assert_eq!(t.port, None);
+        assert_eq!(t.with_host("alias"), "ssh://git@alias/p.git");
+
+        let t = parse_ssh_url("ssh://git@host.example:2222/p.git").unwrap();
+        assert_eq!(t.port, Some(2222));
+        assert_eq!(t.with_host("alias"), "ssh://git@alias:2222/p.git");
+
+        // No user, no path.
+        let t = parse_ssh_url("ssh://host.example").unwrap();
+        assert_eq!(t.user, None);
+        assert_eq!(t.host, "host.example");
+        assert_eq!(t.with_host("alias"), "ssh://alias");
+
+        // scp-style keeps its shape when rewritten onto an alias.
+        let t = parse_ssh_url("git@github.com:you/core.git").unwrap();
+        assert_eq!(t.user.as_deref(), Some("git"));
+        assert_eq!(t.host, "github.com");
+        assert_eq!(t.port, None);
+        assert_eq!(
+            t.with_host("aciddog-ws1-core"),
+            "git@aciddog-ws1-core:you/core.git"
         );
+
+        // Not an ssh host.
+        assert!(parse_ssh_url("https://github.com/you/core.git").is_none());
+        assert!(parse_ssh_url("/local/path").is_none());
+        assert!(parse_ssh_url("not a url").is_none());
+        assert!(parse_ssh_url("").is_none());
     }
 
     #[test]
@@ -1140,45 +1336,194 @@ mod tests {
         write_cred(tmp.path(), "key", "ssh_key", None, "PEMDATA\n");
         let env = workspace_cred_env(
             tmp.path(),
+            "ws1",
             &[repo(
                 "core",
                 "ssh://git@github.com/you/core.git",
                 Some("key"),
             )],
         );
-        let cmd = get(&env, "GIT_SSH_COMMAND").unwrap();
-        assert!(cmd.contains(&format!("-i '{}'", tmp.path().join("key/secret").display())));
-        assert!(cmd.contains("IdentitiesOnly=yes"));
-        assert!(cmd.contains("BatchMode=yes"));
-        assert!(cmd.contains("StrictHostKeyChecking=accept-new"));
-        // ssh authenticates through the command, not per-URL git config.
+        let cfg = tmp.path().join("ssh/ws1.config");
+        assert_eq!(
+            get(&env, "GIT_SSH_COMMAND").unwrap(),
+            format!("ssh -F '{}'", cfg.display())
+        );
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("Host github.com\n"));
+        assert!(text.contains(&format!(
+            "IdentityFile \"{}\"",
+            tmp.path().join("key/secret").display()
+        )));
+        assert!(text.contains("IdentitiesOnly yes"));
+        assert!(text.contains("BatchMode yes"));
+        assert!(text.contains("StrictHostKeyChecking accept-new"));
+        // One host, one key: a plain block, no alias and no URL rewriting, so
+        // `git remote -v` and error messages stay literal.
+        assert!(!text.contains("aciddog-ws1"));
         assert!(get(&env, "GIT_CONFIG_COUNT").is_none());
-        // The key is used from its 0600 store path — never copied into env.
+        // The key is used from its 0600 store path — never copied into env
+        // or into the generated file.
         assert!(env.iter().all(|(_, v)| !v.contains("PEMDATA")));
+        assert!(!text.contains("PEMDATA"));
     }
 
+    /// Replaces `workspace_cred_env_keeps_the_first_of_two_ssh_keys`, which
+    /// asserted the limitation this ticket removes: a second repo on a
+    /// different ssh key used to be dropped with a warning.
     #[test]
-    fn workspace_cred_env_keeps_the_first_of_two_ssh_keys() {
+    fn workspace_cred_env_gives_every_ssh_host_its_own_key() {
         let tmp = tempfile::tempdir().unwrap();
         write_cred(tmp.path(), "key-a", "ssh_key", None, "A\n");
         write_cred(tmp.path(), "key-b", "ssh_key", None, "B\n");
         let env = workspace_cred_env(
             tmp.path(),
+            "ws1",
             &[
-                repo("first", "ssh://git@example.com/a.git", Some("key-a")),
-                repo("second", "ssh://git@example.com/b.git", Some("key-b")),
-                // The same key twice is not a conflict.
-                repo("third", "ssh://git@example.com/c.git", Some("key-a")),
+                repo("first", "ssh://git@github.com/a.git", Some("key-a")),
+                repo("second", "ssh://git@gitlab.internal/b.git", Some("key-b")),
+                // The same host and the same key again is not a conflict.
+                repo("third", "ssh://git@github.com/c.git", Some("key-a")),
             ],
         );
-        // GIT_SSH_COMMAND is process-global: exactly one, and it's the first.
         assert_eq!(
             env.iter().filter(|(k, _)| k == "GIT_SSH_COMMAND").count(),
             1
         );
-        let cmd = get(&env, "GIT_SSH_COMMAND").unwrap();
-        assert!(cmd.contains("key-a/secret"));
-        assert!(!cmd.contains("key-b/secret"));
+        let text = std::fs::read_to_string(tmp.path().join("ssh/ws1.config")).unwrap();
+        // Both keys are present, each scoped to its own host.
+        let key_a = format!("{}", tmp.path().join("key-a/secret").display());
+        let key_b = format!("{}", tmp.path().join("key-b/secret").display());
+        assert!(text.contains(&format!(
+            "Host github.com\n  HostName github.com\n  User git\n  IdentityFile \"{key_a}\""
+        )));
+        assert!(text.contains(&format!("Host gitlab.internal\n  HostName gitlab.internal\n  User git\n  IdentityFile \"{key_b}\"")));
+        // Three repos, two endpoints -> two blocks, no aliases, no rewrites.
+        assert_eq!(text.matches("\nHost ").count(), 3); // 2 hosts + `Host *`
+        assert!(!text.contains("aciddog-ws1"));
+        assert!(get(&env, "GIT_CONFIG_COUNT").is_none());
+    }
+
+    #[test]
+    fn workspace_cred_env_aliases_a_second_key_on_the_same_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cred(tmp.path(), "key-a", "ssh_key", None, "A\n");
+        write_cred(tmp.path(), "key-b", "ssh_key", None, "B\n");
+        let env = workspace_cred_env(
+            tmp.path(),
+            "ws1",
+            &[
+                repo("first", "git@github.com:o/a.git", Some("key-a")),
+                repo("second", "git@github.com:o/b.git", Some("key-b")),
+                // A third repo on the alias' key reuses that block, and gets
+                // its own rewrite so its URL resolves there too.
+                repo("third", "git@github.com:o/c.git", Some("key-b")),
+            ],
+        );
+        let text = std::fs::read_to_string(tmp.path().join("ssh/ws1.config")).unwrap();
+        let key_b = format!("{}", tmp.path().join("key-b/secret").display());
+        // The first key keeps the literal host; the second gets an alias
+        // block pointing back at the real host.
+        assert!(text.contains("\nHost github.com\n  HostName github.com\n"));
+        assert!(text.contains(&format!(
+            "\nHost aciddog-ws1-second\n  HostName github.com\n  User git\n  IdentityFile \"{key_b}\""
+        )));
+        assert_eq!(text.matches("\nHost ").count(), 3); // 2 blocks + `Host *`
+
+        // The rewrites ride in the same GIT_CONFIG_* set the https helpers
+        // would use — that counter is one global slot per process.
+        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "2");
+        assert_eq!(
+            get(&env, "GIT_CONFIG_KEY_0").unwrap(),
+            "url.git@aciddog-ws1-second:o/b.git.insteadOf"
+        );
+        assert_eq!(
+            get(&env, "GIT_CONFIG_VALUE_0").unwrap(),
+            "git@github.com:o/b.git"
+        );
+        assert_eq!(
+            get(&env, "GIT_CONFIG_KEY_1").unwrap(),
+            "url.git@aciddog-ws1-second:o/c.git.insteadOf"
+        );
+        assert_eq!(
+            get(&env, "GIT_CONFIG_VALUE_1").unwrap(),
+            "git@github.com:o/c.git"
+        );
+        // The unaliased repo is left alone.
+        assert!(env.iter().all(|(_, v)| v != "git@github.com:o/a.git"));
+    }
+
+    #[test]
+    fn workspace_cred_env_mixes_https_and_ssh_in_one_config_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cred(tmp.path(), "gh", "github_token", None, "tok-123\n");
+        write_cred(tmp.path(), "key-a", "ssh_key", None, "A\n");
+        write_cred(tmp.path(), "key-b", "ssh_key", None, "B\n");
+        let env = workspace_cred_env(
+            tmp.path(),
+            "ws1",
+            &[
+                repo("web", "https://github.com/you/web.git", Some("gh")),
+                repo("first", "git@github.com:o/a.git", Some("key-a")),
+                repo("second", "git@github.com:o/b.git", Some("key-b")),
+            ],
+        );
+        // One set: two helper entries for the https repo, then the rewrite.
+        assert_eq!(
+            env.iter().filter(|(k, _)| k == "GIT_CONFIG_COUNT").count(),
+            1
+        );
+        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "3");
+        assert_eq!(
+            get(&env, "GIT_CONFIG_KEY_0").unwrap(),
+            "credential.https://github.com/you/web.git.helper"
+        );
+        assert_eq!(
+            get(&env, "GIT_CONFIG_KEY_2").unwrap(),
+            "url.git@aciddog-ws1-second:o/b.git.insteadOf"
+        );
+        assert_eq!(get(&env, "ACIDDOG_WS_GIT_PASS_0").unwrap(), "tok-123");
+        assert!(get(&env, "GIT_SSH_COMMAND").is_some());
+    }
+
+    #[test]
+    fn workspace_cred_env_writes_no_ssh_config_without_an_ssh_credential() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cred(tmp.path(), "gh", "github_token", None, "tok");
+        let env = workspace_cred_env(
+            tmp.path(),
+            "ws1",
+            &[
+                repo("web", "https://github.com/you/web.git", Some("gh")),
+                repo("plain", "git@github.com:o/plain.git", None),
+            ],
+        );
+        assert!(get(&env, "GIT_SSH_COMMAND").is_none());
+        assert!(!tmp.path().join("ssh/ws1.config").exists());
+    }
+
+    #[test]
+    fn workspace_cred_env_skips_an_ssh_credential_it_cannot_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cred(tmp.path(), "key-a", "ssh_key", None, "A\n");
+        let env = workspace_cred_env(
+            tmp.path(),
+            "ws1",
+            &[
+                // An ssh key on an https remote can't authenticate anything.
+                repo("wrong", "https://github.com/you/wrong.git", Some("key-a")),
+                repo("gone", "git@github.com:o/gone.git", Some("missing")),
+                repo("core", "git@github.com:o/core.git", Some("key-a")),
+            ],
+        );
+        // The two unusable repos are skipped; the good one still gets its key.
+        let text = std::fs::read_to_string(tmp.path().join("ssh/ws1.config")).unwrap();
+        assert_eq!(text.matches("\nHost ").count(), 2); // github.com + `Host *`
+        assert!(text.contains(&format!(
+            "IdentityFile \"{}\"",
+            tmp.path().join("key-a/secret").display()
+        )));
+        assert!(get(&env, "GIT_SSH_COMMAND").is_some());
+        assert!(get(&env, "GIT_CONFIG_COUNT").is_none());
     }
 
     #[test]
@@ -1189,6 +1534,7 @@ mod tests {
         // the others — an agent with partial credentials still starts.
         let env = workspace_cred_env(
             tmp.path(),
+            "ws1",
             &[
                 repo("gone", "https://example.com/gone.git", Some("missing")),
                 repo("core", "https://github.com/you/core.git", Some("gh")),
@@ -1203,6 +1549,7 @@ mod tests {
         std::fs::remove_file(tmp.path().join("gh/secret")).unwrap();
         assert!(workspace_cred_env(
             tmp.path(),
+            "ws1",
             &[repo("core", "https://github.com/you/core.git", Some("gh"))]
         )
         .is_empty());

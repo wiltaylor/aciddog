@@ -644,7 +644,7 @@ impl Sessions {
                 None => return Vec::new(),
             }
         };
-        crate::gitrepo::workspace_cred_env(&self.gitcred_dir, &repos)
+        crate::gitrepo::workspace_cred_env(&self.gitcred_dir, workspace_id, &repos)
     }
 
     /// Re-read the workspace's repo definitions from workspace.wcl into the
@@ -2205,24 +2205,48 @@ mod tests {
         std::fs::write(dir.join("secret"), secret).unwrap();
     }
 
-    /// A workspace whose single repo names a stored credential, plus the
-    /// tempdir keeping the store alive.
+    /// The same, for an ssh-key credential.
+    fn write_ssh_cred(base: &Path, name: &str) {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("meta.json"),
+            serde_json::json!({
+                "version": 1, "name": name, "kind": "ssh_key",
+                "username": null, "label": null, "created_at": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("secret"), "PEMDATA\n").unwrap();
+    }
+
+    /// A workspace with one https and one ssh repo, each naming a stored
+    /// credential, plus the tempdir keeping the store alive.
     fn workspace_with_credentialed_repo(
         secret: &str,
     ) -> (tempfile::TempDir, Arc<Sessions>, String) {
         let temp = tempfile::tempdir().unwrap();
         let gitcred = temp.path().join("gitcred");
         write_gh_cred(&gitcred, "gh", secret);
+        write_ssh_cred(&gitcred, "key");
         let s = make_with_gitcred(gitcred);
         s.register_workspace(
             "ws-git".into(),
             "git".into(),
             temp.path().to_path_buf(),
-            vec![crate::workspace_store::RepoDef {
-                name: "core".into(),
-                url: "https://github.com/you/core.git".into(),
-                credential: Some("gh".into()),
-            }],
+            vec![
+                crate::workspace_store::RepoDef {
+                    name: "core".into(),
+                    url: "https://github.com/you/core.git".into(),
+                    credential: Some("gh".into()),
+                },
+                crate::workspace_store::RepoDef {
+                    name: "internal".into(),
+                    url: "git@gitlab.internal:o/internal.git".into(),
+                    credential: Some("key".into()),
+                },
+            ],
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -2235,7 +2259,7 @@ mod tests {
 
     #[test]
     fn workspace_git_env_is_built_from_the_cached_repo_blocks() {
-        let (_temp, s, _pane) = workspace_with_credentialed_repo("tok-123");
+        let (temp, s, _pane) = workspace_with_credentialed_repo("tok-123");
         let env = s.workspace_git_env("ws-git");
         let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
         assert_eq!(get("GIT_CONFIG_COUNT").unwrap(), "2");
@@ -2245,6 +2269,16 @@ mod tests {
         );
         assert_eq!(get("ACIDDOG_WS_GIT_USER_0").unwrap(), "x-access-token");
         assert_eq!(get("ACIDDOG_WS_GIT_PASS_0").unwrap(), "tok-123");
+        // The ssh repo is scoped through the workspace's generated config,
+        // named after the workspace id, and coexists with the https helpers.
+        let cfg = temp.path().join("gitcred/ssh/ws-git.config");
+        assert_eq!(
+            get("GIT_SSH_COMMAND").unwrap(),
+            format!("ssh -F '{}'", cfg.display())
+        );
+        assert!(std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("Host gitlab.internal"));
         // An unknown workspace injects nothing rather than failing a spawn.
         assert!(s.workspace_git_env("no-such-workspace").is_empty());
         // A workspace with no repos at all keeps ambient auth.
@@ -2264,7 +2298,7 @@ mod tests {
         // The marker is assembled from a variable so the PTY's echo of the
         // command line can't be mistaken for the shell's answer.
         pty.write_input(
-            b"m=gitenv; printf '%s count=[%s] user=[%s] pass=[%s]\\n' \"$m\" \"$GIT_CONFIG_COUNT\" \"$ACIDDOG_WS_GIT_USER_0\" \"${ACIDDOG_WS_GIT_PASS_0:+set}\"; exit\n",
+            b"m=gitenv; printf '%s count=[%s] user=[%s] pass=[%s] ssh=[%s]\\n' \"$m\" \"$GIT_CONFIG_COUNT\" \"$ACIDDOG_WS_GIT_USER_0\" \"${ACIDDOG_WS_GIT_PASS_0:+set}\" \"$GIT_SSH_COMMAND\"; exit\n",
         )
         .unwrap();
 
@@ -2284,6 +2318,10 @@ mod tests {
         assert!(out.contains("count=[2]"), "{out}");
         assert!(out.contains("user=[x-access-token]"), "{out}");
         assert!(out.contains("pass=[set]"), "{out}");
+        // The ssh side reaches the pane too, pointed at the generated config
+        // rather than at one global `-i <key>`.
+        assert!(out.contains("ssh=[ssh -F '"), "{out}");
+        assert!(out.contains("ws-git.config']"), "{out}");
         pty.detach(client);
     }
 

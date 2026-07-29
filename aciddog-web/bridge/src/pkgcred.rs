@@ -106,9 +106,10 @@ const VAR_PREFIX: &str = "ACIDDOG_PKG_GIT";
 /// empty value first, so ambient helpers can't shadow the assigned one for
 /// that URL) whose helper reads username/password from indexed env vars.
 /// Unassigned repos keep ambient behaviour. Dangling credentials are skipped
-/// with a warning rather than failing the whole operation.
+/// with a warning rather than failing the whole operation. No extra config
+/// pairs — the ssh URL rewrites are a workspace-repo concern only.
 pub fn git_env(gitcred_dir: &Path, pairs: &[(String, String)]) -> Vec<(String, String)> {
-    gitcred::git_config_env(gitcred_dir, pairs, VAR_PREFIX)
+    gitcred::git_config_env(gitcred_dir, pairs, VAR_PREFIX, &[])
 }
 
 /// The env for a normal pkg invocation: every assigned repo's credential.
