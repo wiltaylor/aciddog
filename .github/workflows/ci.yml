@@ -392,7 +392,7 @@ jobs:
   aciddog-updater:
     name: aciddog-updater (fmt, clippy, cargo test)
     runs-on: ubuntu-latest
-    needs: forge-rev
+    needs: [forge-rev, rust-rev]
     defaults:
       run:
         working-directory: aciddog/aciddog-updater
@@ -406,8 +406,9 @@ jobs:
           ref: ${{ needs.forge-rev.outputs.rev }}
           token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
           path: forge
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.rust-rev.outputs.version }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
