@@ -6,6 +6,8 @@
 //!   dialog         show a permission dialog (blocked heuristic)
 //!   prompt         show an idle prompt (idle heuristic)
 //!   /model         show a model picker (like the real harnesses)
+//!   trustgate      re-enact claude's first-run folder-trust gate: show it
+//!                  unless this cwd is trusted in the claude state file
 //!   report <state> send an authoritative state.report to $ACIDDOG_RUN_SOCKET
 //!   sleep <ms>     pause processing
 //!   exit <code>    exit with the given code
@@ -50,6 +52,34 @@ fn report(state: &str) {
     }
 }
 
+/// Whether claude would consider the current directory trusted: its state
+/// file (`$CLAUDE_CONFIG_DIR/.claude.json`, else `$HOME/.claude.json`) carries
+/// `projects["<dir>"].hasTrustDialogAccepted = true` for the cwd or any
+/// ancestor of it — trust is inherited downwards.
+fn cwd_is_trusted() -> bool {
+    let state_path = match std::env::var("CLAUDE_CONFIG_DIR") {
+        Ok(dir) if !dir.is_empty() => std::path::PathBuf::from(dir).join(".claude.json"),
+        _ => match std::env::var("HOME") {
+            Ok(home) => std::path::PathBuf::from(home).join(".claude.json"),
+            Err(_) => return false,
+        },
+    };
+    let Ok(bytes) = std::fs::read(&state_path) else {
+        return false;
+    };
+    let Ok(state) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    cwd.ancestors().any(|dir| {
+        dir.to_str().is_some_and(|key| {
+            state["projects"][key]["hasTrustDialogAccepted"] == serde_json::Value::Bool(true)
+        })
+    })
+}
+
 fn run_command(cmd: &str) {
     let cmd = cmd.trim();
     let (verb, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
@@ -61,6 +91,19 @@ fn run_command(cmd: &str) {
         // A /model picker like the real harnesses pop; any keys sent after
         // it (Down, Escape) just buffer on stdin until the next newline.
         "/model" => display("Select model\n❯ 1. alpha\n  2. beta\n  3. gamma\n(esc to close)"),
+        // Claude Code 2.1.x's wording, verbatim enough for a screen assert.
+        // An untrusted cwd wedges here forever: nothing in a headless session
+        // answers the selector.
+        "trustgate" => {
+            if cwd_is_trusted() {
+                display("TRUST OK\n❯ ");
+            } else {
+                display(
+                    "Quick safety check: Is this a project you created or one you trust?\n\
+                     ❯ 1. Yes, I trust this folder\n  2. No, exit",
+                );
+            }
+        }
         "report" => report(rest),
         "sleep" => {
             let ms: u64 = rest.parse().unwrap_or(100);

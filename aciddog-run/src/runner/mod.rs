@@ -15,8 +15,10 @@ pub mod state;
 pub mod taskbridge;
 pub mod term;
 pub mod terminal;
+pub mod trust;
 
 use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -273,6 +275,15 @@ fn run_host(
     let session_cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+
+    // Pre-answer the harness's first-run folder-trust gate for this cwd.
+    // Every ticket worktree is a path claude has never seen, and nobody is
+    // there to answer the selector — a session that hits it registers as a
+    // working agent and then does nothing at all. Must happen before spawn,
+    // and after the credential env is known: an isolated session reads its
+    // own copy of the state file, not the human's.
+    trust::seed(harness, Path::new(&session_cwd), dirs, &envs);
+
     let pinned = std::env::var("ACIDDOG_PINNED_AGENT").is_ok_and(|value| value == "1");
     let mail_worker = std::env::var("ACIDDOG_MAIL_WORKER").is_ok_and(|value| value == "1");
     let chat_id = task_activation

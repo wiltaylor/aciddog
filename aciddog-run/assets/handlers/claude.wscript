@@ -5,6 +5,10 @@
 use harness
 use json
 use fs
+use keys
+use re
+use screen
+use time
 
 fn hook_entry(event: string) -> Value {
     Value::List([Value::Map(#{
@@ -229,6 +233,113 @@ fn map_hook_event(event: string, payload: Value) -> Option[Signal] {
         "SubagentStop" => Some(Signal::SubagentDelta(-1)),
         _ => None,
     }
+}
+
+// ---- first-frame gate backstop ------------------------------------------
+//
+// Claude shows two blocking selectors on its very first frame in an unseen
+// setup: the folder-trust gate ("Is this a project you created or one you
+// trust?") and, under --dangerously-skip-permissions, the Bypass Permissions
+// acceptance. Nobody answers either in a headless session — it registers as
+// a working agent and then does nothing at all.
+//
+// The primary defence is deterministic and lives in Rust: aciddog-run
+// pre-accepts folder trust in the session's own state file before spawn
+// (runner/trust.rs), and the bypass acceptance is suppressed by
+// `skipDangerousModePermissionPrompt` in the settings claude reads. This is
+// only the net for when one of those regresses.
+//
+// It answers *by label*, never with a bare Enter: the bypass dialog's
+// default row is `1. No, exit`, so a press-Enter backstop would kill the
+// session. It also only runs over the opening window — past that the same
+// words can legitimately appear in the model's own output.
+
+/// The selector number of the option row carrying `label` (`❯ 2. Yes, …` →
+/// "2"), if such a row is on screen.
+fn option_number(rows: List[string], label: string) -> Option[string] {
+    for row in rows {
+        if row.contains(label) {
+            match re::captures("^\\s*❯?\\s*(\\d+)\\.", row) {
+                Ok(found) => {
+                    match found {
+                        Some(caps) => {
+                            match caps.get(1) {
+                                Some(number) => return Some(number),
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    None
+}
+
+/// Answer a first-frame gate identified by both its question text and the
+/// label of the option to pick. Two signals, so ordinary output that merely
+/// quotes one of them can never trigger it. Returns true once answered.
+fn answer_gate(name: string, question: string, label: string) -> bool {
+    let showing = screen::contains(question).unwrap_or(false)
+    if !showing {
+        return false
+    }
+    let rows = screen::lines().unwrap_or([])
+    match option_number(rows, label) {
+        Some(number) => {
+            // Loud: reaching this means the pre-seeding did not take, which
+            // is the actual bug to chase.
+            harness::warn("answering claude's " + name + " gate from the automation backstop: " + number + ". " + label)
+            match keys::text(number) {
+                Ok(_) => true,
+                Err(e) => {
+                    harness::warn("failed to answer the " + name + " gate: " + e)
+                    false
+                }
+            }
+        }
+        None => {
+            harness::warn("claude's " + name + " gate is showing but '" + label + "' is not an option on screen; leaving it alone")
+            false
+        }
+    }
+}
+
+fn automate() -> Result[unit, string] {
+    // Both gates are first-frame only; 60s covers a slow start with room to
+    // spare and keeps the watcher away from real session output. Waiting
+    // (rather than polling) also unwinds the moment the session exits.
+    let deadline = time::now_ms() + 60000
+    let trusted = false
+    let bypassed = false
+    while time::now_ms() < deadline {
+        let left = deadline - time::now_ms()
+        match screen::wait_for("Is this a project you created or one you trust|Bypass Permissions mode", left) {
+            // Timed out, or the session is gone: either way there is nothing
+            // left to answer.
+            Err(_) => return Ok(()),
+            Ok(_) => {}
+        }
+        if !trusted {
+            trusted = answer_gate("folder-trust",
+                "Is this a project you created or one you trust",
+                "Yes, I trust this folder")
+        }
+        if !bypassed {
+            bypassed = answer_gate("bypass-permissions",
+                "Bypass Permissions mode",
+                "Yes, I accept")
+        }
+        if trusted && bypassed {
+            return Ok(())
+        }
+        // A gate is on screen but was not answerable (unknown labels, or the
+        // frame is still being drawn). Back off so this cannot spin.
+        time::sleep_ms(500)?
+    }
+    Ok(())
 }
 
 fn rules() -> Rules {

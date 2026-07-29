@@ -745,6 +745,50 @@ mod tests {
         );
     }
 
+    /// The first-frame gate backstop in `claude.wscript` picks its option by
+    /// label. It must never fall back to the highlighted row: the bypass
+    /// dialog's default is `1. No, exit`, so answering positionally (or with
+    /// a bare Enter) would kill the session instead of unblocking it.
+    #[test]
+    fn claude_gate_backstop_picks_the_option_by_label() {
+        let adapter = embedded("claude");
+        let number = |rows: &[&str], label: &str| -> Option<String> {
+            let rows: Vec<String> = rows.iter().map(|row| row.to_string()).collect();
+            Vm::new(&adapter.ctx)
+                .call_unit(&adapter.unit, "option_number", (rows, label.to_string()))
+                .expect("option_number")
+        };
+
+        // Claude Code 2.1.220's folder-trust gate, verbatim.
+        let trust = [
+            "Quick safety check: Is this a project you created or one you trust?",
+            "❯ 1. Yes, I trust this folder",
+            "  2. No, exit",
+        ];
+        assert_eq!(
+            number(&trust, "Yes, I trust this folder").as_deref(),
+            Some("1")
+        );
+
+        // The bypass acceptance, where the *default* row is the killer.
+        let bypass = [
+            "WARNING: Claude Code running in Bypass Permissions mode",
+            "❯ 1. No, exit",
+            "  2. Yes, I accept",
+        ];
+        assert_eq!(number(&bypass, "Yes, I accept").as_deref(), Some("2"));
+
+        // No labelled row: answer nothing rather than guess.
+        assert_eq!(number(&bypass, "Yes, I trust this folder"), None);
+        assert_eq!(
+            number(
+                &["Yes, I accept, sure — but not a selector row"],
+                "Yes, I accept"
+            ),
+            None
+        );
+    }
+
     #[test]
     fn codex_capabilities_follow_hooks_installation() {
         let tmp = tempfile::tempdir().unwrap();
