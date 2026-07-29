@@ -9,10 +9,11 @@ import {
 
 import { Badge, Button } from '@forge/ui';
 import { taskBlock, taskMove, taskUnblock } from '../../api/client';
-import type { TaskItem } from '../../api/types';
+import type { TaskAgent, TaskItem } from '../../api/types';
 import {
   allowedTransitions,
   doneColumnId,
+  taskAgentBadge,
   taskman,
   unansweredQuestions,
 } from '../../state/taskman';
@@ -41,14 +42,15 @@ export default function KanbanBoard(props: {
   session: SessionStore;
   notify: Notify;
   onOpenChatLog?: (id: string) => void;
+  onOpenWorkspace?: () => void;
 }) {
   const state = taskman.state;
   const [showTaskForm, setShowTaskForm] = createSignal(false);
 
-  const agentName = (id: string | null | undefined) => {
-    const agent = id ? state.agents.find((a) => a.id === id) : null;
-    return id ? (agent?.definition ?? agent?.name ?? id) : null;
-  };
+  // The registered agent behind a task's assignee id, when the board snapshot
+  // still knows it — cards fall back to the bare id (see `assigneeId`).
+  const agentFor = (id: string | null | undefined) =>
+    (id ? state.agents.find((a) => a.id === id) : null) ?? null;
 
   const move = async (taskId: string, to: string) => {
     const ok = await taskman.mutate(() => taskMove(taskId, to));
@@ -181,7 +183,8 @@ export default function KanbanBoard(props: {
                           ? (state.tasks.find((t) => t.id === task.parent)?.title ?? task.parent)
                           : null
                       }
-                      assignee={agentName(task.assignee)}
+                      assignee={agentFor(task.assignee)}
+                      assigneeId={task.assignee ?? null}
                       subtasks={state.tasks.filter((t) => t.parent === task.id)}
                       doneId={doneId()}
                       tags={state.tags.filter((tag) => task.tags?.includes(tag.id))}
@@ -210,6 +213,7 @@ export default function KanbanBoard(props: {
           session={props.session}
           notify={props.notify}
           onOpenChatLog={props.onOpenChatLog}
+          onOpenWorkspace={props.onOpenWorkspace}
         />
       </Show>
       <Show when={showTaskForm()}>
@@ -223,10 +227,14 @@ export default function KanbanBoard(props: {
   );
 }
 
-function TaskCard(props: {
+// Exported for the component test; the board is its only real caller.
+// `assignee` is the registered agent (absent when the snapshot no longer
+// carries it), `assigneeId` the raw id the card falls back to for the name.
+export function TaskCard(props: {
   task: TaskItem;
   parentTitle: string | null;
-  assignee: string | null;
+  assignee: TaskAgent | null;
+  assigneeId: string | null;
   subtasks: TaskItem[];
   doneId: string | null;
   tags: import('../../api/types').TaskTag[];
@@ -235,6 +243,7 @@ function TaskCard(props: {
 }) {
   const doneCount = () => props.subtasks.filter((t) => t.column === props.doneId).length;
   const openQuestions = () => unansweredQuestions(props.task).length;
+  const assigneeName = () => props.assignee?.definition ?? props.assignee?.name ?? props.assigneeId;
   return (
     <div
       class="task-card"
@@ -315,10 +324,20 @@ function TaskCard(props: {
           <For each={props.tags}>{(tag) => <TagChip tag={tag} />}</For>
         </div>
       </Show>
-      <Show when={props.assignee || props.subtasks.length > 0}>
+      <Show when={props.assigneeId || props.subtasks.length > 0}>
         <div class="task-card-meta">
+          <Show when={props.assigneeId}>
+            <span class="task-card-assignee">@{assigneeName()}</span>
+          </Show>
+          {/* The assignee's live aciddog-run state, mirrored by the daemon —
+            `agent.changed` events already drive the board refetch, so this
+            badge follows the agent with no polling of its own. */}
           <Show when={props.assignee}>
-            <span class="task-card-assignee">@{props.assignee}</span>
+            {(agent) => (
+              <Badge tone={taskAgentBadge(agent()).tone} dot>
+                {taskAgentBadge(agent()).label}
+              </Badge>
+            )}
           </Show>
           <Show when={props.subtasks.length > 0}>
             <span class="col-mono">

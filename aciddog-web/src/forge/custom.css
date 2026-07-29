@@ -3047,7 +3047,10 @@ body.pane-dragging .pane-frame-head {
 .task-card-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
+  /* Assignee + agent-state badge + subtask counter: wrap rather than squash
+     on a narrow column. */
+  flex-wrap: wrap;
+  gap: 4px 8px;
   margin-top: 4px;
   font-size: 11px;
   color: var(--fg-2);

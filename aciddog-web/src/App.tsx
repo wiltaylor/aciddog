@@ -422,6 +422,7 @@ function Dashboard() {
                   setActiveChatLog(id);
                   setWorkspaceView('chatlogs');
                 }}
+                onOpenWorkspace={() => setWorkspaceView('workspace')}
               />
             </Show>
             <Show when={workspaceView() === 'chatlogs'}>

@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from 'solid-js';
 import {
+  Cable,
   CornerDownRight,
   ExternalLink,
   GitBranch,
@@ -12,6 +13,7 @@ import {
 
 import { Badge, Button, Input } from '@forge/ui';
 import {
+  attachWorkspaceAgent,
   taskAssign,
   taskBlock,
   taskCreate,
@@ -28,6 +30,7 @@ import type { AgentDef } from '../../api/types';
 import {
   allowedTransitions,
   doneColumnId,
+  taskAgentBadge,
   taskman,
   unansweredQuestions,
 } from '../../state/taskman';
@@ -49,6 +52,8 @@ export default function TaskDetail(props: {
   session: SessionStore;
   notify: Notify;
   onOpenChatLog?: (id: string) => void;
+  // Leave the board for the workspace pane view (after attaching an agent).
+  onOpenWorkspace?: () => void;
 }) {
   const state = taskman.state;
   const task = createMemo(() => state.detail?.task);
@@ -117,6 +122,46 @@ export default function TaskDetail(props: {
 
   const assignee = createMemo(() => state.agents.find((a) => a.id === task()?.assignee));
   const assignableAgents = createMemo(() => agentDefs.items());
+
+  // --- attach the assigned agent ---------------------------------------------
+  // The daemon's `run_pid` is the same runner pid the bridge's attach endpoint
+  // resolves, so a live assignee can be opened as a pane straight from here.
+  // Offline assignees have no pid to attach to — they only get the badge.
+  const attachedPane = createMemo(() => {
+    const pid = assignee()?.run_pid;
+    if (pid == null) return undefined;
+    return props.session.state.panes.find(
+      (pane) => pane.workspace_id === state.workspace && pane.agent_session_pid === pid,
+    );
+  });
+  const attachable = createMemo(
+    () => !!state.workspace && assignee()?.status === 'online' && assignee()?.run_pid != null,
+  );
+
+  const openAgent = async () => {
+    const pid = assignee()?.run_pid;
+    if (!state.workspace || pid == null) return;
+    const existing = attachedPane();
+    if (existing) {
+      props.session.selectTab(existing.tab_id);
+      props.session.setActivePane(existing.id);
+      props.onOpenWorkspace?.();
+      return;
+    }
+    try {
+      const pane = await attachWorkspaceAgent(
+        state.workspace,
+        pid,
+        props.session.state.activeTabId ?? undefined,
+      );
+      await props.session.refresh();
+      props.session.selectTab(pane.tab_id);
+      props.session.setActivePane(pane.id);
+      props.onOpenWorkspace?.();
+    } catch (e) {
+      props.notify('danger', e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const otherWorkspaces = createMemo(() =>
     props.session.state.workspaces.filter((w) => w.id !== state.workspace),
@@ -426,6 +471,14 @@ export default function TaskDetail(props: {
             >
               <div class="task-assign-row">
                 <span>@{assignee()!.definition ?? assignee()!.name}</span>
+                <Badge tone={taskAgentBadge(assignee()!).tone} dot>
+                  {taskAgentBadge(assignee()!).label}
+                </Badge>
+                <Show when={attachable()}>
+                  <Button variant="secondary" size="sm" onClick={() => void openAgent()}>
+                    <Cable size={13} /> {attachedPane() ? 'Open' : 'Attach'}
+                  </Button>
+                </Show>
                 <Button
                   variant="ghost"
                   size="sm"

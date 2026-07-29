@@ -12,6 +12,7 @@ import { OfflineHint, ToastHost, createToast } from './notify';
 export default function WorkspaceBoard(props: {
   session: SessionStore;
   onOpenChatLog?: (id: string) => void;
+  onOpenWorkspace?: () => void;
 }) {
   const state = taskman.state;
   const { notify, toast } = createToast();
@@ -37,7 +38,12 @@ export default function WorkspaceBoard(props: {
         </div>
       </Show>
       <Show when={state.available} fallback={<OfflineHint />}>
-        <KanbanBoard session={props.session} notify={notify} onOpenChatLog={props.onOpenChatLog} />
+        <KanbanBoard
+          session={props.session}
+          notify={notify}
+          onOpenChatLog={props.onOpenChatLog}
+          onOpenWorkspace={props.onOpenWorkspace}
+        />
       </Show>
       <ToastHost toast={toast} />
     </div>
