@@ -513,6 +513,12 @@ async fn run_script_on_task(state: &AppState, task_id: &str, script_name: &str, 
     if let Some(n) = state.sessions.display_number(workspace) {
         command.env("DISPLAY", format!(":{n}"));
     }
+    // The workspace's repo credentials, so the script's own `git fetch/pull/
+    // push` authenticate (the bridge's clone/fetch already do). Built from the
+    // cached repo blocks; a repo with no credential contributes nothing.
+    for (k, v) in state.sessions.workspace_git_env(workspace) {
+        command.env(k, v);
+    }
 
     let (completion, output) = match command.spawn() {
         Ok(child) => match tokio::time::timeout(

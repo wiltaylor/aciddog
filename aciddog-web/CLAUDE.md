@@ -369,13 +369,22 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `-c credential.helper=`; no credential = ambient agent/helpers;
   `GIT_TERMINAL_PROMPT=0` everywhere; secrets never in argv/URLs/WCL/logs.
   **The sessions get them too**: `gitrepo::workspace_cred_env` turns the
-  workspace's repo blocks into env injected by *both* spawn paths —
-  `spawn_agent_definition` (headless agents) and `PtySession::spawn` via
-  `Sessions::open_pane` (agent panes and plain terminals, from the cached
-  `Workspace.repos` plus `Sessions.gitcred_dir`) — so the `git fetch/pull/
-  push` an agent or a human runs *inside* a session authenticates like the
-  bridge's own clone does. Shape: per-URL `credential.<url>.helper` command
-  config as `GIT_CONFIG_COUNT`/`_KEY_n`/`_VALUE_n` (the shared builder is
+  workspace's repo blocks into env (from the cached `Workspace.repos` plus
+  `Sessions.gitcred_dir`, behind `Sessions::workspace_git_env`) injected by
+  *every* workspace-scoped spawn path — `spawn_agent_definition` (headless
+  agents), `PtySession::spawn` via `Sessions::open_pane` (agent panes and
+  plain terminals), and the four `/bin/sh -c` script paths:
+  `taskman::run_script_on_task` (column scripts),
+  `routes::agents::run_script_mailbox` (mailbox scripts), `cron::run_script`
+  (which takes the pairs as a parameter built by `cron::execute`, keeping its
+  AppState-free test seam) and `testrunner::host_command` (test runs, injected
+  before the definition's own `env` so an explicit pair still wins) — so the
+  `git fetch/pull/push` an agent, a human, a cron job or a suite runs *inside*
+  a workspace authenticates like the bridge's own clone does. The script and
+  cron paths run in the workspace root rather than a checkout, but env is
+  inherited, so `cd <repo> && git push` is covered. Shape: per-URL
+  `credential.<url>.helper` command config as
+  `GIT_CONFIG_COUNT`/`_KEY_n`/`_VALUE_n` (the shared builder is
   `gitcred::git_config_env`, also behind `pkgcred::git_env` — each caller
   passes its own var prefix, `ACIDDOG_WS_GIT_*` here, because
   `GIT_CONFIG_COUNT` is one global slot per process and two sets must never

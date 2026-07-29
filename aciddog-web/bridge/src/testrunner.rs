@@ -440,24 +440,19 @@ impl TestRuns {
             Err(message) => return RunOutcome::error(message),
         };
 
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg(&def.command)
-            .current_dir(&cwd)
-            .env("ACIDDOG_TEST_WORKSPACE", workspace_id)
-            .env("ACIDDOG_TEST_NAME", &def.name)
-            .env("ACIDDOG_TEST_RUN", run_id)
-            .env("PATH", crate::taskman::script_path(state));
-        // Before the def's own pairs so an explicit env DISPLAY=… wins.
-        if let Some(n) = state.sessions.display_number(workspace_id) {
-            command.env("DISPLAY", format!(":{n}"));
-        }
-        for pair in &def.env {
-            if let Some((key, value)) = pair.split_once('=') {
-                command.env(key, value);
-            }
-        }
+        // The workspace's repo credentials, so the suite's own `git fetch/
+        // pull/push` authenticate (the bridge's clone/fetch already do). Built
+        // from the cached repo blocks; a repo with no credential contributes
+        // nothing.
+        let command = host_command(
+            def,
+            &cwd,
+            workspace_id,
+            run_id,
+            crate::taskman::script_path(state),
+            state.sessions.display_number(workspace_id),
+            &state.sessions.workspace_git_env(workspace_id),
+        );
 
         let end = run_host_process(
             command,
@@ -473,6 +468,42 @@ impl TestRuns {
             ExecEnd::Error(message) => RunOutcome::error(message),
         }
     }
+}
+
+/// Assemble a host run's child command. Split out of `run_host` — and taking
+/// discrete params rather than `&AppState`, the `cron::run_script` seam — so
+/// the env layering is unit-testable. The bridge-owned pairs go on first so a
+/// definition's own `env` entry always wins.
+fn host_command(
+    def: &TestDef,
+    cwd: &Path,
+    workspace_id: &str,
+    run_id: &str,
+    path_env: String,
+    display: Option<u32>,
+    git_env: &[(String, String)],
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(&def.command)
+        .current_dir(cwd)
+        .env("ACIDDOG_TEST_WORKSPACE", workspace_id)
+        .env("ACIDDOG_TEST_NAME", &def.name)
+        .env("ACIDDOG_TEST_RUN", run_id)
+        .env("PATH", path_env);
+    if let Some(n) = display {
+        command.env("DISPLAY", format!(":{n}"));
+    }
+    for (k, v) in git_env {
+        command.env(k, v);
+    }
+    for pair in &def.env {
+        if let Some((key, value)) = pair.split_once('=') {
+            command.env(key, value);
+        }
+    }
+    command
 }
 
 /* ------------------------ execution machinery ---------------------------- */
@@ -898,5 +929,61 @@ mod tests {
         assert_eq!(RunOutcome::exit(Some(0)).status, RunStatus::Passed);
         assert_eq!(RunOutcome::exit(Some(3)).status, RunStatus::Failed);
         assert_eq!(RunOutcome::exit(None).status, RunStatus::Failed);
+    }
+
+    /// The workspace's repo credentials reach the run, but a definition's own
+    /// `env` pair still wins over an injected key of the same name.
+    #[test]
+    fn host_command_injects_git_env_below_the_definitions_own_pairs() {
+        let def = TestDef {
+            name: "e2e".into(),
+            command: "just e2e".into(),
+            repo: None,
+            dir: None,
+            timeout_secs: 60,
+            env: vec!["ACIDDOG_WS_GIT_USER_0=from-def".into()],
+        };
+        let git_env = [
+            ("GIT_CONFIG_COUNT".to_string(), "2".to_string()),
+            (
+                "ACIDDOG_WS_GIT_USER_0".to_string(),
+                "from-workspace".to_string(),
+            ),
+        ];
+        let command = host_command(
+            &def,
+            Path::new("/tmp"),
+            "ws-1",
+            "r-1",
+            "/usr/bin".to_string(),
+            None,
+            &git_env,
+        );
+        let env: HashMap<String, String> = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("2"));
+        assert_eq!(
+            env.get("ACIDDOG_WS_GIT_USER_0").map(String::as_str),
+            Some("from-def")
+        );
+
+        // A workspace with no credentialed repos yields an empty vec, which
+        // must leave the child's env untouched.
+        let plain = host_command(
+            &def,
+            Path::new("/tmp"),
+            "ws-1",
+            "r-1",
+            "/usr/bin".to_string(),
+            None,
+            &[],
+        );
+        assert!(!plain
+            .as_std()
+            .get_envs()
+            .any(|(k, _)| k == "GIT_CONFIG_COUNT"));
     }
 }

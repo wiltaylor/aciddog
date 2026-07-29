@@ -844,6 +844,14 @@ async fn run_script_mailbox(
         if let Some(n) = state.sessions.display_number(workspace_id) {
             command.env("DISPLAY", format!(":{n}"));
         }
+        // The workspace's repo credentials, so the script's own `git fetch/
+        // pull/push` authenticate (the bridge's clone/fetch already do). Built
+        // from the cached repo blocks; a repo with no credential contributes
+        // nothing. cwd is the workspace root, but the checkouts are below it
+        // and env is inherited, so `cd <repo> && git push` is covered too.
+        for (k, v) in state.sessions.workspace_git_env(workspace_id) {
+            command.env(k, v);
+        }
         if let Some(task) = message["task"].as_str() {
             command.env("ACIDDOG_MAIL_TASK", task);
         }

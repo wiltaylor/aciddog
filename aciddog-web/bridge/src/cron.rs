@@ -377,6 +377,11 @@ async fn execute(
             sock,
             crate::taskman::script_path(state),
             state.sessions.display_number(workspace_id),
+            // The workspace's repo credentials, so the script's own `git
+            // fetch/pull/push` authenticate (the bridge's clone/fetch already
+            // do). Built here rather than inside run_script, which takes
+            // discrete params instead of AppState so its tests can call it.
+            &state.sessions.workspace_git_env(workspace_id),
             workspace_id,
             root,
             &def.name,
@@ -426,6 +431,7 @@ async fn run_script(
     sock: &Path,
     path_env: String,
     display: Option<u32>,
+    git_env: &[(String, String)],
     workspace_id: &str,
     root: &Path,
     cron_name: &str,
@@ -452,6 +458,11 @@ async fn run_script(
         .kill_on_drop(true);
     if let Some(n) = display {
         command.env("DISPLAY", format!(":{n}"));
+    }
+    // cwd is the workspace root, but the checkouts are below it and env is
+    // inherited, so a script that does `cd <repo> && git push` is covered.
+    for (k, v) in git_env {
+        command.env(k, v);
     }
     let child = command
         .spawn()
@@ -943,6 +954,7 @@ mod tests {
             &sock,
             path_env.clone(),
             None,
+            &[],
             "demo",
             &ws.root,
             "job",
@@ -958,6 +970,7 @@ mod tests {
             &sock,
             path_env.clone(),
             None,
+            &[],
             "demo",
             &ws.root,
             "job",
@@ -974,6 +987,7 @@ mod tests {
             &sock,
             path_env.clone(),
             None,
+            &[],
             "demo",
             &ws.root,
             "job",
@@ -983,10 +997,78 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("timed out after 1s"), "{error}");
 
-        let error = run_script(&sock, path_env, None, "demo", &ws.root, "job", "missing")
-            .await
-            .unwrap_err();
+        let error = run_script(
+            &sock,
+            path_env,
+            None,
+            &[],
+            "demo",
+            &ws.root,
+            "job",
+            "missing",
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("not defined"), "{error}");
+    }
+
+    /// The workspace's repo credential pairs reach the script's child, so a
+    /// cron job that pushes authenticates instead of prompting for a username.
+    #[tokio::test]
+    async fn script_action_injects_the_workspace_git_env() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = workspace_store::create(temp.path(), "Crons").unwrap();
+        workspace_store::upsert_script(
+            &ws.root,
+            workspace_store::ScriptDef {
+                name: "dump-git-env".into(),
+                command: "echo \"${GIT_CONFIG_COUNT-unset}:${ACIDDOG_WS_GIT_USER_0-unset}\" \
+                          > git-marker"
+                    .into(),
+                timeout_secs: 5,
+                mailbox: false,
+            },
+            None,
+        )
+        .unwrap();
+        let sock = temp.path().join("taskd.sock");
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        let git_env = [
+            ("GIT_CONFIG_COUNT".to_string(), "2".to_string()),
+            ("ACIDDOG_WS_GIT_USER_0".to_string(), "x-token".to_string()),
+        ];
+
+        run_script(
+            &sock,
+            path_env.clone(),
+            None,
+            &git_env,
+            "demo",
+            &ws.root,
+            "job",
+            "dump-git-env",
+        )
+        .await
+        .unwrap();
+        let marker = std::fs::read_to_string(ws.root.join("git-marker")).unwrap();
+        assert_eq!(marker.trim(), "2:x-token");
+
+        // A workspace with no credentialed repos yields an empty vec, which
+        // must leave the child's env untouched.
+        run_script(
+            &sock,
+            path_env,
+            None,
+            &[],
+            "demo",
+            &ws.root,
+            "job",
+            "dump-git-env",
+        )
+        .await
+        .unwrap();
+        let marker = std::fs::read_to_string(ws.root.join("git-marker")).unwrap();
+        assert_eq!(marker.trim(), "unset:unset");
     }
 
     #[tokio::test]
