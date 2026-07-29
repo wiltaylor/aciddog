@@ -1113,7 +1113,10 @@ mod tests {
             get(&env, "GIT_CONFIG_KEY_2").unwrap(),
             "credential.https://git.example.com/extra.git.helper"
         );
-        assert_eq!(get(&env, "ACIDDOG_WS_GIT_USER_0").unwrap(), "x-access-token");
+        assert_eq!(
+            get(&env, "ACIDDOG_WS_GIT_USER_0").unwrap(),
+            "x-access-token"
+        );
         assert_eq!(get(&env, "ACIDDOG_WS_GIT_PASS_0").unwrap(), "tok-123");
         assert_eq!(get(&env, "ACIDDOG_WS_GIT_USER_1").unwrap(), "alice");
         assert_eq!(get(&env, "ACIDDOG_WS_GIT_PASS_1").unwrap(), "pw-456");
@@ -1126,7 +1129,8 @@ mod tests {
             || (!v.contains("tok-123") && !v.contains("pw-456"))));
         // No credentials at all -> nothing injected, ambient auth as before.
         assert!(
-            workspace_cred_env(tmp.path(), &[repo("plain", "https://x.example/p", None)]).is_empty()
+            workspace_cred_env(tmp.path(), &[repo("plain", "https://x.example/p", None)])
+                .is_empty()
         );
     }
 
@@ -1136,7 +1140,11 @@ mod tests {
         write_cred(tmp.path(), "key", "ssh_key", None, "PEMDATA\n");
         let env = workspace_cred_env(
             tmp.path(),
-            &[repo("core", "ssh://git@github.com/you/core.git", Some("key"))],
+            &[repo(
+                "core",
+                "ssh://git@github.com/you/core.git",
+                Some("key"),
+            )],
         );
         let cmd = get(&env, "GIT_SSH_COMMAND").unwrap();
         assert!(cmd.contains(&format!("-i '{}'", tmp.path().join("key/secret").display())));
