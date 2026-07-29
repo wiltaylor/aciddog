@@ -1462,7 +1462,8 @@ fn append_prompt(base: Option<&str>, instruction: &str) -> String {
 
 fn ticket_prompt(base: Option<&str>, task: &str) -> String {
     let instruction = format!(
-        "You are assigned ticket {task}. Run `aciddog-task task show {task}` now to read the full ticket (it lists the columns the card can move to and what each stage means). Work only on this ticket and record useful progress with `aciddog-task task log {task} \"<summary>\"`. When your stage is complete, hand the card on with `aciddog-task task move {task} <column-id>` (the board's rightmost column completes it). If you are stuck and need a human, run `aciddog-task task block {task} --reason \"<why>\"` or ask questions with `aciddog-task task ask {task} \"<question>\"` — asking blocks the card until the user answers. The ticket may carry file attachments: `aciddog-task task attach list {task}` shows them, `aciddog-task task attach get {task} <name>` fetches one, and `aciddog-task task attach add {task} <path>` (or `task log {task} \"<summary>\" --attach <path>`) shares files back."
+        "You are assigned ticket {task}. {}",
+        crate::taskman::ticket_cli_contract(task)
     );
     match base.filter(|p| !p.trim().is_empty()) {
         Some(base) => format!("{}\n\n{}", base.trim_end(), instruction),
@@ -1727,6 +1728,16 @@ mod tests {
         assert!(prompt.contains("aciddog-task task ask t-abc123"));
         assert!(prompt.contains("aciddog-task task attach list t-abc123"));
         assert!(prompt.contains("aciddog-task task attach add t-abc123"));
+
+        // The question guidance is the structured, one-per-call form — the
+        // freetext-only phrasing that produced walls of text is gone.
+        assert!(prompt.contains("--kind single|multi|bool"));
+        assert!(prompt.contains("--option \"<choice>\""));
+        assert!(prompt.contains("Ask one question per call"));
+        assert!(!prompt.contains("ask questions with"));
+
+        // Both web bridge sites emit the one shared contract verbatim.
+        assert!(prompt.contains(&crate::taskman::ticket_cli_contract("t-abc123")));
 
         let resume = ticket_resume_prompt("t-abc123");
         assert!(resume.contains("aciddog-task task attach list t-abc123"));

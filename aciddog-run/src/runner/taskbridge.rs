@@ -1019,10 +1019,24 @@ fn nudge_prompt(task: &Value, columns: &[Value]) -> String {
     }
     out.push_str(&format!(
         "If you are stuck and need a human, run \
-         `aciddog-task task block {id} --reason \"<why>\"`, or ask structured questions with \
+         `aciddog-task task block {id} --reason \"<why>\"`, or put a decision to the user with \
          `aciddog-task task ask {id} \"<question>\" [--kind single|multi|bool] \
          [--option \"<choice>\"]...` — asking blocks the card until the user answers, and the \
-         answers arrive in your mailbox.\n",
+         answers arrive in your mailbox. Ask one question per call: run `ask` once for each \
+         decision and then wait, because each call returns immediately and queues its question, \
+         and the user answers all of the open ones together in a single form. Prefer a \
+         structured kind over freetext whenever the answer is a choice — `--kind single` (pick \
+         one), `--kind multi` (pick any) or `--kind bool` (yes/no), with one \
+         `--option \"<choice>\"` per choice; freetext is the fallback for genuinely open \
+         answers. Keep the question itself to one short sentence, ideally under 200 characters, \
+         on a single line: it is rendered as plain text, so no newlines, markdown, lists or code \
+         blocks. Put the analysis, evidence, trade-offs and your recommendation in \
+         `aciddog-task task log {id} \"<summary>\"` (or an attachment) before you ask, and leave \
+         only the decision in the question. Do not ask what you can work out yourself — ask only \
+         where a wrong assumption would waste or invalidate the work. For example: \
+         `aciddog-task task ask {id} \"How should stale notifications be cleared?\" --kind \
+         single --option \"Reap agents on Done\" --option \"Filter the UI by ticket\" --option \
+         \"Add a Clear all button\"`.\n",
     ));
     out.push_str(&format!(
         "The card may carry file attachments (images, notes, logs): \
@@ -1174,6 +1188,17 @@ mod tests {
         // …and so do the human-input escape hatches.
         assert!(n.contains("aciddog-task task block t-1"));
         assert!(n.contains("aciddog-task task ask t-1"));
+        // Questions are structured and asked one per call, with the reasoning
+        // parked in the worklog rather than packed into the prompt.
+        assert!(n.contains("--kind single|multi|bool"));
+        assert!(n.contains("--option \"<choice>\""));
+        assert!(n.contains("Ask one question per call"));
+        assert!(n.contains("under 200 characters"));
+        assert!(n.contains(
+            "`aciddog-task task ask t-1 \"How should stale notifications be cleared?\" \
+             --kind single --option \"Reap agents on Done\" --option \"Filter the UI by ticket\" \
+             --option \"Add a Clear all button\"`"
+        ));
         // File attachments: read the card's files, share your own.
         assert!(n.contains("aciddog-task task attach list t-1"));
         assert!(n.contains("aciddog-task task attach get t-1"));

@@ -929,9 +929,21 @@ async fn assign_definition(state: &AppState, id: &str, definition: &str) -> Resu
     Ok(())
 }
 
+/// The `aciddog-task` contract every ticket-assigned agent is held to, minus
+/// the opening "you have the ticket" sentence each caller phrases its own way.
+/// Single source of truth: `routes::agents::ticket_prompt` and
+/// `pinned_ticket_notice` below both emit this verbatim, so the question
+/// guidance can never drift between a freshly spawned and a pinned agent.
+pub(crate) fn ticket_cli_contract(id: &str) -> String {
+    format!(
+        "Run `aciddog-task task show {id}` now to read the full ticket (it lists the columns the card can move to and what each stage means). Work only on this ticket and record useful progress with `aciddog-task task log {id} \"<summary>\"`. When your stage is complete, hand the card on with `aciddog-task task move {id} <column-id>` (the board's rightmost column completes it). If you are stuck and need a human, run `aciddog-task task block {id} --reason \"<why>\"`. To put a decision to the user, run `aciddog-task task ask {id} \"<question>\" [--kind single|multi|bool] [--option \"<choice>\"]...` — asking blocks the card until the user answers. Ask one question per call: run `ask` once for each decision and then wait, because each call returns immediately and queues its question, and the user answers all of the open ones together in a single form. Prefer a structured kind over freetext whenever the answer is a choice — `--kind single` (pick one), `--kind multi` (pick any) or `--kind bool` (yes/no), with one `--option \"<choice>\"` per choice; freetext is the fallback for genuinely open answers. Keep the question itself to one short sentence, ideally under 200 characters, on a single line: it is rendered as plain text, so no newlines, markdown, lists or code blocks. Put the analysis, evidence, trade-offs and your recommendation in `aciddog-task task log {id} \"<summary>\"` (or an attachment) before you ask, and leave only the decision in the question. Do not ask what you can work out yourself — ask only where a wrong assumption would waste or invalidate the work. For example: `aciddog-task task ask {id} \"How should stale notifications be cleared?\" --kind single --option \"Reap agents on Done\" --option \"Filter the UI by ticket\" --option \"Add a Clear all button\"`. The ticket may carry file attachments: `aciddog-task task attach list {id}` shows them, `aciddog-task task attach get {id} <name>` fetches one, and `aciddog-task task attach add {id} <path>` (or `task log {id} \"<summary>\" --attach <path>`) shares files back."
+    )
+}
+
 fn pinned_ticket_notice(id: &str) -> String {
     format!(
-        "You have been assigned ticket {id}. Run `aciddog-task task show {id}` now to read the full ticket (it lists the columns the card can move to and what each stage means). Work only on this ticket and record useful progress with `aciddog-task task log {id} \"<summary>\"`. When your stage is complete, hand the card on with `aciddog-task task move {id} <column-id>` (the board's rightmost column completes it). If you are stuck and need a human, run `aciddog-task task block {id} --reason \"<why>\"` or ask questions with `aciddog-task task ask {id} \"<question>\"` — asking blocks the card until the user answers. The ticket may carry file attachments: `aciddog-task task attach list {id}` shows them, `aciddog-task task attach get {id} <name>` fetches one, and `aciddog-task task attach add {id} <path>` (or `task log {id} \"<summary>\" --attach <path>`) shares files back."
+        "You have been assigned ticket {id}. {}",
+        ticket_cli_contract(id)
     )
 }
 
@@ -1440,6 +1452,33 @@ mod tests {
         assert!(notice.contains("aciddog-task task ask t-123"));
         assert!(notice.contains("aciddog-task task attach list t-123"));
         assert!(notice.contains("aciddog-task task attach add t-123"));
+
+        // Structured questions, one per call — not the old freetext-only line.
+        assert!(notice.contains("--kind single|multi|bool"));
+        assert!(notice.contains("--option \"<choice>\""));
+        assert!(notice.contains("Ask one question per call"));
+        assert!(!notice.contains("ask questions with"));
+
+        // …and it says so by emitting the shared contract, not its own prose.
+        assert!(notice.contains(&ticket_cli_contract("t-123")));
+    }
+
+    #[test]
+    fn ticket_cli_contract_teaches_short_structured_questions() {
+        let contract = ticket_cli_contract("t-123");
+        // A worked example so the shape is unmistakable.
+        assert!(contract.contains(
+            "`aciddog-task task ask t-123 \"How should stale notifications be cleared?\" \
+             --kind single --option \"Reap agents on Done\" --option \"Filter the UI by ticket\" \
+             --option \"Add a Clear all button\"`"
+        ));
+        // Short, plain-text prompts; the reasoning goes in the worklog instead.
+        assert!(contract.contains("under 200 characters"));
+        assert!(contract.contains("no newlines, markdown, lists or code blocks"));
+        assert!(contract.contains("aciddog-task task log t-123"));
+        assert!(contract.contains("Do not ask what you can work out yourself"));
+        // The contract itself is one line — it is spliced into a prompt.
+        assert!(!contract.contains('\n'));
     }
 
     #[test]
