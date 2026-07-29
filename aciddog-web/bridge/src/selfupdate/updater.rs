@@ -54,6 +54,17 @@ pub fn installed(cfg: &UpdateConfig) -> bool {
     cfg.updater_sock.exists()
 }
 
+/// How long to wait for each verb. `status` is on the Update panel's load
+/// path, so it must never be able to hang a page render behind a wedged
+/// sidecar; the mutating verbs genuinely take minutes (a registry pull, a
+/// compose recreate) and are only ever called from a background run.
+fn timeout_for(method: &str) -> Duration {
+    match method {
+        "status" => Duration::from_secs(10),
+        _ => Duration::from_secs(900),
+    }
+}
+
 /// One NDJSON JSON-RPC round trip against the sidecar, carrying the admin
 /// token (the `admin.token` convention the memory and remote-control daemons
 /// already use).
@@ -91,13 +102,15 @@ async fn call(cfg: &UpdateConfig, method: &str, params: Value) -> Result<Value, 
         .await
         .map_err(|e| ApiError::internal(format!("write to the updater: {e}")))?;
     let mut line = String::new();
-    // Generous: `swap` runs a compose recreate on the host.
-    let read = tokio::time::timeout(
-        Duration::from_secs(300),
-        BufReader::new(read).read_line(&mut line),
-    )
-    .await
-    .map_err(|_| ApiError::internal("the updater did not answer within 300s"))?;
+    let limit = timeout_for(method);
+    let read = tokio::time::timeout(limit, BufReader::new(read).read_line(&mut line))
+        .await
+        .map_err(|_| {
+            ApiError::internal(format!(
+                "the updater did not answer {method} within {}s",
+                limit.as_secs()
+            ))
+        })?;
     read.map_err(|e| ApiError::internal(format!("read from the updater: {e}")))?;
     let value: Value =
         serde_json::from_str(&line).map_err(|e| ApiError::internal(format!("updater: {e}")))?;
@@ -143,32 +156,85 @@ pub async fn status(state: &AppState) -> Value {
 /// Preflight a candidate image and hand it to the updater. Both halves matter:
 /// the preflight is what makes the candidate offerable, and staging is what
 /// makes it swappable.
-pub async fn stage(state: &AppState, actor: Actor, image_ref: &str) -> Result<Value, ApiError> {
-    let image_ref = image_ref.trim();
+///
+/// A **background run**, not an in-request operation: preflight pulls a
+/// multi-gigabyte image and boots it, which is minutes of work no HTTP client
+/// (or fronting tunnel) should be asked to hold a connection open for. The
+/// caller gets a run id and follows it exactly like a Phase 1 build.
+pub async fn start_stage(
+    state: &AppState,
+    actor: Actor,
+    image_ref: &str,
+) -> Result<UpdateRun, ApiError> {
+    let image_ref = image_ref.trim().to_string();
     if image_ref.is_empty() {
         return Err(ApiError::bad_request("image_ref is required"));
     }
+    if !installed(&state.cfg.update) {
+        return Err(ApiError::not_found(format!(
+            "the aciddog-updater sidecar is not installed — {BOOTSTRAP_HINT}"
+        )));
+    }
+    let run = state.updates.begin(UpdateKind::Image, false, actor)?;
+    let to_ref = image_ref.clone();
+    state
+        .updates
+        .set_details(&run.id, |run| run.to_ref = Some(to_ref));
+
+    let state = state.clone();
+    let run_id = run.id.clone();
+    tokio::spawn(async move {
+        match stage_candidate(&state, &run_id, &image_ref).await {
+            Ok(true) => state
+                .updates
+                .finalize(&run_id, UpdateStatus::Succeeded, None),
+            Ok(false) => state.updates.finalize(
+                &run_id,
+                UpdateStatus::Failed,
+                Some(format!(
+                    "{image_ref} failed preflight and cannot be swapped to"
+                )),
+            ),
+            Err(message) => state
+                .updates
+                .finalize(&run_id, UpdateStatus::Failed, Some(message)),
+        }
+    });
+    Ok(run)
+}
+
+/// Preflight `image_ref` and record the verdict with the updater. Returns
+/// whether preflight passed — a failed candidate is still staged, so the UI
+/// can show *why* it cannot be offered, and the updater refuses to swap to it.
+async fn stage_candidate(state: &AppState, run_id: &str, image_ref: &str) -> Result<bool, String> {
+    let runs = state.updates.clone();
+    let actor = runs
+        .get(run_id)
+        .map(|r| r.actor.label())
+        .unwrap_or_else(|| "unknown".into());
+    runs.set_phase(run_id, "preflight");
+    runs.append_output(
+        run_id,
+        &format!("preflighting {image_ref} in the inner docker daemon\n"),
+    );
+
     let report = preflight(image_ref).await;
-    let staged = call(
+    runs.append_output(run_id, &format!("{}\n", report.lines.join("\n")));
+
+    runs.set_phase(run_id, "stage");
+    call(
         &state.cfg.update,
         "stage",
         json!({
             "ref": image_ref,
             "preflight": { "ok": report.ok, "report": report.lines.join("\n") },
-            "actor": actor.label(),
+            "actor": actor,
         }),
     )
-    .await?;
-    tracing::info!(
-        image = image_ref,
-        actor = %actor.label(),
-        preflight_ok = report.ok,
-        "staged an update candidate"
-    );
-    Ok(json!({
-        "staged": staged,
-        "preflight": { "ok": report.ok, "checks": report.lines },
-    }))
+    .await
+    .map_err(|e| e.message().to_string())?;
+    tracing::info!(image = image_ref, %actor, preflight_ok = report.ok, "staged a candidate");
+    Ok(report.ok)
 }
 
 #[derive(Default)]
@@ -367,40 +433,29 @@ pub async fn start_swap(
             "the aciddog-updater sidecar is not installed — {BOOTSTRAP_HINT}"
         )));
     }
-    // Stage first when a candidate was named, so a failing preflight is
-    // reported before anything is drained.
-    if let Some(image_ref) = &image_ref {
-        let result = stage(state, actor.clone(), image_ref).await?;
-        if result["preflight"]["ok"] != Value::Bool(true) {
-            return Err(ApiError::bad_request(format!(
-                "{image_ref} failed preflight and cannot be swapped to:\n{}",
-                result["preflight"]["checks"]
-                    .as_array()
-                    .map(|c| c
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n"))
-                    .unwrap_or_default()
-            )));
-        }
-    }
     let status = call(&cfg, "status", json!({})).await?;
-    let staged = status["staged"].clone();
-    if staged.is_null() {
-        return Err(ApiError::bad_request(
-            "nothing is staged — stage a candidate image first (aciddog update stage <ref>)",
-        ));
-    }
-    if staged["preflight_ok"] != Value::Bool(true) {
-        return Err(ApiError::bad_request(
-            "the staged candidate did not pass preflight and cannot be swapped to",
-        ));
+    // With no candidate named, something preflighted must already be staged —
+    // checked here, before the run starts, so "nothing to update to" is an
+    // error on the request rather than a failed run in the history.
+    if image_ref.is_none() {
+        let staged = &status["staged"];
+        if staged.is_null() {
+            return Err(ApiError::bad_request(
+                "nothing is staged — stage a candidate image first (aciddog update stage <ref>)",
+            ));
+        }
+        if staged["preflight_ok"] != Value::Bool(true) {
+            return Err(ApiError::bad_request(
+                "the staged candidate did not pass preflight and cannot be swapped to",
+            ));
+        }
     }
 
     let run = state.updates.begin(UpdateKind::Image, false, actor)?;
     let from_ref = status["pin"].as_str().map(str::to_owned);
-    let to_ref = staged["ref"].as_str().map(str::to_owned);
+    let to_ref = image_ref
+        .clone()
+        .or_else(|| status["staged"]["ref"].as_str().map(str::to_owned));
     state.updates.set_details(&run.id, |run| {
         run.from_ref = from_ref.clone();
         run.to_ref = to_ref.clone();
@@ -409,7 +464,7 @@ pub async fn start_swap(
     let state = state.clone();
     let run_id = run.id.clone();
     tokio::spawn(async move {
-        if let Err(message) = swap_body(&state, &run_id).await {
+        if let Err(message) = swap_body(&state, &run_id, image_ref).await {
             state
                 .updates
                 .finalize(&run_id, UpdateStatus::Failed, Some(message));
@@ -418,9 +473,23 @@ pub async fn start_swap(
     Ok(run)
 }
 
-async fn swap_body(state: &AppState, run_id: &str) -> Result<(), String> {
+async fn swap_body(
+    state: &AppState,
+    run_id: &str,
+    image_ref: Option<String>,
+) -> Result<(), String> {
     let cfg = state.cfg.update.clone();
     let runs = state.updates.clone();
+
+    // Preflight inside the run when a candidate was named, and stop here if it
+    // fails — nothing is drained and nothing is swapped.
+    if let Some(image_ref) = image_ref {
+        if !stage_candidate(state, run_id, &image_ref).await? {
+            return Err(format!(
+                "{image_ref} failed preflight and cannot be swapped to — see the run output"
+            ));
+        }
+    }
 
     runs.set_phase(run_id, "drain");
     drain(state, run_id).await;

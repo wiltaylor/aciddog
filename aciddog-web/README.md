@@ -332,6 +332,37 @@ survives), `deploy-status`, `deploy-logs`, `deploy-down`, and
 `deploy-uninstall` (`purge=yes` also removes volumes, `.env` and the dir).
 `image-build` / `image-push` build the same image from the dev box.
 
+## Updating aciddog from inside aciddog
+
+Settings → Update (or `aciddog update`) lets a running instance update
+itself. Two mechanisms, one history:
+
+- **Rebuild binaries** — builds aciddog's own binaries from the source
+  checkout on the box and restarts the bridge and task daemon in place. The
+  container is not restarted and the host is not touched. This covers the
+  common case, aciddog's own code changing. It refuses a dirty checkout, and
+  if the new bridge does not answer `/api/health` within the deadline the
+  previous binaries are put back automatically.
+- **Container** — replaces the whole image, which is the only way to pick up
+  anything the image itself provides (OS packages, toolchains). A candidate is
+  first booted as a throwaway container *inside* this one and checked; one
+  that fails cannot be swapped to. After the swap the new instance verifies
+  itself and confirms; if it never does, the previous image is restored with
+  no human involved.
+
+The container swap runs through a small **`aciddog-updater` sidecar** on the
+host, added to the stack by `deploy-install` + `deploy-up`. It exists so the
+host docker socket never has to be mounted into the aciddog container, where
+agents run with permissions skipped — it holds the socket and accepts five
+narrow verbs, only for images from a repository allowlist you configure
+(`ACIDDOG_UPDATER_ALLOW_REPOS`). Until it is installed, the panel says so and
+prints the host command; binary updates work regardless.
+
+Both work for a logged-in human and for an agent holding aciddog **global**
+API permissions, so a meta agent can be asked to update the instance it is
+running in. Every action records who asked, what went in and how it ended, and
+mails a summary to your inbox.
+
 **No-source machines (incl. Windows):** copy the install dir (or scaffold it
 elsewhere with `ACIDDOG_DEPLOY_DIR`) to any machine with docker, `just` and
 `uv` — the dropped justfile exposes `just up/upgrade/down/status/logs/

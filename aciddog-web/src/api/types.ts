@@ -993,6 +993,114 @@ export interface PlaywrightStatus {
   browsers: PlaywrightBrowser[];
 }
 
+/* ---------------------------- self-update -------------------------------- */
+
+export type UpdateKind = 'binaries' | 'image';
+export type UpdateStatus = 'running' | 'succeeded' | 'failed' | 'rolled_back';
+
+export interface UpdateRun {
+  id: string;
+  kind: UpdateKind;
+  rollback: boolean;
+  status: UpdateStatus;
+  phase: string;
+  actor: { kind: 'user' | 'agent'; id: string; workspace?: string; instance?: string };
+  started_at: number;
+  finished_at?: number | null;
+  duration_ms?: number | null;
+  commit?: string | null;
+  commit_subject?: string | null;
+  from_ref?: string | null;
+  to_ref?: string | null;
+  error?: string | null;
+  output_tail?: string;
+}
+
+export interface UpdateSetManifest {
+  run: string;
+  installed_at: number;
+  commit?: string | null;
+  commit_subject?: string | null;
+  binaries: string[];
+}
+
+export interface UpdateBinaryLink {
+  path: string;
+  manifest?: UpdateSetManifest | null;
+}
+
+export interface UpdateBinaries {
+  bin_dir: string;
+  current: UpdateBinaryLink | null;
+  previous: UpdateBinaryLink | null;
+  helper_installed: boolean;
+}
+
+export interface UpdateSource {
+  path: string;
+  available: boolean;
+  error?: string;
+  commit?: string | null;
+  commit_subject?: string | null;
+  branch?: string | null;
+  dirty?: boolean;
+  forge_dir?: string;
+}
+
+export interface UpdaterStaged {
+  image_ref: string;
+  repository: string;
+  pin: string;
+  digest?: string | null;
+  preflight_ok: boolean;
+  preflight_report: string;
+  staged_at: number;
+  actor: string;
+}
+
+export interface UpdaterPending {
+  run: string;
+  previous_pin: string;
+  pin: string;
+  swapped_at: number;
+  deadline: number;
+  actor: string;
+}
+
+// `installed: false` carries `bootstrap`, the exact host command — the sidecar
+// cannot install itself, so the panel has to say what a human must run.
+export interface UpdaterStatus {
+  installed: boolean;
+  bootstrap?: string;
+  socket?: string;
+  error?: string;
+  repository?: string;
+  pin?: string;
+  running?: { reference: string; tag: string; digest?: string | null };
+  previous_pin?: string | null;
+  staged?: UpdaterStaged | null;
+  pending?: UpdaterPending | null;
+  allowlist?: string[];
+  confirm_secs?: number;
+}
+
+export interface UpdateStatusPayload {
+  binaries: UpdateBinaries;
+  source: UpdateSource;
+  updater: UpdaterStatus;
+  draining: boolean;
+  active: UpdateRun | null;
+  runs: UpdateRun[];
+}
+
+export interface UpdateOutputChunk {
+  data: string;
+  cursor: number;
+  done: boolean;
+  status: UpdateStatus;
+  phase: string;
+}
+
 export interface PkgGithubRepo {
   full_name: string;
   name: string;

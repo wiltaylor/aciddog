@@ -141,6 +141,9 @@ pub enum Command {
     /// Workspace cron jobs (scheduled scripts, mail or tickets)
     #[command(subcommand)]
     Cron(CronCmd),
+    /// Update aciddog itself: rebuild its binaries, or swap the container
+    #[command(subcommand)]
+    Update(UpdateCmd),
     /// Harness default prompts for aciddog-run
     #[command(subcommand)]
     Runner(RunnerCmd),
@@ -562,6 +565,64 @@ pub enum CronCmd {
         name: String,
         #[command(flatten)]
         ws: WsOpt,
+    },
+}
+
+/// Self-update. Two mechanisms behind one verb set:
+///
+/// * `--kind binaries` (the default) rebuilds aciddog's own binaries from a
+///   clean checkout and hot-swaps them, restarting the bridge and task daemon
+///   in place. The container is not restarted.
+/// * `--kind image` swaps the whole container onto a preflighted image, via
+///   the host-side updater sidecar. Needed for anything the image itself
+///   provides (OS packages, toolchains).
+///
+/// Every run is attributed and audited, whether a human or a Global-scoped
+/// agent token drove it.
+#[derive(Subcommand, Debug)]
+pub enum UpdateCmd {
+    /// What is installed, what is staged, and whether the updater is present
+    Status,
+    /// Start an update; --follow streams it and survives the restart
+    Run {
+        /// binaries (hot-swap, default) | image (container swap)
+        #[arg(long, default_value = "binaries")]
+        kind: String,
+        /// kind=image: the candidate image reference to preflight and stage
+        #[arg(long)]
+        image_ref: Option<String>,
+        /// Poll output until the run finishes; exit reflects the outcome
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Preflight a candidate image and stage it for a later swap
+    Stage {
+        /// Image reference, e.g. ghcr.io/wiltaylor/aciddog-web:abc1234
+        image_ref: String,
+        /// Poll output until the preflight finishes; exit reflects the verdict
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Confirm the running image by hand (the new bridge normally self-confirms)
+    Confirm,
+    /// Revert to the previous binary set or the previous image pin
+    Rollback {
+        /// binaries (default) | image
+        #[arg(long, default_value = "binaries")]
+        kind: String,
+        #[arg(long)]
+        follow: bool,
+    },
+    /// Update run history (newest first)
+    Runs,
+    /// Read a run's output from a byte cursor
+    Output {
+        run_id: String,
+        #[arg(long, default_value_t = 0)]
+        cursor: u64,
+        /// Keep polling until the run finishes
+        #[arg(long)]
+        follow: bool,
     },
 }
 

@@ -8,6 +8,7 @@ import {
   Lock,
   RadioTower,
   SquareKanban,
+  ShieldCheck,
   Wrench,
 } from 'lucide-solid';
 
@@ -21,6 +22,7 @@ import GitCredentialsPanel from './gitcred/GitCredentialsPanel';
 import TaskDefaultsPanel from './taskman/TaskDefaultsPanel';
 import MemoryVaultsPanel from './memory/MemoryVaultsPanel';
 import RemoteControlPanel from './remote/RemoteControlPanel';
+import UpdatePanel from './update/UpdatePanel';
 import type { MemoryVault } from '../api/types';
 
 type Session = ReturnType<typeof createSessionStore>;
@@ -33,7 +35,8 @@ export type SettingsPage =
   | 'gitcreds'
   | 'taskdefaults'
   | 'memory'
-  | 'remote';
+  | 'remote'
+  | 'update';
 
 // Full-screen Settings: left nav, content on the right. Backed by aciddog-pkg
 // and aciddog-subman through the bridge's /api/pkg/* and /api/subman/* routes.
@@ -105,6 +108,9 @@ export default function Settings(props: {
           <a classList={{ 'is-active': page() === 'remote' }} onClick={() => setPage('remote')}>
             <RadioTower size={14} strokeWidth={1.5} /> Remote control
           </a>
+          <a classList={{ 'is-active': page() === 'update' }} onClick={() => setPage('update')}>
+            <ShieldCheck size={14} strokeWidth={1.5} /> Update
+          </a>
           <div class="eyebrow">Memory</div>
           <a classList={{ 'is-active': page() === 'memory' }} onClick={() => setPage('memory')}>
             <Brain size={14} strokeWidth={1.5} /> Global vaults
@@ -135,6 +141,9 @@ export default function Settings(props: {
           </Show>
           <Show when={page() === 'remote'}>
             <RemoteControlPanel notify={notify} />
+          </Show>
+          <Show when={page() === 'update'}>
+            <UpdatePanel notify={notify} />
           </Show>
         </div>
       </div>

@@ -36,6 +36,8 @@ single workspace):
 - `/api/pkg/*` (including drafts and promote), `/api/subman/*`, `/api/playwright/*`
 - `/api/gitcred/*`, `/api/remote-control/*`, `/api/runner/harness-default{,s}`
 - `/api/memory/vault/create`, `/api/memory/vault/delete`
+- `/api/update/*` — self-update replaces the binaries every workspace runs on,
+  or the container all of them live in
 - `/api/task/{defaults,agents,mailboxes}` and the whole mail surface
   (`/api/task/mailbox*`) — mail is addressed to mailboxes, not workspaces
 - `/api/preview/session`, `/preview/*`
@@ -95,6 +97,21 @@ this policy: `aciddog events` is **user-only**.
 | `POST /api/cron/run` | `cron run <NAME> -w …` (`cron list` reads the state snapshot) |
 | `GET /api/runner/harness-defaults` | `runner defaults` |
 | `POST /api/runner/harness-default` | `runner set-default <HARNESS> --prompt … --mode …` |
+| `GET /api/update/status\|runs\|output` | `update status` / `update runs` / `update output <RUN> [--follow]` |
+| `POST /api/update/run` | `update run [--kind binaries\|image] [--image-ref …] [--follow]` |
+| `POST /api/update/stage` | `update stage <IMAGE_REF> [--follow]` |
+| `POST /api/update/confirm\|rollback` | `update confirm` / `update rollback [--kind …]` |
+
+`run`, `stage` and `rollback` all answer **202** with `{run}` and do the work
+in the background — a build, an image pull and a compose recreate are all
+minutes long. Poll `GET /api/update/output?run=…&cursor=…` (or use `--follow`)
+until `done: true`; `status` is `succeeded` / `failed` / `rolled_back`.
+
+For `run`, expect the connection to drop partway: a `binaries` run restarts
+the bridge serving the call and an `image` run replaces the container. That is
+the update working. `--follow` treats the outage as part of the run and reports
+the outcome once the bridge is back; only one update runs at a time
+installation-wide, so a second start returns **409**.
 
 `agent def save` full body (`--from-json`): `{workspace_id, name, harness,
 model?, prompt?, system_prompt?, system_prompt_mode?, subscription?,

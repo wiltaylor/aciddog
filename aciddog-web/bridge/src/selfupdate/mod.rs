@@ -847,15 +847,20 @@ pub struct StageReq {
     image_ref: String,
 }
 
+/// Also 202 with a run id: a preflight pulls a multi-gigabyte image and boots
+/// it, which is minutes no HTTP client — or fronting tunnel — should be asked
+/// to hold a connection open for.
 pub async fn stage_handler(
     AuthUser(caller): AuthUser,
     State(state): State<AppState>,
     Json(req): Json<StageReq>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
     let actor = Actor::from_caller(&caller);
-    updater::stage(&state, actor, &req.image_ref)
-        .await
-        .map(Json)
+    let run = updater::start_stage(&state, actor, &req.image_ref).await?;
+    Ok((
+        axum::http::StatusCode::ACCEPTED,
+        Json(json!({ "run": run })),
+    ))
 }
 
 /// Confirm the running image by hand. The new bridge does this itself on boot

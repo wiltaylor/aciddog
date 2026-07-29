@@ -161,6 +161,34 @@ aciddog pkg install my-skills --scope user
 aciddog subman accounts
 ```
 
+Updating aciddog itself (**installation-wide — needs a global grant**):
+
+```sh
+aciddog update status                          # source commit, installed set, updater, history
+aciddog update run --follow                    # rebuild aciddog's binaries and hot-swap them
+aciddog update stage ghcr.io/wiltaylor/aciddog-web:abc1234 --follow   # preflight a candidate
+aciddog update run --kind image --follow       # drain + swap the container onto it
+aciddog update rollback [--kind image]         # back to the previous set/pin
+```
+
+Read this before running one:
+
+- **`--kind binaries` (the default) restarts the bridge you are talking to.**
+  That is the update working, not failing. `--follow` rides it out and reports
+  the outcome once the bridge is back; without `--follow`, poll
+  `aciddog update status`. A build takes minutes.
+- It builds from a **clean checkout** and refuses a dirty one. Commit first —
+  `aciddog update status` shows the checkout, its commit and whether it is
+  dirty, so check that before starting anything.
+- **`--kind image` replaces the whole container.** Your own session ends with
+  it. Tickets, worklogs and worktrees are on persistent volumes and survive;
+  in-flight agent turns do not. Only use it for changes the image itself
+  provides (OS packages, toolchains) — a code change needs only `binaries`.
+- A candidate image must pass preflight before it can be swapped to, and the
+  updater only accepts repositories on its allowlist. Both refusals are
+  boundaries, not bugs: report them rather than routing around them.
+- Every run is attributed to you by name and mailed to the user's inbox.
+
 Waiting for changes: `aciddog events --topics task_changed,state_changed`
 streams NDJSON `{topic, data}` lines from the bridge event bus (Ctrl-C to
 stop; prefer polling with `--json` reads for one-shot checks).

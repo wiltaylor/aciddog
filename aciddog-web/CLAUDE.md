@@ -283,6 +283,59 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `remote-install` (endpoint download + pair + startup). The endpoint bin
   dir also ships a Windows exe (`windows-x86_64/`, zigbuilt) served by the
   same pairing-code-gated route.
+- **Self-update** (`bridge/src/selfupdate/`, Settings → Update, `aciddog
+  update`, the sibling `aciddog-updater` crate): aciddog updating the aciddog
+  it is running as. Two mechanisms, one run model
+  (`UpdateRuns`, testrunner-shaped: cursor output on `update_output`, history
+  in `cfg.update.dir/runs.json`) and one audit trail (actor = a logged-in user
+  or a Global-scoped agent capability; summary mailed to the user inbox).
+  - **Phase 1, binary hot-swap** (`selfupdate/binaries.rs`): `just forge-sync`
+    → forge packages → `pnpm build` (the SPA is *embedded* in the bridge, so
+    this is not optional) → `cargo build --release` for the nine binaries the
+    Dockerfile ships → stage into
+    `~/.local/share/aciddog/bin/sets/<run>/` → smoke each → flip the `current`
+    symlink. That dir is prepended to `PATH` by `docker/entrypoint.sh`, so it
+    shadows the image's `/usr/local/bin` for supervisord, agents and shells
+    alike — deliberately NOT `~/.local/bin`, which is the npm/harness prefix.
+    Builds run from a clean checkout (`ACIDDOG_SELFUPDATE_SOURCE`, default
+    `<workspaces>/aciddog/aciddog`); a dirty tree is refused, and
+    `just forge-check` runs *last* so a shared forge checkout moving under a
+    concurrent build is reported rather than shipped.
+  - **The restart is not the bridge's to do.** `supervisorctl restart bridge`
+    kills the process serving the call, so the bridge persists a handoff
+    record and execs `docker/selfupdate-helper.sh` detached; the helper
+    restarts `taskd` + `bridge` over supervisord's control socket, waits for
+    `/api/health`, and on a deadline miss flips `current` back to `previous`
+    and restarts again. The helper is shipped by the image and never
+    hot-swapped — it is what recovers from a bad hot-swap. `supervisord.conf`
+    gained `[unix_http_server]`/`[rpcinterface]`/`[supervisorctl]` for this;
+    without them `supervisorctl` had no server at all.
+  - **Phase 2, container swap** (`selfupdate/updater.rs` + the
+    `aciddog-updater` crate): the host docker socket is **never** mounted into
+    this container (agents run here with `--dangerously-skip-permissions` and
+    that socket is root on the host — asserted by a test over
+    `deploy/docker-compose.yml`). A tiny sidecar in the same compose project
+    holds it and exposes exactly `status/stage/swap/confirm/rollback` over a
+    shared unix socket, gated on an `admin.token` **and** a repository
+    allowlist (`aciddog-updater/src/refs.rs` — running an arbitrary image as
+    root on the host *is* root on the host). The bridge preflights a candidate
+    in the **inner** docker daemon (boot it, `/api/health`, supervisord lists
+    taskd RUNNING, `aciddog task info` through its own bridge), the updater
+    refuses to swap anything that did not pass, writes the pin into the deploy
+    `.env` (`<tag>@sha256:…`, a legal reference the existing
+    `${ACIDDOG_IMAGE}:${ACIDDOG_IMAGE_TAG}` template composes correctly) and
+    recreates **only** `aciddog-web` (`--no-deps`, or it would recreate itself
+    mid-swap). The new bridge self-verifies on boot and confirms; no
+    confirmation inside the persisted deadline and the updater restores the
+    previous pin unattended.
+  - **Drain**: a swap pauses ticket pickup (`UpdateRuns::is_draining`) and
+    parks dispatches on disk, replayed by the next bridge
+    (`selfupdate::defer_dispatch`/`replay_deferred`) — the daemon emits each
+    entry event once, so anything dropped in the swap window is dropped for
+    good.
+  - Routes `/api/update/{status,runs,output,run,stage,confirm,rollback}` are
+    classified `Global` in `routes/policy.rs`: a workspace-scoped agent token
+    gets 403, a Global-scoped one drives an update end-to-end.
 - **Files panes** (`src/components/FileBrowser.tsx`): fs/git endpoints on the
   bridge (`bridge/src/files.rs` → `/api/fs/{list,read,write}`,
   `/api/git/{status,diff}`; `git` shelled out) back a lazy tree + CodeMirror

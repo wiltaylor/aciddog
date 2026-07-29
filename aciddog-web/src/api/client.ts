@@ -68,6 +68,10 @@ import type {
   TaskTagColor,
   TestDef,
   TestRun,
+  UpdateKind,
+  UpdateOutputChunk,
+  UpdateRun,
+  UpdateStatusPayload,
   WorkspaceAgentsResponse,
   ScriptDef,
   WorkspaceRepo,
@@ -396,6 +400,36 @@ export interface TestOutputChunk {
 
 export const testOutput = (workspace: string, run: string, cursor = 0) =>
   apiGet<TestOutputChunk>('/api/test/output', { workspace, run, cursor: String(cursor) });
+
+/* ---------------------------- self-update -------------------------------- */
+// Installation-wide (no workspace): these replace the binaries every workspace
+// runs on, or the container all of them live in. `updateRun`/`updateRollback`
+// answer 202 and the caller polls — a binaries run restarts the bridge serving
+// the request, and an image run replaces the container outright.
+
+export const updateStatus = () => apiGet<UpdateStatusPayload>('/api/update/status', {});
+
+export const updateRuns = () =>
+  apiGet<{ runs: UpdateRun[] }>('/api/update/runs', {}).then((r) => r.runs ?? []);
+
+export const updateOutput = (run: string, cursor = 0) =>
+  apiGet<UpdateOutputChunk>('/api/update/output', { run, cursor: String(cursor) });
+
+export const updateRun = (kind: UpdateKind, imageRef?: string) =>
+  post<{ run: UpdateRun }>('/api/update/run', {
+    kind,
+    ...(imageRef ? { image_ref: imageRef } : {}),
+  }).then((r) => r.run);
+
+export const updateRollback = (kind: UpdateKind) =>
+  post<{ run: UpdateRun }>('/api/update/rollback', { kind }).then((r) => r.run);
+
+// 202 with a run, like the other two: a preflight pulls a multi-gigabyte
+// image and boots it, so the caller follows the run rather than the request.
+export const updateStage = (imageRef: string) =>
+  post<{ run: UpdateRun }>('/api/update/stage', { image_ref: imageRef }).then((r) => r.run);
+
+export const updateConfirm = () => post<unknown>('/api/update/confirm', {});
 
 // Where a headless agent instance runs: a repo's main checkout, an existing
 // worktree, or a new worktree created on the fly (branch off the default).

@@ -13,6 +13,7 @@ pub mod subman;
 pub mod task;
 pub mod term;
 pub mod test;
+pub mod update;
 pub mod webhook;
 pub mod workspace;
 
@@ -52,6 +53,7 @@ pub async fn dispatch(ctx: &Ctx, cmd: Command) -> Result<()> {
         Command::Script(c) => agent::script(ctx, c).await,
         Command::Test(c) => test::run(ctx, c).await,
         Command::Cron(c) => cron::run(ctx, c).await,
+        Command::Update(c) => update::run(ctx, c).await,
         Command::Runner(c) => agent::runner(ctx, c).await,
         Command::Task(c) => task::run(ctx, c).await,
         Command::Mail(c) => task::mail(ctx, c).await,
