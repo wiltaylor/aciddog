@@ -59,6 +59,13 @@ preview:
 
 # --- check ----------------------------------------------------------------
 
+# Fail if the sibling forge checkout is not at the revision pinned in
+# .forge-rev — the same SHA CI builds against. Runs first in `check` so the
+# skew surfaces here, with the fix in the message, instead of as a red main.
+[group('check')]
+forge-check:
+	@"{{ source_directory() }}/../scripts/forge-rev.sh" check
+
 # Run the frontend tests (vitest)
 [group('check')]
 web-test:
@@ -118,7 +125,7 @@ fmt: web-fmt bridge-fmt
 
 # Everything CI runs: types, lint, format, tests (both halves)
 [group('check')]
-check: web-typecheck web-lint web-fmt-check web-test bridge-fmt-check bridge-lint bridge-test
+check: forge-check web-typecheck web-lint web-fmt-check web-test bridge-fmt-check bridge-lint bridge-test
 
 # --- demo container ---------------------------------------------------------
 

@@ -361,7 +361,13 @@ forge framework at `../../forge` (sibling of this repo — the frontend's
 `@forge/*` packages are pnpm `link:` deps and the bridge's `forge-server` is a
 Cargo path dep).
 
+That checkout must sit at the **pinned forge revision**: `.forge-rev` at the
+monorepo root names the one commit of `wiltaylor/forge` this tree builds
+against, and CI checks forge out at exactly that SHA. Since the path deps carry
+no version, this file is the only thing keeping the two repos in step.
+
 ```sh
+just forge-sync                   # move ../../forge onto the pin (fetches it)
 just install                      # frontend deps (pnpm)
 
 cp .env.example .env              # then edit .env
@@ -395,12 +401,33 @@ the bridge hosts the shells itself.
 ## Tests & checks
 
 ```sh
-just check        # tsc + eslint + prettier + vitest + cargo fmt/clippy/test
+just check        # forge pin + tsc + eslint + prettier + vitest + cargo fmt/clippy/test
 just test         # vitest + cargo test only
 just fmt          # prettier + rustfmt, in place
 ```
 
 CI (GitHub Actions) runs the same set on every push/PR.
+
+`check` starts with `just forge-check`, which fails when `../../forge` is not
+at the revision in `.forge-rev` — the same SHA CI builds against. That skew
+would otherwise surface as type errors in *this* repo's files with no hint that
+the real cause is another repo. To resolve it, either build against the pin:
+
+```sh
+just forge-sync   # move ../../forge onto the pin (shared by every worktree),
+                  # then rebuild the linked packages as it tells you to
+```
+
+or move the pin forward, which is how a new forge change reaches aciddog:
+
+```sh
+just forge-bump              # pin wiltaylor/forge main; `just forge-bump <rev>` for a specific one
+git commit .forge-rev        # the bump is a normal aciddog commit
+```
+
+`forge-bump` refuses any commit that is not reachable from a branch on
+`wiltaylor/forge`, so a forge commit you have not pushed yet can never be
+pinned — that is the failure this pin exists to prevent.
 
 ## Layout
 

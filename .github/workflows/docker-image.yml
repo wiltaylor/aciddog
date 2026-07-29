@@ -20,19 +20,42 @@ permissions:
   packages: write
 
 jobs:
+  # Which forge commit the image is built from — the SHA in `.forge-rev`, the
+  # same one CI builds against, so the image is reproducible from an aciddog
+  # commit alone. See t-b689a31dc819.
+  forge-rev:
+    name: forge revision
+    runs-on: ubuntu-latest
+    outputs:
+      rev: ${{ steps.pin.outputs.rev }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - id: pin
+        working-directory: aciddog
+        run: |
+          rev=$(scripts/forge-rev.sh read)
+          echo "forge pinned at $rev" >> "$GITHUB_STEP_SUMMARY"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
   build-push:
     name: Build and push aciddog-web
     runs-on: ubuntu-latest
+    needs: forge-rev
     steps:
       - uses: actions/checkout@v4
         with:
           path: aciddog
       # forge is public today, so the default token works; FORGE_REPO_TOKEN
       # (a PAT with read access to wiltaylor/forge) takes over automatically
-      # if the repo ever goes private.
+      # if the repo ever goes private. The Dockerfile needs no pin of its own:
+      # it takes forge as the `forge` build context, so this checkout is what
+      # lands in the image.
       - uses: actions/checkout@v4
         with:
           repository: wiltaylor/forge
+          ref: ${{ needs.forge-rev.outputs.rev }}
           token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
           path: forge
       # The build is heavy (full Rust release workspace + zigbuild cross

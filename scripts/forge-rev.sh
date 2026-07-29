@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# Plumbing behind the pinned forge revision.
+#
+# aciddog reaches the forge framework through a SIBLING CHECKOUT by relative
+# path (pnpm `link:../../forge/packages/*`, Cargo `path = "../../../forge/…"`,
+# the Dockerfile's `forge` build context), so nothing in the dependency graph
+# carries a revision. `.forge-rev` at the repo root is the single source of
+# truth for the forge commit this tree builds against: CI checks forge out at
+# that SHA and the recipes below hold the local sibling checkout to it.
+#
+#   forge-rev.sh read        print the pinned SHA (used by the workflows)
+#   forge-rev.sh check       fail if the sibling checkout is not at the pin
+#   forge-rev.sh sync        move the sibling checkout onto the pin
+#   forge-rev.sh bump [rev]  repoint .forge-rev at a PUBLISHED forge commit
+#
+# Test hooks, unset in normal use: ACIDDOG_FORGE_REV_FILE overrides the
+# .forge-rev path, ACIDDOG_FORGE_DIR overrides the sibling checkout.
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo_root=$(dirname -- "$script_dir")
+
+# Resolved from this script's own location, never hardcoded: there are two live
+# layouts — a plain clone with forge beside it, and the worktree pool, where
+# every `<repo>/.tree/<ticket>` shares one `<repo>/.tree/forge`.
+REV_FILE=${ACIDDOG_FORGE_REV_FILE:-$repo_root/.forge-rev}
+FORGE_DIR=${ACIDDOG_FORGE_DIR:-$(dirname -- "$repo_root")/forge}
+
+say() { printf 'forge-rev: %s\n' "$*"; }
+note() { printf '%s\n' "$*"; }
+die() {
+	printf 'forge-rev: %s\n' "$1" >&2
+	shift
+	[ $# -eq 0 ] || printf '%s\n' "$@" >&2
+	exit 1
+}
+
+forge_git() { git -C "$FORGE_DIR" "$@"; }
+
+require_forge_dir() {
+	[ -d "$FORGE_DIR" ] || die \
+		"no forge checkout at $FORGE_DIR" \
+		"  aciddog builds against forge as a sibling checkout. Clone it:" \
+		"    git clone https://github.com/wiltaylor/forge.git $FORGE_DIR"
+	forge_git rev-parse --git-dir >/dev/null 2>&1 || die \
+		"$FORGE_DIR is not a git checkout" \
+		"  The pinned revision can only be enforced against a real clone."
+}
+
+# The pinned SHA, ignoring the file's comment header.
+pinned_rev() {
+	[ -f "$REV_FILE" ] || die \
+		"$REV_FILE is missing" \
+		"  It names the forge commit this tree builds against." \
+		"  Recreate it with: just forge-bump"
+	local rev
+	rev=$(grep -m1 -E '^[0-9a-f]{40}$' "$REV_FILE" || true)
+	[ -n "$rev" ] || die \
+		"$REV_FILE holds no 40-hex forge SHA" \
+		"  Rewrite it with: just forge-bump"
+	printf '%s\n' "$rev"
+}
+
+write_rev_file() {
+	cat >"$REV_FILE" <<EOF
+# The wiltaylor/forge commit this aciddog tree builds against.
+#
+# Single source of truth: the CI and Docker workflows check forge out at this
+# SHA, and \`just forge-check\` holds the local sibling checkout to it. Because
+# it is versioned with the commit, an old aciddog commit still names the exact
+# forge tree that built it.
+#
+# Never edit by hand — \`just forge-bump [rev]\` refuses a commit that has not
+# been pushed to wiltaylor/forge, which is the whole point of the file.
+$1
+EOF
+}
+
+# True when the remote can prove it has the commit. A branch tip settles it
+# outright; otherwise we ask the remote to serve the object directly, which
+# GitHub only honours for commits reachable from a ref
+# (uploadpack.allowReachableSHA1InWant). A successful fetch is therefore the
+# reachability proof, and it works from a shallow clone, which `git branch -r
+# --contains` does not. An unpushed local commit can never satisfy it.
+remote_has_rev() {
+	local rev=$1
+	if forge_git ls-remote --heads origin | grep -q "^$rev[[:space:]]"; then
+		return 0
+	fi
+	forge_git fetch --quiet --depth=1 origin "$rev" >/dev/null 2>&1
+}
+
+# Make the commit available locally. Both live sibling checkouts are shallow,
+# so the pinned SHA is usually absent and a bare `git checkout` would not find
+# it.
+fetch_rev() {
+	local rev=$1
+	if forge_git cat-file -e "$rev^{commit}" 2>/dev/null; then
+		return 0
+	fi
+	say "fetching $rev from $(forge_git remote get-url origin 2>/dev/null || echo origin)"
+	forge_git fetch --quiet --depth=1 origin "$rev" >/dev/null 2>&1 || die \
+		"$FORGE_DIR does not have $rev and the remote would not serve it" \
+		"  The pin names a commit that is not published to wiltaylor/forge." \
+		"  Push it, or re-pin with: just forge-bump"
+}
+
+# Resolve what the operator asked for to a full SHA: a literal SHA is taken
+# verbatim (remote_has_rev judges it), then remote branches and tags, then a
+# local revision expression — `just forge-bump HEAD` is the natural way to pin
+# what you have checked out, and the guard is what stops it when unpushed.
+resolve_rev() {
+	local input=$1 short=${1#origin/} sha
+	if [[ $input =~ ^[0-9a-f]{40}$ ]]; then
+		printf '%s\n' "$input"
+		return
+	fi
+	# ls-remote exits non-zero when a pattern matches nothing; falling through
+	# to the next lookup is the point, so do not let that abort the script.
+	sha=$(forge_git ls-remote origin "refs/heads/$short" 2>/dev/null | head -1 | cut -f1 || true)
+	if [ -z "$sha" ]; then
+		# Prefer an annotated tag's peeled commit over the tag object.
+		sha=$(forge_git ls-remote origin "refs/tags/$short" "refs/tags/$short^{}" 2>/dev/null |
+			awk '$2 ~ /\^\{\}$/ { print $1; peeled = 1; exit } { plain = $1 }
+			     END { if (!peeled) print plain }' || true)
+	fi
+	if [ -z "$sha" ]; then
+		sha=$(forge_git rev-parse --verify --quiet "$input^{commit}" || true)
+	fi
+	[ -n "$sha" ] || die \
+		"cannot resolve '$input' to a forge commit" \
+		"  Tried wiltaylor/forge branches and tags, then $FORGE_DIR itself."
+	printf '%s\n' "$sha"
+}
+
+rebuild_hint() {
+	note "  forge gitignores dist/ and the @forge/* exports point into it, so"
+	note "  rebuild the linked packages:"
+	note "    (cd $FORGE_DIR && pnpm install --filter './packages/**' && pnpm --filter './packages/**' run build)"
+}
+
+cmd_read() { pinned_rev; }
+
+cmd_check() {
+	local rev head
+	rev=$(pinned_rev)
+	require_forge_dir
+	head=$(forge_git rev-parse HEAD)
+	if [ "$head" = "$rev" ]; then
+		say "ok — $FORGE_DIR is at the pinned $rev"
+		return 0
+	fi
+	die "the forge checkout is not at the pinned revision" \
+		"  pinned  ($REV_FILE): $rev" \
+		"  checked out ($FORGE_DIR): $head" \
+		"" \
+		"  Build against the pin:      just forge-sync" \
+		"  Or move the pin forward:    just forge-bump   (then commit .forge-rev)"
+}
+
+cmd_sync() {
+	local rev head
+	rev=$(pinned_rev)
+	require_forge_dir
+	head=$(forge_git rev-parse HEAD)
+	if [ "$head" = "$rev" ]; then
+		say "$FORGE_DIR is already at the pinned $rev"
+		return 0
+	fi
+	# Worth saying out loud: in the worktree pool this directory is shared by
+	# every worktree, so moving it is a side effect outside the caller's own.
+	say "moving $FORGE_DIR"
+	note "  from $head"
+	note "    to $rev (the pin in $REV_FILE)"
+	note "  NOTE: every aciddog worktree builds against this one checkout, so"
+	note "  this also moves forge for anything else running against it."
+	fetch_rev "$rev"
+	forge_git checkout --quiet --detach "$rev" || die \
+		"could not check $FORGE_DIR out at $rev" \
+		"  Local changes there are in the way — sort them out and re-run."
+	say "$FORGE_DIR is now at $rev (detached HEAD)"
+	rebuild_hint
+}
+
+cmd_bump() {
+	local requested=${1:-main} rev old
+	require_forge_dir
+	rev=$(resolve_rev "$requested")
+	remote_has_rev "$rev" || die \
+		"refusing to pin $rev — it is not published" \
+		"  It is not a branch tip on wiltaylor/forge and the remote will not" \
+		"  serve it, so nothing there can reach it. Almost always this is a" \
+		"  forge commit that is still only on your disk." \
+		"" \
+		"  Push it from $FORGE_DIR first, then re-run this." \
+		"  (aciddog CI checks out wiltaylor/forge, so a commit it cannot fetch" \
+		"  would turn main red with no aciddog change involved — that is exactly" \
+		"  the failure this pin exists to stop.)"
+	old=$(grep -m1 -E '^[0-9a-f]{40}$' "$REV_FILE" 2>/dev/null || true)
+	if [ "$old" = "$rev" ]; then
+		say "already pinned at $rev"
+		return 0
+	fi
+	write_rev_file "$rev"
+	say "pinned forge at $rev"
+	[ -z "$old" ] || note "  was $old"
+	local subject
+	subject=$(forge_git log -1 --format=%s "$rev" 2>/dev/null || true)
+	[ -z "$subject" ] || note "  $subject"
+	note "  Commit $REV_FILE, and run \`just forge-sync\` to build against it."
+}
+
+usage() {
+	cat >&2 <<'EOF'
+usage: forge-rev.sh <read|check|sync|bump [rev]>
+
+  read         print the SHA pinned in .forge-rev
+  check        fail if the sibling forge checkout is not at the pin
+  sync         move the sibling forge checkout onto the pin
+  bump [rev]   repoint .forge-rev at a published forge commit (default: main)
+
+Normally reached as `just forge-check` / `just forge-sync` / `just forge-bump`.
+EOF
+	exit 2
+}
+
+case "${1-}" in
+read) cmd_read ;;
+check) cmd_check ;;
+sync) cmd_sync ;;
+bump)
+	shift
+	cmd_bump "$@"
+	;;
+*) usage ;;
+esac

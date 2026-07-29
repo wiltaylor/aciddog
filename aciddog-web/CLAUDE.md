@@ -585,7 +585,8 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
 
 - SolidJS + Vite + TypeScript + **pnpm** (the `@forge/*` deps are pnpm `link:`s
   into the sibling repo `../../forge` — it must be checked out next to this
-  repo). Entry `src/index.tsx` → `src/App.tsx`.
+  repo, **at the revision pinned in `../.forge-rev`**). Entry `src/index.tsx` →
+  `src/App.tsx`.
 - **Forge framework packages**: `@forge/tokens` (CSS tokens + `applyTheme`),
   `@forge/ui` (primitives — Button/Card/Input/… and the `.app-shell`/`.ftopbar`/
   `.fsidebar` class layer), `@forge/client` (auth/REST/WS), `@forge/term`
@@ -600,6 +601,33 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   row (`displayPaneId` in `state/session.ts`; hidden panes stay mounted so
   terminal WSs stay attached). Gate on `useIsMobile()` (`src/state/mobile.ts`);
   mobile CSS lives in `custom.css` under `@media (max-width: 768px)`.
+
+## The forge revision pin (`.forge-rev`)
+
+forge is reached by relative path only (pnpm `link:../../forge/packages/*`,
+Cargo `path = "../../../forge/…"`, the Dockerfile's `forge` build context), so
+**no dependency carries a revision**. `.forge-rev` at the monorepo root is the
+single source of truth: the CI and Docker workflows check `wiltaylor/forge` out
+at exactly that SHA instead of floating on its `main`, and because the file is
+versioned, an old aciddog commit still names the forge tree that built it.
+
+- `just forge-check` — fails if the sibling checkout is off the pin. It is the
+  **first** step of `just check`, so the skew shows up here with the fix in the
+  message rather than as `tsc` errors in an aciddog file (which is how
+  t-8ed44f614cbb wasted a long triage).
+- `just forge-sync` — moves the sibling onto the pin, fetching it first (both
+  real checkouts are shallow). **In the worktree pool every worktree shares one
+  `.tree/forge`**, so this moves forge for everything running against it. forge
+  gitignores `dist/`, so rebuild after: `pnpm install --filter "./packages/**"
+  && pnpm --filter "./packages/**" run build` in forge.
+- `just forge-bump [rev]` — repoint the pin (default `main`) and commit
+  `.forge-rev`. It **refuses a commit that is not reachable from a branch on
+  `wiltaylor/forge`**, which is what stops the "green locally, red on main"
+  class of failure: an unpushed forge commit can never be pinned.
+
+Never write a forge SHA anywhere else — the pin is only useful while it is the
+only copy. Implementation: `scripts/forge-rev.sh`, tested by
+`scripts/forge-rev.test.sh` (`just forge-rev-test`, no network).
 
 ## Extending the API surface
 

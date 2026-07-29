@@ -1,0 +1,10 @@
+# The wiltaylor/forge commit this aciddog tree builds against.
+#
+# Single source of truth: the CI and Docker workflows check forge out at this
+# SHA, and `just forge-check` holds the local sibling checkout to it. Because
+# it is versioned with the commit, an old aciddog commit still names the exact
+# forge tree that built it.
+#
+# Never edit by hand — `just forge-bump [rev]` refuses a commit that has not
+# been pushed to wiltaylor/forge, which is the whole point of the file.
+9f6bf7954348c1a1eb7c7075cd119104541da66a

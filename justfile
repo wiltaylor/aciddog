@@ -27,12 +27,46 @@ mod aciddog-cli
 main:
 	@just --list
 
+# --- forge revision pin ---------------------------------------------------
+# The forge framework is a SIBLING checkout reached by relative path (pnpm
+# `link:`, Cargo `path`), so nothing in the dependency graph carries a
+# revision. `.forge-rev` is the single source of truth for which forge commit
+# this tree builds against; CI checks forge out at exactly that SHA.
+
+forge_rev_sh := justfile_directory() / "scripts/forge-rev.sh"
+forge_rev_test_sh := justfile_directory() / "scripts/forge-rev.test.sh"
+
+# Print the pinned forge revision (.forge-rev)
+[group('forge')]
+forge-rev:
+	@{{ forge_rev_sh }} read
+
+# Fail if the sibling forge checkout is not at the pinned revision
+[group('forge')]
+forge-check:
+	@{{ forge_rev_sh }} check
+
+# Move the sibling forge checkout onto the pinned revision (shared by all worktrees)
+[group('forge')]
+forge-sync:
+	@{{ forge_rev_sh }} sync
+
+# Repoint .forge-rev at a published forge commit, then commit the change
+[group('forge')]
+forge-bump rev='main':
+	@{{ forge_rev_sh }} bump {{ rev }}
+
+# Test the forge-rev tooling (throwaway local repo, no network)
+[group('forge')]
+forge-rev-test:
+	@{{ forge_rev_test_sh }}
+
 # --- workspace-wide aggregates -------------------------------------------
 
 # Run every project's full check gate
 [group('quality')]
-check: aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-web::check aciddog-cli::check
+check: forge-rev-test aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-web::check aciddog-cli::check
 
 # Run every project's tests
 [group('test')]
-test: aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-web::test aciddog-cli::test
+test: forge-rev-test aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-web::test aciddog-cli::test
