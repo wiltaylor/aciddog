@@ -396,13 +396,7 @@ async fn install(state: &AppState, run_id: &str) -> Result<(), String> {
     // that cannot even print its own version is not one to restart onto.
     for name in binary_names() {
         let path = set_dir.join(name);
-        if !smoke(&path).await {
-            return Err(format!(
-                "{} was built but does not run (neither --version nor --help \
-                 exited 0) — nothing was installed",
-                path.display()
-            ));
-        }
+        smoke(name, &path).await?;
         runs.append_output(run_id, &format!("smoke ok: {name}\n"));
     }
 
@@ -426,24 +420,89 @@ async fn install(state: &AppState, run_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `--version`, falling back to `--help`: the binaries do not agree on which
-/// one they implement, and either exiting 0 proves the executable loads.
-async fn smoke(path: &Path) -> bool {
-    for flag in ["--version", "--help"] {
-        let ok = tokio::process::Command::new(path)
-            .arg(flag)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            return true;
-        }
+/// Check a staged binary before anything is exposed on `PATH`.
+///
+/// Two levels, because "just run it with `--version`" is wrong for two of the
+/// nine:
+///
+/// * `aciddog-bridge` is a **server**. It has no argument parser at all, so
+///   `--version` is ignored and it would start a second bridge — binding the
+///   live port, connecting to the task daemon and touching live state. Smoke
+///   testing must never do that.
+/// * `webui` dispatches on `argv[1]` (`open` / `display`) and exits 2 for
+///   anything else, `--version` included.
+///
+/// So every binary gets a link check (the failure a fresh build actually has:
+/// a shared library the new binaries need and the running image lacks), and
+/// the seven with a real CLI additionally have to exit 0 for `--version`.
+async fn smoke(name: &str, path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.len() == 0 {
+        return Err(format!(
+            "{} is empty — nothing was installed",
+            path.display()
+        ));
     }
-    false
+    if let Some(missing) = missing_libraries(path).await {
+        return Err(format!(
+            "{name} was built but cannot load: {missing} — nothing was installed. \
+             The build needs a library this image does not ship; that is a container \
+             update (kind=image), not a binary hot-swap"
+        ));
+    }
+    if !VERSION_CHECKED.contains(&name) {
+        return Ok(());
+    }
+    let ran = tokio::process::Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ran {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} was built but `--version` did not exit 0 — nothing was installed"
+        ))
+    }
+}
+
+/// The binaries whose `--version` is a meaningful liveness check: a clap CLI
+/// that parses arguments and exits. Deliberately excludes `aciddog-bridge`
+/// (a server with no argument parser) and `webui` (argv dispatch, exits 2 on
+/// an unknown verb) — see [`smoke`].
+const VERSION_CHECKED: &[&str] = &[
+    "aciddog-run",
+    "aciddog-pkg",
+    "aciddog-subman",
+    "aciddog-task",
+    "aciddog-memory",
+    "aciddog-remote-control",
+    "aciddog",
+];
+
+/// Shared libraries the dynamic loader cannot resolve, if any. Uses `ldd`,
+/// which sets `LD_TRACE_LOADED_OBJECTS` and therefore resolves the binary's
+/// dependencies **without running `main`** — safe even for the server. A
+/// missing `ldd` degrades to "no complaint" rather than blocking the install.
+async fn missing_libraries(path: &Path) -> Option<String> {
+    let output = tokio::process::Command::new("ldd")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let missing: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("not found"))
+        .map(str::trim)
+        .collect();
+    (!missing.is_empty()).then(|| missing.join("; "))
 }
 
 /// Point `current` at `target`, keeping whatever it pointed at as `previous`.
@@ -651,6 +710,11 @@ mod tests {
             let set = sets_dir(&cfg).join(format!("up-{i}"));
             std::fs::create_dir_all(&set).unwrap();
             made.push(set);
+            // Prune orders by mtime, and six directories created in one go
+            // share a timestamp closely enough that `read_dir` order would
+            // decide the outcome. Space them out so the test asserts the
+            // policy rather than the filesystem's iteration order.
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         // Oldest two are the live pair — exactly the case a naive
         // "keep the newest N" prune would delete out from under the flip.
@@ -670,6 +734,49 @@ mod tests {
         let status = source_status(&cfg).await;
         assert_eq!(status["available"], false);
         assert!(status["error"].as_str().unwrap().contains("not a git"));
+    }
+
+    /// The two binaries that must never be executed to test them: running
+    /// `aciddog-bridge` starts a second bridge on the live port, and `webui`
+    /// exits 2 for any verb it does not recognise — including `--version`.
+    /// Both were verified by hand against the real binaries; getting this
+    /// wrong fails every install.
+    #[test]
+    fn only_binaries_with_a_real_cli_are_version_checked() {
+        assert!(!VERSION_CHECKED.contains(&"aciddog-bridge"));
+        assert!(!VERSION_CHECKED.contains(&"webui"));
+        for name in binary_names() {
+            if name != "aciddog-bridge" && name != "webui" {
+                assert!(
+                    VERSION_CHECKED.contains(&name),
+                    "{name} is built but never smoke-run"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn smoke_rejects_an_empty_or_missing_artefact() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("aciddog-task");
+        assert!(smoke("aciddog-task", &missing).await.is_err());
+        std::fs::write(&missing, b"").unwrap();
+        let error = smoke("aciddog-task", &missing).await.unwrap_err();
+        assert!(error.contains("empty"), "{error}");
+    }
+
+    /// The link check must not execute the binary — that is the whole reason
+    /// it exists for the server. A shell script is not a loadable ELF, so
+    /// `ldd` reports on it without ever running it.
+    #[tokio::test]
+    async fn the_link_check_does_not_run_the_binary() {
+        let temp = tempfile::tempdir().unwrap();
+        let canary = temp.path().join("canary");
+        let script = temp.path().join("aciddog-bridge");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", canary.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = smoke("aciddog-bridge", &script).await;
+        assert!(!canary.exists(), "smoke executed a binary it must not run");
     }
 
     #[test]

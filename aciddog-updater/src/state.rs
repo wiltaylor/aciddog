@@ -73,6 +73,15 @@ pub struct HistoryEntry {
 const MAX_HISTORY: usize = 100;
 
 impl State {
+    /// Whether an applied swap has gone unconfirmed past its deadline and must
+    /// be reverted. Split out from the timer so the rule is testable without
+    /// a docker daemon: this decision is the entire auto-rollback guarantee,
+    /// and it has to survive an updater restart (hence `deadline` being an
+    /// absolute unix time on disk rather than an in-memory countdown).
+    pub fn swap_expired(&self, now: u64) -> bool {
+        self.pending.as_ref().is_some_and(|p| now > p.deadline)
+    }
+
     pub fn record(&mut self, action: &str, actor: &str, detail: impl Into<String>) {
         self.history.insert(
             0,
@@ -143,6 +152,38 @@ mod tests {
         let pending = reloaded.pending.expect("the deadline must survive");
         assert_eq!(pending.deadline, 400);
         assert_eq!(pending.run, "up-1");
+    }
+
+    #[test]
+    fn an_unconfirmed_swap_expires_at_its_deadline_and_survives_a_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut state = State::default();
+        // Nothing pending is never expired — otherwise a quiet updater would
+        // "roll back" a container nobody swapped.
+        assert!(!state.swap_expired(u64::MAX));
+
+        state.pending = Some(Pending {
+            run: "up-1".into(),
+            previous_repository: "ghcr.io/wiltaylor/aciddog-web".into(),
+            previous_pin: "old".into(),
+            repository: "ghcr.io/wiltaylor/aciddog-web".into(),
+            pin: "new".into(),
+            swapped_at: 100,
+            deadline: 400,
+            actor: "user".into(),
+        });
+        assert!(!state.swap_expired(400), "not expired at the deadline");
+        assert!(state.swap_expired(401));
+
+        // The whole point of persisting it: an updater restarted inside the
+        // confirmation window still expires the swap on the original clock,
+        // not on a countdown that started again.
+        save(temp.path(), &state).unwrap();
+        assert!(load(temp.path()).swap_expired(401));
+
+        // Confirming clears it, so a confirmed image is never reverted.
+        state.pending = None;
+        assert!(!state.swap_expired(u64::MAX));
     }
 
     #[test]

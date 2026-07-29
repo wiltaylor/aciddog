@@ -362,13 +362,7 @@ impl Updater {
     /// An unconfirmed swap past its deadline is reverted with no human in the
     /// loop. This is the whole point of the pending record.
     async fn expire_pending(&self) {
-        let expired = {
-            let state = self.state.lock().await;
-            state
-                .pending
-                .as_ref()
-                .is_some_and(|p| state::now() > p.deadline)
-        };
+        let expired = self.state.lock().await.swap_expired(state::now());
         if !expired {
             return;
         }
