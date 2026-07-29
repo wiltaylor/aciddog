@@ -57,8 +57,8 @@ pub(super) fn entry_token(entry: &Value, want_api_key: bool) -> Option<Token> {
 /// Merge `tok` into the file's entry for the provider, preserving every
 /// other provider's entry and any extra keys pi wrote on ours.
 pub fn write(id: ProviderId, root: &Path, tok: &Token) -> Result<bool> {
-    let key = super::pi_provider_key(id)
-        .with_context(|| format!("{id} has no pi credential entry"))?;
+    let key =
+        super::pi_provider_key(id).with_context(|| format!("{id} has no pi credential entry"))?;
     let path = auth_path(root);
     wait_for_lockfile(&path);
     let mut v = super::read_json(&path)?.unwrap_or_else(|| json!({}));
@@ -129,7 +129,10 @@ mod tests {
 
         let tok = read(ProviderId::Claude, tmp.path()).unwrap().unwrap();
         assert_eq!(tok.access, "a1");
-        assert!(!write(ProviderId::Claude, tmp.path(), &tok).unwrap(), "no-op");
+        assert!(
+            !write(ProviderId::Claude, tmp.path(), &tok).unwrap(),
+            "no-op"
+        );
 
         let newer = Token {
             access: "a2".into(),

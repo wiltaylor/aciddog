@@ -207,3 +207,131 @@ jobs:
       - run: cargo fmt -p aciddog-cli --check
       - run: cargo clippy -p aciddog-cli --all-targets -- -D warnings
       - run: cargo test -p aciddog-cli
+
+  aciddog-subman:
+    name: aciddog-subman (fmt, clippy, cargo test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aciddog/aciddog-subman
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aciddog
+      - run: cargo fmt -p aciddog-subman --check
+      - run: cargo clippy -p aciddog-subman --all-targets -- -D warnings
+      - run: cargo test -p aciddog-subman
+
+  aciddog-task:
+    name: aciddog-task (fmt, clippy, cargo test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aciddog/aciddog-task
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aciddog
+      - run: cargo fmt -p aciddog-task --check
+      - run: cargo clippy -p aciddog-task --all-targets -- -D warnings
+      - run: cargo test -p aciddog-task
+
+  aciddog-memory:
+    name: aciddog-memory (fmt, clippy, cargo test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aciddog/aciddog-memory
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aciddog
+      - run: cargo fmt -p aciddog-memory --check
+      - run: cargo clippy -p aciddog-memory --all-targets -- -D warnings
+      # sqlite-vec pulls in libstdc++, and the test target is the only one of
+      # the three that links, so this step needs the C++ toolchain libs that
+      # fmt and clippy do not. ubuntu-latest ships them.
+      - run: cargo test -p aciddog-memory
+
+  aciddog-merge:
+    name: aciddog-merge (fmt, clippy, cargo test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aciddog/aciddog-merge
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aciddog
+      - run: cargo fmt -p aciddog-merge --check
+      - run: cargo clippy -p aciddog-merge --all-targets -- -D warnings
+      - run: cargo test -p aciddog-merge
+
+  aciddog-common:
+    name: aciddog-common (fmt, clippy, cargo test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: aciddog/aciddog-common
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: aciddog
+      - run: cargo fmt -p aciddog-common --check
+      - run: cargo clippy -p aciddog-common --all-targets -- -D warnings
+      - run: cargo test -p aciddog-common

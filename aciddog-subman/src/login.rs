@@ -111,7 +111,10 @@ fn login_api_key(dirs: &Dirs, id: ProviderId, name: &str, api_key: Option<String
             name: name.to_string(),
             provider: id.name().to_string(),
             models: seeded_models(existing.as_ref(), id),
-            harnesses: existing.as_ref().map(|m| m.harnesses.clone()).unwrap_or_default(),
+            harnesses: existing
+                .as_ref()
+                .map(|m| m.harnesses.clone())
+                .unwrap_or_default(),
             created_at: existing
                 .map(|m| m.created_at)
                 .unwrap_or_else(|| now.clone()),
@@ -202,7 +205,10 @@ fn login_command(
             name: name.to_string(),
             provider: id.name().to_string(),
             models: seeded_models(existing.as_ref(), id),
-            harnesses: existing.as_ref().map(|m| m.harnesses.clone()).unwrap_or_default(),
+            harnesses: existing
+                .as_ref()
+                .map(|m| m.harnesses.clone())
+                .unwrap_or_default(),
             created_at: existing
                 .map(|m| m.created_at)
                 .unwrap_or_else(|| now.clone()),

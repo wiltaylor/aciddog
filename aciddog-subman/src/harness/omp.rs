@@ -23,8 +23,8 @@ fn db_path(root: &Path) -> PathBuf {
 }
 
 fn open(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)
-        .with_context(|| format!("failed to open {}", path.display()))?;
+    let conn =
+        Connection::open(path).with_context(|| format!("failed to open {}", path.display()))?;
     conn.busy_timeout(Duration::from_millis(3000))?;
     Ok(conn)
 }
@@ -79,8 +79,8 @@ fn row_token(api_key: bool, data: &str) -> Option<Token> {
 /// exist), or insert one. The row's extra JSON keys (email, enterpriseUrl,
 /// …) are preserved. The db must already exist — omp owns the schema.
 pub fn write(id: ProviderId, root: &Path, tok: &Token) -> Result<bool> {
-    let key = super::pi_provider_key(id)
-        .with_context(|| format!("{id} has no omp credential entry"))?;
+    let key =
+        super::pi_provider_key(id).with_context(|| format!("{id} has no omp credential entry"))?;
     let path = db_path(root);
     if !path.exists() {
         anyhow::bail!(
@@ -270,14 +270,23 @@ mod tests {
             account_id: Some("acc".into()),
             api_key: false,
         };
-        assert!(write(ProviderId::Claude, tmp.path(), &tok).unwrap(), "insert");
-        assert!(!write(ProviderId::Claude, tmp.path(), &tok).unwrap(), "no-op");
+        assert!(
+            write(ProviderId::Claude, tmp.path(), &tok).unwrap(),
+            "insert"
+        );
+        assert!(
+            !write(ProviderId::Claude, tmp.path(), &tok).unwrap(),
+            "no-op"
+        );
 
         let newer = Token {
             expires_ms: Some(2000),
             ..tok.clone()
         };
-        assert!(write(ProviderId::Claude, tmp.path(), &newer).unwrap(), "update");
+        assert!(
+            write(ProviderId::Claude, tmp.path(), &newer).unwrap(),
+            "update"
+        );
         let got = read(ProviderId::Claude, tmp.path()).unwrap().unwrap();
         assert_eq!(got.expires_ms, Some(2000));
 

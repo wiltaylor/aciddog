@@ -112,7 +112,10 @@ pub fn sync(
         }
     }
     let Some(freshest) = freshest.cloned() else {
-        println!("no {id} credentials found in {}; nothing to sync", ws.display());
+        println!(
+            "no {id} credentials found in {}; nothing to sync",
+            ws.display()
+        );
         return Ok(());
     };
 
@@ -193,7 +196,8 @@ fn lock_creds_root(dirs: &Dirs) -> Result<CredsLock> {
         .write(true)
         .open(root.join(".lock"))?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("failed to lock credential workspaces");
+        return Err(std::io::Error::last_os_error())
+            .context("failed to lock credential workspaces");
     }
     Ok(CredsLock(file))
 }

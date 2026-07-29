@@ -170,7 +170,8 @@ fn read_home(id: ProviderId, root: &Path) -> Result<Option<Token>> {
                 return Ok(None);
             };
             let o = &v["claudeAiOauth"];
-            let (Some(access), Some(refresh)) = (o["accessToken"].as_str(), o["refreshToken"].as_str())
+            let (Some(access), Some(refresh)) =
+                (o["accessToken"].as_str(), o["refreshToken"].as_str())
             else {
                 return Ok(None);
             };
@@ -187,7 +188,8 @@ fn read_home(id: ProviderId, root: &Path) -> Result<Option<Token>> {
                 return Ok(None);
             };
             let t = &v["tokens"];
-            let (Some(access), Some(refresh)) = (t["access_token"].as_str(), t["refresh_token"].as_str())
+            let (Some(access), Some(refresh)) =
+                (t["access_token"].as_str(), t["refresh_token"].as_str())
             else {
                 return Ok(None);
             };
@@ -451,7 +453,11 @@ mod tests {
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let mut out = String::new();
         for chunk in data.chunks(3) {
-            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
             let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
             out.push(TABLE[(n >> 18) as usize & 63] as char);
             out.push(TABLE[(n >> 12) as usize & 63] as char);

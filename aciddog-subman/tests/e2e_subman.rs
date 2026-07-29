@@ -940,7 +940,10 @@ fn pi_auth(tmp: &TempDir) -> std::path::PathBuf {
 fn harnesses_set_validates_and_lists() {
     let tmp = TempDir::new().unwrap();
     write_live_claude_json(&tmp, "a1", "r1", 1000);
-    cmd(&tmp).args(["import", "claude", "work"]).assert().success();
+    cmd(&tmp)
+        .args(["import", "claude", "work"])
+        .assert()
+        .success();
 
     // Default: home harness only.
     let v = json_stdout(
@@ -977,7 +980,10 @@ fn harnesses_set_validates_and_lists() {
 fn materialize_pi_subtree_and_sync_freshest_wins() {
     let tmp = TempDir::new().unwrap();
     write_live_claude_json(&tmp, "a1", "r1", 1000);
-    cmd(&tmp).args(["import", "claude", "work"]).assert().success();
+    cmd(&tmp)
+        .args(["import", "claude", "work"])
+        .assert()
+        .success();
     cmd(&tmp)
         .args(["harnesses", "claude", "work", "--set", "pi"])
         .assert()
@@ -985,14 +991,22 @@ fn materialize_pi_subtree_and_sync_freshest_wins() {
 
     // A pre-existing global pi store with a foreign (zai) entry.
     std::fs::create_dir_all(pi_auth(&tmp).parent().unwrap()).unwrap();
-    std::fs::write(&pi_auth(&tmp), r#"{"zai":{"type":"api_key","key":"zk"}}"#).unwrap();
+    std::fs::write(pi_auth(&tmp), r#"{"zai":{"type":"api_key","key":"zk"}}"#).unwrap();
 
     let ws = tmp.path().join("ws");
 
     // Home-harness subtree.
     let v = json_stdout(
         cmd(&tmp)
-            .args(["materialize", "claude", "work", "--harness", "claude", "--json", "--dir"])
+            .args([
+                "materialize",
+                "claude",
+                "work",
+                "--harness",
+                "claude",
+                "--json",
+                "--dir",
+            ])
             .arg(&ws)
             .assert()
             .success(),
@@ -1004,7 +1018,15 @@ fn materialize_pi_subtree_and_sync_freshest_wins() {
     // pi subtree in the SAME workspace: foreign entry travels, ours added.
     let v = json_stdout(
         cmd(&tmp)
-            .args(["materialize", "claude", "work", "--harness", "pi", "--json", "--dir"])
+            .args([
+                "materialize",
+                "claude",
+                "work",
+                "--harness",
+                "pi",
+                "--json",
+                "--dir",
+            ])
             .arg(&ws)
             .assert()
             .success(),
@@ -1084,7 +1106,10 @@ fn materialize_pi_subtree_and_sync_freshest_wins() {
 fn materialize_omp_copies_db_and_requires_it() {
     let tmp = TempDir::new().unwrap();
     write_live_claude_json(&tmp, "a1", "r1", 1000);
-    cmd(&tmp).args(["import", "claude", "work"]).assert().success();
+    cmd(&tmp)
+        .args(["import", "claude", "work"])
+        .assert()
+        .success();
     cmd(&tmp)
         .args(["harnesses", "claude", "work", "--set", "omp"])
         .assert()
@@ -1135,7 +1160,15 @@ fn materialize_omp_copies_db_and_requires_it() {
     std::fs::set_permissions(&fake_omp, std::fs::Permissions::from_mode(0o755)).unwrap();
     cmd(&tmp)
         .env("ACIDDOG_SUBMAN_OMP_BIN", &fake_omp)
-        .args(["materialize", "claude", "work", "--harness", "omp", "--json", "--dir"])
+        .args([
+            "materialize",
+            "claude",
+            "work",
+            "--harness",
+            "omp",
+            "--json",
+            "--dir",
+        ])
         .arg(&ws)
         .assert()
         .success();
@@ -1169,7 +1202,15 @@ fn materialize_omp_copies_db_and_requires_it() {
 
     let v = json_stdout(
         cmd(&tmp)
-            .args(["materialize", "claude", "work", "--harness", "omp", "--json", "--dir"])
+            .args([
+                "materialize",
+                "claude",
+                "work",
+                "--harness",
+                "omp",
+                "--json",
+                "--dir",
+            ])
             .arg(&ws)
             .assert()
             .success(),
@@ -1217,7 +1258,10 @@ fn materialize_omp_copies_db_and_requires_it() {
 fn switch_fan_out_respects_ownership() {
     let tmp = TempDir::new().unwrap();
     write_live_claude_json(&tmp, "a1", "r1", 1000);
-    cmd(&tmp).args(["import", "claude", "work"]).assert().success();
+    cmd(&tmp)
+        .args(["import", "claude", "work"])
+        .assert()
+        .success();
     cmd(&tmp)
         .args(["harnesses", "claude", "work", "--set", "pi"])
         .assert()
@@ -1226,27 +1270,32 @@ fn switch_fan_out_respects_ownership() {
     // Case 1: pi is installed (agent dir exists) with NO anthropic entry —
     // switch writes one and records ownership.
     std::fs::create_dir_all(pi_auth(&tmp).parent().unwrap()).unwrap();
-    cmd(&tmp).args(["switch", "claude", "work"]).assert().success();
+    cmd(&tmp)
+        .args(["switch", "claude", "work"])
+        .assert()
+        .success();
     let auth: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(pi_auth(&tmp)).unwrap()).unwrap();
     assert_eq!(auth["anthropic"]["access"], "a1");
-    let state: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(tmp.path().join("data/state.json")).unwrap(),
-    )
-    .unwrap();
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("data/state.json")).unwrap())
+            .unwrap();
     assert_eq!(state["harness_entries"]["pi"]["claude"], "work");
 
     // Case 2: an unmanaged pi login is never overwritten.
     let tmp2 = TempDir::new().unwrap();
     write_live_claude_json(&tmp2, "a1", "r1", 1000);
-    cmd(&tmp2).args(["import", "claude", "work"]).assert().success();
+    cmd(&tmp2)
+        .args(["import", "claude", "work"])
+        .assert()
+        .success();
     cmd(&tmp2)
         .args(["harnesses", "claude", "work", "--set", "pi"])
         .assert()
         .success();
     std::fs::create_dir_all(pi_auth(&tmp2).parent().unwrap()).unwrap();
     std::fs::write(
-        &pi_auth(&tmp2),
+        pi_auth(&tmp2),
         r#"{"anthropic":{"type":"oauth","access":"users-own","refresh":"users-own","expires":9}}"#,
     )
     .unwrap();
@@ -1260,11 +1309,13 @@ fn switch_fan_out_respects_ownership() {
     assert_eq!(auth["anthropic"]["access"], "users-own");
 
     // Removing the owning account drops the ownership record.
-    cmd(&tmp).args(["remove", "claude", "work"]).assert().success();
-    let state: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(tmp.path().join("data/state.json")).unwrap(),
-    )
-    .unwrap();
+    cmd(&tmp)
+        .args(["remove", "claude", "work"])
+        .assert()
+        .success();
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("data/state.json")).unwrap())
+            .unwrap();
     assert!(state["harness_entries"].is_null() || state["harness_entries"]["pi"].is_null());
 }
 
@@ -1301,7 +1352,15 @@ fn zai_key_rides_into_pi_and_omp() {
     let ws = tmp.path().join("ws");
     let v = json_stdout(
         cmd(&tmp)
-            .args(["materialize", "zai", "glm", "--harness", "pi", "--json", "--dir"])
+            .args([
+                "materialize",
+                "zai",
+                "glm",
+                "--harness",
+                "pi",
+                "--json",
+                "--dir",
+            ])
             .arg(&ws)
             .assert()
             .success(),
@@ -1320,10 +1379,9 @@ fn zai_key_rides_into_pi_and_omp() {
     let auth: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(pi_auth(&tmp)).unwrap()).unwrap();
     assert_eq!(auth["zai"]["key"], "zai-secret-key");
-    let state: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(tmp.path().join("data/state.json")).unwrap(),
-    )
-    .unwrap();
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(tmp.path().join("data/state.json")).unwrap())
+            .unwrap();
     assert_eq!(state["harness_entries"]["pi"]["zai"], "glm");
 
     // --clear returns the account to no harnesses at all.
@@ -1344,7 +1402,10 @@ fn copilot_subscriptions_stay_on_the_copilot_harness() {
         "// This file is managed automatically.\n{\"copilotTokens\": {\"https://github.com:user\": \"gho_solo\"}, \"lastLoggedInUser\": {\"host\": \"https://github.com\", \"login\": \"user\"}}",
     )
     .unwrap();
-    cmd(&tmp).args(["import", "copilot", "main"]).assert().success();
+    cmd(&tmp)
+        .args(["import", "copilot", "main"])
+        .assert()
+        .success();
 
     // Copilot is 1:1 with its own CLI: no other harness can be enabled,
     // and per-harness materialization is refused.

@@ -494,7 +494,13 @@ fn patch_claude_identity(dirs: &Dirs, name: &str, state_path: &Path) -> Result<(
 /// account snapshot (and the live home copy when the account is active).
 /// `--harness` selects a `<dir>/<h>/` subtree; pi/omp collect token-level
 /// via the adapters, the home harness copies its native files whole.
-pub fn collect(dirs: &Dirs, id: ProviderId, name: &str, harness: Option<&str>, dir: &Path) -> Result<()> {
+pub fn collect(
+    dirs: &Dirs,
+    id: ProviderId,
+    name: &str,
+    harness: Option<&str>,
+    dir: &Path,
+) -> Result<()> {
     store::validate_name(name)?;
     match harness {
         None => collect_home_native(dirs, id, name, dir),

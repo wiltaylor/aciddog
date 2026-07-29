@@ -199,9 +199,9 @@ fn fan_out(dirs: &Dirs, id: ProviderId, name: &str, state: &mut store::State) ->
                     .or_default()
                     .insert(id.name().to_string(), name.to_string());
             }
-            Err(e) => eprintln!(
-                "aciddog-subman: warning: could not write the {id} token into {h}: {e:#}"
-            ),
+            Err(e) => {
+                eprintln!("aciddog-subman: warning: could not write the {id} token into {h}: {e:#}")
+            }
         }
     }
     Ok(())
