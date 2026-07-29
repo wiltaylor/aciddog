@@ -65,7 +65,10 @@ When aciddog-pkg has deployed a per-subscription package overlay for the
 - Secrets never appear in argv, URLs, or logs; account names are validated
   kebab-case (no leading `-`, no path separators).
 - Every path honours an `ACIDDOG_SUBMAN_*` env override so tests can point
-  the whole tool at a temp tree.
+  the whole tool at a temp tree. The two sibling binaries subman shells out to
+  are overridable the same way: `ACIDDOG_SUBMAN_RUN_BIN` (aciddog-run, model
+  discovery) and `ACIDDOG_SUBMAN_PKG_BIN` (aciddog-pkg, per-subscription
+  package purge on `remove`).
 
 ## Configuration
 

@@ -366,7 +366,9 @@ pub fn remove(dirs: &Dirs, id: ProviderId, name: &str) -> Result<()> {
     if let Some(harness) = id.home_harness() {
         let overlay = dirs.pkg_overlay_dir(harness, name);
         if overlay.exists() {
-            let purged = std::process::Command::new("aciddog-pkg")
+            let bin =
+                std::env::var("ACIDDOG_SUBMAN_PKG_BIN").unwrap_or_else(|_| "aciddog-pkg".into());
+            let purged = std::process::Command::new(&bin)
                 .args(["sub", "purge", harness, name])
                 .status()
                 .is_ok_and(|s| s.success());

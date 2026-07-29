@@ -14,8 +14,13 @@ fn cmd(tmp: &TempDir) -> Command {
         .env("ACIDDOG_SUBMAN_DATA_DIR", tmp.path().join("data"))
         // Keep the live-session check away from the real runtime dir.
         .env("ACIDDOG_RUN_RUNTIME_DIR", tmp.path().join("runtime"))
-        // Keep the package-overlay lookup away from the real aciddog-pkg data.
+        // Confine every aciddog-pkg path too: the overlay lookup reads the data
+        // dir, but a stray real aciddog-pkg would resolve sub lockfiles from the
+        // config dir, so pin all four or it could delete developer state.
         .env("ACIDDOG_PKG_DATA_DIR", tmp.path().join("pkgdata"))
+        .env("ACIDDOG_PKG_CONFIG_DIR", tmp.path().join("pkgconfig"))
+        .env("ACIDDOG_PKG_CACHE_DIR", tmp.path().join("pkgcache"))
+        .env("ACIDDOG_PKG_HOME_OVERRIDE", tmp.path().join("home"))
         .current_dir(tmp.path());
     c
 }
@@ -910,15 +915,64 @@ fn materialize_unions_package_overlay() {
             .is_symlink()
     );
 
-    // Removing the account reports the leftover overlay (aciddog-pkg is not
-    // on PATH in this test env, so the purge shell-out falls back to a note).
+    // Removing the account purges the pair's overlay by shelling out to
+    // aciddog-pkg. Pinned to a recording stub: the argv is the contract, and
+    // nothing real must run (a live `sub purge` deletes files).
+    let stub = pkg_stub(&tmp, "exit 0");
     cmd(&tmp)
+        .env("ACIDDOG_SUBMAN_PKG_BIN", &stub)
         .args(["remove", "claude", "work"])
         .assert()
         .success()
+        .stdout(predicates::str::contains(
+            "purged per-subscription packages for claude/work",
+        ))
+        .stderr(predicates::str::contains("'work' was active"));
+    assert_eq!(pkg_calls(&tmp).trim(), "sub purge claude work");
+}
+
+/// A stub aciddog-pkg that records its argv, then runs `tail` as its last line
+/// to pick the outcome (`exit 0` to purge cleanly, `exit 3` to fail).
+fn pkg_stub(tmp: &TempDir, tail: &str) -> std::path::PathBuf {
+    let calls = tmp.path().join("pkg-calls.log");
+    write_stub(
+        tmp,
+        "aciddog-pkg-stub.sh",
+        &format!("#!/bin/sh\necho \"$@\" >> {}\n{tail}\n", calls.display()),
+    )
+}
+
+fn pkg_calls(tmp: &TempDir) -> String {
+    std::fs::read_to_string(tmp.path().join("pkg-calls.log")).unwrap_or_default()
+}
+
+/// The overlay purge is best-effort: a failing `aciddog-pkg sub purge` must not
+/// fail `remove`, it hands the user the exact command to run by hand.
+#[test]
+fn remove_notes_the_overlay_when_the_purge_fails() {
+    let tmp = TempDir::new().unwrap();
+    write_live_claude(&tmp, "ACCOUNT-A");
+    cmd(&tmp)
+        .args(["import", "claude", "work"])
+        .assert()
+        .success();
+    // The purge only runs when the pair has a deployed overlay.
+    let overlay = tmp.path().join("pkgdata/subs/claude/work");
+    std::fs::create_dir_all(overlay.join(".claude")).unwrap();
+
+    let stub = pkg_stub(&tmp, "exit 3");
+    cmd(&tmp)
+        .env("ACIDDOG_SUBMAN_PKG_BIN", &stub)
+        .args(["remove", "claude", "work"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("removed claude/work"))
+        // The note names the real binary, not the override — it is copy-paste
+        // advice for a human.
         .stderr(predicates::str::contains(
-            "aciddog-pkg sub purge claude work",
+            "run 'aciddog-pkg sub purge claude work'",
         ));
+    assert_eq!(pkg_calls(&tmp).trim(), "sub purge claude work");
 }
 
 // ---- multi-harness subscriptions ------------------------------------------
