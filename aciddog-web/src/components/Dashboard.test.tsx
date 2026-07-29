@@ -218,6 +218,16 @@ describe('Dashboard degraded states', () => {
     expect(host.querySelector('.main-error')).toBeNull();
   });
 
+  // A zero here would read as "nothing is running", which is a different
+  // claim from "we do not know yet".
+  it('shows a placeholder instead of a zero before the first snapshot lands', () => {
+    const { host } = mount({ loaded: false, workspaces: [], agents: [] });
+    expect(statValue(host, 'Agents')).toBe('—');
+    expect(statValue(host, 'Tasks')).toBe('—');
+    // Not the create-a-workspace prompt either — we have not heard back yet.
+    expect(host.querySelector('.empty')).toBeNull();
+  });
+
   it('prompts to create a workspace when there are none', () => {
     const { host } = mount({ workspaces: [] });
     expect(host.querySelector('.empty')?.textContent).toContain('No workspaces yet');

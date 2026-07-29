@@ -352,6 +352,9 @@ function Shell() {
         </div>
       </header>
 
+      {/* activeView is the sub-page actually on screen, not the remembered
+          one: in dashboard scope no subnav entry is highlighted. The workspace
+          row itself stays active — that selection really is still live. */}
       <Sidebar
         session={session}
         open={drawerOpen()}
@@ -361,7 +364,7 @@ function Shell() {
         onToggleTheme={toggleTheme}
         onLogout={logout}
         onOpenSettings={() => setSettingsOpen(true)}
-        activeView={workspaceView()}
+        activeView={bodyView() ?? undefined}
         activeRepo={activeRepo()}
         onView={selectView}
         onLeader={(workspaceId, name) => void openLeader(workspaceId, name)}

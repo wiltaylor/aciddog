@@ -44,7 +44,8 @@ function workspace(overrides: Partial<Workspace> = {}): Workspace {
 function mount(opts: {
   workspaces: Workspace[];
   activeWorkspaceId: string | null;
-  activeView?: WorkspaceView;
+  // null = the prop is left off, as App does in dashboard scope.
+  activeView?: WorkspaceView | null;
   dashboardActive?: boolean;
 }) {
   const host = document.createElement('div');
@@ -63,7 +64,7 @@ function mount(opts: {
     () => (
       <Sidebar
         session={session}
-        activeView={opts.activeView ?? 'workspace'}
+        activeView={opts.activeView === null ? undefined : (opts.activeView ?? 'workspace')}
         onView={onView}
         dashboardActive={opts.dashboardActive}
         onDashboard={onDashboard}
@@ -103,6 +104,21 @@ describe('Sidebar Dashboard entry', () => {
     expect(session.selectWorkspace).not.toHaveBeenCalled();
   });
 
+  // App passes bodyView() — null in dashboard scope — so the remembered
+  // sub-page does not stay lit next to the Dashboard entry.
+  it('leaves every subnav entry unhighlighted when no view is on screen', () => {
+    const { host } = mount({
+      workspaces: [workspace()],
+      activeWorkspaceId: 'ws-1',
+      activeView: null,
+      dashboardActive: true,
+    });
+    expect(host.querySelectorAll('.workspace-subnav .is-active')).toHaveLength(0);
+    expect(host.querySelector('.side-dashboard')!.classList.contains('is-active')).toBe(true);
+    // The workspace row itself stays active — that selection is still live.
+    expect(host.querySelector('.side-item')!.classList.contains('is-active')).toBe(true);
+  });
+
   it('is active only while the dashboard scope is showing', () => {
     const inactive = mount({ workspaces: [workspace()], activeWorkspaceId: 'ws-1' });
     expect(inactive.host.querySelector('.side-dashboard')!.classList.contains('is-active')).toBe(
@@ -120,6 +136,34 @@ describe('Sidebar Dashboard entry', () => {
     expect(active.host.querySelector('.side-dashboard')!.classList.contains('is-active')).toBe(
       true,
     );
+  });
+});
+
+describe('Sidebar workspace rows', () => {
+  const workspaceRow = (host: HTMLElement) => host.querySelector<HTMLElement>('.side-item')!;
+
+  it('selects the workspace and leaves the dashboard scope on click', () => {
+    const { host, onView, session } = mount({
+      workspaces: [workspace()],
+      activeWorkspaceId: null,
+    });
+    workspaceRow(host).click();
+    expect(session.selectWorkspace).toHaveBeenCalledWith('ws-1');
+    expect(onView).toHaveBeenCalledWith('workspace');
+  });
+
+  // Regression: the keydown path used to call selectWorkspace only, so a
+  // keyboard user swapped the active workspace under a dashboard that never
+  // changed — App's selectView() (reached via onView) is what leaves the
+  // app-global scope, and it must not be skipped.
+  it.each(['Enter', ' '])('does the same when activated with %s', (key) => {
+    const { host, onView, session } = mount({
+      workspaces: [workspace()],
+      activeWorkspaceId: null,
+    });
+    workspaceRow(host).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    expect(session.selectWorkspace).toHaveBeenCalledWith('ws-1');
+    expect(onView).toHaveBeenCalledWith('workspace');
   });
 });
 

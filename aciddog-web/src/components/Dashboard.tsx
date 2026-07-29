@@ -71,7 +71,7 @@ export default function Dashboard(props: {
               </span>
             }
           >
-            <Stat label="running" value={totalAgents(state)} />
+            <Stat label="running" value={state.loaded ? totalAgents(state) : '—'} />
             <Show when={state.error}>
               <p class="dashboard-card-error">{state.error}</p>
             </Show>
@@ -130,7 +130,7 @@ export default function Dashboard(props: {
               </span>
             }
           >
-            <Stat label="active" value={totalActiveTasks(state)} />
+            <Stat label="active" value={state.loaded ? totalActiveTasks(state) : '—'} />
             <Show when={state.error}>
               <p class="dashboard-card-error">{state.error}</p>
             </Show>
@@ -232,10 +232,18 @@ export default function Dashboard(props: {
                     </Show>
                   }
                 >
-                  <button
+                  <div
                     class="dashboard-usage"
+                    role="button"
+                    tabIndex={0}
                     title="Open Settings → Subscriptions"
                     onClick={() => props.onOpenSubscriptions()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        props.onOpenSubscriptions();
+                      }
+                    }}
                   >
                     <span class="dashboard-muted">{report.plan ?? 'plan unknown'}</span>
                     <Show
@@ -260,7 +268,7 @@ export default function Dashboard(props: {
                         </For>
                       </Show>
                     </Show>
-                  </button>
+                  </div>
                 </Card>
               )}
             </For>

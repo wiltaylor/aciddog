@@ -82,6 +82,16 @@ export default function Sidebar(props: {
     props.onClose?.();
   };
 
+  // Activating a workspace row. This must go through onView as well as the
+  // selection: onView reaches App's selectView(), which is what leaves the
+  // app-global dashboard scope. Click and keyboard both call it — a row that
+  // only swapped the selection would silently change the active workspace
+  // under a screen that never changes.
+  const openWorkspace = (workspaceId: string) => {
+    selectWorkspace(workspaceId);
+    props.onView?.('workspace');
+  };
+
   // Navigate to a sub-page of the active workspace (and close the drawer —
   // on mobile the subnav is the primary navigation).
   const goView = (view: WorkspaceView, repo?: string) => {
@@ -155,11 +165,8 @@ export default function Sidebar(props: {
               classList={{ 'is-active': state.activeWorkspaceId === w.id }}
               role="button"
               tabIndex={0}
-              onClick={() => {
-                selectWorkspace(w.id);
-                props.onView?.('workspace');
-              }}
-              onKeyDown={keyActivate(() => selectWorkspace(w.id))}
+              onClick={() => openWorkspace(w.id)}
+              onKeyDown={keyActivate(() => openWorkspace(w.id))}
             >
               <InlineEdit
                 class="side-label"

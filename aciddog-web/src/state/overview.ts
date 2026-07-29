@@ -16,8 +16,8 @@ import type { OverviewAgent, OverviewBoard, OverviewSnapshot } from '../api/type
 import { agentStateBadge, type AgentBadge } from './agentBadge';
 
 export interface OverviewState {
-  // A snapshot has landed at least once (before that the cards show nothing
-  // rather than a misleading zero).
+  // A snapshot has landed at least once. The headline stats show a placeholder
+  // until it has, rather than a zero that reads as "nothing is running".
   loaded: boolean;
   // Set when the fetch fails; rendered as an inline line inside the cards it
   // feeds, never as a page-level banner.
@@ -220,11 +220,11 @@ export function createOverviewStore() {
     }
   }
 
-  function clearError(): void {
-    setState('error', null);
-  }
-
-  return { state, start, stop, refresh, scheduleRefresh, clearError };
+  // No clearError(): the inline card line is not dismissable on purpose. It
+  // states what the cards next to it are showing (stale data), so it must
+  // stand until a refresh actually succeeds — which clears it, 30 s later at
+  // the latest.
+  return { state, start, stop, refresh, scheduleRefresh };
 }
 
 export type OverviewStore = ReturnType<typeof createOverviewStore>;

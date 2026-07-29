@@ -5433,15 +5433,12 @@ body.pane-dragging .pane-frame-head {
   background: var(--bg-2);
   color: var(--fg-1);
 }
+/* A div, not a button: Progress bars and paragraphs are not phrasing content
+   and cannot legally live inside one. Button semantics come from role/tabIndex
+   (the same trick .dashboard-row and .side-item use). */
 .dashboard-usage {
   display: grid;
   gap: 8px;
   width: 100%;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
   cursor: pointer;
 }
