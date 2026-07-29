@@ -1,0 +1,1885 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`the loaded cascade is what it was > reads every sheet index.tsx imports 1`] = `
+[
+  "devicon/devicon.min.css",
+  "@forge/tokens/fonts.css",
+  "@forge/tokens/tokens.css",
+  "@forge/tokens/base.css",
+  "@forge/ui/styles.css",
+  "@forge/chat/styles.css",
+  "@forge/term/styles.css",
+  "@forge/desktop/styles.css",
+  "./forge/custom.css",
+]
+`;
+
+exports[`the loaded cascade is what it was > witnesses agent chat at 500px 1`] = `
+{
+  "composer send button": {
+    "align-items": {
+      "by": ".fchat-composer-send",
+      "value": "center",
+    },
+    "background": {
+      "by": ".fchat-composer-send",
+      "value": "var(--accent)",
+    },
+    "border-bottom-color": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-bottom-style": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-bottom-width": {
+      "by": ".fchat-composer-send",
+      "value": "0px",
+    },
+    "border-image-outset": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-image-repeat": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-image-slice": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-image-source": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-image-width": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-left-color": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-left-style": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-left-width": {
+      "by": ".fchat-composer-send",
+      "value": "0px",
+    },
+    "border-radius": {
+      "by": ".fchat-composer-send",
+      "value": "var(--r-md)",
+    },
+    "border-right-color": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-right-style": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-right-width": {
+      "by": ".fchat-composer-send",
+      "value": "0px",
+    },
+    "border-top-color": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-top-style": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-top-width": {
+      "by": ".fchat-composer-send",
+      "value": "0px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".fchat-composer-send",
+      "value": "var(--accent-contrast)",
+    },
+    "cursor": {
+      "by": ".fchat-composer-send",
+      "value": "pointer",
+    },
+    "display": {
+      "by": ".fchat-composer-send",
+      "value": "inline-flex",
+    },
+    "flex-basis": {
+      "by": ".fchat-composer-send",
+      "value": "auto",
+    },
+    "flex-grow": {
+      "by": ".fchat-composer-send",
+      "value": "0",
+    },
+    "flex-shrink": {
+      "by": ".fchat-composer-send",
+      "value": "0",
+    },
+    "height": {
+      "by": ".fchat-composer-send",
+      "value": "var(--h-md)",
+    },
+    "justify-content": {
+      "by": ".fchat-composer-send",
+      "value": "center",
+    },
+    "min-height": {
+      "by": ".agent-chat .fchat-composer-send @media (max-width: 768px)",
+      "value": "40px",
+    },
+    "min-width": {
+      "by": ".agent-chat .fchat-composer-send @media (max-width: 768px)",
+      "value": "40px",
+    },
+    "transition": {
+      "by": ".fchat-composer-send",
+      "value": "background var(--dur-1) var(--ease-out)",
+    },
+    "width": {
+      "by": ".fchat-composer-send",
+      "value": "var(--h-md)",
+    },
+  },
+  "composer textarea": {
+    "background-attachment": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "background-clip": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "background-color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "none",
+    },
+    "background-image": {
+      "by": ".fchat-composer-field textarea",
+      "value": "none",
+    },
+    "background-origin": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "background-position-x": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "background-position-y": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "background-repeat": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "background-size": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-bottom-color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-bottom-style": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-bottom-width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "0px",
+    },
+    "border-image-outset": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-image-repeat": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-image-slice": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-image-source": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-image-width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-left-color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-left-style": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-left-width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "0px",
+    },
+    "border-right-color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-right-style": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-right-width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "0px",
+    },
+    "border-top-color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-top-style": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-top-width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "0px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "var(--fg-0)",
+    },
+    "display": {
+      "by": ".fchat-composer-field textarea",
+      "value": "block",
+    },
+    "font-family": {
+      "by": ".fchat-composer-field textarea",
+      "value": "inherit",
+    },
+    "font-size": {
+      "by": ".agent-chat .fchat-composer textarea @media (max-width: 768px)",
+      "value": "16px",
+    },
+    "font-stretch": {
+      "by": ".fchat-composer-field textarea",
+      "value": "inherit",
+    },
+    "font-style": {
+      "by": ".fchat-composer-field textarea",
+      "value": "inherit",
+    },
+    "font-variant": {
+      "by": ".fchat-composer-field textarea",
+      "value": "inherit",
+    },
+    "font-weight": {
+      "by": ".fchat-composer-field textarea",
+      "value": "inherit",
+    },
+    "line-height": {
+      "by": ".fchat-composer-field textarea",
+      "value": "var(--lh-snug)",
+    },
+    "max-height": {
+      "by": ".fchat-composer-field textarea",
+      "value": "100%",
+    },
+    "min-height": {
+      "by": ".fchat-composer textarea",
+      "value": "calc(var(--lh-snug) * 1em + 4px)",
+    },
+    "outline-color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "none",
+    },
+    "outline-style": {
+      "by": ".fchat-composer-field textarea",
+      "value": "none",
+    },
+    "outline-width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "padding-bottom": {
+      "by": ".fchat-composer-field textarea",
+      "value": "2px",
+    },
+    "padding-left": {
+      "by": ".fchat-composer-field textarea",
+      "value": "0px",
+    },
+    "padding-right": {
+      "by": ".fchat-composer-field textarea",
+      "value": "0px",
+    },
+    "padding-top": {
+      "by": ".fchat-composer-field textarea",
+      "value": "2px",
+    },
+    "resize": {
+      "by": ".fchat-composer-field textarea",
+      "value": "none",
+    },
+    "width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "100%",
+    },
+  },
+  "message group": {
+    "align-items": {
+      "by": ".fchat-group",
+      "value": "start",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "display": {
+      "by": ".fchat-group",
+      "value": "grid",
+    },
+    "gap": {
+      "by": ".fchat-group",
+      "value": "var(--sp-2)",
+    },
+    "grid-template-columns": {
+      "by": ".agent-chat .fchat-group @media (max-width: 768px)",
+      "value": "1fr",
+    },
+  },
+  "message group gutter": {
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "display": {
+      "by": ".agent-chat .fchat-group-gutter @media (max-width: 768px)",
+      "value": "none",
+    },
+    "padding-top": {
+      "by": ".fchat-group-gutter",
+      "value": "2px",
+    },
+  },
+  "tool call body": {
+    "border-top-color": {
+      "by": ".fchat-tool-body",
+      "value": "var(--border-subtle)",
+    },
+    "border-top-style": {
+      "by": ".fchat-tool-body",
+      "value": "var(--border-subtle)",
+    },
+    "border-top-width": {
+      "by": ".fchat-tool-body",
+      "value": "var(--border-subtle)",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "display": {
+      "by": ".fchat-tool-body",
+      "value": "flex",
+    },
+    "flex-direction": {
+      "by": ".fchat-tool-body",
+      "value": "column",
+    },
+    "font-size": {
+      "by": ".agent-chat .fchat-tool-body @media (max-width: 768px)",
+      "value": "11px",
+    },
+    "gap": {
+      "by": ".fchat-tool-body",
+      "value": "var(--sp-2)",
+    },
+    "padding-bottom": {
+      "by": ".fchat-tool-body",
+      "value": "var(--sp-3)",
+    },
+    "padding-left": {
+      "by": ".fchat-tool-body",
+      "value": "var(--sp-3)",
+    },
+    "padding-right": {
+      "by": ".fchat-tool-body",
+      "value": "var(--sp-3)",
+    },
+    "padding-top": {
+      "by": ".fchat-tool-body",
+      "value": "var(--sp-2)",
+    },
+  },
+}
+`;
+
+exports[`the loaded cascade is what it was > witnesses agent chat at 1400px 1`] = `
+{
+  "composer send button": {
+    "align-items": {
+      "by": ".fchat-composer-send",
+      "value": "center",
+    },
+    "background": {
+      "by": ".fchat-composer-send",
+      "value": "var(--accent)",
+    },
+    "border-bottom-color": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-bottom-style": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-bottom-width": {
+      "by": ".fchat-composer-send",
+      "value": "0px",
+    },
+    "border-image-outset": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-image-repeat": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-image-slice": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-image-source": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-image-width": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-left-color": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-left-style": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-left-width": {
+      "by": ".fchat-composer-send",
+      "value": "0px",
+    },
+    "border-radius": {
+      "by": ".fchat-composer-send",
+      "value": "var(--r-md)",
+    },
+    "border-right-color": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-right-style": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-right-width": {
+      "by": ".fchat-composer-send",
+      "value": "0px",
+    },
+    "border-top-color": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-top-style": {
+      "by": ".fchat-composer-send",
+      "value": "initial",
+    },
+    "border-top-width": {
+      "by": ".fchat-composer-send",
+      "value": "0px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".fchat-composer-send",
+      "value": "var(--accent-contrast)",
+    },
+    "cursor": {
+      "by": ".fchat-composer-send",
+      "value": "pointer",
+    },
+    "display": {
+      "by": ".fchat-composer-send",
+      "value": "inline-flex",
+    },
+    "flex-basis": {
+      "by": ".fchat-composer-send",
+      "value": "auto",
+    },
+    "flex-grow": {
+      "by": ".fchat-composer-send",
+      "value": "0",
+    },
+    "flex-shrink": {
+      "by": ".fchat-composer-send",
+      "value": "0",
+    },
+    "height": {
+      "by": ".fchat-composer-send",
+      "value": "var(--h-md)",
+    },
+    "justify-content": {
+      "by": ".fchat-composer-send",
+      "value": "center",
+    },
+    "transition": {
+      "by": ".fchat-composer-send",
+      "value": "background var(--dur-1) var(--ease-out)",
+    },
+    "width": {
+      "by": ".fchat-composer-send",
+      "value": "var(--h-md)",
+    },
+  },
+  "composer textarea": {
+    "background-attachment": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "background-clip": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "background-color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "none",
+    },
+    "background-image": {
+      "by": ".fchat-composer-field textarea",
+      "value": "none",
+    },
+    "background-origin": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "background-position-x": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "background-position-y": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "background-repeat": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "background-size": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-bottom-color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-bottom-style": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-bottom-width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "0px",
+    },
+    "border-image-outset": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-image-repeat": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-image-slice": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-image-source": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-image-width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-left-color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-left-style": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-left-width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "0px",
+    },
+    "border-right-color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-right-style": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-right-width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "0px",
+    },
+    "border-top-color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-top-style": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "border-top-width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "0px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "var(--fg-0)",
+    },
+    "display": {
+      "by": ".fchat-composer-field textarea",
+      "value": "block",
+    },
+    "font-family": {
+      "by": ".fchat-composer-field textarea",
+      "value": "inherit",
+    },
+    "font-size": {
+      "by": ".fchat-composer-field textarea",
+      "value": "var(--fs-base)",
+    },
+    "font-stretch": {
+      "by": ".fchat-composer-field textarea",
+      "value": "inherit",
+    },
+    "font-style": {
+      "by": ".fchat-composer-field textarea",
+      "value": "inherit",
+    },
+    "font-variant": {
+      "by": ".fchat-composer-field textarea",
+      "value": "inherit",
+    },
+    "font-weight": {
+      "by": ".fchat-composer-field textarea",
+      "value": "inherit",
+    },
+    "line-height": {
+      "by": ".fchat-composer-field textarea",
+      "value": "var(--lh-snug)",
+    },
+    "max-height": {
+      "by": ".fchat-composer-field textarea",
+      "value": "100%",
+    },
+    "min-height": {
+      "by": ".fchat-composer textarea",
+      "value": "calc(var(--lh-snug) * 1em + 4px)",
+    },
+    "outline-color": {
+      "by": ".fchat-composer-field textarea",
+      "value": "none",
+    },
+    "outline-style": {
+      "by": ".fchat-composer-field textarea",
+      "value": "none",
+    },
+    "outline-width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "initial",
+    },
+    "padding-bottom": {
+      "by": ".fchat-composer-field textarea",
+      "value": "2px",
+    },
+    "padding-left": {
+      "by": ".fchat-composer-field textarea",
+      "value": "0px",
+    },
+    "padding-right": {
+      "by": ".fchat-composer-field textarea",
+      "value": "0px",
+    },
+    "padding-top": {
+      "by": ".fchat-composer-field textarea",
+      "value": "2px",
+    },
+    "resize": {
+      "by": ".fchat-composer-field textarea",
+      "value": "none",
+    },
+    "width": {
+      "by": ".fchat-composer-field textarea",
+      "value": "100%",
+    },
+  },
+  "message group": {
+    "align-items": {
+      "by": ".fchat-group",
+      "value": "start",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "display": {
+      "by": ".fchat-group",
+      "value": "grid",
+    },
+    "gap": {
+      "by": ".fchat-group",
+      "value": "var(--sp-2)",
+    },
+    "grid-template-columns": {
+      "by": ".fchat-group",
+      "value": "28px 1fr",
+    },
+  },
+  "message group gutter": {
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "padding-top": {
+      "by": ".fchat-group-gutter",
+      "value": "2px",
+    },
+  },
+  "tool call body": {
+    "border-top-color": {
+      "by": ".fchat-tool-body",
+      "value": "var(--border-subtle)",
+    },
+    "border-top-style": {
+      "by": ".fchat-tool-body",
+      "value": "var(--border-subtle)",
+    },
+    "border-top-width": {
+      "by": ".fchat-tool-body",
+      "value": "var(--border-subtle)",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "display": {
+      "by": ".fchat-tool-body",
+      "value": "flex",
+    },
+    "flex-direction": {
+      "by": ".fchat-tool-body",
+      "value": "column",
+    },
+    "gap": {
+      "by": ".fchat-tool-body",
+      "value": "var(--sp-2)",
+    },
+    "padding-bottom": {
+      "by": ".fchat-tool-body",
+      "value": "var(--sp-3)",
+    },
+    "padding-left": {
+      "by": ".fchat-tool-body",
+      "value": "var(--sp-3)",
+    },
+    "padding-right": {
+      "by": ".fchat-tool-body",
+      "value": "var(--sp-3)",
+    },
+    "padding-top": {
+      "by": ".fchat-tool-body",
+      "value": "var(--sp-2)",
+    },
+  },
+}
+`;
+
+exports[`the loaded cascade is what it was > witnesses remote machine row at 500px 1`] = `
+{
+  "info span": {
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".remote-machine-row span",
+      "value": "var(--text-2)",
+    },
+    "flex-basis": {
+      "by": ".remote-machine-row span",
+      "value": "0%",
+    },
+    "flex-grow": {
+      "by": ".remote-machine-row span",
+      "value": "1",
+    },
+    "flex-shrink": {
+      "by": ".remote-machine-row span",
+      "value": "1",
+    },
+    "font-size": {
+      "by": ".remote-machine-row span",
+      "value": "12px",
+    },
+  },
+  "status badge": {
+    "align-items": {
+      "by": ".fbadge",
+      "value": "center",
+    },
+    "background": {
+      "by": ".fbadge-success",
+      "value": "var(--success-bg)",
+    },
+    "border-bottom-left-radius": {
+      "by": ".fbadge",
+      "value": "4px",
+    },
+    "border-bottom-right-radius": {
+      "by": ".fbadge",
+      "value": "4px",
+    },
+    "border-top-left-radius": {
+      "by": ".fbadge",
+      "value": "4px",
+    },
+    "border-top-right-radius": {
+      "by": ".fbadge",
+      "value": "4px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".remote-machine-row span",
+      "value": "var(--text-2)",
+    },
+    "display": {
+      "by": ".fbadge",
+      "value": "inline-flex",
+    },
+    "flex-basis": {
+      "by": ".remote-machine-row .fbadge",
+      "value": "auto",
+    },
+    "flex-grow": {
+      "by": ".remote-machine-row .fbadge",
+      "value": "0",
+    },
+    "flex-shrink": {
+      "by": ".remote-machine-row .fbadge",
+      "value": "0",
+    },
+    "font-size": {
+      "by": ".remote-machine-row span",
+      "value": "12px",
+    },
+    "font-weight": {
+      "by": ".fbadge",
+      "value": "500",
+    },
+    "gap": {
+      "by": ".fbadge",
+      "value": "5px",
+    },
+    "height": {
+      "by": ".fbadge",
+      "value": "20px",
+    },
+    "padding-bottom": {
+      "by": ".fbadge",
+      "value": "0px",
+    },
+    "padding-left": {
+      "by": ".fbadge",
+      "value": "8px",
+    },
+    "padding-right": {
+      "by": ".fbadge",
+      "value": "8px",
+    },
+    "padding-top": {
+      "by": ".fbadge",
+      "value": "0px",
+    },
+  },
+}
+`;
+
+exports[`the loaded cascade is what it was > witnesses remote machine row at 1400px 1`] = `
+{
+  "info span": {
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".remote-machine-row span",
+      "value": "var(--text-2)",
+    },
+    "flex-basis": {
+      "by": ".remote-machine-row span",
+      "value": "0%",
+    },
+    "flex-grow": {
+      "by": ".remote-machine-row span",
+      "value": "1",
+    },
+    "flex-shrink": {
+      "by": ".remote-machine-row span",
+      "value": "1",
+    },
+    "font-size": {
+      "by": ".remote-machine-row span",
+      "value": "12px",
+    },
+  },
+  "status badge": {
+    "align-items": {
+      "by": ".fbadge",
+      "value": "center",
+    },
+    "background": {
+      "by": ".fbadge-success",
+      "value": "var(--success-bg)",
+    },
+    "border-bottom-left-radius": {
+      "by": ".fbadge",
+      "value": "4px",
+    },
+    "border-bottom-right-radius": {
+      "by": ".fbadge",
+      "value": "4px",
+    },
+    "border-top-left-radius": {
+      "by": ".fbadge",
+      "value": "4px",
+    },
+    "border-top-right-radius": {
+      "by": ".fbadge",
+      "value": "4px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".remote-machine-row span",
+      "value": "var(--text-2)",
+    },
+    "display": {
+      "by": ".fbadge",
+      "value": "inline-flex",
+    },
+    "flex-basis": {
+      "by": ".remote-machine-row .fbadge",
+      "value": "auto",
+    },
+    "flex-grow": {
+      "by": ".remote-machine-row .fbadge",
+      "value": "0",
+    },
+    "flex-shrink": {
+      "by": ".remote-machine-row .fbadge",
+      "value": "0",
+    },
+    "font-size": {
+      "by": ".remote-machine-row span",
+      "value": "12px",
+    },
+    "font-weight": {
+      "by": ".fbadge",
+      "value": "500",
+    },
+    "gap": {
+      "by": ".fbadge",
+      "value": "5px",
+    },
+    "height": {
+      "by": ".fbadge",
+      "value": "20px",
+    },
+    "padding-bottom": {
+      "by": ".fbadge",
+      "value": "0px",
+    },
+    "padding-left": {
+      "by": ".fbadge",
+      "value": "8px",
+    },
+    "padding-right": {
+      "by": ".fbadge",
+      "value": "8px",
+    },
+    "padding-top": {
+      "by": ".fbadge",
+      "value": "0px",
+    },
+  },
+}
+`;
+
+exports[`the loaded cascade is what it was > witnesses topbar notification bell at 500px 1`] = `
+{
+  "bell button": {
+    "align-items": {
+      "by": ".ftopbar-icon-btn",
+      "value": "center",
+    },
+    "background-attachment": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-clip": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "transparent",
+    },
+    "background-image": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-origin": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-position-x": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-position-y": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-repeat": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-size": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-bottom-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-bottom-left-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-bottom-right-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-bottom-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-bottom-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "border-image-outset": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-repeat": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-slice": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-source": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-left-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-left-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-left-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "border-right-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-right-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-right-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "border-top-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-top-left-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-top-right-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-top-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-top-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "var(--fg-1)",
+    },
+    "cursor": {
+      "by": ".ftopbar-icon-btn",
+      "value": "pointer",
+    },
+    "display": {
+      "by": ".ftopbar-icon-btn",
+      "value": "inline-flex",
+    },
+    "height": {
+      "by": ".ftopbar-icon-btn",
+      "value": "var(--h-sm)",
+    },
+    "justify-content": {
+      "by": ".ftopbar-icon-btn",
+      "value": "center",
+    },
+    "position": {
+      "by": ".notif-bell .ftopbar-icon-btn",
+      "value": "relative",
+    },
+    "width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "var(--h-sm)",
+    },
+  },
+  "bell button, panel open": {
+    "align-items": {
+      "by": ".ftopbar-icon-btn",
+      "value": "center",
+    },
+    "background": {
+      "by": ".notif-bell .ftopbar-icon-btn.is-active",
+      "value": "var(--bg-2)",
+    },
+    "background-attachment": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-clip": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "transparent",
+    },
+    "background-image": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-origin": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-position-x": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-position-y": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-repeat": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-size": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-bottom-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-bottom-left-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-bottom-right-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-bottom-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-bottom-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "border-image-outset": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-repeat": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-slice": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-source": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-left-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-left-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-left-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "border-right-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-right-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-right-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "border-top-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-top-left-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-top-right-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-top-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-top-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".notif-bell .ftopbar-icon-btn.is-active",
+      "value": "var(--fg-0)",
+    },
+    "cursor": {
+      "by": ".ftopbar-icon-btn",
+      "value": "pointer",
+    },
+    "display": {
+      "by": ".ftopbar-icon-btn",
+      "value": "inline-flex",
+    },
+    "height": {
+      "by": ".ftopbar-icon-btn",
+      "value": "var(--h-sm)",
+    },
+    "justify-content": {
+      "by": ".ftopbar-icon-btn",
+      "value": "center",
+    },
+    "position": {
+      "by": ".notif-bell .ftopbar-icon-btn",
+      "value": "relative",
+    },
+    "width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "var(--h-sm)",
+    },
+  },
+  "unread count": {
+    "align-items": {
+      "by": ".notif-count",
+      "value": "center",
+    },
+    "background": {
+      "by": ".notif-count",
+      "value": "var(--accent)",
+    },
+    "border-bottom-left-radius": {
+      "by": ".notif-count",
+      "value": "7px",
+    },
+    "border-bottom-right-radius": {
+      "by": ".notif-count",
+      "value": "7px",
+    },
+    "border-top-left-radius": {
+      "by": ".notif-count",
+      "value": "7px",
+    },
+    "border-top-right-radius": {
+      "by": ".notif-count",
+      "value": "7px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".notif-count",
+      "value": "var(--accent-contrast)",
+    },
+    "display": {
+      "by": ".notif-count",
+      "value": "inline-flex",
+    },
+    "font-size": {
+      "by": ".notif-count",
+      "value": "9px",
+    },
+    "font-weight": {
+      "by": ".notif-count",
+      "value": "600",
+    },
+    "height": {
+      "by": ".notif-count",
+      "value": "13px",
+    },
+    "justify-content": {
+      "by": ".notif-count",
+      "value": "center",
+    },
+    "line-height": {
+      "by": ".notif-count",
+      "value": "1",
+    },
+    "min-width": {
+      "by": ".notif-count",
+      "value": "13px",
+    },
+    "padding-bottom": {
+      "by": ".notif-count",
+      "value": "0px",
+    },
+    "padding-left": {
+      "by": ".notif-count",
+      "value": "3px",
+    },
+    "padding-right": {
+      "by": ".notif-count",
+      "value": "3px",
+    },
+    "padding-top": {
+      "by": ".notif-count",
+      "value": "0px",
+    },
+    "position": {
+      "by": ".notif-count",
+      "value": "absolute",
+    },
+    "right": {
+      "by": ".notif-count",
+      "value": "0px",
+    },
+    "top": {
+      "by": ".notif-count",
+      "value": "1px",
+    },
+  },
+}
+`;
+
+exports[`the loaded cascade is what it was > witnesses topbar notification bell at 1400px 1`] = `
+{
+  "bell button": {
+    "align-items": {
+      "by": ".ftopbar-icon-btn",
+      "value": "center",
+    },
+    "background-attachment": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-clip": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "transparent",
+    },
+    "background-image": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-origin": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-position-x": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-position-y": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-repeat": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-size": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-bottom-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-bottom-left-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-bottom-right-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-bottom-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-bottom-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "border-image-outset": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-repeat": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-slice": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-source": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-left-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-left-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-left-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "border-right-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-right-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-right-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "border-top-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-top-left-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-top-right-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-top-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-top-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "var(--fg-1)",
+    },
+    "cursor": {
+      "by": ".ftopbar-icon-btn",
+      "value": "pointer",
+    },
+    "display": {
+      "by": ".ftopbar-icon-btn",
+      "value": "inline-flex",
+    },
+    "height": {
+      "by": ".ftopbar-icon-btn",
+      "value": "var(--h-sm)",
+    },
+    "justify-content": {
+      "by": ".ftopbar-icon-btn",
+      "value": "center",
+    },
+    "position": {
+      "by": ".notif-bell .ftopbar-icon-btn",
+      "value": "relative",
+    },
+    "width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "var(--h-sm)",
+    },
+  },
+  "bell button, panel open": {
+    "align-items": {
+      "by": ".ftopbar-icon-btn",
+      "value": "center",
+    },
+    "background": {
+      "by": ".notif-bell .ftopbar-icon-btn.is-active",
+      "value": "var(--bg-2)",
+    },
+    "background-attachment": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-clip": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "transparent",
+    },
+    "background-image": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-origin": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-position-x": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-position-y": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-repeat": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "background-size": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-bottom-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-bottom-left-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-bottom-right-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-bottom-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-bottom-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "border-image-outset": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-repeat": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-slice": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-source": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-image-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-left-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-left-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-left-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "border-right-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-right-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-right-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "border-top-color": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-top-left-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-top-right-radius": {
+      "by": ".ftopbar-icon-btn",
+      "value": "4px",
+    },
+    "border-top-style": {
+      "by": ".ftopbar-icon-btn",
+      "value": "initial",
+    },
+    "border-top-width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "0px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".notif-bell .ftopbar-icon-btn.is-active",
+      "value": "var(--fg-0)",
+    },
+    "cursor": {
+      "by": ".ftopbar-icon-btn",
+      "value": "pointer",
+    },
+    "display": {
+      "by": ".ftopbar-icon-btn",
+      "value": "inline-flex",
+    },
+    "height": {
+      "by": ".ftopbar-icon-btn",
+      "value": "var(--h-sm)",
+    },
+    "justify-content": {
+      "by": ".ftopbar-icon-btn",
+      "value": "center",
+    },
+    "position": {
+      "by": ".notif-bell .ftopbar-icon-btn",
+      "value": "relative",
+    },
+    "width": {
+      "by": ".ftopbar-icon-btn",
+      "value": "var(--h-sm)",
+    },
+  },
+  "unread count": {
+    "align-items": {
+      "by": ".notif-count",
+      "value": "center",
+    },
+    "background": {
+      "by": ".notif-count",
+      "value": "var(--accent)",
+    },
+    "border-bottom-left-radius": {
+      "by": ".notif-count",
+      "value": "7px",
+    },
+    "border-bottom-right-radius": {
+      "by": ".notif-count",
+      "value": "7px",
+    },
+    "border-top-left-radius": {
+      "by": ".notif-count",
+      "value": "7px",
+    },
+    "border-top-right-radius": {
+      "by": ".notif-count",
+      "value": "7px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".notif-count",
+      "value": "var(--accent-contrast)",
+    },
+    "display": {
+      "by": ".notif-count",
+      "value": "inline-flex",
+    },
+    "font-size": {
+      "by": ".notif-count",
+      "value": "9px",
+    },
+    "font-weight": {
+      "by": ".notif-count",
+      "value": "600",
+    },
+    "height": {
+      "by": ".notif-count",
+      "value": "13px",
+    },
+    "justify-content": {
+      "by": ".notif-count",
+      "value": "center",
+    },
+    "line-height": {
+      "by": ".notif-count",
+      "value": "1",
+    },
+    "min-width": {
+      "by": ".notif-count",
+      "value": "13px",
+    },
+    "padding-bottom": {
+      "by": ".notif-count",
+      "value": "0px",
+    },
+    "padding-left": {
+      "by": ".notif-count",
+      "value": "3px",
+    },
+    "padding-right": {
+      "by": ".notif-count",
+      "value": "3px",
+    },
+    "padding-top": {
+      "by": ".notif-count",
+      "value": "0px",
+    },
+    "position": {
+      "by": ".notif-count",
+      "value": "absolute",
+    },
+    "right": {
+      "by": ".notif-count",
+      "value": "0px",
+    },
+    "top": {
+      "by": ".notif-count",
+      "value": "1px",
+    },
+  },
+}
+`;

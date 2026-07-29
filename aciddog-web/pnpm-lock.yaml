@@ -63,6 +63,9 @@ importers:
         specifier: ^1.9.3
         version: 1.9.14
     devDependencies:
+      '@types/node':
+        specifier: ^26.1.1
+        version: 26.1.1
       eslint:
         specifier: ^9.39.4
         version: 9.39.4

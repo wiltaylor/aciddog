@@ -788,9 +788,39 @@ failure mode is "passed every local gate".
   while `.b` still has a base definition somewhere; that is how
   `.remote-machine-row .fbadge` survived the sweep. Read the script header
   before treating a green run as "no CSS regressions".
+  `src/css-cascade.test.tsx` covers that shape for a fixture list — below.
 
 Tested by `scripts/css-orphan-check.test.sh` (`just aciddog-web
 web-css-check-test`, throwaway fixtures, no network).
+
+The sheet list both gates read is `scripts/loaded-sheets.mjs`, derived from
+`src/index.tsx`. **Never hardcode a second copy** — a sheet one gate reads and
+the other does not is a rule the second gate silently believes does not exist.
+
+## The cascade witness (`src/css-cascade.test.tsx`)
+
+A plain vitest suite (so it runs in CI, which enumerates pnpm scripts rather
+than `just` recipes) that catches the regression the orphan check cannot: a
+deleted **override** of a class that keeps its base definition.
+
+It renders **real forge components** into happy-dom against the real loaded
+sheets, then snapshots the **decided set** for a curated list of elements —
+every property some matching rule declares, resolved to its winning value and
+`by`, the selector that won it. Rendering is the load-bearing part: `fbadge` is
+emitted by forge's `<Badge>` and never appears literally in `aciddog-web/src`,
+so no static scan of this repo can see `.remote-machine-row .fbadge` at all.
+
+- Fixtures are witnessed at **1400px and 500px**. 5 of the 8 covered overrides
+  live in `@media (max-width: 768px)`, and a desktop-only witness covers
+  exactly none of them.
+- `pnpm test -u` updates the snapshot. The guard against rubber-stamping a
+  regression that way is `still lets every targeted override win something`,
+  which asserts each selector in `TARGET_OVERRIDES` still wins **some**
+  property somewhere. `-u` cannot silence it; only restoring the rule can.
+- **Coverage is the fixture list and nothing else** — 10 elements, 8 rules. Read
+  the file header before quoting a green run as "CSS regressions are caught":
+  ~53 override-shaped rules in custom.css and ~36 in the forge sheets are
+  witnessed by neither gate.
 
 ## The favicon (`public/`, `scripts/favicon-check.sh`)
 

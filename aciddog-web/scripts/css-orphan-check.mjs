@@ -18,8 +18,12 @@
 //      and says NOTHING about `.remote-machine-row .fbadge`, because `.fbadge`
 //      still has its base definition in forge console.css:143. A deleted
 //      *override* of a still-defined class scores clean. "This check passes"
-//      does NOT mean "CSS regressions are caught"; catching those needs a
-//      cascade-aware tool, which is a different and much larger thing.
+//      does NOT mean "CSS regressions are caught".
+//      src/css-cascade.test.tsx (t-058e0d385c7d) covers this shape for a
+//      CURATED FIXTURE LIST — 10 elements, not the sheet — by rendering the
+//      real components and snapshotting the resolved cascade. The two gates
+//      together still do not add up to "CSS regressions are caught": most
+//      override-shaped rules in custom.css are witnessed by neither.
 //   2. DYNAMICALLY SUFFIXED CLASSES ARE UNCHECKED. `class={`fbadge
 //      fbadge-${tone}`}` yields the fragment `fbadge-`, which is dropped as a
 //      template prefix, so `.fbadge-success` is never checked. Class names
@@ -37,11 +41,13 @@
 // review and merge in another repo first. forge's own gate owns forge's markup.
 //
 // Definitions: exactly the stylesheets `src/index.tsx` imports, derived from
-// that file rather than hardcoded. Globbing forge's styles/ instead would
-// count six sheets this app never loads (charts, blocks, code, grid, graph,
-// kanban) — a class defined only there would score "styled" and render
-// unstyled, i.e. a false negative in the exact failure mode this check exists
-// to catch.
+// that file rather than hardcoded — see scripts/loaded-sheets.mjs, which owns
+// that resolution and is shared with src/css-cascade.test.tsx so the two gates
+// can never disagree about which sheets the app loads. Globbing forge's
+// styles/ instead would count six sheets this app never loads (charts, blocks,
+// code, grid, graph, kanban) — a class defined only there would score "styled"
+// and render unstyled, i.e. a false negative in the exact failure mode this
+// check exists to catch.
 //
 // USAGE
 //   node scripts/css-orphan-check.mjs [--verbose]
@@ -51,9 +57,11 @@
 // Test hooks, unset in normal use: ACIDDOG_CSS_CHECK_WEB_DIR overrides the
 // aciddog-web root, ACIDDOG_CSS_CHECK_BASELINE overrides the baseline path.
 
-import { readFileSync, readdirSync, existsSync, realpathSync } from 'node:fs';
-import { dirname, join, relative, resolve, isAbsolute } from 'node:path';
+import { readFileSync, readdirSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { loadedSheets } from './loaded-sheets.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const webDir = resolve(process.env.ACIDDOG_CSS_CHECK_WEB_DIR ?? dirname(scriptDir));
@@ -91,97 +99,11 @@ function read(file, what) {
 }
 
 // --- the loaded cascade, derived from index.tsx ----------------------------
-// Hand-maintaining this list would rot the first time someone adds an import,
-// and it would rot silently toward false positives. Anything index.tsx imports
-// that does not resolve is a hard error, never a quiet skip.
+// scripts/loaded-sheets.mjs owns this. It is a module and not inline code
+// because src/css-cascade.test.tsx needs the same list, and a second copy
+// would drift toward a sheet one gate reads and the other does not.
 
-/** Every `.css` specifier imported by `file`, in source order. */
-function cssImportsOf(file) {
-  const text = read(file, 'the entry module');
-  const specs = [];
-  for (const m of text.matchAll(/\bimport\s+(?:[^'";]*\bfrom\s*)?['"]([^'"]+\.css)['"]/g))
-    specs.push(m[1]);
-  return specs;
-}
-
-/** Walk up from `fromDir` looking for node_modules/<name>. */
-function packageDirOf(name, fromDir) {
-  for (let dir = fromDir; ; dir = dirname(dir)) {
-    const candidate = join(dir, 'node_modules', name);
-    if (existsSync(join(candidate, 'package.json'))) return candidate;
-    if (dir === dirname(dir)) return null;
-  }
-}
-
-/** Collapse an `exports` entry (string, condition object or array) to a path. */
-function exportTarget(entry) {
-  if (typeof entry === 'string') return entry;
-  if (Array.isArray(entry)) {
-    for (const e of entry) {
-      const t = exportTarget(e);
-      if (t) return t;
-    }
-    return null;
-  }
-  if (entry && typeof entry === 'object') {
-    // Vite loads these through the browser/import graph; `style` first because
-    // that is what a CSS-only subpath would use if a package ever declared it.
-    for (const condition of ['style', 'browser', 'import', 'default', 'node'])
-      if (condition in entry) {
-        const t = exportTarget(entry[condition]);
-        if (t) return t;
-      }
-  }
-  return null;
-}
-
-/** Resolve one import specifier the way the bundler would. */
-function resolveSpecifier(spec, fromFile) {
-  if (spec.startsWith('.') || isAbsolute(spec)) return resolve(dirname(fromFile), spec);
-
-  const parts = spec.split('/');
-  const name = spec.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
-  const subpath = spec.slice(name.length + 1);
-  const pkgDir = packageDirOf(name, dirname(fromFile));
-  if (!pkgDir) die(`"${spec}" is imported by ${rel(fromFile)} but ${name} is not installed`);
-
-  const manifestFile = join(pkgDir, 'package.json');
-  let manifest;
-  try {
-    manifest = JSON.parse(read(manifestFile, `${name}'s manifest`));
-  } catch {
-    return die(`${rel(manifestFile)} is not valid JSON`);
-  }
-
-  const { exports } = manifest;
-  if (exports && typeof exports === 'object' && !Array.isArray(exports)) {
-    const key = subpath ? `./${subpath}` : '.';
-    if (!(key in exports))
-      die(
-        `"${spec}" is not exported by ${name}`,
-        `  ${rel(manifestFile)} "exports" has no "${key}" — the app could not import this either.`,
-      );
-    const target = exportTarget(exports[key]);
-    if (!target) die(`"${spec}" maps to no usable target in ${name}'s "exports"`);
-    return resolve(pkgDir, target);
-  }
-  // No exports map: legacy resolution, the subpath is just a file in the package.
-  return join(pkgDir, subpath);
-}
-
-const sheets = cssImportsOf(entryFile).map((spec) => {
-  const file = resolveSpecifier(spec, entryFile);
-  if (!existsSync(file))
-    die(
-      `"${spec}" (imported by ${rel(entryFile)}) resolves to a file that does not exist`,
-      `  ${rel(file)}`,
-    );
-  // Through the symlink: @forge/* are pnpm `link:` deps, so reporting the
-  // node_modules path would hide which sibling checkout the rules came from.
-  return { spec, file: realpathSync(file) };
-});
-if (sheets.length === 0)
-  die(`${rel(entryFile)} imports no stylesheets — every class would look unstyled`);
+const sheets = loadedSheets(webDir, { fail: die, rel });
 
 // --- emitters: every class token aciddog-web's own markup can produce ------
 
