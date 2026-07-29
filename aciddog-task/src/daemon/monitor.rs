@@ -10,9 +10,28 @@ use tokio::net::UnixStream;
 
 use super::Shared;
 
+/// How long a route probe waits for the recorded socket to answer.
+const ROUTE_PROBE: Duration = Duration::from_millis(300);
+
 pub fn pid_alive(pid: u32) -> bool {
     let rc = unsafe { libc::kill(pid as i32, 0) };
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Is a recorded `(run_pid, run_socket)` route still a real session? Both
+/// halves must hold — the pid alive *and* its socket answering. Requiring
+/// both is what keeps this from wedging a record: a recycled pid whose socket
+/// is gone does not count as live, so a genuinely dead session can always be
+/// replaced. Used by `agent.register` to decide whether a caller may move an
+/// existing agent's route onto itself.
+pub async fn route_alive(pid: u32, socket: &str) -> bool {
+    if !pid_alive(pid) {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(ROUTE_PROBE, UnixStream::connect(socket)).await,
+        Ok(Ok(_))
+    )
 }
 
 /// Follow an agent's aciddog-run socket and mirror its live state onto the
@@ -25,13 +44,29 @@ pub async fn monitor_state(shared: Shared, agent_id: String, socket: String) {
             return;
         }
     }
-    let result = monitor_state_inner(&shared, &agent_id, &socket).await;
+    let mut socket = socket;
+    loop {
+        let result = monitor_state_inner(&shared, &agent_id, &socket).await;
+        if let Err(e) = result {
+            tracing::debug!(agent = %agent_id, error = %e, "state monitor ended");
+        }
+        // The record may have been re-pointed at a new session while this
+        // monitor was following the old socket — the dedupe above means that
+        // register spawned no monitor of its own, so offlining here would flip
+        // a live agent Offline and leave it unwatched. Follow the new route
+        // instead; this monitor still holds the agent's slot.
+        let current = shared.read(|s| s.agent(&agent_id).and_then(|a| a.run_socket.clone()));
+        match current {
+            Some(next) if next != socket => {
+                tracing::debug!(agent = %agent_id, %next, "agent re-pointed; following it");
+                socket = next;
+            }
+            _ => break,
+        }
+    }
     shared.monitors.lock().unwrap().remove(&agent_id);
     // The socket is gone: the runner session ended, so the agent is offline.
     let _ = shared.mutate(|s| s.set_agent_offline(&agent_id));
-    if let Err(e) = result {
-        tracing::debug!(agent = %agent_id, error = %e, "state monitor ended");
-    }
 }
 
 async fn monitor_state_inner(shared: &Shared, agent_id: &str, socket: &str) -> anyhow::Result<()> {

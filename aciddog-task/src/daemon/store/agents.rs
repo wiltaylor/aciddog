@@ -15,6 +15,9 @@ pub struct RegisterAgentParams<'a> {
     pub cwd: Option<String>,
     pub run_pid: Option<u32>,
     pub run_socket: Option<String>,
+    /// The recorded route was proven live and belongs to a *different*
+    /// process than this caller: keep it. See [`Store::register_agent`].
+    pub incumbent_route_live: bool,
 }
 
 /// Parameters for [`Store::register_agent_for_task`].
@@ -29,14 +32,48 @@ pub struct RegisterAgentForTaskParams<'a> {
     pub run_socket: Option<String>,
     pub task_id: &'a str,
     pub definition: Option<String>,
+    /// See [`RegisterAgentParams::incumbent_route_live`].
+    pub incumbent_route_live: bool,
 }
 
 impl Store {
     // ----- agents ----------------------------------------------------------
 
+    /// The route (`run_pid`, `run_socket`) currently recorded for the agent a
+    /// register with these keys would resolve to. Mirrors `register_agent`'s
+    /// own resolution so the caller's liveness probe targets exactly the
+    /// record the register is about to touch. `None` when the register would
+    /// create a fresh agent or the record has no recorded pid.
+    pub fn registered_route(
+        &self,
+        id: Option<&str>,
+        name: Option<&str>,
+        workspace: Option<&str>,
+    ) -> Option<(u32, Option<String>)> {
+        let agent = match (id, name) {
+            (Some(id), _) => self.state.agents.iter().find(|a| a.id == id),
+            (None, Some(name)) => self
+                .state
+                .agents
+                .iter()
+                .find(|a| a.name == name && a.workspace.as_deref() == workspace),
+            (None, None) => None,
+        }?;
+        agent.run_pid.map(|pid| (pid, agent.run_socket.clone()))
+    }
+
     /// Upsert. With `id` an existing agent re-announces itself and goes
     /// Online; with `name`, identity is (name, workspace) — the same
     /// definition name in two workspaces is two agents.
+    ///
+    /// `incumbent_route_live` is the caller's verdict on the recorded route
+    /// (see [`Store::registered_route`] and `monitor::route_alive`): when set,
+    /// the session facts — which *process* this agent is — are left alone and
+    /// only the registration itself lands. `ACIDDOG_TASK_AGENT` is the
+    /// documented reconnect identity and every tool an agent shells out to
+    /// inherits it, so without that guard a short-lived child can repoint a
+    /// live agent's route at itself and the daemon loses its only route to the
+    /// real session.
     pub fn register_agent(&mut self, params: RegisterAgentParams<'_>) -> Result<Agent> {
         let RegisterAgentParams {
             id,
@@ -46,6 +83,7 @@ impl Store {
             cwd,
             run_pid,
             run_socket,
+            incumbent_route_live,
         } = params;
         if let Some(w) = &workspace {
             validate_board_id(w).map_err(invalid)?;
@@ -76,17 +114,21 @@ impl Store {
                 if workspace.is_some() {
                     a.workspace = workspace;
                 }
-                if harness.is_some() {
-                    a.harness = harness;
-                }
-                if cwd.is_some() {
-                    a.cwd = cwd;
-                }
-                if run_pid.is_some() {
-                    a.run_pid = run_pid;
-                }
-                if run_socket.is_some() {
-                    a.run_socket = run_socket;
+                // Session facts move only when this caller is (or replaces) the
+                // recorded session; a live incumbent keeps them.
+                if !incumbent_route_live {
+                    if harness.is_some() {
+                        a.harness = harness;
+                    }
+                    if cwd.is_some() {
+                        a.cwd = cwd;
+                    }
+                    if run_pid.is_some() {
+                        a.run_pid = run_pid;
+                    }
+                    if run_socket.is_some() {
+                        a.run_socket = run_socket;
+                    }
                 }
                 a.clone()
             }
@@ -222,6 +264,7 @@ impl Store {
             run_socket,
             task_id,
             definition,
+            incumbent_route_live,
         } = params;
         let task = self
             .task(task_id)
@@ -248,8 +291,13 @@ impl Store {
             cwd,
             run_pid,
             run_socket,
+            incumbent_route_live,
         })?;
-        if let Some(a) = self.state.agents.iter_mut().find(|a| a.id == agent.id) {
+        // The definition is a session fact too — which harness definition the
+        // running process answers as — so a retained route keeps its own.
+        if !incumbent_route_live
+            && let Some(a) = self.state.agents.iter_mut().find(|a| a.id == agent.id)
+        {
             a.definition = definition;
             agent = a.clone();
         }

@@ -268,16 +268,42 @@ pub fn clear_task_session_blocking(task_id: &str, definition: &str) {
     );
 }
 
-pub fn attach_chat_log_blocking(task_id: &str, log_id: &str) {
-    let _ = blocking_notify(
-        "task.worklog.attach_chat",
-        json!({
-            "id": task_id,
-            "author": "system",
-            "text": "Agent chat session",
-            "log_id": log_id,
-        }),
-    );
+/// Attach this session's chat log to its ticket. `agent`/`run_pid` identify
+/// the caller: the daemon drops the call when that agent's record points at a
+/// different session, so a tool that inherited `ACIDDOG_TASK_AGENT` and
+/// `ACIDDOG_TASK_TASK` cannot pile its own chat logs onto someone else's
+/// ticket. Ordering works out — this runs after `register_blocking`, so the
+/// record already holds this session's pid.
+pub fn attach_chat_log_blocking(task_id: &str, log_id: &str, agent: Option<&str>, run_pid: u32) {
+    let mut params = json!({
+        "id": task_id,
+        "author": "system",
+        "text": "Agent chat session",
+        "log_id": log_id,
+    });
+    if let Some(agent) = agent {
+        params["agent"] = json!(agent);
+        params["run_pid"] = json!(run_pid);
+    }
+    let _ = blocking_notify("task.worklog.attach_chat", params);
+}
+
+/// The daemon-side teardown a session performs when it ends: the agent id to
+/// deregister, and the ticket to release first. `None` when this session
+/// borrowed its identity — a session launched under an inherited/known agent
+/// id (`env_id`) does not own that record, so it must neither release that
+/// agent's ticket nor flip it Offline (which also clears its route). Both the
+/// normal exit path and the PTY-spawn-failure path go through here so the two
+/// cannot drift apart.
+pub fn exit_teardown<'a>(
+    act: Option<&'a Activation>,
+    agent_id: Option<&'a str>,
+) -> Option<(&'a str, Option<&'a str>)> {
+    let (act, id) = (act?, agent_id?);
+    if act.env_id.is_some() {
+        return None;
+    }
+    Some((id, act.task.as_deref()))
 }
 
 fn blocking_notify(method: &str, params: Value) -> anyhow::Result<()> {
@@ -1069,6 +1095,45 @@ mod tests {
         assert_eq!(params["workspace"], "ws7");
         assert_eq!(params["name"], "from-flag");
         assert_eq!(params["task"], "t-123");
+    }
+
+    #[test]
+    fn a_borrowed_identity_never_tears_down_the_record() {
+        let cfg = TaskConfig {
+            enabled: false,
+            agent_name: None,
+            nudge_interval_ms: 1000,
+            max_nudges: 2,
+        };
+        // Own registration (name/config identity): release the ticket, then
+        // deregister — both the exit and the spawn-failure paths.
+        let env = TaskEnv {
+            task: Some("t-1".into()),
+            ..TaskEnv::default()
+        };
+        let own = activation_in(Some("worker"), &cfg, &env).unwrap();
+        assert_eq!(
+            exit_teardown(Some(&own), Some("a-1")),
+            Some(("a-1", Some("t-1")))
+        );
+        // A manual agent with no ticket still deregisters itself.
+        let no_task = activation_in(Some("worker"), &cfg, &TaskEnv::default()).unwrap();
+        assert_eq!(
+            exit_teardown(Some(&no_task), Some("a-1")),
+            Some(("a-1", None))
+        );
+        // An inherited ACIDDOG_TASK_AGENT (+ _TASK) is someone else's record:
+        // touching it would unassign their ticket and clear their route.
+        let inherited = TaskEnv {
+            agent: Some("a-outer".into()),
+            task: Some("t-outer".into()),
+            ..TaskEnv::default()
+        };
+        let borrowed = activation_in(None, &cfg, &inherited).unwrap();
+        assert_eq!(exit_teardown(Some(&borrowed), Some("a-outer")), None);
+        // Nothing to tear down without an activation or a resolved agent id.
+        assert_eq!(exit_teardown(None, Some("a-1")), None);
+        assert_eq!(exit_teardown(Some(&own), None), None);
     }
 
     #[test]

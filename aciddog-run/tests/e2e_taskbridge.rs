@@ -173,26 +173,34 @@ fn start_session(daemon: &MockDaemon) -> TestSession {
 }
 
 fn start_session_mode(daemon: &MockDaemon, mail_worker: bool) -> TestSession {
-    start_session_opts(daemon, mail_worker, None, &[])
+    start_session_opts(daemon, mail_worker, None, None, &[])
 }
 
 /// A dedicated chat instance: `ACIDDOG_CHAT_ID` scoped, and deliberately
 /// launched *without* `--task-agent` — it must never register an identity.
 fn start_chat_session(daemon: &MockDaemon, chat_id: &str) -> TestSession {
-    start_session_opts(daemon, false, Some(chat_id), &[])
+    start_session_opts(daemon, false, Some(chat_id), None, &[])
 }
 
 /// Like `start_session`, but with `ambient` planted on the child environment
 /// *before* the scrub — standing in for the variables a test run from inside
 /// an agent session would otherwise inherit.
 fn start_session_with_ambient(daemon: &MockDaemon, ambient: &[(&str, &str)]) -> TestSession {
-    start_session_opts(daemon, false, None, ambient)
+    start_session_opts(daemon, false, None, None, ambient)
+}
+
+/// A ticket-owned session: `ACIDDOG_TASK_TASK` plus the workspace-owned chat
+/// log root the web bridge supplies, so the session captures a chat log and
+/// attaches it to its ticket.
+fn start_task_session(daemon: &MockDaemon, task_id: &str) -> TestSession {
+    start_session_opts(daemon, false, None, Some(task_id), &[])
 }
 
 fn start_session_opts(
     daemon: &MockDaemon,
     mail_worker: bool,
     chat_id: Option<&str>,
+    task_id: Option<&str>,
     ambient: &[(&str, &str)],
 ) -> TestSession {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -258,6 +266,11 @@ runner {{
     cmd.env("ACIDDOG_TASK_WORKSPACE", "ws1");
     if mail_worker {
         cmd.env("ACIDDOG_MAIL_WORKER", "1");
+    }
+    if let Some(task) = task_id {
+        cmd.env("ACIDDOG_TASK_TASK", task);
+        // Chat logging is a workspace launch: the bridge owns the root.
+        cmd.env("ACIDDOG_CHAT_LOG_DIR", base.join("chatlogs"));
     }
     let child = pty.slave.spawn_command(cmd).expect("spawn aciddog-run");
     drop(pty.slave);
@@ -567,6 +580,38 @@ fn registry_entry(socket: &Path) -> Value {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The chat-log attach carries the caller's identity. Anything an agent
+/// shells out to inherits `ACIDDOG_TASK_AGENT` + `ACIDDOG_TASK_TASK` and can
+/// otherwise pile its own "Agent chat session" entries onto the ticket; the
+/// daemon drops the call when the pid isn't the one on the agent's record, so
+/// the pid has to be on the wire.
+#[test]
+fn chat_log_attach_identifies_the_calling_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = MockDaemon::start(&tmp.path().join("taskd"));
+    let mut session = start_task_session(&daemon, "t-99");
+
+    assert!(
+        daemon.wait_for("task.worklog.attach_chat", Duration::from_secs(15)),
+        "chat log was never attached; calls: {:?}",
+        daemon.calls.lock().unwrap()
+    );
+    let attach = daemon.call_params("task.worklog.attach_chat").unwrap();
+    assert_eq!(attach["id"], "t-99");
+    assert_eq!(
+        attach["agent"], "a-test",
+        "the resolved agent id rides along"
+    );
+    let reg = daemon.call_params("agent.register").unwrap();
+    assert_eq!(
+        attach["run_pid"], reg["run_pid"],
+        "the attach must claim the pid the registration recorded"
+    );
+
+    let _ = session.child.kill();
+    let _ = session.child.wait();
 }
 
 #[test]

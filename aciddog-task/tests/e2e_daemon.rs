@@ -2,7 +2,7 @@
 //! drive it over the raw socket and through the CLI.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -688,6 +688,260 @@ fn attachments_cli_end_to_end() {
     );
     d.cli().args(["task", "rm", &task_id]).assert().success();
     assert!(!blob_dir.exists(), "task delete cleans the blob dir");
+}
+
+/// A pid that is certainly not alive: a child we spawned and reaped.
+fn reaped_pid() -> u32 {
+    let mut child = Command::new("true").spawn().expect("spawn true");
+    let pid = child.id();
+    child.wait().unwrap();
+    pid
+}
+
+/// A pid that is certainly alive for the rest of the test.
+fn live_child() -> Child {
+    Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn sleep")
+}
+
+/// Accept one connection within `timeout`.
+fn accept_within(listener: &UnixListener, timeout: Duration) -> Option<UnixStream> {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                listener.set_nonblocking(false).unwrap();
+                return Some(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// `ACIDDOG_TASK_AGENT` is the documented reconnect identity and every tool an
+/// agent shells out to inherits it, so a short-lived child can re-register
+/// under it. While the recorded session is provably live (pid alive *and* its
+/// socket answering) that must not move the route: the daemon has no other
+/// way back to the real session.
+#[test]
+fn a_live_sessions_route_survives_a_stray_register() {
+    let d = Daemon::start();
+    let live_socket = d.tmp.path().join("live-run.sock");
+    let live_listener = UnixListener::bind(&live_socket).unwrap();
+    let live_pid = std::process::id(); // this test process: genuinely alive
+    let first = d.rpc(
+        "agent.register",
+        json!({"name": "dev", "workspace": "ws1", "harness": "claude",
+               "cwd": "/home/live", "run_pid": live_pid, "run_socket": live_socket}),
+    );
+    assert_eq!(first["route_retained"], false);
+    let agent_id = first["agent"]["id"].as_str().unwrap().to_string();
+
+    // The stray: another pid, its own tempdir socket, registering by id.
+    let stray_dir = tempfile::TempDir::new().unwrap();
+    let stray_socket = stray_dir.path().join("stray.sock");
+    let _stray_listener = UnixListener::bind(&stray_socket).unwrap();
+    let stray = d.rpc(
+        "agent.register",
+        json!({"id": agent_id, "harness": "codex", "cwd": stray_dir.path(),
+               "run_pid": reaped_pid(), "run_socket": stray_socket}),
+    );
+    assert_eq!(stray["route_retained"], true, "{stray}");
+    // The registration still succeeded and returned the record — carrying the
+    // incumbent's session facts, not the caller's.
+    let stray_agent = &stray["agent"];
+    assert_eq!(stray_agent["id"], agent_id.as_str());
+    assert_eq!(stray_agent["status"], "online");
+    let rec = d.rpc("agent.get", json!({"id": agent_id}))["agent"].clone();
+    assert_eq!(rec["run_pid"], live_pid);
+    assert_eq!(rec["run_socket"], live_socket.to_str().unwrap());
+    assert_eq!(rec["cwd"], "/home/live");
+    assert_eq!(rec["harness"], "claude");
+    drop(live_listener);
+}
+
+/// The liveness probe is the discriminator, not a refusal: once the recorded
+/// session is really gone, a reconnect takes the route on the first try —
+/// including the exact shape a crashed session leaves behind (a pid that has
+/// exited and a socket path in a deleted tempdir).
+#[test]
+fn a_dead_route_is_taken_over_on_the_first_register() {
+    let d = Daemon::start();
+    let gone_dir = tempfile::TempDir::new().unwrap();
+    let gone_socket = gone_dir.path().join("gone.sock");
+    let first = d.rpc(
+        "agent.register",
+        json!({"name": "dev", "workspace": "ws1", "harness": "claude",
+               "cwd": "/home/crashed", "run_pid": reaped_pid(),
+               "run_socket": gone_socket}),
+    );
+    let agent_id = first["agent"]["id"].as_str().unwrap().to_string();
+    drop(gone_dir);
+
+    let next_socket = d.tmp.path().join("next-run.sock");
+    let next_listener = UnixListener::bind(&next_socket).unwrap();
+    let reconnect = d.rpc(
+        "agent.register",
+        json!({"id": agent_id, "harness": "claude", "cwd": "/home/next",
+               "run_pid": std::process::id(), "run_socket": next_socket}),
+    );
+    assert_eq!(reconnect["route_retained"], false, "{reconnect}");
+    let rec = d.rpc("agent.get", json!({"id": agent_id}))["agent"].clone();
+    assert_eq!(rec["run_pid"], std::process::id());
+    assert_eq!(rec["run_socket"], next_socket.to_str().unwrap());
+    assert_eq!(rec["cwd"], "/home/next");
+
+    // A half-live route is still not live: the pid is alive (it is this test)
+    // but nothing answers on the recorded socket, so pid reuse can never pin
+    // a stale record.
+    std::fs::remove_file(&next_socket).unwrap();
+    drop(next_listener);
+    let third_socket = d.tmp.path().join("third-run.sock");
+    let _third = UnixListener::bind(&third_socket).unwrap();
+    let third = d.rpc(
+        "agent.register",
+        json!({"id": agent_id, "run_pid": reaped_pid(), "run_socket": third_socket}),
+    );
+    assert_eq!(third["route_retained"], false, "{third}");
+    assert_eq!(
+        d.rpc("agent.get", json!({"id": agent_id}))["agent"]["run_socket"],
+        third_socket.to_str().unwrap()
+    );
+}
+
+/// The bridge's own reconnect handshake re-registers from the same pid on
+/// every daemon reconnect — that always applies, live socket or not.
+#[test]
+fn the_same_session_re_registering_always_applies() {
+    let d = Daemon::start();
+    let first_socket = d.tmp.path().join("run-1.sock");
+    let first_listener = UnixListener::bind(&first_socket).unwrap();
+    let pid = std::process::id();
+    let agent_id = d.rpc(
+        "agent.register",
+        json!({"name": "dev", "workspace": "ws1", "harness": "claude",
+               "cwd": "/home/live", "run_pid": pid, "run_socket": first_socket}),
+    )["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let second_socket = d.tmp.path().join("run-2.sock");
+    let _second_listener = UnixListener::bind(&second_socket).unwrap();
+    let again = d.rpc(
+        "agent.register",
+        json!({"id": agent_id, "harness": "claude", "cwd": "/home/moved",
+               "run_pid": pid, "run_socket": second_socket}),
+    );
+    assert_eq!(again["route_retained"], false, "{again}");
+    let rec = d.rpc("agent.get", json!({"id": agent_id}))["agent"].clone();
+    assert_eq!(rec["run_socket"], second_socket.to_str().unwrap());
+    assert_eq!(rec["cwd"], "/home/moved");
+    drop(first_listener);
+}
+
+/// Every chat log has its own id, so the store's dedupe can't tell a stray
+/// apart, and a stray inherits the task *and* agent env, so no identity check
+/// on the record can either. The caller's pid is the discriminator.
+#[test]
+fn attach_chat_only_lands_from_the_agents_own_session() {
+    let d = Daemon::start();
+    d.rpc("board.get", json!({"board": "ws1"}));
+    let task_id = d.rpc("task.create", json!({"board": "ws1", "title": "demo"}))["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let live_socket = d.tmp.path().join("live-run.sock");
+    let _live_listener = UnixListener::bind(&live_socket).unwrap();
+    let agent_id = d.rpc(
+        "agent.register",
+        json!({"name": "dev", "workspace": "ws1", "run_pid": std::process::id(),
+               "run_socket": live_socket}),
+    )["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let attach = |log_id: &str, pid: Option<u32>| {
+        let mut params = json!({"id": task_id, "author": "system",
+                                "text": "Agent chat session", "log_id": log_id});
+        if let Some(pid) = pid {
+            params["agent"] = json!(agent_id);
+            params["run_pid"] = json!(pid);
+        }
+        d.rpc("task.worklog.attach_chat", params);
+        d.rpc("task.get", json!({"id": task_id}))["task"]["worklog"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or_default()
+    };
+    // A caller that is not the agent's session is ignored…
+    assert_eq!(attach("chatlog-stray", Some(reaped_pid())), 0);
+    // …the session on the record lands…
+    assert_eq!(attach("chatlog-live", Some(std::process::id())), 1);
+    // …and a caller that carries no identity still lands (compat).
+    assert_eq!(attach("chatlog-anonymous", None), 2);
+}
+
+/// One monitor per agent, so a register that legitimately lands a new route
+/// while the old monitor is still in its reconnect backoff spawns none. The
+/// old monitor must therefore follow the new route rather than flip a live
+/// agent Offline on its way out.
+#[test]
+fn a_re_pointed_agent_is_followed_not_offlined() {
+    let d = Daemon::start();
+    let first_socket = d.tmp.path().join("run-1.sock");
+    let first_listener = UnixListener::bind(&first_socket).unwrap();
+    let mut live = live_child();
+    let agent_id = d.rpc(
+        "agent.register",
+        json!({"name": "dev", "workspace": "ws1", "harness": "claude",
+               "run_pid": live.id(), "run_socket": first_socket}),
+    )["agent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The monitor follows the socket it was handed…
+    let followed = accept_within(&first_listener, Duration::from_secs(10));
+    assert!(
+        followed.is_some(),
+        "no monitor connected to the first socket"
+    );
+
+    // …then that session dies and a replacement registers a new route. The
+    // recorded socket is gone, so the register applies (no retained route).
+    drop(followed);
+    drop(first_listener);
+    std::fs::remove_file(&first_socket).unwrap();
+    let second_socket = d.tmp.path().join("run-2.sock");
+    let second_listener = UnixListener::bind(&second_socket).unwrap();
+    let repointed = d.rpc(
+        "agent.register",
+        json!({"id": agent_id, "harness": "claude",
+               "run_pid": live.id(), "run_socket": second_socket}),
+    );
+    assert_eq!(repointed["route_retained"], false, "{repointed}");
+
+    // The monitor that was following the old socket picks up the new one
+    // (its reconnect budget is 5s) instead of offlining the live agent.
+    assert!(
+        accept_within(&second_listener, Duration::from_secs(30)).is_some(),
+        "the state monitor never followed the re-pointed route"
+    );
+    let rec = d.rpc("agent.get", json!({"id": agent_id}))["agent"].clone();
+    assert_eq!(rec["status"], "online", "a re-pointed agent was offlined");
+    assert_eq!(rec["run_socket"], second_socket.to_str().unwrap());
+    let _ = live.kill();
+    let _ = live.wait();
 }
 
 #[test]

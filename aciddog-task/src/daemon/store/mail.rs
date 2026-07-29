@@ -505,6 +505,7 @@ mod tests {
                 run_socket: None,
                 task_id: &task.id,
                 definition: Some("dev".into()),
+                incumbent_route_live: false,
             })
             .unwrap();
         assert_ne!(task_session.id, def.id);
@@ -522,6 +523,7 @@ mod tests {
                 run_socket: None,
                 task_id: &task2.id,
                 definition: Some("dev".into()),
+                incumbent_route_live: false,
             })
             .unwrap();
         // Same name in another workspace must stay out of the group.

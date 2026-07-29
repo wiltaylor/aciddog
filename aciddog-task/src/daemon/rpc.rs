@@ -136,6 +136,44 @@ fn to_value<T: serde::Serialize>(v: &T) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
 
+/// Does this register name an existing agent whose recorded route belongs to
+/// a *different*, still-live process? Then the caller may not move it: any
+/// tool an agent shells out to inherits `ACIDDOG_TASK_AGENT` and can
+/// otherwise repoint a live agent at itself (see `Store::register_agent`).
+///
+/// The probe is deliberately here rather than in the store: it does socket
+/// I/O, which must never run under `shared.mutate`'s lock. It is skipped
+/// entirely unless the incoming pid differs from a recorded one, so the
+/// normal reconnect handshake pays nothing.
+async fn incumbent_route_live(
+    shared: &Shared,
+    id: Option<&str>,
+    name: Option<&str>,
+    workspace: &Option<String>,
+    run_pid: Option<u32>,
+) -> bool {
+    let Some(incoming) = run_pid else {
+        return false;
+    };
+    let recorded = shared.read(|s| s.registered_route(id, name, workspace.as_deref()));
+    let Some((recorded_pid, Some(recorded_socket))) = recorded else {
+        return false;
+    };
+    if recorded_pid == incoming {
+        return false; // the same session re-registering
+    }
+    if !monitor::route_alive(recorded_pid, &recorded_socket).await {
+        return false; // the recorded session is gone: reconnect wins
+    }
+    tracing::warn!(
+        agent = id.unwrap_or(name.unwrap_or("?")),
+        recorded_pid,
+        incoming_pid = incoming,
+        "agent.register from another pid while the recorded session is live; keeping its route"
+    );
+    true
+}
+
 /// Dispatch a request. `subscribe` is intercepted by the socket loop (it owns
 /// the per-client subscription); everything else lands here.
 pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Value, RpcError> {
@@ -153,28 +191,35 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let id = p_str(&params, "id");
             let name = p_str(&params, "name");
             let task = p_str(&params, "task");
+            let workspace = p_str(&params, "workspace");
+            let run_pid = p_u64(&params, "run_pid").map(|p| p as u32);
+            let route_retained =
+                incumbent_route_live(shared, id.as_deref(), name.as_deref(), &workspace, run_pid)
+                    .await;
             let agent = shared.mutate(|s| match task.as_deref() {
                 Some(task_id) => s.register_agent_for_task(RegisterAgentForTaskParams {
                     id: id.as_deref(),
                     name: name.as_deref(),
-                    workspace: p_str(&params, "workspace").ok_or_else(|| {
+                    workspace: workspace.clone().ok_or_else(|| {
                         StoreError::Invalid("task-owned registration needs 'workspace'".into())
                     })?,
                     harness: p_str(&params, "harness"),
                     cwd: p_str(&params, "cwd"),
-                    run_pid: p_u64(&params, "run_pid").map(|p| p as u32),
+                    run_pid,
                     run_socket: p_str(&params, "run_socket"),
                     task_id,
                     definition: p_str(&params, "definition"),
+                    incumbent_route_live: route_retained,
                 }),
                 None => s.register_agent(RegisterAgentParams {
                     id: id.as_deref(),
                     name: name.as_deref(),
-                    workspace: p_str(&params, "workspace"),
+                    workspace: workspace.clone(),
                     harness: p_str(&params, "harness"),
                     cwd: p_str(&params, "cwd"),
-                    run_pid: p_u64(&params, "run_pid").map(|p| p as u32),
+                    run_pid,
                     run_socket: p_str(&params, "run_socket"),
+                    incumbent_route_live: route_retained,
                 }),
             })?;
             if let Some(socket) = agent.run_socket.clone() {
@@ -184,7 +229,7 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
                     socket,
                 ));
             }
-            Ok(json!({"agent": agent}))
+            Ok(json!({"agent": agent, "route_retained": route_retained}))
         }
         "agent.deregister" => {
             let key = p_str_req(&params, "id")?;
@@ -671,6 +716,25 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let text = p_str_req(&params, "text")?;
             let log_id = p_str_req(&params, "log_id")?;
             let author = p_str(&params, "author").unwrap_or_else(|| ACTOR_SYSTEM.into());
+            // Every chat log gets its own id, so the store's dedupe can't tell
+            // a stray apart, and it inherits ACIDDOG_TASK_TASK/_AGENT so it
+            // passes every identity check the record can make. The caller's
+            // pid is the only discriminator: a caller that names an agent
+            // whose record points at a different session is not that session.
+            // Absent identity → accept (older callers, and the CLI).
+            if let (Some(agent), Some(pid)) = (p_str(&params, "agent"), p_u64(&params, "run_pid"))
+                && let Some(recorded) = shared.read(|s| s.agent(&agent).and_then(|a| a.run_pid))
+                && recorded != pid as u32
+            {
+                tracing::debug!(
+                    %agent, task = %id, recorded_pid = recorded, caller_pid = pid,
+                    "ignoring attach_chat from a process that is not the agent's session"
+                );
+                let task = shared
+                    .read(|s| s.task(&id).cloned())
+                    .ok_or_else(|| StoreError::NotFound(format!("no task '{id}'")))?;
+                return Ok(json!({"task": task}));
+            }
             let task = shared.mutate(|s| s.worklog_attach_chat(&id, &author, &text, &log_id))?;
             Ok(json!({"task": task}))
         }

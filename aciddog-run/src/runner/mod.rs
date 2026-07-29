@@ -316,7 +316,12 @@ fn run_host(
         chat_log.as_ref(),
         task_activation.as_ref().and_then(|a| a.task.as_deref()),
     ) {
-        taskbridge::attach_chat_log_blocking(task, capture.id());
+        taskbridge::attach_chat_log_blocking(
+            task,
+            capture.id(),
+            task_agent_id.as_deref(),
+            task_meta.run_pid,
+        );
     }
     // A chat instance gets no ACIDDOG_TASK_AGENT — it has no mailbox identity
     // — but still needs the socket and workspace so `aciddog-task chat post`
@@ -342,11 +347,14 @@ fn run_host(
     let pty_session = match pty::spawn(&bin, &plan.args, pty::size(rows, cols), &envs) {
         Ok(session) => session,
         Err(error) => {
-            if let (Some(id), Some(task)) = (
-                task_agent_id.as_deref(),
-                task_activation.as_ref().and_then(|a| a.task.as_deref()),
-            ) {
-                taskbridge::release_task_blocking(id, task);
+            // Same ownership rule as the exit path: a session running under an
+            // inherited agent id never tears down the record it borrowed.
+            if let Some((id, task)) =
+                taskbridge::exit_teardown(task_activation.as_ref(), task_agent_id.as_deref())
+            {
+                if let Some(task) = task {
+                    taskbridge::release_task_blocking(id, task);
+                }
                 taskbridge::deregister_blocking(id);
             }
             return Err(error);
@@ -610,10 +618,10 @@ fn run_host(
     }
     // Task-owned sessions conditionally release their ticket before their
     // registration goes offline; manual task agents only deregister.
-    if let (Some(act), Some(id)) = (&task_activation, &task_agent_id)
-        && act.env_id.is_none()
+    if let Some((id, task)) =
+        taskbridge::exit_teardown(task_activation.as_ref(), task_agent_id.as_deref())
     {
-        if let Some(task) = &act.task {
+        if let Some(task) = task {
             taskbridge::release_task_blocking(id, task);
         }
         taskbridge::deregister_blocking(id);

@@ -347,6 +347,133 @@ fn agent_identity_is_name_and_workspace() {
 }
 
 #[test]
+fn a_live_incumbent_keeps_its_session_facts() {
+    let (_tmp, mut s) = store_ws1();
+    let live = s
+        .register_agent(RegisterAgentParams {
+            name: Some("dev"),
+            workspace: Some("ws1".into()),
+            harness: Some("claude".into()),
+            cwd: Some("/home/live".into()),
+            run_pid: Some(4242),
+            run_socket: Some("/run/live.sock".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    // The route the rpc layer probes is the one this register resolves to.
+    assert_eq!(
+        s.registered_route(None, Some("dev"), Some("ws1")),
+        Some((4242, Some("/run/live.sock".into())))
+    );
+    assert_eq!(
+        s.registered_route(Some(&live.id), None, None),
+        s.registered_route(None, Some("dev"), Some("ws1")),
+    );
+    // Identity by name is (name, workspace), and an unknown key has no route.
+    assert_eq!(s.registered_route(None, Some("dev"), None), None);
+    assert_eq!(s.registered_route(None, Some("nobody"), Some("ws1")), None);
+
+    // A stray re-registering by id with the incumbent proven live: the
+    // registration lands, the session facts do not.
+    let after = s
+        .register_agent(RegisterAgentParams {
+            id: Some(&live.id),
+            harness: Some("codex".into()),
+            cwd: Some("/tmp/stray".into()),
+            run_pid: Some(9999),
+            run_socket: Some("/tmp/stray/stray.sock".into()),
+            incumbent_route_live: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(after.id, live.id);
+    assert_eq!(after.status, AgentStatus::Online);
+    assert_eq!(after.run_pid, Some(4242));
+    assert_eq!(after.run_socket.as_deref(), Some("/run/live.sock"));
+    assert_eq!(after.cwd.as_deref(), Some("/home/live"));
+    assert_eq!(after.harness.as_deref(), Some("claude"));
+    // A workspace move still applies — only the "which process" facts are held.
+    let moved = s
+        .register_agent(RegisterAgentParams {
+            id: Some(&live.id),
+            workspace: Some("ws2".into()),
+            run_pid: Some(9999),
+            incumbent_route_live: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(moved.workspace.as_deref(), Some("ws2"));
+    assert_eq!(moved.run_pid, Some(4242));
+
+    // Without the flag (dead incumbent, or the same session) the route moves:
+    // reconnect after a crash must keep working.
+    let taken = s
+        .register_agent(RegisterAgentParams {
+            id: Some(&live.id),
+            harness: Some("codex".into()),
+            cwd: Some("/home/next".into()),
+            run_pid: Some(9999),
+            run_socket: Some("/run/next.sock".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(taken.run_pid, Some(9999));
+    assert_eq!(taken.run_socket.as_deref(), Some("/run/next.sock"));
+    assert_eq!(taken.cwd.as_deref(), Some("/home/next"));
+    assert_eq!(taken.harness.as_deref(), Some("codex"));
+}
+
+#[test]
+fn task_registration_honours_the_live_incumbent() {
+    let (_tmp, mut s) = store_ws1();
+    let task = s
+        .create_task("ws1", "owned", String::new(), None, None)
+        .unwrap();
+    let live = s
+        .register_agent_for_task(RegisterAgentForTaskParams {
+            id: None,
+            name: Some("worker-t-1"),
+            workspace: "ws1".into(),
+            harness: Some("claude".into()),
+            cwd: Some("/home/live".into()),
+            run_pid: Some(4242),
+            run_socket: Some("/run/live.sock".into()),
+            task_id: &task.id,
+            definition: Some("worker".into()),
+            incumbent_route_live: false,
+        })
+        .unwrap();
+    let other = s
+        .create_task("ws1", "second", String::new(), None, None)
+        .unwrap();
+    // A stray inheriting the id (and a ticket) still claims the ticket, but
+    // leaves the route — and the definition — pointing at the live session.
+    let after = s
+        .register_agent_for_task(RegisterAgentForTaskParams {
+            id: Some(&live.id),
+            name: None,
+            workspace: "ws1".into(),
+            harness: Some("codex".into()),
+            cwd: Some("/tmp/stray".into()),
+            run_pid: Some(9999),
+            run_socket: Some("/tmp/stray/stray.sock".into()),
+            task_id: &other.id,
+            definition: Some("stray".into()),
+            incumbent_route_live: true,
+        })
+        .unwrap();
+    assert_eq!(after.run_pid, Some(4242));
+    assert_eq!(after.run_socket.as_deref(), Some("/run/live.sock"));
+    assert_eq!(after.cwd.as_deref(), Some("/home/live"));
+    assert_eq!(after.definition.as_deref(), Some("worker"));
+    assert_eq!(
+        s.task(&other.id).unwrap().assignee.as_deref(),
+        Some(live.id.as_str()),
+        "the ticket claim still happens"
+    );
+}
+
+#[test]
 fn board_snapshot_scopes_agents_and_tasks() {
     let (_tmp, mut s) = store_ws1();
     s.ensure_board("ws2").unwrap();
@@ -1278,6 +1405,7 @@ fn task_owned_registration_claims_and_conditionally_releases() {
             run_socket: Some("/tmp/42.sock".into()),
             task_id: &task.id,
             definition: Some("worker".into()),
+            incumbent_route_live: false,
         })
         .unwrap();
     assert_eq!(
@@ -1296,6 +1424,7 @@ fn task_owned_registration_claims_and_conditionally_releases() {
         run_socket: None,
         task_id: &task.id,
         definition: Some("worker".into()),
+        incumbent_route_live: false,
     })
     .unwrap();
     assert!(!s.release_task(&task.id, "a-someone-else").unwrap());
