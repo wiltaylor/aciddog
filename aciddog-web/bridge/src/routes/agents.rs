@@ -1619,7 +1619,7 @@ async fn session_rpc(pid: u32, method: &str, params: Value) -> anyhow::Result<()
 }
 
 /// `aciddog-run stop --session <pid>`. Callers gate on workspace membership.
-async fn stop_runner_session(state: &AppState, pid: u32) -> Result<(), ApiError> {
+pub(crate) async fn stop_runner_session(state: &AppState, pid: u32) -> Result<(), ApiError> {
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         tokio::process::Command::new(&state.cfg.aciddog_run_bin)

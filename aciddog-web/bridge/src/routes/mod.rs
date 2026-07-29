@@ -29,7 +29,7 @@ mod workspace;
 
 pub(crate) use agents::{
     agent_defs, ensure_pinned_agent, reconcile_agents, runner_sessions, script_defs,
-    spawn_agent_definition, AgentSpawnPurpose,
+    spawn_agent_definition, stop_runner_session, AgentSpawnPurpose,
 };
 pub use misc::PREVIEW_COOKIE;
 

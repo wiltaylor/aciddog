@@ -36,6 +36,14 @@ pub struct Agent {
     /// which stay assignable on any board.
     #[serde(default)]
     pub workspace: Option<String>,
+    /// The ticket this instance was *spawned for*, recorded once at
+    /// registration and never rewritten. Deliberately not the same thing as
+    /// `Task::assignee`, which is cleared on release and reclaimed by
+    /// whichever agent picks the ticket up next: this says what the instance
+    /// exists to do, so its owner can be stopped when that ticket completes.
+    /// `None` for definition mailboxes, chat/mail workers and CLI agents.
+    #[serde(default)]
+    pub task: Option<String>,
     pub status: AgentStatus,
     #[serde(default)]
     pub harness: Option<String>,
@@ -587,6 +595,7 @@ mod tests {
             definition: None,
             mailbox_status: None,
             workspace: Some("ws1".into()),
+            task: Some("t-1".into()),
             status: AgentStatus::Online,
             harness: Some("claude".into()),
             cwd: None,
@@ -598,8 +607,17 @@ mod tests {
         };
         let v = serde_json::to_value(&agent).unwrap();
         assert_eq!(v["workspace"], "ws1");
+        assert_eq!(v["task"], "t-1");
         assert_eq!(v["status"], "online");
         assert_eq!(v["run_pid"], 42);
+        // Records written before the field existed still load.
+        let mut older = v.clone();
+        older.as_object_mut().unwrap().remove("task");
+        assert_eq!(
+            serde_json::from_value::<Agent>(older).unwrap().task,
+            None,
+            "an agent persisted without 'task' must deserialize"
+        );
 
         let col = Column {
             id: "c-1".into(),

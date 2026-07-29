@@ -537,6 +537,10 @@ export interface TaskAgent {
   // Workspace (board) the agent belongs to; null = unscoped CLI registration,
   // assignable on any board.
   workspace?: string | null;
+  // The ticket this instance was spawned for, recorded once at registration.
+  // Not the same as the card's `assignee` (that slot is released and
+  // reclaimed); null for definition mailboxes and CLI agents.
+  task?: string | null;
   status: TaskAgentStatus;
   harness?: string | null;
   cwd?: string | null;

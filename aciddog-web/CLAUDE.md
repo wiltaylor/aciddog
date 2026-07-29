@@ -486,6 +486,15 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `script "name" { command timeout? }` definitions via `/bin/sh -c` in the
   ticket worktree. Scripts receive `ACIDDOG_TASK_WORKSPACE`/`TASK`/`SOCKET`,
   must move/queue/block the card, and otherwise append output then block it.
+  The same worker **reaps ticket agents**: a `task.moved` into the board's
+  rightmost column stops every online instance whose daemon-side
+  `Agent.task` names that ticket (`taskman::reap_ticket_agents` →
+  `aciddog-run stop`). `Agent.task` is stamped once at registration for
+  `AgentSpawnPurpose::Ticket` spawns only, so a definition's long-lived
+  mailbox agent is never touched; nothing else stops per-ticket instances, so
+  without this they linger at a permission prompt and the topbar notification
+  bell reports finished tickets forever. A done column that *binds* an agent
+  is skipped — the same move is about to spawn that instance.
   The **WIP limit**
   (`Column.max_tasks`) queues overflow entries instead of rejecting:
   `Task.queued_at` set, no dispatch, dequeued FIFO when a slot frees. Cards

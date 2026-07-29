@@ -1432,6 +1432,95 @@ fn task_owned_registration_claims_and_conditionally_releases() {
     assert_eq!(s.task(&task.id).unwrap().assignee, None);
 }
 
+/// The instance→ticket link must outlive the assignee slot: that slot is
+/// cleared on release and reclaimed by the next agent to pick the ticket up,
+/// so it cannot answer "which running process was spawned for this ticket?".
+#[test]
+fn task_owned_registration_records_an_immutable_ticket() {
+    let (_tmp, mut s) = store_ws1();
+    let one = s
+        .create_task("ws1", "first", String::new(), None, None)
+        .unwrap();
+    let two = s
+        .create_task("ws1", "second", String::new(), None, None)
+        .unwrap();
+    let three = s
+        .create_task("ws1", "third", String::new(), None, None)
+        .unwrap();
+    let params = |name, task_id| RegisterAgentForTaskParams {
+        id: None,
+        name: Some(name),
+        workspace: "ws1".into(),
+        harness: Some("claude".into()),
+        cwd: Some("/tmp".into()),
+        run_pid: Some(42),
+        run_socket: Some("/tmp/42.sock".into()),
+        task_id,
+        definition: Some("worker".into()),
+        incumbent_route_live: false,
+    };
+    let worker = s
+        .register_agent_for_task(params("worker-t-1", &one.id))
+        .unwrap();
+    assert_eq!(worker.task.as_deref(), Some(one.id.as_str()));
+
+    // Assignee churn: the first instance releases the ticket and a second one
+    // claims it. The released instance still names the ticket it works on.
+    assert!(s.release_task(&one.id, &worker.id).unwrap());
+    let reviewer = s
+        .register_agent_for_task(params("reviewer-t-1", &one.id))
+        .unwrap();
+    assert_eq!(
+        s.task(&one.id).unwrap().assignee.as_deref(),
+        Some(reviewer.id.as_str())
+    );
+    assert_eq!(
+        s.agent(&worker.id).unwrap().task.as_deref(),
+        Some(one.id.as_str())
+    );
+
+    // Write-once: a re-announcing instance keeps its original ticket even if
+    // the registration names another.
+    s.register_agent_for_task(RegisterAgentForTaskParams {
+        id: Some(&worker.id),
+        name: None,
+        workspace: "ws1".into(),
+        harness: None,
+        cwd: None,
+        run_pid: Some(42),
+        run_socket: None,
+        task_id: &two.id,
+        definition: Some("worker".into()),
+        incumbent_route_live: false,
+    })
+    .unwrap();
+    assert_eq!(
+        s.agent(&worker.id).unwrap().task.as_deref(),
+        Some(one.id.as_str())
+    );
+
+    // A workspace definition's long-lived mailbox outlives every ticket and
+    // must never be tied to one — whoever consumes `task` stops processes.
+    let mailboxes = s
+        .reconcile_definition_mailboxes("ws1", &["meta".to_string()])
+        .unwrap();
+    let meta = mailboxes.iter().find(|a| a.name == "meta").unwrap().clone();
+    s.register_agent_for_task(RegisterAgentForTaskParams {
+        id: Some(&meta.id),
+        name: None,
+        workspace: "ws1".into(),
+        harness: None,
+        cwd: None,
+        run_pid: Some(7),
+        run_socket: None,
+        task_id: &three.id,
+        definition: Some("meta".into()),
+        incumbent_route_live: false,
+    })
+    .unwrap();
+    assert_eq!(s.agent(&meta.id).unwrap().task, None);
+}
+
 #[test]
 fn v3_state_migrates_in_place() {
     let tmp = tempfile::TempDir::new().unwrap();

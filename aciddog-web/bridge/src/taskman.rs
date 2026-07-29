@@ -117,6 +117,13 @@ pub enum DispatchRequest {
         script: String,
         column: String,
     },
+    /// A card moved into a column that may be its board's done column — if it
+    /// is, the instances spawned for that ticket have finished and are reaped.
+    Done {
+        task: String,
+        board: String,
+        column: String,
+    },
 }
 
 /// Long-lived subscription: connect (forever, with capped backoff — the
@@ -164,6 +171,9 @@ pub async fn subscriber(
                     agent_supervisor.notify_one();
                 }
                 if let Some(req) = dispatch_request(&line) {
+                    let _ = dispatch.send(req);
+                }
+                if let Some(req) = done_request(&line) {
                     let _ = dispatch.send(req);
                 }
                 bus.publish("task_changed", event);
@@ -242,6 +252,129 @@ fn dispatch_request(line: &str) -> Option<DispatchRequest> {
         script: script.to_string(),
         column: column.to_string(),
     })
+}
+
+/// A card changing column may have just completed. Whether the destination is
+/// the board's *done* column needs the board's column list, which the event
+/// does not carry, so that check happens in the worker (`reap_ticket_agents`);
+/// this only pulls out the coordinates.
+///
+/// A column that binds an agent is skipped: the worker's `Agent` dispatch for
+/// this very move is about to spawn an instance for the ticket, and reaping
+/// would kill it the moment it registered.
+fn done_request(line: &str) -> Option<DispatchRequest> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v.pointer("/params/kind").and_then(Value::as_str)? != "task.moved" {
+        return None;
+    }
+    let payload = v.pointer("/params/payload")?;
+    if payload
+        .get("column_agent")
+        .and_then(Value::as_str)
+        .is_some()
+    {
+        return None;
+    }
+    Some(DispatchRequest::Done {
+        task: payload
+            .pointer("/task/id")
+            .and_then(Value::as_str)?
+            .to_string(),
+        board: payload
+            .pointer("/task/board")
+            .and_then(Value::as_str)?
+            .to_string(),
+        column: payload
+            .pointer("/task/column")
+            .and_then(Value::as_str)?
+            .to_string(),
+    })
+}
+
+/// The board's done column is its rightmost by `order` — the daemon's
+/// `Store::done_column`, which the event stream doesn't expose.
+async fn done_column(sock: &Path, board: &str) -> Option<String> {
+    let columns = call(sock, "column.list", json!({"board": board}))
+        .await
+        .ok()?;
+    columns["columns"]
+        .as_array()?
+        .iter()
+        .max_by_key(|c| c["order"].as_i64().unwrap_or(i64::MIN))
+        .and_then(|c| c["id"].as_str())
+        .map(str::to_string)
+}
+
+/// Stop the agent instances spawned for a ticket that just reached its board's
+/// done column. Nothing else ever stops them: a per-ticket instance outlives
+/// its work, usually parked at a permission prompt, and the daemon keeps
+/// reporting it as `blocked` — which is what the topbar notification bell
+/// showed for long-finished tickets.
+///
+/// Only instances carrying `Agent::task` (set once at registration, for
+/// ticket spawns alone) are touched, so a workspace definition's long-lived
+/// mailbox agent is never reaped. Idempotent: an instance already stopped is
+/// offline or has no pid and is skipped, and `aciddog-run stop` on a session
+/// whose process is gone is a no-op. Every kill is logged — the ticket may be
+/// done, but this ends a live process.
+pub async fn reap_ticket_agents(state: &AppState, task_id: &str, board: &str, column: &str) {
+    match done_column(&state.cfg.taskd_sock, board).await {
+        Some(done) if done == column => {}
+        Some(_) => return,
+        None => {
+            tracing::warn!(
+                task = task_id,
+                board,
+                "could not resolve the board's done column; no ticket reap"
+            );
+            return;
+        }
+    }
+    let agents = match call(&state.cfg.taskd_sock, "agent.list", json!({})).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(task = task_id, error = ?e, "agent list unavailable; no ticket reap");
+            return;
+        }
+    };
+    let Some(agents) = agents["agents"].as_array() else {
+        return;
+    };
+    for agent in agents {
+        if agent["task"].as_str() != Some(task_id) {
+            continue;
+        }
+        // Belt and braces around the daemon's own rule that a definition
+        // mailbox never takes a ticket: those instances must stay up.
+        if agent["mailbox_status"].as_str().is_some() {
+            continue;
+        }
+        if agent["status"].as_str() == Some("offline") {
+            continue;
+        }
+        let Some(pid) = agent["run_pid"].as_u64().map(|pid| pid as u32) else {
+            continue;
+        };
+        let id = agent["id"].as_str().unwrap_or_default();
+        let name = agent["name"].as_str().unwrap_or_default();
+        match crate::routes::stop_runner_session(state, pid).await {
+            Ok(()) => tracing::info!(
+                agent = id,
+                name,
+                pid,
+                task = task_id,
+                "stopped ticket agent — its ticket reached the done column"
+            ),
+            Err(e) => tracing::warn!(
+                agent = id,
+                name,
+                pid,
+                task = task_id,
+                error = ?e,
+                "could not stop ticket agent on ticket completion"
+            ),
+        }
+    }
 }
 
 /// Auto-dispatch worker body: launch+assign the column's agent onto the task.
@@ -1417,6 +1550,70 @@ mod tests {
                 "null",
                 "{\"reason\":\"stop\"}"
             )),
+            None
+        );
+    }
+
+    #[test]
+    fn done_request_reports_every_move_except_agent_bound_columns() {
+        let line = |kind: &str, agent: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"event","params":{{"seq":1,"kind":"{kind}","payload":{{"task":{{"id":"t-1","board":"b-1","column":"c-9","assignee":null,"blocked":null}},"column_agent":{agent},"column_script":null}}}}}}"#
+            )
+        };
+        // Whether c-9 is actually the done column is the worker's call — the
+        // event carries no column list, so every move is a candidate.
+        assert_eq!(
+            done_request(&line("task.moved", "null")),
+            Some(DispatchRequest::Done {
+                task: "t-1".into(),
+                board: "b-1".into(),
+                column: "c-9".into(),
+            })
+        );
+        // Assigned cards move to done too (the agent that finished the work
+        // usually still owns the card), so unlike dispatch this ignores it.
+        let assigned =
+            line("task.moved", "null").replace("\"assignee\":null", "\"assignee\":\"a-1\"");
+        assert!(done_request(&assigned).is_some());
+        // A column that spawns its own agent for the ticket is left alone —
+        // the same move's Agent dispatch is about to start that instance.
+        assert_eq!(done_request(&line("task.moved", "\"reviewer\"")), None);
+        // Only moves: a create or an unblock is not a completion.
+        assert_eq!(done_request(&line("task.created", "null")), None);
+        assert_eq!(done_request(&line("task.unblocked", "null")), None);
+        assert_eq!(done_request("not json"), None);
+    }
+
+    #[tokio::test]
+    async fn done_column_is_the_boards_rightmost() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("d.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        // Deliberately out of order: the done column is the
+                        // highest `order`, not the last element.
+                        let resp = json!({"jsonrpc": "2.0", "id": req["id"], "result": {
+                        "columns": [
+                            {"id": "c-done", "order": 4},
+                            {"id": "c-todo", "order": 0},
+                            {"id": "c-wip", "order": 2},
+                        ]}});
+                        let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                });
+            }
+        });
+        assert_eq!(done_column(&sock, "b-1").await.as_deref(), Some("c-done"));
+        // A daemon that isn't there resolves to nothing rather than guessing.
+        assert_eq!(
+            done_column(&dir.path().join("gone.sock"), "b-1").await,
             None
         );
     }

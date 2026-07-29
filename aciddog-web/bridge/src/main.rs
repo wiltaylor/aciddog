@@ -178,7 +178,9 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Column automation: agent dispatch remains serialized; scripts spawn
+    // Column automation: agent dispatch and the done-column reap remain
+    // serialized (the reap must not race a spawn for the same ticket, and a
+    // stop is bounded by aciddog-run's SIGTERM grace); scripts spawn
     // independently so a long compile never stalls subsequent entries.
     {
         let state = state.clone();
@@ -194,6 +196,13 @@ async fn main() -> Result<()> {
                         column,
                     } => {
                         taskman::start_script_dispatch(&state, task, script, column).await;
+                    }
+                    taskman::DispatchRequest::Done {
+                        task,
+                        board,
+                        column,
+                    } => {
+                        taskman::reap_ticket_agents(&state, &task, &board, &column).await;
                     }
                 }
             }

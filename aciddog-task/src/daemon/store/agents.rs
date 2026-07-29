@@ -139,6 +139,7 @@ impl Store {
                     definition: None,
                     mailbox_status: None,
                     workspace,
+                    task: None,
                     status: AgentStatus::Online,
                     harness,
                     cwd,
@@ -225,6 +226,7 @@ impl Store {
                 definition: Some(name.clone()),
                 mailbox_status: Some(MailboxStatus::Active),
                 workspace: Some(workspace.to_string()),
+                task: None,
                 status: AgentStatus::Offline,
                 harness: None,
                 cwd: None,
@@ -299,6 +301,14 @@ impl Store {
             && let Some(a) = self.state.agents.iter_mut().find(|a| a.id == agent.id)
         {
             a.definition = definition;
+            // Record the ticket this instance was spawned for. Write-once: a
+            // re-announcing instance keeps the ticket it started on, and a
+            // workspace definition's long-lived mailbox never takes one at
+            // all — an agent that owns a mailbox outlives every ticket, and
+            // whoever consumes this field may stop the process it names.
+            if a.task.is_none() && a.mailbox_status.is_none() {
+                a.task = Some(task_id.to_string());
+            }
             agent = a.clone();
         }
         if existing_assignee.is_none() {
