@@ -73,6 +73,48 @@ def load_env(path: Path) -> dict[str, str]:
     return values
 
 
+def set_env_var(path: Path, key: str, value: str) -> None:
+    """Rewrite one assignment in a .env, preserving everything else.
+
+    The file holds every secret this deploy has, so it is edited in place
+    rather than regenerated. Duplicates collapse to the new value: compose
+    takes the last assignment, so a survivor would silently win.
+    """
+    lines = path.read_text().splitlines()
+    out: list[str] = []
+    written = False
+    for line in lines:
+        stripped = line.lstrip()
+        name = stripped.partition("=")[0].strip() if "=" in stripped else ""
+        if not stripped.startswith("#") and name == key:
+            if not written:
+                out.append(f"{key}={value}")
+                written = True
+            continue
+        out.append(line)
+    if not written:
+        out.append(f"{key}={value}")
+    path.write_text("\n".join(out) + "\n")
+    secure_env_perms(path)
+
+
+def ensure_deploy_dir_var(dirp: Path) -> None:
+    """Keep ACIDDOG_DEPLOY_DIR naming this install dir.
+
+    The aciddog-updater sidecar bind-mounts the install dir so it can repin
+    the .env and recreate the main service. That mount must be an ABSOLUTE
+    host path: compose running inside the sidecar resolves a relative bind
+    against its own /deploy, which does not exist on the host. Derived, not a
+    secret — so it is rewritten on every command rather than asked for.
+    """
+    env_file = dirp / ".env"
+    if not env_file.exists():
+        return
+    current = load_env(env_file).get("ACIDDOG_DEPLOY_DIR", "")
+    if current != str(dirp):
+        set_env_var(env_file, "ACIDDOG_DEPLOY_DIR", str(dirp))
+
+
 def compose_env() -> dict[str, str]:
     return {
         key: value
@@ -82,6 +124,10 @@ def compose_env() -> dict[str, str]:
 
 
 def compose(dirp: Path, *args: str, **kwargs) -> subprocess.CompletedProcess:
+    # The updater service's bind mount interpolates ACIDDOG_DEPLOY_DIR and the
+    # compose file refuses to parse without it, so make sure it is right
+    # before *any* compose command, not only the ones that start things.
+    ensure_deploy_dir_var(dirp)
     command = ["docker", "compose", "-f", str(dirp / "docker-compose.yml"), *args]
     return subprocess.run(command, cwd=dirp, env=compose_env(), **kwargs)
 
@@ -147,6 +193,7 @@ def cmd_install(dirp: Path) -> None:
         shutil.copyfile(dirp / "env.template", env_file)
         secure_env_perms(env_file)
         print(f"scaffolded {env_file}")
+    ensure_deploy_dir_var(dirp)
     print(f"install dir ready: {dirp}")
     print("next: edit .env (mode + secrets), then run `just deploy-up`")
     print("      (or `just up` inside the install dir)")
@@ -279,8 +326,11 @@ def cmd_status(dirp: Path) -> None:
     env = load_env(dirp / ".env") if (dirp / ".env").exists() else {}
     image = env.get("ACIDDOG_IMAGE", "ghcr.io/wiltaylor/aciddog-web")
     tag = env.get("ACIDDOG_IMAGE_TAG", "latest")
+    updater = env.get("ACIDDOG_UPDATER_IMAGE", "ghcr.io/wiltaylor/aciddog-updater")
+    updater_tag = env.get("ACIDDOG_UPDATER_IMAGE_TAG", "latest")
     print(f"install dir: {dirp}")
     print(f"image:       {image}:{tag}")
+    print(f"updater:     {updater}:{updater_tag}")
     compose(dirp, "ps")
 
 

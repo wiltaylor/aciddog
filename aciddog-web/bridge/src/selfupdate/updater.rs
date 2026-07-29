@@ -643,4 +643,41 @@ mod tests {
         let port = free_port().expect("a loopback port");
         assert!(port > 0);
     }
+
+    /// The reason this whole sidecar exists: the main container must never
+    /// hold the host docker socket. Agents run in there with
+    /// `--dangerously-skip-permissions`, and that socket is root-equivalent on
+    /// the host — mounting it "just for the updater" would hand the host to
+    /// every agent. It is true today; this keeps it true, because the change
+    /// that breaks it is a one-line convenience nobody would think twice about.
+    #[test]
+    fn the_deploy_compose_never_mounts_the_host_docker_socket() {
+        let compose = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/docker-compose.yml"),
+        )
+        .expect("the deploy compose file");
+
+        // Walk the file service by service; only `aciddog-updater` may name
+        // the socket, and only in its own `volumes:` block.
+        let mut service = String::new();
+        for line in compose.lines() {
+            if let Some(name) = line.strip_prefix("  ").filter(|l| l.ends_with(':')) {
+                if !name.starts_with(' ') && !name.starts_with('#') {
+                    service = name.trim_end_matches(':').to_string();
+                }
+            }
+            if !line.contains("docker.sock") || line.trim_start().starts_with('#') {
+                continue;
+            }
+            assert_eq!(
+                service, "aciddog-updater",
+                "service {service:?} mounts the host docker socket: {line}"
+            );
+        }
+        // …and the updater really does hold it, or the swap path is dead.
+        assert!(
+            compose.contains("/var/run/docker.sock:/var/run/docker.sock"),
+            "the updater sidecar must hold the host docker socket"
+        );
+    }
 }

@@ -62,6 +62,7 @@ COPY aciddog-task/ ./aciddog-task/
 COPY aciddog-memory/ ./aciddog-memory/
 COPY aciddog-remote-control/ ./aciddog-remote-control/
 COPY aciddog-cli/ ./aciddog-cli/
+COPY aciddog-updater/ ./aciddog-updater/
 COPY aciddog-web/bridge/ ./aciddog-web/bridge/
 COPY --from=web /work/aciddog/aciddog-web/dist ./aciddog-web/dist
 # aciddog-run (agent PTY runner), aciddog-pkg (package/harness manager),
@@ -87,6 +88,12 @@ RUN cargo zigbuild --release -p aciddog-remote-control --bin aciddog-remote-cont
 # so a Windows host next to a deployed container can onboard itself.
 RUN cargo zigbuild --release -p aciddog-remote-control --bin aciddog-remote-control \
       --target x86_64-pc-windows-gnu
+# The self-update sidecar. Static musl so it can live in a ~20 MB alpine image
+# next to nothing but the docker CLI — it holds the host docker socket, so the
+# smaller its attack surface, the better. NOT copied into the runtime image:
+# it deliberately runs OUTSIDE the container it replaces.
+RUN cargo zigbuild --release -p aciddog-updater --bin aciddog-updater \
+      --target x86_64-unknown-linux-musl
 
 # ---- playwright-cli skill (vendored from Microsoft's upstream) ----
 # Pulled fresh at image build so the read-only builtin package repo always
@@ -364,6 +371,25 @@ RUN chmod +x /usr/local/bin/remote-endpoint-entrypoint.sh \
 ENV HOME=/home/remote SHELL=/bin/bash
 ENTRYPOINT ["/usr/local/bin/remote-endpoint-entrypoint.sh"]
 CMD ["aciddog-remote-control", "endpoint", "connect"]
+
+# ---- self-update sidecar ----
+# `aciddog-updater`: the only thing in the stack that holds the HOST docker
+# socket. It is a separate image on purpose — the component that recreates the
+# aciddog container cannot live inside it, and keeping it this small is what
+# lets it never need a lockstep update. Nothing but a static binary, the docker
+# CLI and the compose plugin; no shell verb is exposed over its socket, so the
+# shell alpine ships is for `docker exec` debugging only.
+FROM alpine:3.21 AS updater
+RUN apk add --no-cache docker-cli docker-cli-compose ca-certificates
+COPY --from=bridge \
+      /work/aciddog/target/x86_64-unknown-linux-musl/release/aciddog-updater \
+      /usr/local/bin/aciddog-updater
+RUN aciddog-updater --version
+# The socket and admin token are chowned to this uid so only the account the
+# bridge runs as can drive the updater from the main container.
+ENV ACIDDOG_UPDATER_SOCKET_UID=1000 ACIDDOG_UPDATER_SOCKET_GID=1000
+ENTRYPOINT ["/usr/local/bin/aciddog-updater"]
+CMD ["daemon"]
 
 # Keep an un-targeted `docker build` producing the main web image.
 FROM runtime AS final

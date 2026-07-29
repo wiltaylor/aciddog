@@ -56,6 +56,14 @@ services:
       - overseer-home:/home/overseer
       # Docker images/containers for DOCKER_MODE=dind (unused when off).
       - docker-data:/var/lib/docker
+      # Self-update control socket, shared with the aciddog-updater sidecar.
+      # NOTE what is deliberately NOT here: /var/run/docker.sock. Agents in
+      # this container run with --dangerously-skip-permissions and the host
+      # socket is root-equivalent on the host, so the updater holds it instead
+      # and exposes five narrow verbs over this socket. An assertion in the
+      # bridge test suite keeps it that way
+      # (`selfupdate::updater::tests::the_deploy_compose_never_mounts_the_host_docker_socket`).
+      - updater-sock:/run/aciddog-updater
     # DOCKER_MODE=dind (default) runs a full docker daemon inside. sysbox/dood
     # need compose-level edits — see the dev compose in the repo.
     privileged: true
@@ -80,6 +88,42 @@ services:
       retries: 3
       start_period: 30s
 
+  # Self-update sidecar: the only service holding the host docker socket.
+  # It recreates `aciddog-web` onto a new image (see aciddog-updater/), which
+  # is why it must live outside the container it replaces — and why it is kept
+  # deliberately tiny and pinned INDEPENDENTLY of the main image, so it never
+  # needs a lockstep update with the thing it updates.
+  aciddog-updater:
+    image: ${ACIDDOG_UPDATER_IMAGE:-ghcr.io/wiltaylor/aciddog-updater}:${ACIDDOG_UPDATER_IMAGE_TAG:-latest}
+    container_name: aciddog-deploy-updater
+    command: ["daemon"]
+    environment:
+      # Repositories it will ever run. This is the security boundary: a
+      # component that runs an arbitrary image as root on the host IS root on
+      # the host, and the unix socket alone does not close that.
+      ACIDDOG_UPDATER_ALLOW_REPOS: ${ACIDDOG_UPDATER_ALLOW_REPOS:-ghcr.io/wiltaylor/aciddog-web}
+      # Seconds the swapped-in bridge has to self-verify and confirm before
+      # the previous pin is restored unattended.
+      ACIDDOG_UPDATER_CONFIRM_SECS: ${ACIDDOG_UPDATER_CONFIRM_SECS:-300}
+      ACIDDOG_UPDATER_SERVICE: aciddog-web
+      ACIDDOG_UPDATER_DEPLOY_DIR: /deploy
+    volumes:
+      # The host docker socket — here and nowhere else in this file.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # The install dir (compose file + .env). An ABSOLUTE host path: compose
+      # inside this container resolves relative bind paths against /deploy,
+      # which does not exist on the host. `deploy.py` keeps this var correct
+      # in the .env on every install/up/upgrade.
+      - ${ACIDDOG_DEPLOY_DIR:?run `just deploy-up` (or `just up` in the install dir) — it writes ACIDDOG_DEPLOY_DIR into .env}:/deploy
+      - updater-sock:/run/aciddog-updater
+      # Pending-swap deadline and staged candidate. On its own volume so an
+      # updater restart inside the confirmation window still reverts an
+      # unconfirmed swap.
+      - updater-state:/var/lib/aciddog-updater
+    restart: unless-stopped
+
 volumes:
   overseer-home:
   docker-data:
+  updater-sock:
+  updater-state:
