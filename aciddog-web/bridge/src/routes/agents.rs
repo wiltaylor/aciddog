@@ -1099,6 +1099,12 @@ pub(crate) async fn spawn_agent_definition(
         cmd.env("ACIDDOG_MEMORY_TOKEN", token)
             .env("ACIDDOG_MEMORY_SOCKET", &state.cfg.memory_sock);
     }
+    // The workspace's repo credentials, so the agent's own `git fetch/pull/
+    // push` authenticate (the bridge's clone/fetch already do). Built from
+    // the cached repo blocks; a repo with no credential contributes nothing.
+    for (k, v) in state.sessions.workspace_git_env(workspace_id) {
+        cmd.env(k, v);
+    }
     let remote_token = crate::remote_control::issue(
         &state.cfg,
         workspace_id,

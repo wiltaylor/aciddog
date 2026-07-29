@@ -238,6 +238,10 @@ pub struct Sessions {
     aciddog_run_bin: String,
     /// Program spawned for subscription-login panes (`aciddog-subman`).
     subman_bin: String,
+    /// The git credential store (`Config::gitcred_dir`), read when a pane is
+    /// spawned to hand the workspace's repo credentials to the session's own
+    /// git commands.
+    gitcred_dir: PathBuf,
     /// Self-handle for spawning per-agent-pane monitor tasks from `&self`.
     self_ref: Weak<Sessions>,
     bus: EventBus,
@@ -253,6 +257,7 @@ impl Sessions {
     /// Returns the store plus the receiver the pane-exit reaper task drains.
     /// Session events are published on the forge [`EventBus`], fanned out to
     /// browsers over `/api/events` (SSE) and `/api/ws` (WebSocket).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         shell: String,
         scrollback: usize,
@@ -260,6 +265,7 @@ impl Sessions {
         fs_root: PathBuf,
         aciddog_run_bin: String,
         subman_bin: String,
+        gitcred_dir: PathBuf,
         bus: EventBus,
     ) -> (Arc<Sessions>, mpsc::UnboundedReceiver<String>) {
         Self::build(
@@ -269,6 +275,7 @@ impl Sessions {
             fs_root,
             aciddog_run_bin,
             subman_bin,
+            gitcred_dir,
             bus,
             None,
             false,
@@ -283,6 +290,7 @@ impl Sessions {
         fs_root: PathBuf,
         aciddog_run_bin: String,
         subman_bin: String,
+        gitcred_dir: PathBuf,
         bus: EventBus,
         workspace_base: PathBuf,
         desktop_enabled: bool,
@@ -294,6 +302,7 @@ impl Sessions {
             fs_root,
             aciddog_run_bin,
             subman_bin,
+            gitcred_dir,
             bus,
             Some(workspace_base),
             desktop_enabled,
@@ -308,6 +317,7 @@ impl Sessions {
         fs_root: PathBuf,
         aciddog_run_bin: String,
         subman_bin: String,
+        gitcred_dir: PathBuf,
         bus: EventBus,
         workspace_base: Option<PathBuf>,
         desktop_enabled: bool,
@@ -323,6 +333,7 @@ impl Sessions {
                 fs_root,
                 aciddog_run_bin,
                 subman_bin,
+                gitcred_dir,
                 self_ref: self_ref.clone(),
                 bus,
                 exit_tx,
@@ -599,6 +610,22 @@ impl Sessions {
             .iter()
             .find(|w| w.id == id)
             .map(|w| PathBuf::from(&w.root))
+    }
+
+    /// Git credential env for a process spawned into this workspace, built
+    /// from the repo blocks already cached on the snapshot. Every spawn path
+    /// (terminal panes, agent panes, headless agents) injects it so the git
+    /// commands the session runs *itself* authenticate the same way the
+    /// bridge's own clone/fetch do. Unknown workspace = no env.
+    pub fn workspace_git_env(&self, workspace_id: &str) -> Vec<(String, String)> {
+        let repos = {
+            let s = self.state.lock().unwrap();
+            match s.workspaces.iter().find(|w| w.id == workspace_id) {
+                Some(ws) => ws.repos.clone(),
+                None => return Vec::new(),
+            }
+        };
+        crate::gitrepo::workspace_cred_env(&self.gitcred_dir, &repos)
     }
 
     /// Re-read the workspace's repo definitions from workspace.wcl into the
@@ -992,6 +1019,10 @@ impl Sessions {
                 .as_ref()
                 .and_then(|_| self.workspace_root(&pane.workspace_id))
                 .map(|root| root.join(".aciddog/chat-logs"));
+            // Agent panes and plain terminals alike: a human in a workspace
+            // terminal hits the same "could not read Username" wall an agent
+            // does, and both come through here.
+            let git_env = self.workspace_git_env(&pane.workspace_id);
             match PtySession::spawn(
                 pane.id.clone(),
                 &pane.workspace_id,
@@ -1000,6 +1031,7 @@ impl Sessions {
                 &args,
                 &cwd,
                 chat_log_dir.as_deref(),
+                &git_env,
                 self.scrollback,
                 self.exit_tx.clone(),
             ) {
@@ -1553,6 +1585,10 @@ mod tests {
     use super::*;
 
     fn make() -> Arc<Sessions> {
+        make_with_gitcred(PathBuf::from("/nonexistent-gitcred"))
+    }
+
+    fn make_with_gitcred(gitcred_dir: PathBuf) -> Arc<Sessions> {
         let (sessions, _exit_rx) = Sessions::new(
             "/bin/sh".into(),
             4096,
@@ -1560,6 +1596,7 @@ mod tests {
             PathBuf::from("/"),
             "aciddog-run".into(),
             "aciddog-subman".into(),
+            gitcred_dir,
             EventBus::new(),
         );
         sessions
@@ -1604,6 +1641,7 @@ mod tests {
                 temp.path().to_path_buf(),
                 "aciddog-run".into(),
                 "aciddog-subman".into(),
+                temp.path().join("gitcred"),
                 EventBus::new(),
                 base.clone(),
                 false,
@@ -1993,6 +2031,7 @@ mod tests {
             PathBuf::from("/tmp"),
             "aciddog-run".into(),
             "aciddog-subman".into(),
+            PathBuf::from("/nonexistent-gitcred"),
             EventBus::new(),
         );
         assert!(matches!(
@@ -2128,6 +2167,105 @@ mod tests {
         assert_eq!(s.attached_agent_pane(&ws, 4242).unwrap().id, pane_id);
         assert!(s.attached_agent_pane(&ws, 9).is_none());
         assert!(s.attached_agent_pane("another-workspace", 4242).is_none());
+    }
+
+    /// A github-token credential in a gitcred store, written directly (the
+    /// store's own writer is private to gitcred).
+    fn write_gh_cred(base: &Path, name: &str, secret: &str) {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("meta.json"),
+            serde_json::json!({
+                "version": 1, "name": name, "kind": "github_token",
+                "username": null, "label": null, "created_at": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("secret"), secret).unwrap();
+    }
+
+    /// A workspace whose single repo names a stored credential, plus the
+    /// tempdir keeping the store alive.
+    fn workspace_with_credentialed_repo(
+        secret: &str,
+    ) -> (tempfile::TempDir, Arc<Sessions>, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let gitcred = temp.path().join("gitcred");
+        write_gh_cred(&gitcred, "gh", secret);
+        let s = make_with_gitcred(gitcred);
+        s.register_workspace(
+            "ws-git".into(),
+            "git".into(),
+            temp.path().to_path_buf(),
+            vec![crate::workspace_store::RepoDef {
+                name: "core".into(),
+                url: "https://github.com/you/core.git".into(),
+                credential: Some("gh".into()),
+            }],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        let pane = s.snapshot().panes[0].id.clone();
+        (temp, s, pane)
+    }
+
+    #[test]
+    fn workspace_git_env_is_built_from_the_cached_repo_blocks() {
+        let (_temp, s, _pane) = workspace_with_credentialed_repo("tok-123");
+        let env = s.workspace_git_env("ws-git");
+        let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+        assert_eq!(get("GIT_CONFIG_COUNT").unwrap(), "2");
+        assert_eq!(
+            get("GIT_CONFIG_KEY_0").unwrap(),
+            "credential.https://github.com/you/core.git.helper"
+        );
+        assert_eq!(get("ACIDDOG_WS_GIT_USER_0").unwrap(), "x-access-token");
+        assert_eq!(get("ACIDDOG_WS_GIT_PASS_0").unwrap(), "tok-123");
+        // An unknown workspace injects nothing rather than failing a spawn.
+        assert!(s.workspace_git_env("no-such-workspace").is_empty());
+        // A workspace with no repos at all keeps ambient auth.
+        let plain = make();
+        let ws = plain.create_workspace(None, None).unwrap();
+        assert!(plain.workspace_git_env(&ws).is_empty());
+    }
+
+    /// The end of the pane path: the credential env really does reach the
+    /// process on the other side of the PTY (agent panes and plain terminals
+    /// share this spawn).
+    #[tokio::test]
+    async fn terminal_panes_spawn_with_the_workspace_git_credentials() {
+        let (_temp, s, pane_id) = workspace_with_credentialed_repo("tok-secret");
+        let pty = s.pty(&pane_id).expect("seeded terminal");
+        let (_snap, mut rx, client) = pty.attach();
+        // The marker is assembled from a variable so the PTY's echo of the
+        // command line can't be mistaken for the shell's answer.
+        pty.write_input(
+            b"m=gitenv; printf '%s count=[%s] user=[%s] pass=[%s]\\n' \"$m\" \"$GIT_CONFIG_COUNT\" \"$ACIDDOG_WS_GIT_USER_0\" \"${ACIDDOG_WS_GIT_PASS_0:+set}\"; exit\n",
+        )
+        .unwrap();
+
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !String::from_utf8_lossy(&seen).contains("gitenv count=") {
+            match tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out waiting for the shell's env")
+            {
+                Ok(b) => seen.extend_from_slice(&b),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        let out = String::from_utf8_lossy(&seen);
+        assert!(out.contains("count=[2]"), "{out}");
+        assert!(out.contains("user=[x-access-token]"), "{out}");
+        assert!(out.contains("pass=[set]"), "{out}");
+        pty.detach(client);
     }
 
     #[test]

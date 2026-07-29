@@ -371,6 +371,7 @@ mod tests {
                 &[],
                 std::path::Path::new("/"),
                 None,
+                &[],
                 1024,
                 exit_tx,
             )

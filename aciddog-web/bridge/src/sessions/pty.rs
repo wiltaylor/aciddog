@@ -77,6 +77,10 @@ impl PtySession {
     /// display) — agent panes exec the harness directly, so DISPLAY must be
     /// set here; for shells the container bashrc re-exports the same value
     /// via `webui display` (which also ensures the desktop is up).
+    /// `extra_env` carries workspace-scoped pairs the caller built — today
+    /// the git credential env for the workspace's repos
+    /// (`Sessions::workspace_git_env`), so the session's own git commands
+    /// authenticate.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         pane_id: String,
@@ -86,6 +90,7 @@ impl PtySession {
         args: &[String],
         cwd: &Path,
         chat_log_dir: Option<&Path>,
+        extra_env: &[(String, String)],
         scrollback: usize,
         exit_tx: mpsc::UnboundedSender<String>,
     ) -> anyhow::Result<PtySession> {
@@ -106,6 +111,9 @@ impl PtySession {
         }
         if let Some(dir) = chat_log_dir {
             cmd.env("ACIDDOG_CHAT_LOG_DIR", dir);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
         // Harness CLIs install into ~/.local/bin (the persistent volume), but
         // the bridge's own PATH under supervisord is the minimal system one.
@@ -283,6 +291,7 @@ mod tests {
             &[],
             Path::new("/"),
             None,
+            &[],
             64 * 1024,
             exit_tx,
         )
@@ -330,6 +339,7 @@ mod tests {
             &[],
             Path::new("/"),
             None,
+            &[],
             64 * 1024,
             exit_tx,
         )

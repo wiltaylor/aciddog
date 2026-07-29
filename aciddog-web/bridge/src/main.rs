@@ -89,6 +89,7 @@ async fn main() -> Result<()> {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "aciddog-subman".into()),
+        cfg.gitcred_dir.clone(),
         bus.clone(),
         cfg.workspaces_dir.clone(),
         cfg.feature_desktop,

@@ -247,6 +247,75 @@ pub fn ensure_askpass(base: &Path) -> Result<PathBuf, GitCredError> {
     Ok(path)
 }
 
+/// Per-URL, command-scope git credential config as child-process env: for
+/// each `(url, credential name)` pair a `credential.<url>.helper` entry (an
+/// empty value first, so an ambient helper can't shadow the assigned one for
+/// that URL) whose inline helper echoes a username/password read from indexed
+/// env vars — the secret itself never enters the config value, argv or a log
+/// line. `var_prefix` names those vars (`<prefix>_USER_{i}` /
+/// `<prefix>_PASS_{i}`); every consumer needs its own, because the
+/// `GIT_CONFIG_COUNT` indices are a single global slot per process and two
+/// independently-built sets must never be merged into one child.
+///
+/// Only https URLs take part (ssh authenticates through `GIT_SSH_COMMAND`,
+/// which is not per-URL, and local paths need nothing). Unusable credentials
+/// are skipped with a warning rather than failing the caller, and an empty
+/// result carries no stray `GIT_CONFIG_COUNT`.
+pub fn git_config_env(
+    base: &Path,
+    pairs: &[(String, String)],
+    var_prefix: &str,
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut configs: Vec<(String, String)> = Vec::new();
+    for (i, (url, cred_name)) in pairs.iter().enumerate() {
+        if !url.starts_with("https://") {
+            continue; // local-path and ssh remotes need no per-URL helper
+        }
+        let cred = match load(base, cred_name) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(url = %url, credential = %cred_name, "git credential unusable: {e:?}");
+                continue;
+            }
+        };
+        let username = match cred.kind {
+            CredKind::GithubToken => "x-access-token".to_string(),
+            CredKind::UserPass => cred.username.clone().unwrap_or_default(),
+            CredKind::SshKey => {
+                tracing::warn!(url = %url, credential = %cred_name, "ssh keys don't apply to https remotes; skipping");
+                continue;
+            }
+        };
+        let secret = match cred.secret() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(credential = %cred_name, "git credential secret unreadable: {e:?}");
+                continue;
+            }
+        };
+        let user_var = format!("{var_prefix}_USER_{i}");
+        let pass_var = format!("{var_prefix}_PASS_{i}");
+        env.push((user_var.clone(), username));
+        env.push((pass_var.clone(), secret));
+        let key = format!("credential.{url}.helper");
+        configs.push((key.clone(), String::new())); // reset helpers for this URL
+        configs.push((
+            key,
+            format!("!f() {{ echo \"username=${{{user_var}}}\"; echo \"password=${{{pass_var}}}\"; }}; f"),
+        ));
+    }
+    if configs.is_empty() {
+        return Vec::new();
+    }
+    env.push(("GIT_CONFIG_COUNT".into(), configs.len().to_string()));
+    for (i, (k, v)) in configs.into_iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{i}"), k));
+        env.push((format!("GIT_CONFIG_VALUE_{i}"), v));
+    }
+    env
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -435,6 +504,76 @@ mod tests {
         assert_eq!(mode(&askpass), 0o700);
         // Idempotent.
         assert_eq!(ensure_askpass(&base).unwrap(), askpass);
+    }
+
+    #[test]
+    fn git_config_env_builds_per_url_helpers_under_the_given_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("store");
+        save(&base, meta("gh", CredKind::GithubToken, None), "tok-123\n").unwrap();
+        save(&base, meta("up", CredKind::UserPass, Some("alice")), "pw").unwrap();
+        save(&base, meta("key", CredKind::SshKey, None), "PEMDATA").unwrap();
+        let env = git_config_env(
+            &base,
+            &[
+                ("https://github.com/you/core".into(), "gh".into()),
+                ("https://git.example.com/x".into(), "up".into()),
+                ("/local/path".into(), "gh".into()), // not https: skipped
+                ("https://gone.example".into(), "nope".into()), // dangling: skipped
+                ("https://ssh.example/x".into(), "key".into()), // ssh kind: skipped
+            ],
+            "ACIDDOG_TEST_GIT",
+        );
+        let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+
+        // Two usable pairs -> 4 config entries (reset + helper each), and the
+        // GIT_CONFIG_* indices are contiguous even though pairs were skipped.
+        assert_eq!(get("GIT_CONFIG_COUNT").unwrap(), "4");
+        for i in 0..4 {
+            assert!(get(&format!("GIT_CONFIG_KEY_{i}")).is_some());
+            assert!(get(&format!("GIT_CONFIG_VALUE_{i}")).is_some());
+        }
+        assert!(get("GIT_CONFIG_KEY_4").is_none());
+        // The empty-value reset comes first for each URL, so an ambient
+        // helper can't shadow the assigned one.
+        assert_eq!(
+            get("GIT_CONFIG_KEY_0").unwrap(),
+            "credential.https://github.com/you/core.helper"
+        );
+        assert_eq!(get("GIT_CONFIG_VALUE_0").unwrap(), "");
+        assert_eq!(
+            get("GIT_CONFIG_KEY_1").unwrap(),
+            "credential.https://github.com/you/core.helper"
+        );
+        assert!(get("GIT_CONFIG_VALUE_1")
+            .unwrap()
+            .contains("ACIDDOG_TEST_GIT_PASS_0"));
+        assert_eq!(
+            get("GIT_CONFIG_KEY_2").unwrap(),
+            "credential.https://git.example.com/x.helper"
+        );
+        assert_eq!(get("GIT_CONFIG_VALUE_2").unwrap(), "");
+
+        // Kind decides the username; the secret rides in its own var, with
+        // the trailing newline of a pasted token trimmed.
+        assert_eq!(get("ACIDDOG_TEST_GIT_USER_0").unwrap(), "x-access-token");
+        assert_eq!(get("ACIDDOG_TEST_GIT_PASS_0").unwrap(), "tok-123");
+        assert_eq!(get("ACIDDOG_TEST_GIT_USER_1").unwrap(), "alice");
+        assert_eq!(get("ACIDDOG_TEST_GIT_PASS_1").unwrap(), "pw");
+        // Skipped pairs contribute nothing at all.
+        assert!(get("ACIDDOG_TEST_GIT_USER_2").is_none());
+        assert!(get("ACIDDOG_TEST_GIT_USER_3").is_none());
+        assert!(get("ACIDDOG_TEST_GIT_USER_4").is_none());
+
+        // No secret under any key but the intended one.
+        assert!(env
+            .iter()
+            .all(|(k, v)| k.starts_with("ACIDDOG_TEST_GIT_") || !v.contains("tok-123")));
+
+        // Nothing usable -> empty env (no stray GIT_CONFIG_COUNT, which would
+        // otherwise collide with another builder's set in the same process).
+        assert!(git_config_env(&base, &[("/x".into(), "gh".into())], "P").is_empty());
+        assert!(git_config_env(&base, &[], "P").is_empty());
     }
 
     #[test]

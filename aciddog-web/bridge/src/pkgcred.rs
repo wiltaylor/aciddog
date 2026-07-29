@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::gitcred::{self, CredKind};
+use crate::gitcred;
 use crate::pkg::PkgError;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -95,6 +95,12 @@ pub fn unassign(gitcred_dir: &Path, name: &str) -> Result<(), PkgError> {
     save_assignments(gitcred_dir, &a)
 }
 
+/// The env var prefix the pkg helpers read their username/password from.
+/// Distinct from every other consumer of `gitcred::git_config_env` — the
+/// `GIT_CONFIG_COUNT` indices are process-global, so two sets must never
+/// meet in one child.
+const VAR_PREFIX: &str = "ACIDDOG_PKG_GIT";
+
 /// Env pairs that give the pkg CLI's git children per-URL credentials for
 /// every assigned repo: command-scope `credential.<url>.helper` entries (an
 /// empty value first, so ambient helpers can't shadow the assigned one for
@@ -102,54 +108,7 @@ pub fn unassign(gitcred_dir: &Path, name: &str) -> Result<(), PkgError> {
 /// Unassigned repos keep ambient behaviour. Dangling credentials are skipped
 /// with a warning rather than failing the whole operation.
 pub fn git_env(gitcred_dir: &Path, pairs: &[(String, String)]) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = Vec::new();
-    let mut configs: Vec<(String, String)> = Vec::new();
-    for (i, (url, cred_name)) in pairs.iter().enumerate() {
-        if !url.starts_with("https://") {
-            continue; // local-path repos need no credentials
-        }
-        let cred = match gitcred::load(gitcred_dir, cred_name) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(url = %url, credential = %cred_name, "pkg repo credential unusable: {e:?}");
-                continue;
-            }
-        };
-        let username = match cred.kind {
-            CredKind::GithubToken => "x-access-token".to_string(),
-            CredKind::UserPass => cred.username.clone().unwrap_or_default(),
-            CredKind::SshKey => {
-                tracing::warn!(url = %url, credential = %cred_name, "ssh keys don't apply to https package repos; skipping");
-                continue;
-            }
-        };
-        let secret = match cred.secret() {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(credential = %cred_name, "pkg repo credential secret unreadable: {e:?}");
-                continue;
-            }
-        };
-        let user_var = format!("ACIDDOG_PKG_GIT_USER_{i}");
-        let pass_var = format!("ACIDDOG_PKG_GIT_PASS_{i}");
-        env.push((user_var.clone(), username));
-        env.push((pass_var.clone(), secret));
-        let key = format!("credential.{url}.helper");
-        configs.push((key.clone(), String::new())); // reset helpers for this URL
-        configs.push((
-            key,
-            format!("!f() {{ echo \"username=${{{user_var}}}\"; echo \"password=${{{pass_var}}}\"; }}; f"),
-        ));
-    }
-    if configs.is_empty() {
-        return Vec::new();
-    }
-    env.push(("GIT_CONFIG_COUNT".into(), configs.len().to_string()));
-    for (i, (k, v)) in configs.into_iter().enumerate() {
-        env.push((format!("GIT_CONFIG_KEY_{i}"), k));
-        env.push((format!("GIT_CONFIG_VALUE_{i}"), v));
-    }
-    env
+    gitcred::git_config_env(gitcred_dir, pairs, VAR_PREFIX)
 }
 
 /// The env for a normal pkg invocation: every assigned repo's credential.

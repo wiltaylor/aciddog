@@ -346,6 +346,22 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   <store path>` or `GIT_ASKPASS`+`ACIDDOG_GIT_{USERNAME,PASSWORD}` with
   `-c credential.helper=`; no credential = ambient agent/helpers;
   `GIT_TERMINAL_PROMPT=0` everywhere; secrets never in argv/URLs/WCL/logs.
+  **The sessions get them too**: `gitrepo::workspace_cred_env` turns the
+  workspace's repo blocks into env injected by *both* spawn paths —
+  `spawn_agent_definition` (headless agents) and `PtySession::spawn` via
+  `Sessions::open_pane` (agent panes and plain terminals, from the cached
+  `Workspace.repos` plus `Sessions.gitcred_dir`) — so the `git fetch/pull/
+  push` an agent or a human runs *inside* a session authenticates like the
+  bridge's own clone does. Shape: per-URL `credential.<url>.helper` command
+  config as `GIT_CONFIG_COUNT`/`_KEY_n`/`_VALUE_n` (the shared builder is
+  `gitcred::git_config_env`, also behind `pkgcred::git_env` — each caller
+  passes its own var prefix, `ACIDDOG_WS_GIT_*` here, because
+  `GIT_CONFIG_COUNT` is one global slot per process and two sets must never
+  meet in one child), or `GIT_SSH_COMMAND` for ssh keys — which, being
+  process-global, only fits one key per workspace (first wins + a warning;
+  t-729b4e7e1ebf tracks the general fix). Credentials are fixed at spawn: a
+  rotated credential reaches a session on its next spawn. Repos an agent
+  clones itself, and repos with no `credential`, keep ambient auth.
   Branch review diffs live in files.rs: `/api/git/branch_status` +
   `/api/git/branch_diff` (working tree vs merge-base with the default branch,
   untracked included). Headless agent spawns take `repo`/`worktree`/

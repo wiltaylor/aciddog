@@ -187,6 +187,77 @@ pub fn cred_env(
     Ok(Some(env))
 }
 
+/// The env var prefix workspace-repo helpers read their username/password
+/// from. Deliberately distinct from `pkgcred`'s: both build a
+/// `GIT_CONFIG_COUNT` set, and that counter is a single global slot per
+/// process, so the two must never be merged into one child.
+const WORKSPACE_VAR_PREFIX: &str = "ACIDDOG_WS_GIT";
+
+/// Credential env for a process spawned *into* a workspace — an agent
+/// session or a terminal pane — so the git commands it runs itself (fetch,
+/// pull, push) authenticate with the credentials its `repo` blocks name.
+/// The bridge's own git children take the argv-capable [`cred_env`] path
+/// instead; this one has to survive being inherited by an arbitrary shell,
+/// so everything rides in env.
+///
+/// https repos get a per-URL `credential.<url>.helper` each, so several
+/// repos with different credentials coexist. Repos with no `credential` keep
+/// ambient behaviour, and an unusable credential is warned about, never
+/// fatal: an agent that starts without credentials beats an agent that does
+/// not start.
+///
+/// Known limitation: `GIT_SSH_COMMAND` is process-global and cannot be
+/// scoped per URL, so a workspace declaring two or more repos on *different*
+/// ssh keys only gets the first (the rest are warned about). t-729b4e7e1ebf
+/// tracks the general fix (a generated per-workspace ssh_config).
+pub fn workspace_cred_env(gitcred_dir: &Path, repos: &[RepoDef]) -> Vec<(String, String)> {
+    let mut https: Vec<(String, String)> = Vec::new();
+    let mut ssh: Option<(String, String)> = None; // (key path, GIT_SSH_COMMAND)
+    for repo in repos {
+        let Some(cred_name) = repo.credential.as_deref() else {
+            continue; // no credential = ambient auth, exactly as before
+        };
+        let cred = match gitcred::load(gitcred_dir, cred_name) {
+            Ok(cred) => cred,
+            Err(e) => {
+                tracing::warn!(repo = %repo.name, credential = %cred_name, "workspace repo credential unusable: {e:?}");
+                continue;
+            }
+        };
+        match cred.kind {
+            // The https kinds are resolved (and re-loaded) by the shared
+            // builder, which owns the indexing.
+            CredKind::UserPass | CredKind::GithubToken => {
+                https.push((repo.url.clone(), cred_name.to_string()))
+            }
+            CredKind::SshKey => {
+                let key = cred.secret_path.display().to_string();
+                if key.contains('\'') {
+                    tracing::warn!(repo = %repo.name, credential = %cred_name, "credential path contains a quote; skipping");
+                    continue;
+                }
+                match &ssh {
+                    Some((first, _)) if *first != key => {
+                        tracing::warn!(repo = %repo.name, credential = %cred_name, "GIT_SSH_COMMAND is process-global; keeping the first ssh key and ignoring this one");
+                    }
+                    Some(_) => {} // same key, nothing to add
+                    None => {
+                        let command = format!(
+                            "ssh -i '{key}' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+                        );
+                        ssh = Some((key, command));
+                    }
+                }
+            }
+        }
+    }
+    let mut env = gitcred::git_config_env(gitcred_dir, &https, WORKSPACE_VAR_PREFIX);
+    if let Some((_, command)) = ssh {
+        env.push(("GIT_SSH_COMMAND".into(), command));
+    }
+    env
+}
+
 /// Run `git -C <dir> …` with the credential env layered over a hermetic
 /// baseline. Returns the raw Output; callers decide what failure means.
 async fn git_repo(
@@ -989,6 +1060,145 @@ pub(crate) async fn resolve_ticket_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A credential in the store, written directly (the store's own writer is
+    /// private to gitcred).
+    fn write_cred(base: &Path, name: &str, kind: &str, username: Option<&str>, secret: &str) {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("meta.json"),
+            serde_json::json!({
+                "version": 1, "name": name, "kind": kind,
+                "username": username, "label": null, "created_at": 1234,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("secret"), secret).unwrap();
+    }
+
+    fn repo(name: &str, url: &str, credential: Option<&str>) -> RepoDef {
+        RepoDef {
+            name: name.into(),
+            url: url.into(),
+            credential: credential.map(String::from),
+        }
+    }
+
+    fn get(env: &[(String, String)], key: &str) -> Option<String> {
+        env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn workspace_cred_env_covers_every_https_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cred(tmp.path(), "gh", "github_token", None, "tok-123\n");
+        write_cred(tmp.path(), "up", "user_pass", Some("alice"), "pw-456");
+        let env = workspace_cred_env(
+            tmp.path(),
+            &[
+                repo("core", "https://github.com/you/core.git", Some("gh")),
+                repo("extra", "https://git.example.com/extra.git", Some("up")),
+                repo("plain", "https://github.com/you/plain.git", None),
+            ],
+        );
+        // Two credentialed repos -> two per-URL helpers (reset + helper each).
+        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "4");
+        assert_eq!(
+            get(&env, "GIT_CONFIG_KEY_0").unwrap(),
+            "credential.https://github.com/you/core.git.helper"
+        );
+        assert_eq!(
+            get(&env, "GIT_CONFIG_KEY_2").unwrap(),
+            "credential.https://git.example.com/extra.git.helper"
+        );
+        assert_eq!(get(&env, "ACIDDOG_WS_GIT_USER_0").unwrap(), "x-access-token");
+        assert_eq!(get(&env, "ACIDDOG_WS_GIT_PASS_0").unwrap(), "tok-123");
+        assert_eq!(get(&env, "ACIDDOG_WS_GIT_USER_1").unwrap(), "alice");
+        assert_eq!(get(&env, "ACIDDOG_WS_GIT_PASS_1").unwrap(), "pw-456");
+        // The credential-less repo contributes nothing — no third helper and
+        // no key naming it.
+        assert!(get(&env, "GIT_CONFIG_KEY_4").is_none());
+        assert!(env.iter().all(|(_, v)| !v.contains("plain")));
+        // Secrets appear only under their own vars, never in a config value.
+        assert!(env.iter().all(|(k, v)| k.starts_with("ACIDDOG_WS_GIT_")
+            || (!v.contains("tok-123") && !v.contains("pw-456"))));
+        // No credentials at all -> nothing injected, ambient auth as before.
+        assert!(
+            workspace_cred_env(tmp.path(), &[repo("plain", "https://x.example/p", None)]).is_empty()
+        );
+    }
+
+    #[test]
+    fn workspace_cred_env_uses_ssh_command_for_key_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cred(tmp.path(), "key", "ssh_key", None, "PEMDATA\n");
+        let env = workspace_cred_env(
+            tmp.path(),
+            &[repo("core", "ssh://git@github.com/you/core.git", Some("key"))],
+        );
+        let cmd = get(&env, "GIT_SSH_COMMAND").unwrap();
+        assert!(cmd.contains(&format!("-i '{}'", tmp.path().join("key/secret").display())));
+        assert!(cmd.contains("IdentitiesOnly=yes"));
+        assert!(cmd.contains("BatchMode=yes"));
+        assert!(cmd.contains("StrictHostKeyChecking=accept-new"));
+        // ssh authenticates through the command, not per-URL git config.
+        assert!(get(&env, "GIT_CONFIG_COUNT").is_none());
+        // The key is used from its 0600 store path — never copied into env.
+        assert!(env.iter().all(|(_, v)| !v.contains("PEMDATA")));
+    }
+
+    #[test]
+    fn workspace_cred_env_keeps_the_first_of_two_ssh_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cred(tmp.path(), "key-a", "ssh_key", None, "A\n");
+        write_cred(tmp.path(), "key-b", "ssh_key", None, "B\n");
+        let env = workspace_cred_env(
+            tmp.path(),
+            &[
+                repo("first", "ssh://git@example.com/a.git", Some("key-a")),
+                repo("second", "ssh://git@example.com/b.git", Some("key-b")),
+                // The same key twice is not a conflict.
+                repo("third", "ssh://git@example.com/c.git", Some("key-a")),
+            ],
+        );
+        // GIT_SSH_COMMAND is process-global: exactly one, and it's the first.
+        assert_eq!(
+            env.iter().filter(|(k, _)| k == "GIT_SSH_COMMAND").count(),
+            1
+        );
+        let cmd = get(&env, "GIT_SSH_COMMAND").unwrap();
+        assert!(cmd.contains("key-a/secret"));
+        assert!(!cmd.contains("key-b/secret"));
+    }
+
+    #[test]
+    fn workspace_cred_env_survives_a_missing_credential() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_cred(tmp.path(), "gh", "github_token", None, "tok");
+        // A repo naming a credential that isn't in the store must not stop
+        // the others — an agent with partial credentials still starts.
+        let env = workspace_cred_env(
+            tmp.path(),
+            &[
+                repo("gone", "https://example.com/gone.git", Some("missing")),
+                repo("core", "https://github.com/you/core.git", Some("gh")),
+            ],
+        );
+        assert_eq!(get(&env, "GIT_CONFIG_COUNT").unwrap(), "2");
+        assert_eq!(
+            get(&env, "GIT_CONFIG_KEY_0").unwrap(),
+            "credential.https://github.com/you/core.git.helper"
+        );
+        // A credential whose secret file was removed is skipped the same way.
+        std::fs::remove_file(tmp.path().join("gh/secret")).unwrap();
+        assert!(workspace_cred_env(
+            tmp.path(),
+            &[repo("core", "https://github.com/you/core.git", Some("gh"))]
+        )
+        .is_empty());
+    }
 
     #[test]
     fn access_failures_classify_as_invalid_input_with_hint() {

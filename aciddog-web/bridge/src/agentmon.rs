@@ -269,6 +269,7 @@ mod tests {
             PathBuf::from("/"),
             "aciddog-run".into(),
             "aciddog-subman".into(),
+            PathBuf::from("/nonexistent-gitcred"),
             EventBus::new(),
         );
         sessions.create_workspace(None, None).unwrap();
