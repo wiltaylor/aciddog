@@ -792,6 +792,48 @@ failure mode is "passed every local gate".
 Tested by `scripts/css-orphan-check.test.sh` (`just aciddog-web
 web-css-check-test`, throwaway fixtures, no network).
 
+## The favicon (`public/`, `scripts/favicon-check.sh`)
+
+The browser-tab icon is `public/favicon.svg` — hand-authored art, a geometric
+dog head knocked out of a rounded-square plate in the accent blue. Two things
+about it are load-bearing:
+
+- **The plate is why there is one asset and no `prefers-color-scheme`
+  variant.** It is what keeps the mark legible on a white tab strip *and* a
+  dark one. Colours are literal sRGB (`#2389E2` = the dark theme's accent,
+  `oklch(0.62 0.16 250)`): favicon rasterisers and OS icon caches do not run
+  the page's CSS, so `oklch()`/`var(--accent)` cannot be used here.
+- **Geometry is snapped to the 16px pixel lattice** (4 user units = 1 device
+  px). 16×16 is the size that actually gates the design — judge any change to
+  the mark by rendering it at 16px and looking, never at the 64px master.
+
+`public/favicon.png` (32×32) and `public/apple-touch-icon.png` (180×180, full
+bleed — iOS applies its own corner mask) are checked-in artefacts, not build
+output. Regenerate with `just aciddog-web web-favicon-render`
+(`scripts/favicon-render.sh`; it drives Playwright's bundled Chromium, since
+this image has no rsvg/ImageMagick/cairosvg and `playwright-cli` looks for a
+Chrome that isn't installed). Deliberately not a build step — nothing in
+`pnpm build` depends on a rasteriser.
+
+`just aciddog-web web-favicon-check` guards three failure modes that all ship
+green, which is why it is a gate and not a code review item:
+
+1. **A missing icon does not 404.** forge-server's SPA fallback answers any
+   unknown non-`/api` path with `index.html`, so a deleted `favicon.svg` is
+   served as 200 `text/html` and the tab silently reverts to the browser's
+   blank-page glyph. Assert content type and bytes, never the status code.
+2. **A malformed SVG does not fail rasterisation.** Chromium renders its XML
+   error page, which screenshots to a valid PNG of exactly the right size — so
+   the check decodes the PNGs and asserts *pixels* (plate colour, white glyph,
+   corner treatment). A double hyphen in an XML comment is illegal and is how
+   this bit us once; keep `--` out of `favicon.svg`.
+3. **`Dockerfile` copies an explicit file allowlist into the `web` stage**, so
+   `COPY aciddog-web/public ./public` has to be there or the production image
+   ships no icons and failure mode 1 takes over inside the container.
+
+Tested by `scripts/favicon-check.test.sh` (`just aciddog-web
+web-favicon-check-test`, throwaway fixtures, no network).
+
 ## Extending the API surface
 
 Add a `Sessions` method (`bridge/src/sessions/mod.rs`) publishing

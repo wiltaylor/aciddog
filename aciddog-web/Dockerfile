@@ -27,6 +27,11 @@ COPY aciddog-web/package.json aciddog-web/pnpm-lock.yaml ./
 RUN pnpm install
 COPY aciddog-web/tsconfig.json aciddog-web/vite.config.ts aciddog-web/index.html ./
 COPY aciddog-web/src ./src
+# Vite copies public/ verbatim into dist/ (the favicons). Without this the
+# image builds a dist/ with no icons and nothing fails: the SPA fallback
+# answers /favicon.svg with index.html, so the request 200s and the tab stays
+# blank.
+COPY aciddog-web/public ./public
 RUN pnpm build               # -> dist/ (embedded into the bridge below)
 
 # ---- build the Rust bridge (forge-server app) ----

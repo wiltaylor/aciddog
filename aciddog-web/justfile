@@ -90,6 +90,25 @@ web-css-check:
 web-css-check-test:
 	@"{{ source_directory() }}/scripts/css-orphan-check.test.sh"
 
+# Fail if the browser-tab icons are missing, malformed or unwired. None of it
+# 404s on its own: the SPA fallback answers a missing /favicon.svg with
+# index.html, so a broken icon set ships green and only the blank tab tells
+# you. See scripts/favicon-check.sh.
+[group('check')]
+web-favicon-check:
+	@"{{ source_directory() }}/scripts/favicon-check.sh"
+
+# Test the favicon check itself (throwaway fixtures, no network)
+[group('check')]
+web-favicon-check-test:
+	@"{{ source_directory() }}/scripts/favicon-check.test.sh"
+
+# Regenerate the checked-in PNG favicons from public/favicon.svg (manual —
+# run it after changing the mark; not part of the build)
+[group('check')]
+web-favicon-render:
+	@"{{ source_directory() }}/scripts/favicon-render.sh"
+
 # Check frontend formatting (prettier)
 [group('check')]
 web-fmt-check:
@@ -127,7 +146,7 @@ bridge-fmt:
 
 # Run all tests
 [group('check')]
-test: web-css-check-test web-test bridge-test
+test: web-css-check-test web-favicon-check-test web-test bridge-test
 
 # Lint everything
 [group('check')]
@@ -139,7 +158,7 @@ fmt: web-fmt bridge-fmt
 
 # Everything CI runs: types, lint, format, tests (both halves)
 [group('check')]
-check: forge-check web-typecheck web-lint web-css-check web-css-check-test web-fmt-check web-test bridge-fmt-check bridge-lint bridge-test
+check: forge-check web-typecheck web-lint web-css-check web-css-check-test web-favicon-check web-favicon-check-test web-fmt-check web-test bridge-fmt-check bridge-lint bridge-test
 
 # --- demo container ---------------------------------------------------------
 
