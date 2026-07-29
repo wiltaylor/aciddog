@@ -111,6 +111,21 @@ pub fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Every `key=value` pair in a raw query string, both sides percent-decoded.
+/// Repeated keys are returned in order rather than collapsed: the API-grant
+/// policy layer has to *see* a duplicate to refuse it, where [`query_param`]
+/// only ever wants the first match.
+pub fn query_pairs(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter_map(|pair| {
+            let (key, value) = pair.split_once('=')?;
+            Some((urldecode(key), urldecode(value)))
+        })
+        .collect()
+}
+
 /// Minimal percent-decoding — JWTs are URL-safe apart from the padding-free
 /// base64 alphabet, but decode `%xx` and `+` defensively anyway.
 fn urldecode(s: &str) -> String {

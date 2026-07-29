@@ -270,7 +270,10 @@ pub(crate) async fn enforce(
         Ok(bytes) => bytes,
         Err(_) => return ApiError::bad_request("request body too large").into_response(),
     };
-    let params = merge_params(parts.uri.query(), &bytes);
+    let params = match merge_params(parts.uri.query(), &bytes) {
+        Ok(params) => params,
+        Err(key) => return ambiguous(parts.uri.path(), &granted, &key).into_response(),
+    };
 
     let resolved = match resolve(&state, carrier, &params, parts.uri.path()).await {
         Ok(resolved) => resolved,
@@ -295,6 +298,16 @@ fn insert_caller(mut parts: axum::http::request::Parts, body: Body, caller: Call
     Request::from_parts(parts, body)
 }
 
+/// A request this layer cannot read unambiguously. Naming the key is safe —
+/// it came from the caller's own request — and tells an honest client exactly
+/// what to drop.
+fn ambiguous(path: &str, granted: &str, key: &str) -> ApiError {
+    ApiError::forbidden(format!(
+        "{path} carries conflicting values for {key:?} in the query string and the body, \
+         so it cannot be checked against this agent's grant (workspace {granted})"
+    ))
+}
+
 /// The 403 body. It names the caller's own workspace and nothing else —
 /// echoing *which* workspace an id belongs to would let a scoped agent probe
 /// the rest of the installation one id at a time.
@@ -304,25 +317,39 @@ fn denied(path: &str, granted: &str) -> ApiError {
     ))
 }
 
-/// Query params plus top-level JSON body fields, body winning on a clash
-/// (handlers read the body for POSTs).
-fn merge_params(query: Option<&str>, body: &Bytes) -> Value {
+/// Every top-level parameter the request carries, from the query string and
+/// the JSON body. `Err(key)` when the two sources disagree about `key`.
+///
+/// Disagreement has to be fatal rather than resolved by a precedence rule.
+/// The bridge's GET handlers read `Query` and ignore the body; its POST
+/// handlers read the body and ignore the query. Picking either side as the
+/// winner therefore leaves the other side free to carry the *real* target
+/// past this layer while a decoy satisfies it — a workspace-scoped
+/// capability could name someone else's workspace in a GET query and hide
+/// its own id in the body. Refusing the ambiguity closes that regardless of
+/// which side any given handler happens to read. No honest caller sends one
+/// parameter twice with two values.
+fn merge_params(query: Option<&str>, body: &Bytes) -> Result<Value, String> {
     let mut map = serde_json::Map::new();
-    if let Some(query) = query {
-        for pair in query.split('&').filter(|p| !p.is_empty()) {
-            if let Some((key, _)) = pair.split_once('=') {
-                if let Some(value) = crate::auth::query_param(query, key) {
-                    map.insert(key.to_string(), Value::String(value));
-                }
-            }
+    let mut put = |key: String, value: Value| match map.get(&key) {
+        // Also catches `?w=a&w=b`: axum's `Query` rejects duplicates with a
+        // 400, but that is the handler's doing, not this layer's, and a route
+        // that parses its query by hand would not.
+        Some(existing) if *existing != value => Err(key),
+        _ => {
+            map.insert(key, value);
+            Ok(())
         }
+    };
+    for (key, value) in query.map(crate::auth::query_pairs).unwrap_or_default() {
+        put(key, Value::String(value))?;
     }
     if let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(body) {
         for (key, value) in fields {
-            map.insert(key, value);
+            put(key, value)?;
         }
     }
-    Value::Object(map)
+    Ok(Value::Object(map))
 }
 
 fn field<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
@@ -627,25 +654,55 @@ mod tests {
     }
 
     #[test]
-    fn params_merge_query_and_body_with_the_body_winning() {
+    fn params_take_from_both_sources_but_refuse_a_disagreement() {
+        // Disjoint keys merge.
         let params = merge_params(
             Some("workspace_id=ws1&other=x"),
-            &Bytes::from_static(br#"{"workspace_id":"ws2","n":3}"#),
-        );
-        assert_eq!(field(&params, "workspace_id"), Some("ws2"));
+            &Bytes::from_static(br#"{"n":3}"#),
+        )
+        .unwrap();
+        assert_eq!(field(&params, "workspace_id"), Some("ws1"));
         assert_eq!(field(&params, "other"), Some("x"));
         assert_eq!(params.get("n").and_then(Value::as_i64), Some(3));
 
+        // Agreeing on a key is fine — it is only a disagreement that hides
+        // one value from this layer and shows the other to the handler.
+        let params = merge_params(
+            Some("workspace_id=ws1"),
+            &Bytes::from_static(br#"{"workspace_id":"ws1"}"#),
+        )
+        .unwrap();
+        assert_eq!(field(&params, "workspace_id"), Some("ws1"));
+
+        // Disagreeing is fatal, and the error names the key.
+        assert_eq!(
+            merge_params(
+                Some("workspace_id=ws2"),
+                &Bytes::from_static(br#"{"workspace_id":"ws1"}"#),
+            ),
+            Err("workspace_id".to_string())
+        );
+        // A type mismatch counts: "5" and 5 are not the same parameter.
+        assert!(merge_params(Some("id=5"), &Bytes::from_static(br#"{"id":5}"#)).is_err());
+        // So does a repeated query key with two values.
+        assert_eq!(
+            merge_params(Some("workspace_id=ws1&workspace_id=ws2"), &Bytes::new()),
+            Err("workspace_id".to_string())
+        );
+        // …but a repeated key with the same value is not a disagreement.
+        assert!(merge_params(Some("w=ws1&w=ws1"), &Bytes::new()).is_ok());
+
         // No body, percent-encoded query.
-        let params = merge_params(Some("path=%2Fhome%2Fa+b"), &Bytes::new());
+        let params = merge_params(Some("path=%2Fhome%2Fa+b"), &Bytes::new()).unwrap();
         assert_eq!(field(&params, "path"), Some("/home/a b"));
 
         // A non-object body is simply ignored.
-        let params = merge_params(Some("workspace=ws1"), &Bytes::from_static(b"[1,2]"));
+        let params = merge_params(Some("workspace=ws1"), &Bytes::from_static(b"[1,2]")).unwrap();
         assert_eq!(field(&params, "workspace"), Some("ws1"));
 
         // Neither: nothing resolves, which denies.
-        assert_eq!(field(&merge_params(None, &Bytes::new()), "workspace"), None);
+        let params = merge_params(None, &Bytes::new()).unwrap();
+        assert_eq!(field(&params, "workspace"), None);
     }
 
     /* --------------- end-to-end, through the real router ---------------- */
@@ -699,6 +756,7 @@ mod tests {
             cfg.fs_root.clone(),
             cfg.aciddog_run_bin.clone(),
             "aciddog-subman".into(),
+            cfg.gitcred_dir.clone(),
             bus.clone(),
             cfg.workspaces_dir.clone(),
             false,
@@ -824,6 +882,75 @@ mod tests {
         // No workspace at all resolves to nothing, which denies.
         let (status, _) = h.get("/api/workspace/agents", Some(&token)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// The bridge's GET handlers read `Query` and never look at the body, so
+    /// a decoy body must not be able to satisfy the scope check on behalf of
+    /// a query that names someone else's workspace. Before the conflict rule
+    /// this returned 200 with the other workspace's definitions.
+    #[tokio::test]
+    async fn a_get_query_param_cannot_be_masked_by_a_decoy_body() {
+        let h = harness();
+        let (mine, theirs) = (&h.workspaces[0], &h.workspaces[1]);
+        let token = h.token(mine, ApiScope::Workspace);
+        let request = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri(format!("/api/workspace/agents?workspace_id={theirs}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "workspace_id": mine }).to_string(),
+            ))
+            .unwrap();
+        let response = h.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("conflicting values"), "{body}");
+        assert!(body.contains("workspace_id"), "{body}");
+    }
+
+    /// …and the mirror image: a POST handler reads the body, so a decoy
+    /// *query* must not satisfy the check on its behalf either. No
+    /// Workspace-classified POST route reads `Query` today; the conflict rule
+    /// is what keeps that from mattering if one ever does.
+    #[tokio::test]
+    async fn a_post_body_param_cannot_be_masked_by_a_decoy_query() {
+        let h = harness();
+        let (mine, theirs) = (&h.workspaces[0], &h.workspaces[1]);
+        let token = h.token(mine, ApiScope::Workspace);
+        let request = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(format!("/api/workspace/rename?workspace_id={mine}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "workspace_id": theirs, "name": "hijacked" }).to_string(),
+            ))
+            .unwrap();
+        let response = h.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// An agreeing query and body is an ordinary request, not an attack.
+    #[tokio::test]
+    async fn a_query_and_body_that_agree_are_allowed_through() {
+        let h = harness();
+        let mine = &h.workspaces[0];
+        let token = h.token(mine, ApiScope::Workspace);
+        let request = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri(format!("/api/workspace/agents?workspace_id={mine}"))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "workspace_id": mine }).to_string(),
+            ))
+            .unwrap();
+        let response = h.router.clone().oneshot(request).await.unwrap();
+        assert_ne!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

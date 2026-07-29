@@ -116,9 +116,6 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
           setAvailableRemotes(result.machines.filter((machine) => machine.approved)),
         )
         .catch(() => setAvailableRemotes([]));
-      void health()
-        .then((info) => setApiGrantsEnforced(info.apiGrantsEnforced !== false))
-        .catch(() => setApiGrantsEnforced(true));
     },
   );
   // Detected harnesses for the editor select; fall back to the static list.
@@ -160,6 +157,10 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
   void submanAccounts()
     .then(setAccounts)
     .catch(() => setAccounts([]));
+  // Installation-wide, so it is fetched once rather than per workspace.
+  void health()
+    .then((info) => setApiGrantsEnforced(info.apiGrantsEnforced !== false))
+    .catch(() => setApiGrantsEnforced(true));
 
   // Accounts usable by a harness (any provider that supports it, with the
   // harness enabled on the account), and the selected one.

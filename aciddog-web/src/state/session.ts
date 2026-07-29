@@ -63,8 +63,6 @@ export interface SessionState {
   // phone, and the terminal is one toggle away.
   agentViews: Record<string, 'chat' | 'terminal'>;
   features: { desktop: boolean; preview: boolean };
-  // Whether the bridge enforces agent API grant scopes (false in open mode).
-  apiGrantsEnforced: boolean;
   previewDefaultUrl: string;
   // Public Cloudflare tunnel URL from /api/health ('' → no tunnel).
   tunnelUrl: string;
@@ -137,9 +135,6 @@ export function createSessionStore() {
     agentStates: {},
     agentViews: {},
     features: { desktop: false, preview: false },
-    // Assume enforced until the bridge says otherwise — the warning must not
-    // flash on every load.
-    apiGrantsEnforced: true,
     previewDefaultUrl: '',
     tunnelUrl: '',
   });
@@ -452,7 +447,6 @@ export function createSessionStore() {
         desktop: !!h.features?.desktop,
         preview: !!h.features?.preview,
       });
-      setState('apiGrantsEnforced', h.apiGrantsEnforced !== false);
       setState('previewDefaultUrl', h.previewDefaultUrl ?? '');
       setState('tunnelUrl', h.tunnelUrl ?? '');
     } catch {

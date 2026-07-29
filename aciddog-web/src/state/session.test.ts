@@ -45,7 +45,6 @@ const baseState = (over: Partial<SessionState> = {}): SessionState => ({
   agentStates: {},
   agentViews: {},
   features: { desktop: false, preview: false },
-  apiGrantsEnforced: true,
   previewDefaultUrl: '',
   tunnelUrl: '',
   ...over,

@@ -263,9 +263,6 @@ fn write_file_sync(root: &Path, path: &str, content: &str) -> Result<Value, FsEr
     Ok(json!({ "path": target.display().to_string() }))
 }
 
-/// Confine a not-yet-existing file path: no relative/`.`/`..` forms, deepest
-/// existing ancestor must canonicalise under `root` (symlink-safe); missing
-/// intermediate directories are then created.
 /// Whether `path` lies under `root`, for paths that may not exist yet — the
 /// question `write_file` answers implicitly. Used by the API-grant policy
 /// layer to decide which workspace an fs/git request belongs to, so it must
@@ -296,6 +293,9 @@ pub(crate) fn contains(root: &Path, path: &str) -> bool {
     std::fs::canonicalize(existing).is_ok_and(|canon| canon.starts_with(root))
 }
 
+/// Confine a not-yet-existing file path: no relative/`.`/`..` forms, deepest
+/// existing ancestor must canonicalise under `root` (symlink-safe); missing
+/// intermediate directories are then created.
 fn new_file_target(root: &Path, p: &Path) -> Result<PathBuf, FsError> {
     use std::path::Component;
     let lexically_clean = p.is_absolute()
