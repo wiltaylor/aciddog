@@ -10,8 +10,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "lint": "eslint .",
-    "format": "prettier --write src/ *.ts *.js",
-    "format:check": "prettier --check src/ *.ts *.js"
+    "format": "prettier --write src/ scripts/*.mjs *.ts *.js",
+    "format:check": "prettier --check src/ scripts/*.mjs *.ts *.js"
   },
   "dependencies": {
     "@codemirror/commands": "^6.10.4",

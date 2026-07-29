@@ -648,6 +648,33 @@ Never write a forge SHA anywhere else — the pin is only useful while it is the
 only copy. Implementation: `scripts/forge-rev.sh`, tested by
 `scripts/forge-rev.test.sh` (`just forge-rev-test`, no network).
 
+## The CSS orphan check (`scripts/css-orphan-check.mjs`)
+
+`just aciddog-web web-css-check` fails if a class the markup emits is defined
+by **no** stylesheet `src/index.tsx` imports. `tsc` and `vitest` are blind to
+this — the class is still emitted, it is just unstyled — which is how ecc6575
+deleted three CSS blocks and shipped green, one of them undetected for eight
+days. It runs in the local `check` chain after `web-lint`, because the whole
+failure mode is "passed every local gate".
+
+- Emitters: `aciddog-web/src` only, deliberately **not** the `@forge/*` sources
+  — forge is a pinned sibling, so a `forge-bump` must not be able to turn this
+  repo red for a defect that has to be fixed in another one.
+- Definitions: the sheets `index.tsx` imports, **derived from that file**.
+  Globbing forge's `styles/` instead would count six sheets this app never
+  loads, and a class defined only there would score styled and render unstyled.
+- `scripts/css-orphan-baseline.txt` lists the classes that are already
+  unstyled today (born orphaned, not regressions). It is **ratcheted both
+  ways**: baselining a token that later becomes styled — or stops being
+  emitted — fails, so the file cannot silently grow.
+- **It does not catch a lost override.** A deleted `.a .b` rule scores clean
+  while `.b` still has a base definition somewhere; that is how
+  `.remote-machine-row .fbadge` survived the sweep. Read the script header
+  before treating a green run as "no CSS regressions".
+
+Tested by `scripts/css-orphan-check.test.sh` (`just aciddog-web
+web-css-check-test`, throwaway fixtures, no network).
+
 ## Extending the API surface
 
 Add a `Sessions` method (`bridge/src/sessions/mod.rs`) publishing
