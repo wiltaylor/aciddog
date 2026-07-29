@@ -190,7 +190,8 @@ independent.
   volume, so your files and agent configs survive restarts. (Pane layout is
   in-memory and resets with the container.)
 - **Tooling:** `git`, `gh`, `ripgrep` (`rg`), `node`/`npm`, `bun`, `uv`, `just`,
-  `go`, `rust`/`cargo`, `starship`, and `fastfetch` are installed for real work.
+  `go`, `rust`/`cargo` (with `rustfmt` and `clippy`), `starship`, and
+  `fastfetch` are installed for real work.
 - **AI harnesses:** set `HARNESS_*` env vars in `docker-compose.yml`
   (`HARNESS_CLAUDE_CODE: "1"`, `HARNESS_CODEX`, `HARNESS_COPILOT`,
   `HARNESS_PI`, `HARNESS_OMP`, or `HARNESS_EXTRA_NPM` for

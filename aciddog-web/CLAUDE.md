@@ -173,7 +173,10 @@ build as a BuildKit named context (compose `additional_contexts: forge:
 packages are built in a dedicated stage (forge's .dockerignore ships no dist).
 - OS user **`overseer`**; `/home/overseer` is a **named volume** (files +
   agent configs persist; pane layout is in-memory and resets). Dev tools
-  (dnf): `git gh ripgrep nodejs npm golang rust cargo fastfetch`; standalone
+  (dnf): `git gh ripgrep nodejs npm golang rust cargo rustfmt clippy
+  fastfetch` (rustfmt/clippy are separate Fedora packages — every crate's
+  `just check` opens with `cargo fmt --check` / `cargo clippy`, so leaving
+  them out means agents cannot run the Rust linters at all); standalone
   installers to `/usr/local/bin`: `just`, `uv`, `bun`, `starship`, `vmlab` +
   `vmlab-web`.
 - **Built-in package repo:** `docker/builtin-pkgs/` (repo.wcl + package.wcl

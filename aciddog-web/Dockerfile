@@ -127,10 +127,18 @@ FROM fedora:42 AS runtime
 RUN dnf -y install \
       tigervnc-server-minimal icewm xterm wmctrl xsetroot \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
-      git gh ripgrep sqlite nodejs npm golang rust cargo fastfetch openssh-clients sudo \
+      git gh ripgrep sqlite nodejs npm golang rust cargo rustfmt clippy fastfetch openssh-clients sudo \
       gawk tar gzip xz findutils unzip \
       moby-engine containerd runc fuse-overlayfs iptables-nft \
     && dnf clean all
+
+# rustfmt and clippy are separate Fedora packages from rust/cargo, and every
+# crate's `just check` starts with `cargo fmt --check` / `cargo clippy` — so
+# without them agents cannot run the Rust linters at all and formatting breaks
+# only surface in CI. Same version stream as the shipped rustc, so
+# clippy-driver can't hit a librustc_driver ABI mismatch. Smoke-tested here so
+# a future package rename fails this layer instead of the first `just check`.
+RUN cargo fmt --version && cargo clippy --version
 
 # Shared libraries for playwright's downloaded Chromium + Firefox builds
 # (headless and headed under the per-workspace Xvnc desktops). WebKit is
