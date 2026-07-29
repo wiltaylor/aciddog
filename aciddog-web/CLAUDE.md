@@ -386,16 +386,22 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   atomic `write_private` as the secrets, key **paths** only) with one `Host`
   block per repo host naming its own `IdentityFile`, and
   `GIT_SSH_COMMAND = ssh -F <that file>`. Any number of keys therefore
-  coexist, and a host no repo names keeps the human's own config instead of
-  being forced onto a workspace key. The file ends with `Host *` +
-  `Include ~/.ssh/config` — **last** (ssh keeps the first value it obtains,
-  so our blocks win) and **inside a `Host *` block** (a bare `Include` is
-  scoped to the preceding `Host` and skipped for the rest) — because `-F`
-  otherwise discards the human's config wholesale. Two repos on one
-  `(user, host, port)` wanting *different* keys are split by a
-  `Host aciddog-<ws>-<repo>` alias plus a `url.<alias url>.insteadOf` rewrite
-  riding in the same `GIT_CONFIG_*` set; aliases appear only on that
-  collision, so the common case keeps literal URLs. Regenerated on every env
+  coexist, and a host no repo names keeps the human's *and the system's* own
+  ssh config instead of being forced onto a workspace key. The file ends with
+  `Host *` + `Include ~/.ssh/config` + `Include /etc/ssh/ssh_config` —
+  **last** (ssh keeps the first value it obtains, so our blocks win) and
+  **inside a `Host *` block** (a bare `Include` is scoped to the preceding
+  `Host` and skipped for the rest) — because `-F` otherwise discards *both*
+  the user and the system-wide config wholesale, and on this distro the
+  system one is where crypto-policies and GSSAPI settings live. Block
+  identity is the **hostname alone**, because that is what an ssh_config
+  `Host` pattern matches and ssh *merges* two same-named blocks (first value
+  wins per keyword, except `IdentityFile`, which is a list and appends). So
+  any repo landing on a hostname another block already claims — different
+  key, user *or* port — is split off with a `Host aciddog-<ws>-<repo>` alias
+  plus a `url.<alias url>.insteadOf` rewrite riding in the same
+  `GIT_CONFIG_*` set; aliases appear only on that collision, so the common
+  case keeps literal URLs. Regenerated on every env
   build, so the file always matches the env pointing at it — nothing else
   reads it. Credentials are fixed at spawn: a
   rotated credential reaches a session on its next spawn. Repos an agent

@@ -290,13 +290,17 @@ fn ssh_value_ok(s: &str) -> bool {
 /// secret. Regenerated on every env build, so "the file matches the env that
 /// points at it" holds by construction: nothing else ever reads it.
 ///
-/// The trailing `Host *` + `Include ~/.ssh/config` is load-bearing in both
-/// its position and its nesting. `-F` otherwise discards the human's own ssh
-/// config entirely (ProxyJump, custom ports, unrelated hosts); it must come
-/// **last** because ssh keeps the first value it obtains for a keyword, so
-/// our blocks win; and it must sit **inside a `Host *` block**, because a
-/// bare `Include` after a `Host` block is scoped to that block and skipped
-/// for every other host. A missing include target is not an error.
+/// The trailing `Host *` + the two `Include`s is load-bearing in both its
+/// position and its nesting. `-F` otherwise discards **both** the human's
+/// `~/.ssh/config` (ProxyJump, custom ports, unrelated hosts) and the
+/// system-wide `/etc/ssh/ssh_config` (site policy — on this distro that is
+/// where crypto-policies and GSSAPI settings come from), so both are
+/// included back, in ssh's own precedence order: user first, system second.
+/// The block must come **last** because ssh keeps the first value it obtains
+/// for a keyword, so our blocks win; and it must sit **inside a `Host *`
+/// block**, because a bare `Include` after a `Host` block is scoped to that
+/// block and skipped for every other host. A missing include target is not
+/// an error.
 /// (Accepted wart: `IdentityFile` is a list keyword, so a user block for one
 /// of our hosts appends its key *after* ours — ours is offered first and
 /// theirs is only a fallback. OpenSSH cannot reset the list.)
@@ -346,7 +350,7 @@ pub fn ensure_workspace_ssh_config(
         out.push_str("  BatchMode yes\n");
         out.push_str("  StrictHostKeyChecking accept-new\n");
     }
-    out.push_str("\nHost *\n  Include ~/.ssh/config\n");
+    out.push_str("\nHost *\n  Include ~/.ssh/config\n  Include /etc/ssh/ssh_config\n");
     let path = base.join("ssh").join(format!("{workspace_id}.config"));
     write_private(&path, out.as_bytes())?;
     Ok(path)
@@ -663,7 +667,12 @@ mod tests {
         // The fallback must be LAST (ssh keeps the first value it obtains for
         // a keyword, so our blocks win) and INSIDE a `Host *` block (a bare
         // Include is scoped to the preceding Host and skipped for the rest).
-        assert!(text.ends_with("\nHost *\n  Include ~/.ssh/config\n"));
+        // Both halves of ssh's normal config come back — `-F` discards the
+        // system-wide file as well as the user's — in ssh's own precedence
+        // order, user before system.
+        assert!(
+            text.ends_with("\nHost *\n  Include ~/.ssh/config\n  Include /etc/ssh/ssh_config\n")
+        );
 
         // Paths only — the file is not a place a key can leak into.
         assert!(!text.contains("PRIVATE KEY"));
@@ -727,6 +736,9 @@ mod tests {
     /// it resolves per host under `-F <generated file>`. `ssh -G` is offline
     /// and instant (it only parses config), so this costs nothing — but it
     /// is skipped where `ssh` isn't installed rather than failing there.
+    /// Only a *missing binary* skips: an `ssh` that ran and rejected our
+    /// config fails the test, since a malformed generated file is exactly
+    /// when this assertion has something to say.
     #[test]
     fn ssh_resolves_a_different_key_per_host_from_the_generated_config() {
         let temp = tempfile::tempdir().unwrap();
@@ -741,11 +753,14 @@ mod tests {
         )
         .unwrap();
 
+        // The alias carries a non-default Port, so this also guards the
+        // regression where a second block on the SAME `Host` name leaked its
+        // Port onto the first repo (ssh merges same-named blocks).
         let mut second = ssh_host(
             Some("aciddog-ws1-internal"),
             Some("git"),
             "github.com",
-            None,
+            Some(2222),
         );
         second.key = PathBuf::from("/keys/second");
         let path = ensure_workspace_ssh_config(
@@ -760,17 +775,26 @@ mod tests {
         .unwrap();
 
         let resolve = |host: &str| -> Option<Vec<String>> {
-            let out = std::process::Command::new("ssh")
+            let out = match std::process::Command::new("ssh")
                 .arg("-F")
                 .arg(&path)
                 .args(["-G", host])
                 .env("HOME", &home)
                 .stdin(std::process::Stdio::null())
                 .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
+            {
+                Ok(out) => out,
+                // The only skip: no `ssh` to ask. Anything else is a real
+                // failure and must not be swallowed.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(e) => panic!("running ssh: {e}"),
+            };
+            assert!(
+                out.status.success(),
+                "ssh rejected the generated config ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
             Some(
                 String::from_utf8_lossy(&out.stdout)
                     .lines()
@@ -793,21 +817,38 @@ mod tests {
             first(&github, "identityfile").as_deref(),
             Some("/keys/github.com")
         );
+        // ...and ONLY its own: `IdentityFile` is a list keyword, so a second
+        // block sharing this block's name would append its key here instead
+        // of standing alone.
+        assert_eq!(
+            github
+                .iter()
+                .filter(|l| l.starts_with("identityfile "))
+                .count(),
+            1,
+            "{github:?}"
+        );
+        // The alias' Port must not leak onto the plain block — the two are
+        // separate `Host` names precisely so this stays the default.
+        assert_eq!(first(&github, "port").as_deref(), Some("22"));
         let gitlab = resolve("gitlab.internal").unwrap();
         assert_eq!(
             first(&gitlab, "identityfile").as_deref(),
             Some("/keys/gitlab.internal")
         );
-        // The alias: same real host, the second key.
+        // The alias: same real host, its own key and its own port.
         let alias = resolve("aciddog-ws1-internal").unwrap();
         assert_eq!(first(&alias, "hostname").as_deref(), Some("github.com"));
         assert_eq!(
             first(&alias, "identityfile").as_deref(),
             Some("/keys/second")
         );
+        assert_eq!(first(&alias, "port").as_deref(), Some("2222"));
 
         // A host no repo names falls through to the human's own config (the
         // `Host *` + `Include` block) and is NOT forced onto a workspace key.
+        // The system-wide half comes back through the second Include; it is
+        // asserted as text above, since its content is the machine's.
         let other = resolve("uncovered.example").unwrap();
         assert_eq!(first(&other, "port").as_deref(), Some("4242"));
         assert!(!other.iter().any(|l| l.contains("/keys/")), "{other:?}");
