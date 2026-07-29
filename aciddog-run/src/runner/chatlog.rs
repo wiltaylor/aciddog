@@ -272,15 +272,24 @@ fn native_candidates(meta: &Metadata) -> Vec<PathBuf> {
 
 /// Does this native transcript belong to our session? With the harness's own
 /// session id known, that is an exact question — the file is named for it
-/// (claude `<id>.jsonl`, copilot `<id>/events.jsonl`) or its records carry it.
-/// Without one we can only fall back to matching the cwd, which every session
-/// in the workspace shares.
+/// (claude `<id>.jsonl`, pi/omp `<ts>_<id>.jsonl`, copilot `<id>/events.jsonl`)
+/// or its records carry it. Without one we can only fall back to matching the
+/// cwd, which every session in the workspace shares.
 fn source_belongs(path: &Path, meta: &Metadata, native: Option<&str>) -> bool {
-    let named_for = |name: Option<&std::ffi::OsStr>| {
-        name.and_then(|s| s.to_str()) == native && native.is_some()
-    };
-    if named_for(path.file_stem()) || named_for(path.parent().and_then(|p| p.file_name())) {
-        return true;
+    fn name(value: Option<&std::ffi::OsStr>) -> Option<&str> {
+        value.and_then(|s| s.to_str())
+    }
+    if let Some(id) = native {
+        if name(path.file_stem()).is_some_and(|stem| stem_names_session(stem, id)) {
+            return true;
+        }
+        // The parent directory stays an EXACT match. copilot needs it
+        // (`<id>/events.jsonl`), but pi/omp name their sub-agent artefact
+        // directory `<ts>_<id>` too — a suffix match here would pull every
+        // sub-agent's conversation into the parent session's log.
+        if name(path.parent().and_then(|p| p.file_name())) == Some(id) {
+            return true;
+        }
     }
     let Ok(file) = File::open(path) else {
         return false;
@@ -291,7 +300,7 @@ fn source_belongs(path: &Path, meta: &Metadata, native: Option<&str>) -> bool {
             continue;
         };
         if let Some(id) = native
-            && let Some(found) = session_id(&raw)
+            && let Some(found) = record_session_id(&raw)
         {
             return found == id;
         }
@@ -307,8 +316,33 @@ fn source_belongs(path: &Path, meta: &Metadata, native: Option<&str>) -> bool {
     native.is_none() && !saw_cwd
 }
 
+/// Is `stem` the transcript filename of session `id`? claude names the file for
+/// the id outright; pi/omp prefix it with a timestamp (`<ts>_<id>`) and codex
+/// with a kind and a timestamp (`rollout-<ts>-<id>`). The separator is required
+/// — a bare `contains` would match one id inside a longer one.
+fn stem_names_session(stem: &str, id: &str) -> bool {
+    stem == id
+        || stem
+            .strip_suffix(id)
+            .and_then(|prefix| prefix.chars().next_back())
+            .is_some_and(|sep| sep == '_' || sep == '-')
+}
+
 fn session_id(raw: &Value) -> Option<&str> {
     find_string(raw, &["sessionId", "session_id"])
+}
+
+/// Session id as named by a record, including pi/omp's header record, which
+/// puts it under the bare key `id` on `{"type":"session"}`. The broadened
+/// lookup is gated on that type on purpose: on every other record `id` is a
+/// message/tool-call id, and treating one as a session id would disown the
+/// whole transcript.
+fn record_session_id(raw: &Value) -> Option<&str> {
+    session_id(raw).or_else(|| {
+        (raw.get("type").and_then(Value::as_str) == Some("session"))
+            .then(|| raw.get("id").and_then(Value::as_str))
+            .flatten()
+    })
 }
 
 fn collect_jsonl(dir: &Path, after_ms: u128, out: &mut Vec<PathBuf>) {
@@ -336,7 +370,7 @@ fn belongs_to_session(raw: &Value, meta: &Metadata, native: Option<&str>) -> boo
     // A record naming a session settles it outright — a sibling agent's
     // records can reach an accepted file (claude writes sub-agent turns with
     // their own id) and must not be folded into this transcript.
-    if let (Some(id), Some(found)) = (native, session_id(raw)) {
+    if let (Some(id), Some(found)) = (native, record_session_id(raw)) {
         return found == id;
     }
     // Once a candidate is fresh, keep records lacking cwd (most continuation
@@ -573,5 +607,84 @@ mod tests {
         // Same workspace, different session: the old cwd-only rule took it.
         assert!(!source_belongs(&theirs, &m, Some("aaa")));
         assert!(source_belongs(&theirs, &meta(None), None));
+    }
+
+    /// pi/omp name the transcript `<ISO timestamp>_<uuid>.jsonl` and put the
+    /// session id under `id` on a `{"type":"session"}` record — neither the
+    /// exact-filename rule nor the `sessionId`/`session_id` lookup sees it.
+    #[test]
+    fn omp_transcripts_are_matched_by_the_id_suffix_and_the_session_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "019fac4f-21d2-7000-bb0f-cc0008899d9e";
+        let other = "019f89a5-0b0f-7000-ba29-721e9d5448e2";
+        let mut m = meta(Some(id));
+        m.harness = "omp".into();
+        let session = |id: &str| {
+            format!(
+                "{{\"type\":\"title\",\"v\":1,\"title\":\"x\"}}\n\
+                 {{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\
+                 \"cwd\":\"/work/ws\"}}\n"
+            )
+        };
+        let write = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body).unwrap();
+            p
+        };
+        let ours = write(
+            &format!("2026-07-29T05-18-14-994Z_{id}.jsonl"),
+            &session(id),
+        );
+        assert!(source_belongs(&ours, &m, Some(id)));
+        // A sibling omp agent in the same workspace: same cwd, same directory,
+        // and neither its name nor its session record is ours.
+        let sibling = write(
+            &format!("2026-07-29T05-25-00-000Z_{other}.jsonl"),
+            &session(other),
+        );
+        assert!(!source_belongs(&sibling, &m, Some(id)));
+        // Sub-agent transcripts live in `<ts>_<id>/<AgentName>.jsonl`. The
+        // parent directory carries our id, but only as a suffix — relaxing the
+        // directory rule would fold every sub-agent into this log.
+        let subagent = write(
+            &format!("2026-07-29T05-18-14-994Z_{id}/Sub.jsonl"),
+            &session(other),
+        );
+        assert!(!source_belongs(&subagent, &m, Some(id)));
+    }
+
+    #[test]
+    fn a_bare_id_key_is_only_a_session_id_on_a_session_record() {
+        let m = meta(Some("aaa"));
+        // omp's header names the session, so a foreign one is not ours...
+        assert!(belongs_to_session(
+            &json!({"type": "session", "id": "aaa", "cwd": "/work/ws"}),
+            &m,
+            Some("aaa")
+        ));
+        assert!(!belongs_to_session(
+            &json!({"type": "session", "id": "bbb", "cwd": "/work/ws"}),
+            &m,
+            Some("aaa")
+        ));
+        // ...but on every other record `id` is a message id, and reading it as
+        // a session id would disown the whole transcript.
+        assert!(belongs_to_session(
+            &json!({"type": "message", "id": "dd7d1b6b", "message": {"role": "assistant"}}),
+            &m,
+            Some("aaa")
+        ));
+    }
+
+    #[test]
+    fn an_id_is_only_a_filename_suffix_behind_a_separator() {
+        assert!(stem_names_session("aaa", "aaa"));
+        assert!(stem_names_session("2026-07-29T05-18-14-994Z_aaa", "aaa"));
+        // codex: `rollout-<ts>-<id>.jsonl`.
+        assert!(stem_names_session("rollout-2026-07-29T05-18-14-aaa", "aaa"));
+        // A longer id merely ending in ours is a different session.
+        assert!(!stem_names_session("xaaa", "aaa"));
+        assert!(!stem_names_session("aaa_2026", "aaa"));
     }
 }

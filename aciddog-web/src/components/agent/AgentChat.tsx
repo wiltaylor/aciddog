@@ -162,8 +162,11 @@ export default function AgentChat(props: {
       <Show when={error()}>
         <div class="main-error agent-chat-error">{error()}</div>
       </Show>
+      {/* A manifest with no records is as empty as no manifest at all —
+          a capture that hasn't started (or never matched the harness's
+          transcript) would otherwise draw a featureless blank pane. */}
       <Show
-        when={manifest()}
+        when={manifest() && items().length > 0}
         fallback={
           <div class="empty agent-chat-empty">
             <span>No transcript yet — this agent hasn't written its first record.</span>
