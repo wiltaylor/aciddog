@@ -80,11 +80,49 @@ pub struct Activation {
     pub max_nudges: u32,
 }
 
+/// The environment `activation()` resolves identity from. Split out so tests
+/// can supply one explicitly instead of mutating process-global state.
+#[derive(Debug, Clone, Default)]
+pub struct TaskEnv {
+    /// `ACIDDOG_TASK_AGENT`
+    pub agent: Option<String>,
+    /// `ACIDDOG_TASK_TASK`
+    pub task: Option<String>,
+    /// `ACIDDOG_TASK_WORKSPACE`
+    pub workspace: Option<String>,
+    /// `ACIDDOG_CHAT_AGENT`
+    pub chat_agent: Option<String>,
+    /// `ACIDDOG_CHAT_ID`
+    pub chat_only: Option<String>,
+    /// `ACIDDOG_MAIL_WORKER == "1"`
+    pub mail_worker: bool,
+}
+
+impl TaskEnv {
+    /// Read the identity variables from the process environment. An empty
+    /// string counts as unset for the string variables; `mail_worker` is an
+    /// exact `"1"` match instead.
+    pub fn from_process() -> Self {
+        let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+        Self {
+            agent: env("ACIDDOG_TASK_AGENT"),
+            task: env("ACIDDOG_TASK_TASK"),
+            workspace: env("ACIDDOG_TASK_WORKSPACE"),
+            chat_agent: env("ACIDDOG_CHAT_AGENT"),
+            chat_only: env("ACIDDOG_CHAT_ID"),
+            mail_worker: std::env::var("ACIDDOG_MAIL_WORKER").is_ok_and(|value| value == "1"),
+        }
+    }
+}
+
 pub fn activation(flag: Option<&str>, cfg: &TaskConfig) -> Option<Activation> {
-    let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
-    let workspace = env("ACIDDOG_TASK_WORKSPACE");
-    let chat_agent = env("ACIDDOG_CHAT_AGENT");
-    let chat_only = env("ACIDDOG_CHAT_ID");
+    activation_in(flag, cfg, &TaskEnv::from_process())
+}
+
+fn activation_in(flag: Option<&str>, cfg: &TaskConfig, env: &TaskEnv) -> Option<Activation> {
+    let workspace = env.workspace.clone();
+    let chat_agent = env.chat_agent.clone();
+    let chat_only = env.chat_only.clone();
     let nudge_interval = Duration::from_millis(cfg.nudge_interval_ms);
     // A dedicated chat instance has no task identity at all — deliberately,
     // so ticket and mail work never queue ahead of a waiting human.
@@ -101,9 +139,9 @@ pub fn activation(flag: Option<&str>, cfg: &TaskConfig) -> Option<Activation> {
             max_nudges: cfg.max_nudges,
         });
     }
-    let env_id = env("ACIDDOG_TASK_AGENT");
-    let task = env("ACIDDOG_TASK_TASK");
-    let mail_worker = std::env::var("ACIDDOG_MAIL_WORKER").is_ok_and(|value| value == "1");
+    let env_id = env.agent.clone();
+    let task = env.task.clone();
+    let mail_worker = env.mail_worker;
     let name = flag.map(str::to_owned).or_else(|| {
         if cfg.enabled {
             cfg.agent_name.clone()
@@ -991,22 +1029,34 @@ mod tests {
             max_nudges: 2,
         };
         // Flag beats config.
-        let act = activation(Some("from-flag"), &cfg).unwrap();
+        let act = activation_in(Some("from-flag"), &cfg, &TaskEnv::default()).unwrap();
         assert_eq!(act.name.as_deref(), Some("from-flag"));
         assert_eq!(act.max_nudges, 2);
         assert_eq!(act.workspace, None);
         // Config name applies only when enabled.
-        let act = activation(None, &cfg).unwrap();
+        let act = activation_in(None, &cfg, &TaskEnv::default()).unwrap();
         assert_eq!(act.name.as_deref(), Some("from-config"));
         let disabled = TaskConfig {
             enabled: false,
             ..cfg.clone()
         };
-        assert!(activation(None, &disabled).is_none());
+        assert!(activation_in(None, &disabled, &TaskEnv::default()).is_none());
+        // A known agent id is the reconnect identity: it activates even with
+        // config-driven activation off, and carries no registration name.
+        let reconnect = TaskEnv {
+            agent: Some("a-1".into()),
+            ..TaskEnv::default()
+        };
+        let act = activation_in(None, &disabled, &reconnect).unwrap();
+        assert_eq!(act.env_id.as_deref(), Some("a-1"));
+        assert_eq!(act.name, None);
         // Workspace comes from the environment and rides into registration.
-        unsafe { std::env::set_var("ACIDDOG_TASK_WORKSPACE", "ws7") };
-        unsafe { std::env::set_var("ACIDDOG_TASK_TASK", "t-123") };
-        let act = activation(Some("from-flag"), &cfg).unwrap();
+        let env = TaskEnv {
+            workspace: Some("ws7".into()),
+            task: Some("t-123".into()),
+            ..TaskEnv::default()
+        };
+        let act = activation_in(Some("from-flag"), &cfg, &env).unwrap();
         assert_eq!(act.workspace.as_deref(), Some("ws7"));
         let meta = SessionMeta {
             harness: "claude".into(),
@@ -1019,8 +1069,6 @@ mod tests {
         assert_eq!(params["workspace"], "ws7");
         assert_eq!(params["name"], "from-flag");
         assert_eq!(params["task"], "t-123");
-        unsafe { std::env::remove_var("ACIDDOG_TASK_WORKSPACE") };
-        unsafe { std::env::remove_var("ACIDDOG_TASK_TASK") };
     }
 
     #[test]
