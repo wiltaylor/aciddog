@@ -70,7 +70,7 @@ export default function ReposSection(props: {
       <h2>Repos</h2>
       <For each={props.repos}>
         {(r) => (
-          <div class="ws-settings-row ws-settings-repo">
+          <div class="ws-settings-row">
             <GitBranch size={13} strokeWidth={1.5} />
             <span class="ws-settings-repo-name">{r.name}</span>
             <span class="ws-settings-repo-url col-mono" title={r.url}>

@@ -1,6 +1,6 @@
-import { createSignal, For, onMount } from 'solid-js';
+import { createSignal, For, onMount, Show } from 'solid-js';
 import { Brain, Network, Plus, Trash2 } from 'lucide-solid';
-import { Badge, Button, Input } from '@forge/ui';
+import { Badge, Button, Card, Input } from '@forge/ui';
 import { createMemoryVault, deleteMemoryVault, memoryVaults } from '../../api/client';
 import type { MemoryVault } from '../../api/types';
 
@@ -45,32 +45,61 @@ export default function MemoryVaultsPanel(props: {
     }
   };
   return (
-    <section class="settings-panel">
-      <div class="settings-panel-head">
-        <div>
-          <h2>
-            <Brain size={18} /> Global memory vaults
-          </h2>
-          <p>Independent graph databases that can be granted to agents in any workspace.</p>
-        </div>
-      </div>
-      <div class="settings-list">
-        <For each={vaults()}>
-          {(v) => (
-            <div class="settings-list-row">
-              <Brain size={14} />
-              <strong>{v.name}</strong>
-              <Badge tone="neutral">global</Badge>
-              <Button size="sm" variant="ghost" onClick={() => props.onOpenVault?.(v)}>
-                <Network size={13} /> Open
-              </Button>
-              <Button size="sm" variant="ghost" onClick={() => void remove(v)}>
-                <Trash2 size={13} /> Delete
-              </Button>
-            </div>
-          )}
-        </For>
-      </div>
+    <div class="settings-section">
+      <h2>Global memory vaults</h2>
+      <p class="sub">Independent graph databases that can be granted to agents in any workspace.</p>
+
+      <Card title="Vaults" padded={false}>
+        <Show
+          when={vaults().length > 0}
+          fallback={<p class="sub plug-busy">No global vaults yet.</p>}
+        >
+          <table class="ftable">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Scope</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              <For each={vaults()}>
+                {(v) => (
+                  <tr>
+                    <td>
+                      <Brain size={14} /> {v.name}
+                    </td>
+                    <td>
+                      <Badge tone="neutral">global</Badge>
+                    </td>
+                    <td>
+                      <span class="plug-actions">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={Network}
+                          onClick={() => props.onOpenVault?.(v)}
+                        >
+                          Open
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={Trash2}
+                          onClick={() => void remove(v)}
+                        >
+                          Delete
+                        </Button>
+                      </span>
+                    </td>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
+        </Show>
+      </Card>
+
       <form
         class="ws-add-form"
         onSubmit={(e) => {
@@ -90,6 +119,6 @@ export default function MemoryVaultsPanel(props: {
           <Plus size={13} /> Create
         </Button>
       </form>
-    </section>
+    </div>
   );
 }

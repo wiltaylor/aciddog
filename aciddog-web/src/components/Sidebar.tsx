@@ -175,7 +175,7 @@ export default function Sidebar(props: {
               />
               <span class="side-count">{paneCount(w.id)}</span>
               <button
-                class="side-x side-gear"
+                class="side-x"
                 title="Workspace settings"
                 aria-label="Workspace settings"
                 onClick={(e) => {

@@ -11,7 +11,7 @@ export default function RepoListPane(props: {
   onOpenRepo: (name: string) => void;
 }) {
   return (
-    <aside class="pkg-workshop-pane pkg-repo-pane">
+    <aside class="pkg-workshop-pane">
       <div class="pkg-pane-head">
         <span>Repositories</span>
         <button class="pkg-icon-action" title="New repository" onClick={() => props.onNewRepo()}>

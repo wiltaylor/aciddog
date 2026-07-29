@@ -30,20 +30,3 @@ harness-prompt-table   # hook: test selector, HarnessesPanel.test.tsx:91 queries
 # t-4f42e8dc20a5 — 7 emitters, all rendering as browser-default inputs
 finput                 # defect: no .finput rule anywhere; custom.css:4299 has the different
                        #         token .ws-settings-row .finput-wrap, forge's is .ffield-input
-
-# t-7e2146d03d1a — unstyled modifiers, to be triaged into a rule or dropped
-cron-def-section       # defect: modifier on .ws-settings-section (CronDefsSection.tsx:193)
-pkg-repo-pane          # defect: modifier on .pkg-workshop-pane (RepoListPane.tsx:14)
-settings-list          # defect: MemoryVaultsPanel.tsx:55
-settings-list-row      # defect: MemoryVaultsPanel.tsx:58
-settings-panel         # defect: MemoryVaultsPanel.tsx:46
-settings-panel-head    # defect: MemoryVaultsPanel.tsx:47
-side-gear              # defect: modifier on .side-x (Sidebar.tsx:152)
-tab-label              # defect: on InlineEdit (TabStrip.tsx:49); the only rule that ever
-                       #         existed was .tab-extra .tab-label, removed with its own
-                       #         markup in fe019cb, so this usage never had one
-test-def-section       # defect: modifier on .ws-settings-section (TestDefsSection.tsx:118)
-ws-package-search      # defect: WorkspacePackagesSection.tsx:302; the sibling
-                       #         .ws-package-search-input IS styled (custom.css:4486)
-ws-settings-def        # defect: modifier on .ws-settings-row (AgentDefsSection.tsx:284)
-ws-settings-repo       # defect: modifier on .ws-settings-row (ReposSection.tsx:73)

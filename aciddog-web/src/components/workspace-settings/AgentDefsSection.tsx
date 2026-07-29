@@ -281,7 +281,7 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
       </p>
       <For each={defs()}>
         {(def) => (
-          <div class="ws-settings-row ws-settings-def">
+          <div class="ws-settings-row">
             <Bot size={13} strokeWidth={1.5} />
             <span class="ws-settings-repo-name">{def.name}</span>
             <Badge tone="neutral">{def.harness}</Badge>

@@ -299,7 +299,7 @@ export default function WorkspacePackagesSection(props: {
             }
           >
             <div class="ws-package-add-controls">
-              <label class="ws-package-search">
+              <label>
                 <span>Find a package</span>
                 <span class="ws-package-search-input">
                   <Search size={14} />
