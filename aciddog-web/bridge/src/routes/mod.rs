@@ -58,6 +58,8 @@ pub struct AppState {
     pub runner_config_lock: Arc<tokio::sync::Mutex<()>>,
     /// Capability tokens issued to agent definitions granted API access.
     pub api_tokens: crate::apigrant::ApiTokens,
+    /// Self-update runs: binary hot-swaps and container swaps.
+    pub updates: crate::selfupdate::UpdateRuns,
 }
 
 #[derive(Default)]
@@ -194,6 +196,21 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/workspace/packages/sync",
             post(crate::pkg_sync::packages_sync_handler),
+        )
+        // Self-update: binary hot-swap (Phase 1) and container swap (Phase 2).
+        // Installation-wide by definition — see the `policy.rs` rule table.
+        .route("/api/update/status", get(crate::selfupdate::status_handler))
+        .route("/api/update/runs", get(crate::selfupdate::runs_handler))
+        .route("/api/update/output", get(crate::selfupdate::output_handler))
+        .route("/api/update/run", post(crate::selfupdate::run_handler))
+        .route("/api/update/stage", post(crate::selfupdate::stage_handler))
+        .route(
+            "/api/update/confirm",
+            post(crate::selfupdate::confirm_handler),
+        )
+        .route(
+            "/api/update/rollback",
+            post(crate::selfupdate::rollback_handler),
         )
         .route("/api/memory/vaults", get(vaults::memory_vaults))
         .route(

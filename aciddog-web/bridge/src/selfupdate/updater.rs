@@ -1,0 +1,646 @@
+//! Phase 2: swap the whole container onto a new image, through the host-side
+//! `aciddog-updater` sidecar.
+//!
+//! The host docker socket is deliberately **not** mounted into this container
+//! — agents run here with `--dangerously-skip-permissions` and that socket is
+//! root-equivalent on the host. Instead a deliberately tiny sidecar in the
+//! same compose project holds it and exposes five verbs over a shared unix
+//! socket: `stage`, `swap`, `confirm`, `rollback`, `status`. It is boring on
+//! purpose, so it never needs to be updated in lockstep with the thing it
+//! updates.
+//!
+//! What lives on which side of that socket matters:
+//!
+//! * **Preflight is the bridge's job**, because it runs the candidate in the
+//!   *inner* docker daemon, which the updater cannot see. The updater's
+//!   guarantee is not "this image is good" — it is "only an allowlisted
+//!   repository, only these five verbs, and an unconfirmed swap reverts
+//!   itself". `swap()` refuses a candidate that was not staged with a passing
+//!   preflight, so a failed candidate can never be swapped to, but a
+//!   compromised bridge could still stage a lie: the allowlist and the
+//!   auto-rollback are what actually bound the damage.
+//! * **The image the inner daemon builds is invisible to the host daemon.**
+//!   A candidate therefore reaches the host registry-side: pushed to (or
+//!   pulled from) GHCR, staged by digest.
+
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+use crate::config::UpdateConfig;
+use crate::error::ApiError;
+use crate::routes::AppState;
+
+use super::{Actor, UpdateKind, UpdateRun, UpdateStatus};
+
+/// How long the drain waits for in-flight agent turns to reach a clean
+/// boundary before the swap goes ahead anyway. Agents do not need to survive
+/// a swap — tickets, worklogs and worktrees on the volumes are the durable
+/// state — so this is politeness with a deadline, not a correctness gate.
+const DRAIN_TIMEOUT_SECS: u64 = 60;
+
+/// The one-time host bootstrap, printed verbatim when the socket is absent.
+/// The sidecar cannot install itself: adding a service to the compose file is
+/// a host-side action.
+const BOOTSTRAP_HINT: &str =
+    "on the host: `just aciddog-web deploy-install && just aciddog-web deploy-up` \
+     (or `just install && just up` in the deploy dir) to add the aciddog-updater sidecar";
+
+/* ------------------------------ socket client ---------------------------- */
+
+pub fn installed(cfg: &UpdateConfig) -> bool {
+    cfg.updater_sock.exists()
+}
+
+/// One NDJSON JSON-RPC round trip against the sidecar, carrying the admin
+/// token (the `admin.token` convention the memory and remote-control daemons
+/// already use).
+async fn call(cfg: &UpdateConfig, method: &str, params: Value) -> Result<Value, ApiError> {
+    if !installed(cfg) {
+        return Err(ApiError::not_found(format!(
+            "the aciddog-updater sidecar is not installed (no socket at {}) — {BOOTSTRAP_HINT}",
+            cfg.updater_sock.display()
+        )));
+    }
+    let auth = tokio::fs::read_to_string(&cfg.updater_admin_token)
+        .await
+        .map_err(|e| {
+            ApiError::internal(format!(
+                "read {}: {e} — the updater writes this token for the bridge's uid",
+                cfg.updater_admin_token.display()
+            ))
+        })?;
+    let stream = UnixStream::connect(&cfg.updater_sock).await.map_err(|e| {
+        ApiError::internal(format!(
+            "connect the updater at {}: {e}",
+            cfg.updater_sock.display()
+        ))
+    })?;
+    let (read, mut write) = stream.into_split();
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+        "auth": auth.trim(),
+    });
+    write
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .map_err(|e| ApiError::internal(format!("write to the updater: {e}")))?;
+    let mut line = String::new();
+    // Generous: `swap` runs a compose recreate on the host.
+    let read = tokio::time::timeout(
+        Duration::from_secs(300),
+        BufReader::new(read).read_line(&mut line),
+    )
+    .await
+    .map_err(|_| ApiError::internal("the updater did not answer within 300s"))?;
+    read.map_err(|e| ApiError::internal(format!("read from the updater: {e}")))?;
+    let value: Value =
+        serde_json::from_str(&line).map_err(|e| ApiError::internal(format!("updater: {e}")))?;
+    if let Some(error) = value.get("error") {
+        return Err(ApiError::bad_request(format!(
+            "updater refused {method}: {}",
+            error["message"].as_str().unwrap_or("unknown error")
+        )));
+    }
+    Ok(value["result"].clone())
+}
+
+/* --------------------------------- status -------------------------------- */
+
+/// The sidecar's view of the world, or an honest "not installed" with the
+/// exact host command — the UI must never fail obscurely on a missing socket.
+pub async fn status(state: &AppState) -> Value {
+    let cfg = &state.cfg.update;
+    if !installed(cfg) {
+        return json!({
+            "installed": false,
+            "socket": cfg.updater_sock.display().to_string(),
+            "bootstrap": BOOTSTRAP_HINT,
+        });
+    }
+    match call(cfg, "status", json!({})).await {
+        Ok(mut value) => {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("installed".into(), Value::Bool(true));
+            }
+            value
+        }
+        Err(e) => json!({
+            "installed": true,
+            "error": e.message(),
+            "socket": cfg.updater_sock.display().to_string(),
+        }),
+    }
+}
+
+/* --------------------------------- stage --------------------------------- */
+
+/// Preflight a candidate image and hand it to the updater. Both halves matter:
+/// the preflight is what makes the candidate offerable, and staging is what
+/// makes it swappable.
+pub async fn stage(state: &AppState, actor: Actor, image_ref: &str) -> Result<Value, ApiError> {
+    let image_ref = image_ref.trim();
+    if image_ref.is_empty() {
+        return Err(ApiError::bad_request("image_ref is required"));
+    }
+    let report = preflight(image_ref).await;
+    let staged = call(
+        &state.cfg.update,
+        "stage",
+        json!({
+            "ref": image_ref,
+            "preflight": { "ok": report.ok, "report": report.lines.join("\n") },
+            "actor": actor.label(),
+        }),
+    )
+    .await?;
+    tracing::info!(
+        image = image_ref,
+        actor = %actor.label(),
+        preflight_ok = report.ok,
+        "staged an update candidate"
+    );
+    Ok(json!({
+        "staged": staged,
+        "preflight": { "ok": report.ok, "checks": report.lines },
+    }))
+}
+
+#[derive(Default)]
+pub struct PreflightReport {
+    pub ok: bool,
+    pub lines: Vec<String>,
+}
+
+impl PreflightReport {
+    fn new() -> PreflightReport {
+        PreflightReport {
+            ok: true,
+            lines: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, label: &str, passed: bool, detail: &str) {
+        let verdict = if passed { "PASS" } else { "FAIL" };
+        self.lines.push(if detail.is_empty() {
+            format!("{verdict} {label}")
+        } else {
+            format!("{verdict} {label}: {detail}")
+        });
+        self.ok &= passed;
+    }
+}
+
+/// Boot the candidate as a throwaway container in the **inner** docker daemon
+/// and check it can actually serve.
+///
+/// Deliberately not part of this: a real `aciddog-run` harness session. A
+/// throwaway container has an empty home volume — no harness installed and no
+/// subscription credentials — so any headless agent turn would fail for
+/// reasons that say nothing about the candidate. The runner is checked for
+/// loadability instead, and the bridge↔task-daemon path is exercised
+/// end-to-end through the `aciddog` CLI, which is the part a swap can break.
+async fn preflight(image_ref: &str) -> PreflightReport {
+    let mut report = PreflightReport::new();
+    let name = format!("aciddog-preflight-{}", crate::testrunner::new_run_id("pf"));
+    let port = free_port().unwrap_or(18080);
+
+    let pull = docker(&["pull", image_ref], 600).await;
+    report.record("pull the candidate image", pull.0, &pull.1);
+    if !report.ok {
+        return report;
+    }
+
+    // AUTH_DISABLE with the tunnel off is the only combination the entrypoint
+    // permits, and it is what lets the checks below talk to the candidate
+    // without minting credentials for a container that lives 60 seconds.
+    let run = docker(
+        &[
+            "run",
+            "-d",
+            "--init",
+            "--name",
+            &name,
+            "-e",
+            "AUTH_DISABLE=1",
+            "-e",
+            "TUNNEL_MODE=off",
+            "-e",
+            "DOCKER_MODE=off",
+            "-p",
+            &format!("127.0.0.1:{port}:8080"),
+            image_ref,
+        ],
+        120,
+    )
+    .await;
+    report.record("start a throwaway container", run.0, &run.1);
+
+    if report.ok {
+        let healthy = wait_health(port, 120).await;
+        report.record("bridge answers /api/health", healthy, "");
+
+        let supervisor = docker(&["exec", &name, "supervisorctl", "status"], 30).await;
+        let taskd_running = supervisor
+            .1
+            .lines()
+            .any(|l| l.starts_with("taskd") && l.contains("RUNNING"));
+        report.record(
+            "supervisord control socket lists taskd RUNNING",
+            supervisor.0 && taskd_running,
+            &supervisor.1.lines().take(8).collect::<Vec<_>>().join(" | "),
+        );
+
+        let taskd = docker(
+            &[
+                "exec",
+                "-u",
+                "overseer",
+                &name,
+                "aciddog",
+                "--url",
+                "http://127.0.0.1:8080",
+                "--json",
+                "task",
+                "info",
+            ],
+            60,
+        )
+        .await;
+        report.record(
+            "task daemon reachable through the bridge",
+            taskd.0,
+            &taskd.1,
+        );
+
+        let runner = docker(
+            &["exec", "-u", "overseer", &name, "aciddog-run", "--version"],
+            30,
+        )
+        .await;
+        report.record("aciddog-run loads", runner.0, &runner.1);
+    }
+
+    let _ = docker(&["rm", "-f", &name], 60).await;
+    tracing::info!(image = image_ref, ok = report.ok, "preflight finished");
+    report
+}
+
+/// Run one `docker` command against the inner daemon. Returns
+/// (success, trimmed combined output).
+async fn docker(args: &[&str], timeout_secs: u64) -> (bool, String) {
+    let child = tokio::process::Command::new("docker")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output();
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), child).await {
+        Ok(Ok(output)) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if !stderr.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&stderr);
+            }
+            (output.status.success(), text)
+        }
+        Ok(Err(e)) => (false, format!("could not run docker: {e}")),
+        Err(_) => (
+            false,
+            format!("docker {} timed out", args.first().unwrap_or(&"")),
+        ),
+    }
+}
+
+/// A port the preflight container can publish on. Binding and immediately
+/// dropping is racy in principle; in a container whose only other listener is
+/// the bridge itself it is not worth more machinery.
+fn free_port() -> Option<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    listener.local_addr().ok().map(|a| a.port())
+}
+
+async fn wait_health(port: u16, timeout_secs: u64) -> bool {
+    let url = format!("http://127.0.0.1:{port}/api/health");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return false,
+    };
+    while tokio::time::Instant::now() < deadline {
+        if client
+            .get(&url)
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    false
+}
+
+/* ---------------------------------- swap --------------------------------- */
+
+/// Drain, then swap. The response is 202 and this container stops existing
+/// shortly afterwards; the run is finished by the bridge that boots in its
+/// place (see [`confirm_on_boot`]).
+pub async fn start_swap(
+    state: &AppState,
+    actor: Actor,
+    image_ref: Option<String>,
+) -> Result<UpdateRun, ApiError> {
+    let cfg = state.cfg.update.clone();
+    if !installed(&cfg) {
+        return Err(ApiError::not_found(format!(
+            "the aciddog-updater sidecar is not installed — {BOOTSTRAP_HINT}"
+        )));
+    }
+    // Stage first when a candidate was named, so a failing preflight is
+    // reported before anything is drained.
+    if let Some(image_ref) = &image_ref {
+        let result = stage(state, actor.clone(), image_ref).await?;
+        if result["preflight"]["ok"] != Value::Bool(true) {
+            return Err(ApiError::bad_request(format!(
+                "{image_ref} failed preflight and cannot be swapped to:\n{}",
+                result["preflight"]["checks"]
+                    .as_array()
+                    .map(|c| c
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n"))
+                    .unwrap_or_default()
+            )));
+        }
+    }
+    let status = call(&cfg, "status", json!({})).await?;
+    let staged = status["staged"].clone();
+    if staged.is_null() {
+        return Err(ApiError::bad_request(
+            "nothing is staged — stage a candidate image first (aciddog update stage <ref>)",
+        ));
+    }
+    if staged["preflight_ok"] != Value::Bool(true) {
+        return Err(ApiError::bad_request(
+            "the staged candidate did not pass preflight and cannot be swapped to",
+        ));
+    }
+
+    let run = state.updates.begin(UpdateKind::Image, false, actor)?;
+    let from_ref = status["pin"].as_str().map(str::to_owned);
+    let to_ref = staged["ref"].as_str().map(str::to_owned);
+    state.updates.set_details(&run.id, |run| {
+        run.from_ref = from_ref.clone();
+        run.to_ref = to_ref.clone();
+    });
+
+    let state = state.clone();
+    let run_id = run.id.clone();
+    tokio::spawn(async move {
+        if let Err(message) = swap_body(&state, &run_id).await {
+            state
+                .updates
+                .finalize(&run_id, UpdateStatus::Failed, Some(message));
+        }
+    });
+    Ok(run)
+}
+
+async fn swap_body(state: &AppState, run_id: &str) -> Result<(), String> {
+    let cfg = state.cfg.update.clone();
+    let runs = state.updates.clone();
+
+    runs.set_phase(run_id, "drain");
+    drain(state, run_id).await;
+
+    runs.set_phase(run_id, "swap");
+    // The handoff record is what keeps this run `Running` across the restart
+    // instead of being written off as a bridge that died mid-update.
+    let handoff = runs.write_handoff(run_id, 900)?;
+    runs.append_output(run_id, "asking the updater to recreate the container\n");
+
+    match call(&cfg, "swap", json!({ "run": run_id })).await {
+        Ok(result) => {
+            runs.append_output(run_id, &format!("updater: {result}\n"));
+            // Anything after this line is a race with our own destruction.
+            runs.watch_handoff(run_id.to_string(), handoff.deadline);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(runs.handoff_file());
+            runs.set_draining(false);
+            Err(e.message().to_string())
+        }
+    }
+}
+
+/// Pause ticket pickup and give in-flight agent turns a bounded window to
+/// reach a clean boundary. Dispatches that arrive while draining are parked on
+/// disk and replayed by the bridge that boots next — without that, a card that
+/// moved during the swap window would silently never be picked up.
+async fn drain(state: &AppState, run_id: &str) {
+    let runs = state.updates.clone();
+    runs.set_draining(true);
+    runs.append_output(
+        run_id,
+        "draining: ticket pickup paused, waiting for in-flight agent turns\n",
+    );
+    notify_drain(state).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(DRAIN_TIMEOUT_SECS);
+    loop {
+        let working = state
+            .sessions
+            .snapshot()
+            .panes
+            .iter()
+            .filter(|p| p.agent_state.as_deref() == Some("working"))
+            .count();
+        let scripts = state.script_runs.lock().await.len();
+        if working == 0 && scripts == 0 {
+            runs.append_output(run_id, "drain complete\n");
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            runs.append_output(
+                run_id,
+                &format!(
+                    "drain window elapsed with {working} agent turn(s) and {scripts} script(s) \
+                     still running — continuing (their tickets and worktrees are on the volumes)\n"
+                ),
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn notify_drain(state: &AppState) {
+    let body = "aciddog is updating: ticket pickup is paused and the container is about to be \
+                replaced. Running agent sessions end here; their tickets, worklogs and worktrees \
+                are on the persistent volumes and sessions are respawned against their cards \
+                afterwards.";
+    if let Err(e) = crate::webhook::send_system_mail(&state.cfg.taskd_sock, "", "user", body).await
+    {
+        tracing::warn!("drain notice not delivered: {}", e.message());
+    }
+}
+
+/* -------------------------------- rollback ------------------------------- */
+
+pub async fn start_rollback(state: &AppState, actor: Actor) -> Result<UpdateRun, ApiError> {
+    let cfg = state.cfg.update.clone();
+    let status = call(&cfg, "status", json!({})).await?;
+    if status["previous_pin"].is_null() {
+        return Err(ApiError::bad_request(
+            "the updater has no previous image pin to roll back to",
+        ));
+    }
+    let run = state.updates.begin(UpdateKind::Image, true, actor)?;
+    let from_ref = status["pin"].as_str().map(str::to_owned);
+    let to_ref = status["previous_pin"].as_str().map(str::to_owned);
+    state.updates.set_details(&run.id, |run| {
+        run.from_ref = from_ref.clone();
+        run.to_ref = to_ref.clone();
+    });
+
+    let state = state.clone();
+    let run_id = run.id.clone();
+    tokio::spawn(async move {
+        let runs = state.updates.clone();
+        runs.set_phase(&run_id, "rollback");
+        let handoff = match runs.write_handoff(&run_id, 900) {
+            Ok(handoff) => handoff,
+            Err(e) => {
+                runs.finalize(&run_id, UpdateStatus::Failed, Some(e));
+                return;
+            }
+        };
+        match call(&state.cfg.update, "rollback", json!({ "run": run_id })).await {
+            Ok(_) => runs.watch_handoff(run_id.clone(), handoff.deadline),
+            Err(e) => {
+                let _ = std::fs::remove_file(runs.handoff_file());
+                runs.finalize(&run_id, UpdateStatus::Failed, Some(e.message().to_string()));
+            }
+        }
+    });
+    Ok(run)
+}
+
+/* -------------------------------- confirm -------------------------------- */
+
+pub async fn confirm(state: &AppState, actor: Actor) -> Result<Value, ApiError> {
+    let result = call(&state.cfg.update, "confirm", json!({})).await?;
+    tracing::info!(actor = %actor.label(), "confirmed the running image");
+    Ok(result)
+}
+
+/// Self-verify after a container swap and confirm within the updater's
+/// deadline. No confirmation means the updater restores the previous pin
+/// unattended, so this is the only thing standing between a broken image and
+/// an automatic revert — it must run on every boot, not only after a swap this
+/// bridge knows about.
+pub fn confirm_on_boot(state: AppState) {
+    let booted_at = crate::testrunner::unix_now();
+    tokio::spawn(async move {
+        let cfg = state.cfg.update.clone();
+        if !installed(&cfg) {
+            return;
+        }
+        let status = match call(&cfg, "status", json!({})).await {
+            Ok(status) => status,
+            Err(e) => {
+                tracing::warn!("updater status on boot: {}", e.message());
+                return;
+            }
+        };
+        let pending = status["pending"].clone();
+        if pending.is_null() {
+            return;
+        }
+        // A swap that failed to recreate leaves the OLD container running.
+        // Only a bridge that started after the swap can be the new one, and
+        // only the new one is entitled to confirm.
+        let swapped_at = pending["swapped_at"].as_u64().unwrap_or(0);
+        if booted_at < swapped_at {
+            tracing::warn!(
+                "an unconfirmed swap is pending but this bridge predates it — \
+                 leaving it to the updater's deadline"
+            );
+            return;
+        }
+        let run_id = pending["run"].as_str().unwrap_or_default().to_string();
+        let outcome = match self_verify(&state).await {
+            Ok(()) => match call(&cfg, "confirm", json!({ "run": run_id })).await {
+                Ok(_) => ("ok", String::new()),
+                Err(e) => ("error", format!("confirm refused: {}", e.message())),
+            },
+            Err(detail) => {
+                tracing::error!("self-verify failed after a container swap: {detail}");
+                match call(&cfg, "rollback", json!({ "run": run_id })).await {
+                    Ok(_) => ("rolled_back", detail),
+                    Err(e) => (
+                        "error",
+                        format!("{detail}; rollback also failed: {}", e.message()),
+                    ),
+                }
+            }
+        };
+        if !run_id.is_empty() {
+            super::write_result(&cfg, &run_id, outcome.0, &outcome.1);
+        }
+    });
+}
+
+/// What "this image works" means for a bridge that has just booted: its own
+/// HTTP surface is up (it is answering, or this code would not be running),
+/// the task daemon connected, and the workspace store loaded.
+async fn self_verify(state: &AppState) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while tokio::time::Instant::now() < deadline {
+        if *state.taskd_available.borrow() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    Err("the aciddog-task daemon never connected after the swap".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_socket_reads_as_not_installed_with_the_host_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::for_tests(temp.path(), None).update;
+        assert!(!installed(&cfg));
+    }
+
+    #[tokio::test]
+    async fn calls_refuse_early_when_the_sidecar_is_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::for_tests(temp.path(), None).update;
+        let error = call(&cfg, "status", json!({})).await.unwrap_err();
+        assert!(error.message().contains("not installed"));
+        assert!(error.message().contains("deploy-install"));
+    }
+
+    #[test]
+    fn free_port_hands_out_something_bindable() {
+        let port = free_port().expect("a loopback port");
+        assert!(port > 0);
+    }
+}

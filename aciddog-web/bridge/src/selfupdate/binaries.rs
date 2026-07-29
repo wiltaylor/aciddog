@@ -1,0 +1,687 @@
+//! Phase 1: rebuild aciddog's own binaries and hot-swap them in place.
+//!
+//! Build (from a clean checkout, never a ticket worktree) → stage → smoke →
+//! symlink flip → detached restart of `taskd` + `bridge`. No host changes, no
+//! container restart.
+//!
+//! Two things make this more than `cargo build`:
+//!
+//! * the SPA is **embedded into the bridge binary** (rust-embed reads
+//!   `../dist`), so a bridge rebuild needs a prior `pnpm build`; and
+//! * both halves resolve the forge framework through a **sibling checkout by
+//!   relative path** pinned in `.forge-rev`, and in the worktree pool that
+//!   checkout is shared by every worktree. So the build runs `just forge-sync`
+//!   first and `just forge-check` last: if a concurrent build moved forge out
+//!   from under this one, that is reported, not silently shipped.
+
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::config::UpdateConfig;
+use crate::error::ApiError;
+use crate::routes::AppState;
+use crate::testrunner::{run_host_process, ExecEnd};
+
+use super::{shell, Actor, UpdateKind, UpdateRun, UpdateRuns, UpdateStatus};
+
+/// The binary set the image ships (`Dockerfile`'s `COPY --from=bridge` block).
+/// Built and installed as a unit on purpose: shipping a subset would leave the
+/// hot-swapped bridge talking to helpers from a different commit.
+const CARGO_TARGETS: &[(&str, &[&str])] = &[
+    ("aciddog-bridge", &["aciddog-bridge", "webui"]),
+    ("aciddog-run", &["aciddog-run"]),
+    ("aciddog-pkg", &["aciddog-pkg"]),
+    ("aciddog-subman", &["aciddog-subman"]),
+    ("aciddog-task", &["aciddog-task"]),
+    ("aciddog-memory", &["aciddog-memory"]),
+    ("aciddog-remote-control", &["aciddog-remote-control"]),
+    ("aciddog-cli", &["aciddog"]),
+];
+
+/// Every binary name a staged set must contain.
+fn binary_names() -> Vec<&'static str> {
+    CARGO_TARGETS
+        .iter()
+        .flat_map(|(_, bins)| *bins)
+        .copied()
+        .collect()
+}
+
+/// What an installed set records about itself, next to the binaries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetManifest {
+    /// The run that built it.
+    pub run: String,
+    pub installed_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_subject: Option<String>,
+    #[serde(default)]
+    pub binaries: Vec<String>,
+}
+
+fn sets_dir(cfg: &UpdateConfig) -> PathBuf {
+    cfg.bin_dir.join("sets")
+}
+
+fn current_link(cfg: &UpdateConfig) -> PathBuf {
+    cfg.bin_dir.join("current")
+}
+
+fn previous_link(cfg: &UpdateConfig) -> PathBuf {
+    cfg.bin_dir.join("previous")
+}
+
+fn read_manifest(dir: &Path) -> Option<SetManifest> {
+    serde_json::from_str(&std::fs::read_to_string(dir.join("set.json")).ok()?).ok()
+}
+
+/// Describe one side of the symlink pair for the status route.
+fn link_status(link: &Path) -> Value {
+    match std::fs::read_link(link) {
+        Ok(target) => json!({
+            "path": target.display().to_string(),
+            "manifest": read_manifest(&target),
+        }),
+        Err(_) => Value::Null,
+    }
+}
+
+/// Which binary set is live, and what it was built from. `current: null`
+/// means nothing has been hot-swapped and the image's own `/usr/local/bin`
+/// binaries are running.
+pub fn installed_set(cfg: &UpdateConfig) -> Value {
+    json!({
+        "bin_dir": cfg.bin_dir.display().to_string(),
+        "current": link_status(&current_link(cfg)),
+        "previous": link_status(&previous_link(cfg)),
+        "helper_installed": cfg.helper_bin.is_file(),
+    })
+}
+
+/// The source checkout a build would run from, as it stands right now — so
+/// the UI can show "up to date"/"1 commit behind" and refuse a dirty tree
+/// before anyone starts a 10-minute build.
+pub async fn source_status(cfg: &UpdateConfig) -> Value {
+    let dir = &cfg.source_dir;
+    if !dir.join(".git").exists() {
+        return json!({
+            "path": dir.display().to_string(),
+            "available": false,
+            "error": format!(
+                "{} is not a git checkout — set ACIDDOG_SELFUPDATE_SOURCE to the \
+                 clean aciddog checkout builds should run from",
+                dir.display()
+            ),
+        });
+    }
+    let head = git(dir, &["rev-parse", "--short", "HEAD"]).await;
+    let subject = git(dir, &["log", "-1", "--pretty=%s"]).await;
+    let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
+    let dirty = !git(dir, &["status", "--porcelain"])
+        .await
+        .unwrap_or_default()
+        .is_empty();
+    json!({
+        "path": dir.display().to_string(),
+        "available": true,
+        "commit": head,
+        "commit_subject": subject,
+        "branch": branch,
+        "dirty": dirty,
+        "forge_dir": forge_dir(dir).display().to_string(),
+    })
+}
+
+/// One `git` read, trimmed. `None` when the command fails — a status route
+/// must degrade rather than 500 because a checkout is mid-rebase.
+async fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The sibling forge checkout, resolved exactly as `scripts/forge-rev.sh`
+/// resolves it: `<repo parent>/forge`. Both live layouts (a plain clone with
+/// forge beside it, and the worktree pool sharing one `.tree/forge`) fall out
+/// of that one rule.
+fn forge_dir(source: &Path) -> PathBuf {
+    source
+        .parent()
+        .map(|p| p.join("forge"))
+        .unwrap_or_else(|| PathBuf::from("forge"))
+}
+
+/* --------------------------------- start --------------------------------- */
+
+/// Start a Phase 1 run. The cheap preconditions are checked synchronously so
+/// the caller gets a real error instead of a run that fails ten seconds later.
+pub fn start(state: &AppState, actor: Actor) -> Result<UpdateRun, ApiError> {
+    let cfg = state.cfg.update.clone();
+    if !cfg.source_dir.join(".git").exists() {
+        return Err(ApiError::bad_request(format!(
+            "no git checkout at {} — set ACIDDOG_SELFUPDATE_SOURCE to the clean \
+             aciddog checkout builds should run from",
+            cfg.source_dir.display()
+        )));
+    }
+    if !cfg.helper_bin.is_file() {
+        return Err(ApiError::bad_request(format!(
+            "the restart helper is missing at {} — a binary hot-swap has no safe \
+             way back without it (it is shipped by the image)",
+            cfg.helper_bin.display()
+        )));
+    }
+    let run = state.updates.begin(UpdateKind::Binaries, false, actor)?;
+
+    let state = state.clone();
+    let run_id = run.id.clone();
+    tokio::spawn(async move {
+        if let Err(message) = build_and_install(&state, &run_id).await {
+            state
+                .updates
+                .finalize(&run_id, UpdateStatus::Failed, Some(message));
+        }
+    });
+    Ok(run)
+}
+
+/// Flip back to the previously installed set. Same restart + health-deadline
+/// machinery as a forward update, so a rollback that itself fails to come up
+/// is caught the same way.
+pub fn start_rollback(state: &AppState, actor: Actor) -> Result<UpdateRun, ApiError> {
+    let cfg = state.cfg.update.clone();
+    let previous = std::fs::read_link(previous_link(&cfg)).map_err(|_| {
+        ApiError::bad_request(
+            "there is no previous binary set to roll back to (nothing has been \
+             hot-swapped, or the last run was itself a rollback)",
+        )
+    })?;
+    if !cfg.helper_bin.is_file() {
+        return Err(ApiError::bad_request(format!(
+            "the restart helper is missing at {}",
+            cfg.helper_bin.display()
+        )));
+    }
+    let run = state.updates.begin(UpdateKind::Binaries, true, actor)?;
+    let manifest = read_manifest(&previous);
+    state.updates.set_details(&run.id, |run| {
+        run.commit = manifest.as_ref().and_then(|m| m.commit.clone());
+        run.commit_subject = manifest.as_ref().and_then(|m| m.commit_subject.clone());
+    });
+
+    let state = state.clone();
+    let run_id = run.id.clone();
+    tokio::spawn(async move {
+        state.updates.set_phase(&run_id, "install");
+        state.updates.append_output(
+            &run_id,
+            &format!("rolling back to {}\n", previous.display()),
+        );
+        if let Err(e) = flip_to(&state.cfg.update, &previous) {
+            state
+                .updates
+                .finalize(&run_id, UpdateStatus::Failed, Some(e));
+            return;
+        }
+        if let Err(e) = hand_off(&state, &run_id) {
+            state
+                .updates
+                .finalize(&run_id, UpdateStatus::Failed, Some(e));
+        }
+    });
+    Ok(run)
+}
+
+/* ------------------------------- the run body ---------------------------- */
+
+async fn build_and_install(state: &AppState, run_id: &str) -> Result<(), String> {
+    let cfg = state.cfg.update.clone();
+    let runs = state.updates.clone();
+    let source = cfg.source_dir.clone();
+    let forge = forge_dir(&source);
+
+    runs.set_phase(run_id, "build");
+
+    // Refuse a dirty tree outright. Building one produces binaries nobody can
+    // reproduce and an audit entry that names a commit the artefacts are not.
+    let dirty = git(&source, &["status", "--porcelain"])
+        .await
+        .ok_or_else(|| format!("could not read git status in {}", source.display()))?;
+    if !dirty.is_empty() {
+        return Err(format!(
+            "{} has uncommitted changes — self-update builds only from a clean \
+             checkout:\n{dirty}",
+            source.display()
+        ));
+    }
+    let commit = git(&source, &["rev-parse", "HEAD"]).await;
+    let subject = git(&source, &["log", "-1", "--pretty=%s"]).await;
+    runs.set_details(run_id, |run| {
+        run.commit = commit.clone();
+        run.commit_subject = subject.clone();
+    });
+    runs.append_output(
+        run_id,
+        &format!(
+            "building {} at {} {}\n",
+            source.display(),
+            commit.as_deref().unwrap_or("(unknown)"),
+            subject.as_deref().unwrap_or("")
+        ),
+    );
+
+    let steps: Vec<(String, PathBuf, String)> = vec![
+        (
+            "forge-sync".into(),
+            source.clone(),
+            "just forge-sync".into(),
+        ),
+        (
+            "forge packages".into(),
+            forge.clone(),
+            // forge gitignores dist/, so the linked packages must be rebuilt
+            // after every sync or the SPA build links against stale output.
+            "pnpm install --filter \"./packages/**\" && pnpm --filter \"./packages/**\" run build"
+                .into(),
+        ),
+        (
+            "spa".into(),
+            source.join("aciddog-web"),
+            "pnpm install && pnpm build".into(),
+        ),
+    ]
+    .into_iter()
+    .chain(CARGO_TARGETS.iter().map(|(package, bins)| {
+        let bins = bins
+            .iter()
+            .map(|b| format!("--bin {b}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        (
+            format!("cargo {package}"),
+            source.clone(),
+            format!("cargo build --release -p {package} {bins}"),
+        )
+    }))
+    .chain(std::iter::once((
+        // Last, not first: the shared forge checkout can move under a
+        // concurrent build, and binaries linked against a forge tree that is
+        // no longer the pinned one must not ship silently.
+        "forge-check".into(),
+        source.clone(),
+        "just forge-check".into(),
+    )))
+    .collect();
+
+    for (label, cwd, command) in steps {
+        runs.append_output(run_id, &format!("\n$ ({label}) {command}\n"));
+        run_step(&runs, run_id, &cwd, &command, cfg.build_timeout_secs).await?;
+    }
+
+    install(state, run_id).await?;
+    hand_off(state, run_id)
+}
+
+/// Run one build step, streaming its output into the run's buffer.
+async fn run_step(
+    runs: &UpdateRuns,
+    run_id: &str,
+    cwd: &Path,
+    command: &str,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    if !cwd.is_dir() {
+        return Err(format!("{} does not exist", cwd.display()));
+    }
+    // Kept alive for the whole call: a dropped sender makes `changed()`
+    // resolve immediately and would read as an instant cancellation.
+    let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let end = run_host_process(
+        shell(cwd, command),
+        Duration::from_secs(timeout_secs),
+        &mut cancel_rx,
+        |chunk| runs.append_output(run_id, chunk),
+    )
+    .await;
+    match end {
+        ExecEnd::Exit(Some(0)) => Ok(()),
+        ExecEnd::Exit(code) => Err(format!(
+            "`{command}` failed with exit code {} — see the run output",
+            code.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
+        )),
+        ExecEnd::Timeout => Err(format!("`{command}` timed out after {timeout_secs}s")),
+        ExecEnd::Cancelled => Err(format!("`{command}` was cancelled")),
+        ExecEnd::Error(message) => Err(format!("`{command}`: {message}")),
+    }
+}
+
+/// Stage the freshly built binaries, smoke them, and flip the symlink.
+async fn install(state: &AppState, run_id: &str) -> Result<(), String> {
+    let cfg = state.cfg.update.clone();
+    let runs = state.updates.clone();
+    runs.set_phase(run_id, "install");
+
+    let release = cfg.source_dir.join("target/release");
+    let set_dir = sets_dir(&cfg).join(run_id);
+    // A retried run id can't collide (ids are unique), but a leftover from a
+    // crashed install can — start from a clean directory either way.
+    let _ = std::fs::remove_dir_all(&set_dir);
+    std::fs::create_dir_all(&set_dir).map_err(|e| format!("create {}: {e}", set_dir.display()))?;
+
+    for name in binary_names() {
+        let from = release.join(name);
+        let to = set_dir.join(name);
+        std::fs::copy(&from, &to).map_err(|e| format!("stage {}: {e}", from.display()))?;
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod {}: {e}", to.display()))?;
+    }
+
+    // Smoke every binary before any of them is reachable on PATH. A binary
+    // that cannot even print its own version is not one to restart onto.
+    for name in binary_names() {
+        let path = set_dir.join(name);
+        if !smoke(&path).await {
+            return Err(format!(
+                "{} was built but does not run (neither --version nor --help \
+                 exited 0) — nothing was installed",
+                path.display()
+            ));
+        }
+        runs.append_output(run_id, &format!("smoke ok: {name}\n"));
+    }
+
+    let run = state.updates.get(run_id);
+    let manifest = SetManifest {
+        run: run_id.to_string(),
+        installed_at: crate::testrunner::unix_now(),
+        commit: run.as_ref().and_then(|r| r.commit.clone()),
+        commit_subject: run.as_ref().and_then(|r| r.commit_subject.clone()),
+        binaries: binary_names().into_iter().map(str::to_owned).collect(),
+    };
+    std::fs::write(
+        set_dir.join("set.json"),
+        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("write set manifest: {e}"))?;
+
+    flip_to(&cfg, &set_dir)?;
+    runs.append_output(run_id, &format!("installed set {}\n", set_dir.display()));
+    prune_sets(&cfg);
+    Ok(())
+}
+
+/// `--version`, falling back to `--help`: the binaries do not agree on which
+/// one they implement, and either exiting 0 proves the executable loads.
+async fn smoke(path: &Path) -> bool {
+    for flag in ["--version", "--help"] {
+        let ok = tokio::process::Command::new(path)
+            .arg(flag)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Point `current` at `target`, keeping whatever it pointed at as `previous`.
+/// Both writes are rename-over-symlink, so a reader never sees a missing
+/// `current` — that directory is on `PATH` for every process in the container.
+pub(crate) fn flip_to(cfg: &UpdateConfig, target: &Path) -> Result<(), String> {
+    let current = current_link(cfg);
+    let previous = previous_link(cfg);
+    if let Ok(old) = std::fs::read_link(&current) {
+        if old != target {
+            symlink_atomic(&previous, &old)?;
+        }
+    }
+    symlink_atomic(&current, target)
+}
+
+fn symlink_atomic(link: &Path, target: &Path) -> Result<(), String> {
+    let parent = link
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", link.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    let tmp = parent.join(format!(
+        ".{}.tmp",
+        link.file_name().and_then(|n| n.to_str()).unwrap_or("link")
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(target, &tmp)
+        .map_err(|e| format!("symlink {} -> {}: {e}", tmp.display(), target.display()))?;
+    std::fs::rename(&tmp, link).map_err(|e| format!("rename onto {}: {e}", link.display()))
+}
+
+/// Keep the two live sets plus a little history; a set is ~200 MB of release
+/// binaries and the home volume is not free.
+fn prune_sets(cfg: &UpdateConfig) {
+    const KEEP: usize = 3;
+    let live: Vec<PathBuf> = [current_link(cfg), previous_link(cfg)]
+        .iter()
+        .filter_map(|l| std::fs::read_link(l).ok())
+        .collect();
+    let mut sets: Vec<(std::time::SystemTime, PathBuf)> = match std::fs::read_dir(sets_dir(cfg)) {
+        Ok(entries) => entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect(),
+        Err(_) => return,
+    };
+    sets.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    for (_, path) in sets.into_iter().skip(KEEP) {
+        if !live.contains(&path) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Persist the handoff record and exec the detached helper. Everything after
+/// this point belongs to a process that is not this one — including, very
+/// shortly, the decision to kill this one.
+fn hand_off(state: &AppState, run_id: &str) -> Result<(), String> {
+    let cfg = state.cfg.update.clone();
+    let runs = state.updates.clone();
+    runs.set_phase(run_id, "restart");
+
+    // Give the helper room beyond its own health deadline: it may spend a
+    // second deadline bringing the previous set back up before reporting.
+    let handoff = runs.write_handoff(run_id, cfg.health_deadline_secs * 2 + 60)?;
+
+    let health_url = format!("{}/api/health", state.cfg.self_url);
+    runs.append_output(
+        run_id,
+        &format!(
+            "handing off to {} — restarting taskd + bridge, health deadline {}s at {health_url}\n",
+            cfg.helper_bin.display(),
+            cfg.health_deadline_secs
+        ),
+    );
+
+    std::process::Command::new(&cfg.helper_bin)
+        .arg(run_id)
+        .env("ACIDDOG_UPDATE_DIR", &cfg.dir)
+        .env("ACIDDOG_UPDATE_BIN_DIR", &cfg.bin_dir)
+        .env("ACIDDOG_UPDATE_HEALTH_URL", &health_url)
+        .env(
+            "ACIDDOG_UPDATE_DEADLINE_SECS",
+            cfg.health_deadline_secs.to_string(),
+        )
+        .env("ACIDDOG_UPDATE_PROGRAMS", "taskd bridge")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        // Its own process group and session: the helper must outlive the
+        // bridge it is about to restart, and supervisord kills the bridge's
+        // group.
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", cfg.helper_bin.display()))?;
+
+    runs.watch_handoff(run_id.to_string(), handoff.deadline);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_at(root: &Path) -> UpdateConfig {
+        let mut cfg = crate::config::Config::for_tests(root, None).update;
+        cfg.bin_dir = root.join("bin");
+        cfg
+    }
+
+    #[test]
+    fn the_binary_set_matches_what_the_image_ships() {
+        let names = binary_names();
+        for expected in [
+            "aciddog-bridge",
+            "webui",
+            "aciddog-run",
+            "aciddog-pkg",
+            "aciddog-subman",
+            "aciddog-task",
+            "aciddog-memory",
+            "aciddog-remote-control",
+            "aciddog",
+        ] {
+            assert!(names.contains(&expected), "{expected} is not built");
+        }
+        assert_eq!(
+            names.len(),
+            9,
+            "the set changed — update the Dockerfile too"
+        );
+    }
+
+    #[test]
+    fn flipping_rotates_current_into_previous_and_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = cfg_at(temp.path());
+        let a = temp.path().join("sets/a");
+        let b = temp.path().join("sets/b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+
+        flip_to(&cfg, &a).unwrap();
+        assert_eq!(std::fs::read_link(current_link(&cfg)).unwrap(), a);
+        // Nothing was installed before, so there is nothing to roll back to.
+        assert!(std::fs::read_link(previous_link(&cfg)).is_err());
+
+        flip_to(&cfg, &b).unwrap();
+        assert_eq!(std::fs::read_link(current_link(&cfg)).unwrap(), b);
+        assert_eq!(std::fs::read_link(previous_link(&cfg)).unwrap(), a);
+
+        // Rolling back is the same operation, so forward is still possible.
+        flip_to(&cfg, &a).unwrap();
+        assert_eq!(std::fs::read_link(current_link(&cfg)).unwrap(), a);
+        assert_eq!(std::fs::read_link(previous_link(&cfg)).unwrap(), b);
+    }
+
+    /// Flipping to the set that is already current must not make `previous`
+    /// point at `current` — that would turn a rollback into a no-op.
+    #[test]
+    fn flipping_to_the_current_set_leaves_previous_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = cfg_at(temp.path());
+        let (a, b) = (temp.path().join("a"), temp.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        flip_to(&cfg, &a).unwrap();
+        flip_to(&cfg, &b).unwrap();
+        flip_to(&cfg, &b).unwrap();
+        assert_eq!(std::fs::read_link(previous_link(&cfg)).unwrap(), a);
+    }
+
+    #[test]
+    fn installed_set_reports_the_manifest_of_the_live_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = cfg_at(temp.path());
+        let set = sets_dir(&cfg).join("up-1");
+        std::fs::create_dir_all(&set).unwrap();
+        std::fs::write(
+            set.join("set.json"),
+            serde_json::to_string(&SetManifest {
+                run: "up-1".into(),
+                installed_at: 42,
+                commit: Some("deadbeef".into()),
+                commit_subject: Some("a change".into()),
+                binaries: vec!["aciddog-bridge".into()],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        flip_to(&cfg, &set).unwrap();
+
+        let status = installed_set(&cfg);
+        assert_eq!(status["current"]["manifest"]["commit"], "deadbeef");
+        assert_eq!(status["previous"], Value::Null);
+    }
+
+    #[test]
+    fn prune_keeps_the_live_sets_however_old_they_are() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = cfg_at(temp.path());
+        let mut made = Vec::new();
+        for i in 0..6 {
+            let set = sets_dir(&cfg).join(format!("up-{i}"));
+            std::fs::create_dir_all(&set).unwrap();
+            made.push(set);
+        }
+        // Oldest two are the live pair — exactly the case a naive
+        // "keep the newest N" prune would delete out from under the flip.
+        flip_to(&cfg, &made[0]).unwrap();
+        flip_to(&cfg, &made[1]).unwrap();
+        prune_sets(&cfg);
+        assert!(made[0].is_dir());
+        assert!(made[1].is_dir());
+        assert!(made[5].is_dir(), "the newest set is always kept");
+    }
+
+    #[tokio::test]
+    async fn source_status_reports_a_missing_checkout_instead_of_failing() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = cfg_at(temp.path());
+        cfg.source_dir = temp.path().join("nope");
+        let status = source_status(&cfg).await;
+        assert_eq!(status["available"], false);
+        assert!(status["error"].as_str().unwrap().contains("not a git"));
+    }
+
+    #[test]
+    fn forge_is_resolved_as_a_sibling_of_the_checkout() {
+        assert_eq!(
+            forge_dir(Path::new("/home/overseer/workspaces/aciddog/aciddog")),
+            PathBuf::from("/home/overseer/workspaces/aciddog/forge")
+        );
+        // Worktree pool: every `<repo>/.tree/<ticket>` shares `<repo>/.tree/forge`.
+        assert_eq!(
+            forge_dir(Path::new("/w/aciddog/.tree/t-1")),
+            PathBuf::from("/w/aciddog/.tree/forge")
+        );
+    }
+}

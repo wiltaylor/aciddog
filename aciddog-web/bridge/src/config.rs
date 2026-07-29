@@ -86,6 +86,94 @@ pub struct Config {
     /// `addr` (wildcard binds rewritten to loopback). Override:
     /// HERDR_WEB_SELF_URL.
     pub self_url: String,
+    /// Self-update settings (see [`crate::selfupdate`]).
+    pub update: UpdateConfig,
+}
+
+/// Everything the self-update flow needs to find on disk. Grouped so the
+/// module's tests can build one without an entire [`Config`].
+#[derive(Clone, Debug)]
+pub struct UpdateConfig {
+    /// Run history + the bridge↔helper handoff records. Override:
+    /// HERDR_WEB_UPDATE_DIR.
+    pub dir: PathBuf,
+    /// Volume-backed shadow bin dir (`sets/<run>/`, `current`, `previous`)
+    /// prepended to PATH by the container entrypoint. Deliberately not
+    /// `~/.local/bin` — that is the npm/harness prefix. Override:
+    /// ACIDDOG_SELFUPDATE_BIN_DIR.
+    pub bin_dir: PathBuf,
+    /// Clean source checkout binary builds run from. Never a ticket worktree.
+    /// Override: ACIDDOG_SELFUPDATE_SOURCE.
+    pub source_dir: PathBuf,
+    /// Detached restart/rollback helper shipped by the image. Override:
+    /// ACIDDOG_SELFUPDATE_HELPER.
+    pub helper_bin: PathBuf,
+    /// How long a restarted bridge has to answer `/api/health` before the
+    /// helper rolls the binaries back. Override:
+    /// ACIDDOG_SELFUPDATE_DEADLINE_SECS.
+    pub health_deadline_secs: u64,
+    /// Ceiling on one build step (forge sync, pnpm, cargo). Override:
+    /// ACIDDOG_SELFUPDATE_BUILD_TIMEOUT_SECS.
+    pub build_timeout_secs: u64,
+    /// The `aciddog-updater` sidecar's unix socket and admin token, shared
+    /// with the main container over a volume (Phase 2). Absent = the updater
+    /// is not installed and container swaps are unavailable. Overrides:
+    /// ACIDDOG_UPDATER_SOCKET / ACIDDOG_UPDATER_ADMIN_TOKEN_FILE.
+    pub updater_sock: PathBuf,
+    pub updater_admin_token: PathBuf,
+}
+
+impl UpdateConfig {
+    fn from_env(home: &Path, data_home: &Path, workspaces_dir: &Path) -> Result<UpdateConfig> {
+        Ok(UpdateConfig {
+            dir: path_env("HERDR_WEB_UPDATE_DIR")
+                .unwrap_or_else(|| data_home.join("aciddog-web/updates")),
+            bin_dir: path_env("ACIDDOG_SELFUPDATE_BIN_DIR")
+                .unwrap_or_else(|| data_home.join("aciddog/bin")),
+            // The deploy's own checkout: workspace `aciddog`, repo `aciddog`.
+            source_dir: path_env("ACIDDOG_SELFUPDATE_SOURCE")
+                .unwrap_or_else(|| workspaces_dir.join("aciddog/aciddog")),
+            helper_bin: path_env("ACIDDOG_SELFUPDATE_HELPER")
+                .unwrap_or_else(|| PathBuf::from("/usr/local/bin/aciddog-selfupdate-helper")),
+            health_deadline_secs: env_or("ACIDDOG_SELFUPDATE_DEADLINE_SECS", "180")
+                .parse()
+                .context("ACIDDOG_SELFUPDATE_DEADLINE_SECS must be a number of seconds")?,
+            build_timeout_secs: env_or("ACIDDOG_SELFUPDATE_BUILD_TIMEOUT_SECS", "3600")
+                .parse()
+                .context("ACIDDOG_SELFUPDATE_BUILD_TIMEOUT_SECS must be a number of seconds")?,
+            updater_sock: path_env("ACIDDOG_UPDATER_SOCKET")
+                .unwrap_or_else(|| PathBuf::from("/run/aciddog-updater/updater.sock")),
+            updater_admin_token: path_env("ACIDDOG_UPDATER_ADMIN_TOKEN_FILE")
+                .unwrap_or_else(|| PathBuf::from("/run/aciddog-updater/admin.token")),
+        }
+        .normalized(home))
+    }
+
+    /// `~`-relative overrides are the one shape an operator is likely to type
+    /// into compose; expand them here rather than creating a literal `~` dir.
+    fn normalized(mut self, home: &Path) -> UpdateConfig {
+        for path in [
+            &mut self.dir,
+            &mut self.bin_dir,
+            &mut self.source_dir,
+            &mut self.helper_bin,
+            &mut self.updater_sock,
+            &mut self.updater_admin_token,
+        ] {
+            if let Ok(rest) = path.strip_prefix("~") {
+                *path = home.join(rest);
+            }
+        }
+        self
+    }
+}
+
+/// A non-empty path from the environment.
+fn path_env(key: &str) -> Option<PathBuf> {
+    std::env::var(key)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
 }
 
 impl Config {
@@ -181,6 +269,12 @@ impl Config {
             .join("aciddog-web/api-tokens.json"),
         };
 
+        let data_home = match std::env::var("XDG_DATA_HOME") {
+            Ok(d) if !d.trim().is_empty() => PathBuf::from(d),
+            _ => home.join(".local/share"),
+        };
+        let update = UpdateConfig::from_env(&home, &data_home, &workspaces_dir)?;
+
         let self_url = match std::env::var("HERDR_WEB_SELF_URL") {
             Ok(u) if !u.trim().is_empty() => u.trim().trim_end_matches('/').to_string(),
             _ => self_url_from_addr(&host, &port),
@@ -258,6 +352,7 @@ impl Config {
             test_runs_dir,
             api_tokens_file,
             self_url,
+            update,
         })
     }
 }
@@ -300,6 +395,16 @@ impl Config {
             test_runs_dir: root.join("test-runs"),
             api_tokens_file: root.join("api-tokens.json"),
             self_url: "http://127.0.0.1:8787".into(),
+            update: UpdateConfig {
+                dir: root.join("updates"),
+                bin_dir: root.join("selfupdate-bin"),
+                source_dir: root.join("source"),
+                helper_bin: root.join("selfupdate-helper"),
+                health_deadline_secs: 30,
+                build_timeout_secs: 60,
+                updater_sock: root.join("updater.sock"),
+                updater_admin_token: root.join("updater.token"),
+            },
         }
     }
 }

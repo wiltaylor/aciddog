@@ -11,7 +11,7 @@ use std::time::Duration;
 use axum::extract::{Query, State};
 use axum::Json;
 use forge_server::EventBus;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -106,7 +106,13 @@ pub async fn call(sock: &Path, method: &str, params: Value) -> Result<Value, Tas
 }
 
 /// Column automation extracted from a daemon entry event.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serializable because a self-update drain parks pending dispatches on disk
+/// and the bridge that boots after the swap replays them — the daemon emits
+/// each entry event once, so anything dropped in that window is dropped for
+/// good (see `selfupdate::defer_dispatch`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DispatchRequest {
     Agent {
         task: String,

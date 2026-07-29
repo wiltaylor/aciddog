@@ -222,6 +222,19 @@ pub(crate) fn rule_for(path: &str) -> Rule {
         | "/api/task/mailboxes"
         | "/api/runner/harness-defaults"
         | "/api/runner/harness-default"
+        // Self-update replaces the binaries every workspace runs on, or the
+        // container all of them live in. The fail-closed default would already
+        // refuse a workspace-scoped grant; these are spelled out because an
+        // explicit entry documents the intent, where the default only catches
+        // an oversight. A Global-scoped grant (the meta agent) passes, which is
+        // the point: an agent can drive an update end-to-end when asked.
+        | "/api/update/status"
+        | "/api/update/runs"
+        | "/api/update/output"
+        | "/api/update/run"
+        | "/api/update/stage"
+        | "/api/update/confirm"
+        | "/api/update/rollback"
         | "/api/preview/session" => Some(Global),
         _ => None,
     } {
@@ -629,6 +642,15 @@ mod tests {
             "/api/task/defaults",
             "/api/task/agents",
             "/api/task/mailboxes",
+            // Self-update: every route, spelled out rather than left to the
+            // fail-closed default.
+            "/api/update/status",
+            "/api/update/runs",
+            "/api/update/output",
+            "/api/update/run",
+            "/api/update/stage",
+            "/api/update/confirm",
+            "/api/update/rollback",
         ] {
             assert_eq!(rule_for(path), Rule::Global, "{path}");
         }
@@ -828,6 +850,7 @@ mod tests {
             tests: crate::testrunner::TestRuns::new(cfg.clone(), bus.clone()),
             crons: crate::cron::CronRuntime::default(),
             api_tokens: crate::apigrant::ApiTokens::ephemeral(),
+            updates: crate::selfupdate::UpdateRuns::new(cfg.clone(), bus.clone()),
         };
         Harness {
             router: super::super::router(state.clone()),
@@ -1030,6 +1053,48 @@ mod tests {
         // Fail-closed: a route the table has never heard of.
         let (status, _) = h.get("/api/brand/new/thing", Some(&token)).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// Self-update replaces the binaries (or the container) every workspace
+    /// shares, so a workspace-scoped capability must not reach any of it —
+    /// read routes included, since the run history names other workspaces'
+    /// activity. A Global grant is what the ticket requires to pass.
+    #[tokio::test]
+    async fn update_routes_refuse_a_workspace_grant_and_admit_a_global_one() {
+        let h = harness();
+        let scoped = h.token(&h.workspaces[0], ApiScope::Workspace);
+        let global = h.token(&h.workspaces[0], ApiScope::Global);
+
+        for path in [
+            "/api/update/run",
+            "/api/update/stage",
+            "/api/update/confirm",
+            "/api/update/rollback",
+        ] {
+            assert_eq!(
+                h.post(path, Some(&scoped), serde_json::json!({})).await,
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+            // The Global grant is not refused by the policy layer. The handler
+            // is free to reject the empty body on its own terms — that is a
+            // different answer than "outside your grant".
+            assert_ne!(
+                h.post(path, Some(&global), serde_json::json!({})).await,
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+        for path in [
+            "/api/update/status",
+            "/api/update/runs",
+            "/api/update/output?run=up-1",
+        ] {
+            let (status, body) = h.get(path, Some(&scoped)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+            let (status, _) = h.get(path, Some(&global)).await;
+            assert_ne!(status, StatusCode::FORBIDDEN, "{path}");
+        }
     }
 
     #[tokio::test]

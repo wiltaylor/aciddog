@@ -29,6 +29,7 @@ mod preview;
 mod remote_control;
 mod routes;
 mod runner_defaults;
+mod selfupdate;
 mod sessions;
 mod subman;
 mod taskman;
@@ -128,7 +129,7 @@ async fn main() -> Result<()> {
         bus.clone(),
         taskd_tx,
         agent_supervisor_notify.clone(),
-        dispatch_tx,
+        dispatch_tx.clone(),
     ));
 
     let state = AppState {
@@ -146,7 +147,15 @@ async fn main() -> Result<()> {
         tests: testrunner::TestRuns::new(cfg.clone(), bus.clone()),
         crons: cron::CronRuntime::default(),
         api_tokens: apigrant::ApiTokens::load(cfg.api_tokens_file.clone()),
+        updates: selfupdate::UpdateRuns::new(cfg.clone(), bus.clone()),
     };
+
+    // Self-update: finish a run the previous bridge handed off before it
+    // restarted itself, and confirm (or let the updater revert) a container
+    // swap this bridge is the result of. Both are boot-time obligations — an
+    // unconfirmed swap is rolled back by the updater on a deadline.
+    selfupdate::resume_on_boot(&state);
+    selfupdate::replay_deferred(&state, &dispatch_tx);
 
     // A declared api grant in open mode is unenforceable — the agent can drop
     // the token and call anonymously. The grant is still issued (so the setup
@@ -187,6 +196,15 @@ async fn main() -> Result<()> {
         let state = state.clone();
         tokio::spawn(async move {
             while let Some(request) = dispatch_rx.recv().await {
+                // A container swap drains ticket pickup first. Park what
+                // arrives in that window rather than starting an agent this
+                // process is about to be replaced out from under — the daemon
+                // emits each entry event once, so dropping it drops it for
+                // good. The next bridge replays them.
+                if state.updates.is_draining() {
+                    selfupdate::defer_dispatch(&state, &request);
+                    continue;
+                }
                 match request {
                     taskman::DispatchRequest::Agent { task, definition } => {
                         taskman::auto_dispatch(&state, &task, &definition).await;

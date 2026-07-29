@@ -77,4 +77,26 @@ fi
 # X server socket dir.
 mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix || true
 
+# supervisord's control socket lives here. supervisord binds the socket but
+# never creates its parent directory, and without the socket `supervisorctl`
+# has no server — which is the only channel the self-update flow has to
+# restart bridge/taskd in place.
+mkdir -p /run/supervisor || true
+
+# Self-update shadow bin dir (volume-backed, so a hot-swapped binary set
+# survives a container restart). `current` is a symlink to the installed set;
+# putting it FIRST on PATH shadows the image's /usr/local/bin for every
+# supervisord program, every agent session (they inherit the bridge's env) and
+# every interactive shell — one export instead of six `environment=PATH=…`
+# lines that would still miss agent sessions.
+#
+# Deliberately NOT ~/.local/bin: that is the npm/harness install prefix owned
+# by `aciddog-pkg harness install`, and mixing the two makes "which binary set
+# am I running" unanswerable.
+selfupdate_bin=/home/overseer/.local/share/aciddog/bin
+mkdir -p "$selfupdate_bin/sets" || true
+chown -R overseer:overseer /home/overseer/.local/share/aciddog 2>/dev/null || true
+PATH="$selfupdate_bin/current:$PATH"
+export PATH
+
 exec supervisord -n -c /etc/supervisor/aciddog-web.conf

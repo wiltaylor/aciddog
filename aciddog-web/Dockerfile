@@ -318,6 +318,10 @@ COPY aciddog-web/docker/docker-daemon.sh /usr/local/bin/docker-daemon
 COPY aciddog-web/docker/desktop-up.sh /usr/local/bin/desktop-up
 COPY aciddog-web/docker/desktop-watch.sh /usr/local/bin/desktop-watch
 COPY aciddog-web/docker/cloudflared-tunnel.sh /usr/local/bin/cloudflared-tunnel
+# Self-update restart/rollback helper. Shipped by the image and deliberately
+# NOT part of the hot-swapped binary set: it is what recovers from a bad
+# hot-swap, so it must never be the thing that was replaced.
+COPY aciddog-web/docker/selfupdate-helper.sh /usr/local/bin/aciddog-selfupdate-helper
 # IceWM system-wide config: dark theme + minimal taskbar (users' $HOME is a
 # persistent volume, so config must live outside it).
 COPY aciddog-web/docker/icewm/ /etc/icewm/
@@ -327,6 +331,7 @@ RUN chmod +x /usr/local/bin/entrypoint.sh \
       /usr/local/bin/docker-daemon \
       /usr/local/bin/desktop-up /usr/local/bin/desktop-watch \
       /usr/local/bin/cloudflared-tunnel \
+      /usr/local/bin/aciddog-selfupdate-helper \
     && chown -R overseer:overseer /home/overseer
 
 # In a terminal pane (the bridge sets HERDR_WORKSPACE_ID in its PTY env), point
