@@ -9,6 +9,11 @@ export default defineConfig({
   resolve: { dedupe: ['solid-js'] },
   test: {
     environment: 'happy-dom',
+    // Off by default, which makes every CSS import resolve to an empty string —
+    // including `?raw`. custom.css.test.ts asserts source order inside that
+    // file, so it needs the real text. No component imports CSS (only
+    // index.tsx does, and no test loads it), so this costs the suite nothing.
+    css: true,
     include: ['src/**/*.test.{ts,tsx}'],
     setupFiles: ['src/test-setup.ts'],
   },

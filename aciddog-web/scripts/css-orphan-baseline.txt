@@ -25,8 +25,3 @@ app-workspace          # hook: display:contents wrapper (App.tsx:368), styled in
                        #       workspace stays mounted under the Settings overlay
 harness-prompt-table   # hook: test selector, HarnessesPanel.test.tsx:91 queries
                        #       '.harness-prompt-table tr'; the table itself is styled by .ftable
-
-# --- defect ----------------------------------------------------------------
-# t-4f42e8dc20a5 — 7 emitters, all rendering as browser-default inputs
-finput                 # defect: no .finput rule anywhere; custom.css:4299 has the different
-                       #         token .ws-settings-row .finput-wrap, forge's is .ffield-input

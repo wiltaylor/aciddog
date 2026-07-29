@@ -449,7 +449,7 @@ export default function WorkspaceMail(props: { onOpenTask: (id: string) => void 
             <div class="taskman-field">
               <span class="eyebrow">Message</span>
               <textarea
-                class="finput mail-compose-body"
+                class="mail-compose-body"
                 rows={6}
                 placeholder="Write your message… (Ctrl+Enter to send)"
                 value={body()}
