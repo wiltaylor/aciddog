@@ -637,6 +637,13 @@ pub fn confirm_on_boot(state: AppState) {
         };
         let pending = status["pending"].clone();
         if pending.is_null() {
+            // No pending swap, but this bridge may still be booting into the
+            // aftermath of one: the updater's own deadline can fire while the
+            // container is coming up, in which case it has already reverted.
+            // Say so now — leaving the run to time out would report "nobody
+            // reported an outcome" a quarter of an hour later, which is both
+            // slow and wrong.
+            settle_orphaned_swap(&state, &status);
             return;
         }
         // A swap that failed to recreate leaves the OLD container running.
@@ -673,6 +680,57 @@ pub fn confirm_on_boot(state: AppState) {
     });
 }
 
+/// Close out a container-swap run the updater no longer has a pending record
+/// for. Whether it was confirmed elsewhere or reverted on its deadline, the
+/// pin the updater reports right now is the truth about which image is live,
+/// so the run is finished against that rather than against what it hoped for.
+fn settle_orphaned_swap(state: &AppState, status: &Value) {
+    let Some(run) = state
+        .updates
+        .active()
+        .filter(|run| run.kind == UpdateKind::Image)
+    else {
+        return;
+    };
+    let live = status["pin"].as_str().unwrap_or_default();
+    let (outcome, detail) = settled_outcome(run.from_ref.as_deref(), live);
+    tracing::warn!(run = %run.id, outcome, "settling a container swap with no pending record");
+    super::write_result(&state.cfg.update, &run.id, outcome, &detail);
+}
+
+/// Decide a swap's outcome from the pin that is actually live.
+///
+/// Compared against `from_ref` — the pin the swap started from — rather than
+/// against the one it was aiming at: `from_ref` and the live pin are both
+/// `.env` values, so this is an exact match, where the target is a full image
+/// reference and would need fuzzy comparison against the tag half.
+fn settled_outcome(from_ref: Option<&str>, live: &str) -> (&'static str, String) {
+    match from_ref {
+        _ if live.is_empty() => (
+            "error",
+            "the updater has no pending swap and could not report which image is \
+             pinned — check the sidecar's log and the deploy .env"
+                .into(),
+        ),
+        Some(previous) if previous == live => (
+            "rolled_back",
+            format!(
+                "the updater has no pending swap and is pinned back to {live} — the \
+                 confirmation deadline elapsed while this container was starting, so \
+                 the previous image was restored"
+            ),
+        ),
+        Some(_) => ("ok", String::new()),
+        None => (
+            "error",
+            format!(
+                "this run never recorded the pin it started from, so whether {live} \
+                 is the new image or the old one cannot be told from here"
+            ),
+        ),
+    }
+}
+
 /// What "this image works" means for a bridge that has just booted: its own
 /// HTTP surface is up (it is answering, or this code would not be running),
 /// the task daemon connected, and the workspace store loaded.
@@ -705,6 +763,26 @@ mod tests {
         let error = call(&cfg, "status", json!({})).await.unwrap_err();
         assert!(error.message().contains("not installed"));
         assert!(error.message().contains("deploy-install"));
+    }
+
+    /// The updater's confirmation deadline can fire while the swapped-in
+    /// container is still starting, so the new bridge boots to find no pending
+    /// record. Reading the live pin settles it immediately; without this the
+    /// run would sit for a quarter of an hour and then report that nobody
+    /// answered, which is both slow and the wrong answer.
+    #[test]
+    fn an_orphaned_swap_is_settled_from_the_pin_that_is_actually_live() {
+        // Back on the pin it started from: the updater reverted it.
+        let (outcome, detail) = settled_outcome(Some("old"), "old");
+        assert_eq!(outcome, "rolled_back");
+        assert!(detail.contains("deadline elapsed"), "{detail}");
+
+        // On something else: the swap took and was settled elsewhere.
+        assert_eq!(settled_outcome(Some("old"), "new").0, "ok");
+
+        // Neither knowable: say so rather than guessing an outcome.
+        assert_eq!(settled_outcome(Some("old"), "").0, "error");
+        assert_eq!(settled_outcome(None, "new").0, "error");
     }
 
     #[test]

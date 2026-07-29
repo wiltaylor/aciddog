@@ -642,14 +642,17 @@ impl UpdateRuns {
                     return;
                 }
                 if unix_now() > deadline {
-                    // Only reachable if the helper itself died: it owns a
-                    // shorter deadline of its own and always writes a result.
+                    // Both reporters own a shorter deadline of their own and
+                    // always write a result, so reaching this means the
+                    // reporter itself died — a killed helper, or a container
+                    // swap whose replacement never came up at all.
                     runs.finalize(
                         &run_id,
                         UpdateStatus::Failed,
                         Some(
-                            "the restart helper never reported an outcome — check \
-                             the update dir's helper log and `supervisorctl status`"
+                            "nothing ever reported this update's outcome — check the \
+                             update dir's helper log, `supervisorctl status`, and the \
+                             updater sidecar's own log"
                                 .into(),
                         ),
                     );
