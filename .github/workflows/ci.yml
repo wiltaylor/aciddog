@@ -11,6 +11,10 @@ name: CI
 # job below), never floating on wiltaylor/forge@main. Move it with
 # `just forge-bump`; hold your own sibling checkout to it with
 # `just forge-sync`.
+#
+# The Rust toolchain is pinned the same way, to the version in `.rust-rev` (via
+# the `rust-rev` job), so CI lints on the compiler the agent image ships rather
+# than on whatever `@stable` resolves to today.
 
 on:
   push:
@@ -50,6 +54,37 @@ jobs:
       - name: Every forge checkout carries the pin
         working-directory: aciddog
         run: scripts/forge-rev.sh audit-workflows
+
+  # Which Rust toolchain every Rust job below installs — the version in
+  # `.rust-rev`, which is the one the agent image ships. Read in one place and
+  # passed down as an output, so the version is never duplicated across the ten
+  # `dtolnay/rust-toolchain` steps. Without it CI ran `@stable` (1.97.x) while
+  # agents linted on Fedora's 1.95, so clippy could pass locally and still
+  # redden the PR — see t-3ad6065f176f.
+  rust-rev:
+    name: Rust toolchain version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pin.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - id: pin
+        working-directory: aciddog
+        run: |
+          version=$(scripts/rust-rev.sh read)
+          echo "Rust pinned at $version" >> "$GITHUB_STEP_SUMMARY"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Test the rust-rev tooling
+        working-directory: aciddog
+        run: scripts/rust-rev.test.sh
+      # Same reasoning as the forge audit next door: every toolchain step is
+      # hand-written, so a job added later with `@stable` rebases cleanly past
+      # this branch and silently reopens the skew. This fails the PR instead.
+      - name: Every toolchain install carries the pin
+        working-directory: aciddog
+        run: scripts/rust-rev.sh check-workflows
 
   web:
     name: Frontend (tsc, eslint, prettier, vitest, build)
@@ -110,7 +145,7 @@ jobs:
   bridge:
     name: Bridge (fmt, clippy, cargo test)
     runs-on: ubuntu-latest
-    needs: forge-rev
+    needs: [forge-rev, rust-rev]
     defaults:
       run:
         working-directory: aciddog/aciddog-web/bridge
@@ -124,8 +159,9 @@ jobs:
           ref: ${{ needs.forge-rev.outputs.rev }}
           token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
           path: forge
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.rust-rev.outputs.version }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -141,7 +177,7 @@ jobs:
   aciddog-run:
     name: aciddog-run (fmt, clippy, cargo test)
     runs-on: ubuntu-latest
-    needs: forge-rev
+    needs: [forge-rev, rust-rev]
     defaults:
       run:
         working-directory: aciddog/aciddog-run
@@ -155,8 +191,9 @@ jobs:
           ref: ${{ needs.forge-rev.outputs.rev }}
           token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
           path: forge
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.rust-rev.outputs.version }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -171,7 +208,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    needs: forge-rev
+    needs: [forge-rev, rust-rev]
     defaults:
       run:
         working-directory: aciddog
@@ -185,8 +222,9 @@ jobs:
           ref: ${{ needs.forge-rev.outputs.rev }}
           token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
           path: forge
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.rust-rev.outputs.version }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -207,7 +245,7 @@ jobs:
   aciddog-pkg:
     name: aciddog-pkg (fmt, clippy, cargo test)
     runs-on: ubuntu-latest
-    needs: forge-rev
+    needs: [forge-rev, rust-rev]
     defaults:
       run:
         working-directory: aciddog/aciddog-pkg
@@ -221,8 +259,9 @@ jobs:
           ref: ${{ needs.forge-rev.outputs.rev }}
           token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
           path: forge
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.rust-rev.outputs.version }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -234,7 +273,7 @@ jobs:
   aciddog-cli:
     name: aciddog-cli (fmt, clippy, cargo test)
     runs-on: ubuntu-latest
-    needs: forge-rev
+    needs: [forge-rev, rust-rev]
     defaults:
       run:
         working-directory: aciddog/aciddog-cli
@@ -248,8 +287,9 @@ jobs:
           ref: ${{ needs.forge-rev.outputs.rev }}
           token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
           path: forge
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.rust-rev.outputs.version }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -261,7 +301,7 @@ jobs:
   aciddog-subman:
     name: aciddog-subman (fmt, clippy, cargo test)
     runs-on: ubuntu-latest
-    needs: forge-rev
+    needs: [forge-rev, rust-rev]
     defaults:
       run:
         working-directory: aciddog/aciddog-subman
@@ -275,8 +315,9 @@ jobs:
           ref: ${{ needs.forge-rev.outputs.rev }}
           token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
           path: forge
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.rust-rev.outputs.version }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -288,7 +329,7 @@ jobs:
   aciddog-task:
     name: aciddog-task (fmt, clippy, cargo test)
     runs-on: ubuntu-latest
-    needs: forge-rev
+    needs: [forge-rev, rust-rev]
     defaults:
       run:
         working-directory: aciddog/aciddog-task
@@ -302,8 +343,9 @@ jobs:
           ref: ${{ needs.forge-rev.outputs.rev }}
           token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
           path: forge
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.rust-rev.outputs.version }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -315,7 +357,7 @@ jobs:
   aciddog-memory:
     name: aciddog-memory (fmt, clippy, cargo test)
     runs-on: ubuntu-latest
-    needs: forge-rev
+    needs: [forge-rev, rust-rev]
     defaults:
       run:
         working-directory: aciddog/aciddog-memory
@@ -329,8 +371,9 @@ jobs:
           ref: ${{ needs.forge-rev.outputs.rev }}
           token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
           path: forge
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.rust-rev.outputs.version }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -345,7 +388,7 @@ jobs:
   aciddog-merge:
     name: aciddog-merge (fmt, clippy, cargo test)
     runs-on: ubuntu-latest
-    needs: forge-rev
+    needs: [forge-rev, rust-rev]
     defaults:
       run:
         working-directory: aciddog/aciddog-merge
@@ -359,8 +402,9 @@ jobs:
           ref: ${{ needs.forge-rev.outputs.rev }}
           token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
           path: forge
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.rust-rev.outputs.version }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
@@ -372,7 +416,7 @@ jobs:
   aciddog-common:
     name: aciddog-common (fmt, clippy, cargo test)
     runs-on: ubuntu-latest
-    needs: forge-rev
+    needs: [forge-rev, rust-rev]
     defaults:
       run:
         working-directory: aciddog/aciddog-common
@@ -386,8 +430,9 @@ jobs:
           ref: ${{ needs.forge-rev.outputs.rev }}
           token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
           path: forge
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ needs.rust-rev.outputs.version }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:

@@ -179,7 +179,11 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `just check` opens with `cargo fmt --check` / `cargo clippy`, so leaving
   them out means agents cannot run the Rust linters at all); standalone
   installers to `/usr/local/bin`: `just`, `uv`, `bun`, `starship`, `vmlab` +
-  `vmlab-web`.
+  `vmlab-web`. The rust version fedora:42 ships is **mirrored in `.rust-rev`**
+  and is the version CI installs, so the clippy an agent runs here is the
+  clippy that judges the PR — see "The Rust toolchain pin" below. A build-time
+  assert next to the rustfmt/clippy smoke test fails the image when Fedora
+  moves rust off the pin.
 - **Built-in package repo:** `docker/builtin-pkgs/` (repo.wcl + package.wcl
   skeleton) is assembled into a git repo at `/usr/local/share/aciddog/
   pkg-repo` during the image build (the skill source is copied in from
@@ -696,6 +700,70 @@ only copy. Implementation: `scripts/forge-rev.sh`, tested by
 `bash`+`awk` because it has to run on a bare runner, so it refuses to report a
 workflow clean once it stops recognising its shape rather than passing it by
 default.
+
+`.rust-rev` (below) is the sibling pin, same shape and same reasoning. The two
+are unrelated in subject and identical in mechanism; read them together.
+
+## The Rust toolchain pin (`.rust-rev`)
+
+The agent image installs **Fedora's** `rust`/`cargo`/`rustfmt`/`clippy`, so
+agents lint at whatever fedora:42 ships (1.95.0 today). CI installed
+`dtolnay/rust-toolchain@stable`, which floats on the newest release (1.97.1
+today). clippy gains lints every release, so a crate an agent had proved clean
+with `cargo clippy -- -D warnings` could still redden CI — the local gate was
+an improvement, not a guarantee (t-95fc90ae89bf shipped the linters,
+t-3ad6065f176f closed this skew).
+
+`.rust-rev` at the monorepo root names the one toolchain version CI installs,
+mirroring the image. It is verified parity, not an assumption: Fedora's patched
+clippy 1.95.0-5.fc42 and upstream clippy 1.95.0 have **identical lint tables**
+(1046 lints, same names, same default levels), so an agent's clean clippy now
+means CI's clippy is clean.
+
+- `just rust-rev` — print the pin. ci.yml's `rust-rev` job runs this and
+  publishes it as an output; all ten Rust jobs take `needs: [forge-rev,
+  rust-rev]` and `uses: dtolnay/rust-toolchain@master` with
+  `toolchain: ${{ needs.rust-rev.outputs.version }}`. **`@master` is required**
+  — the version-taking input only exists there.
+- `just rust-check` — fails when the local `rustc` is off the pin. It runs in
+  the root `just check`, ahead of every crate's fmt/clippy, because those
+  results stop predicting CI the moment it drifts.
+- `just rust-bump [version]` — repoint the pin, defaulting to the local
+  `rustc`. That default is the intended workflow: Fedora moves, an agent bumps,
+  the commit records it.
+- `just rust-pin-audit` — fails if any workflow's `dtolnay/rust-toolchain` step
+  is not `@master` with the version from the `rust-rev` output. Same rebase
+  hazard as the forge audit: a job added on `main` while a branch is in flight
+  merges cleanly and silently reintroduces `@stable`. A hardcoded version is
+  refused **even when it is currently correct** — a second copy of the pin is
+  the thing the file exists to prevent.
+
+What keeps the two sides in step is deliberately two guards, because Fedora
+will move rust inside fedora:42 on its own. `rust-check` catches it on an
+agent's own machine; the Dockerfile repeats the same comparison at build time
+(next to the rustfmt/clippy smoke test) so the image build fails with the new
+version in the message rather than silently reopening the gap. The Dockerfile
+one alone would be too late — docker-image.yml only runs on push to main.
+
+**Accepted trade-off, recorded rather than absorbed.** Pinning to 1.95.0 gives
+up the 9 lints that are warn/deny-by-default in 1.97.1 and did not exist in
+1.95 (`clippy::manual_clear`, `manual_noop_waker`, `manual_option_zip`,
+`manual_pop_if`, `some_filter`, `useless_borrows_in_formatting`, rustc's
+`duplicate_features`, `float_literal_f32_fallback`, `tail_call_track_caller`);
+none fire on the tree today. Two lints go the other way, so CI enforces two
+checks upstream has since dropped. Structurally: `Dockerfile`'s build stage is
+`FROM rust:1-trixie`, floating on latest stable, so CI now lints and tests
+*below* the compiler that produces the release artifacts, and 1.95.0 becomes
+the de-facto MSRV CI enforces. A feature stabilised in 1.96/1.97 compiles in
+the release image and fails CI — noisy, but safe, because CI is the stricter
+side there. Pinning the build stage is deliberately **not** done: it only
+compiles, never lints, so it cannot produce a lint surprise.
+
+Implementation: `scripts/rust-rev.sh`, tested by `scripts/rust-rev.test.sh`
+(`just rust-rev-test`, no network, no toolchain install — `ACIDDOG_RUSTC`
+stands in a fake `rustc`). The workflow audit is the same `bash`+`awk` scanner
+shape as the forge one, and refuses to report a workflow clean once it stops
+recognising its shape.
 
 ## The CSS orphan check (`scripts/css-orphan-check.mjs`)
 

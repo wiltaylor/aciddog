@@ -191,7 +191,9 @@ independent.
   in-memory and resets with the container.)
 - **Tooling:** `git`, `gh`, `ripgrep` (`rg`), `node`/`npm`, `bun`, `uv`, `just`,
   `go`, `rust`/`cargo` (with `rustfmt` and `clippy`), `starship`, and
-  `fastfetch` are installed for real work.
+  `fastfetch` are installed for real work. The Rust version is the one named in
+  `.rust-rev`, which is also the version CI installs — so `cargo clippy` in the
+  container judges code the same way the PR check does.
 - **AI harnesses:** set `HARNESS_*` env vars in `docker-compose.yml`
   (`HARNESS_CLAUDE_CODE: "1"`, `HARNESS_CODEX`, `HARNESS_COPILOT`,
   `HARNESS_PI`, `HARNESS_OMP`, or `HARNESS_EXTRA_NPM` for
@@ -445,6 +447,33 @@ silently floats on `forge@main` again. The audit fails the build when any step
 checking `wiltaylor/forge` out lacks `ref: ${{ needs.forge-rev.outputs.rev }}`
 or sits in a job without `needs: forge-rev`. It runs in CI too, so it lands
 before the merge rather than after.
+
+### The Rust toolchain pin (`.rust-rev`)
+
+The same idea for the compiler. The agent container installs Fedora's
+`rust`/`cargo`/`rustfmt`/`clippy`; CI used to install the newest stable
+release. clippy gains lints every release, so `cargo clippy -- -D warnings`
+could pass in the container and still fail CI. `.rust-rev` at the monorepo root
+names the one version both sides use — CI's ten Rust jobs install it via
+`dtolnay/rust-toolchain@master`, and the container ships it.
+
+```sh
+just rust-rev          # print the pinned version
+just rust-check        # fail if this machine's rustc is not that version
+just rust-bump         # repoint the pin at the local rustc, then commit .rust-rev
+just rust-pin-audit    # every workflow's toolchain step carries the pin
+```
+
+All four live in the **monorepo root** justfile, and the root `just check` runs
+`rust-check` and `rust-pin-audit` for you, ahead of every crate's `cargo fmt`/
+`cargo clippy` — a toolchain off the pin makes those results stop predicting
+CI, and that is worth saying before they run rather than after they pass. The
+image build repeats the same comparison, so a Fedora rust bump fails the image
+with the new version in the message instead of quietly reopening the gap.
+
+The cost is stated plainly: CI now lints on 1.95.0 rather than latest stable,
+giving up 9 lints that later releases added (none of which fire on this tree).
+`aciddog-web/CLAUDE.md` records the full trade-off.
 
 ## Layout
 

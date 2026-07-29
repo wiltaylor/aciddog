@@ -71,12 +71,57 @@ forge-pin-audit:
 forge-rev-test:
 	@{{ forge_rev_test_sh }}
 
+# --- Rust toolchain pin ---------------------------------------------------
+# The agent image installs Fedora's rust/cargo/rustfmt/clippy, so agents lint
+# at whatever fedora:42 ships. CI used to install `@stable`, which floats on
+# the newest release, and clippy gains lints every version — so code an agent
+# had proved clean could still redden CI. `.rust-rev` names the one version
+# both sides use.
+#
+# `rust-check` is what keeps the two in step from this end: it fails the gate
+# the moment the local toolchain leaves the pin. The Dockerfile runs the same
+# comparison at build time, but that workflow only runs on push to main, so it
+# fires after the merge.
+
+rust_rev_sh := justfile_directory() / "scripts/rust-rev.sh"
+rust_rev_test_sh := justfile_directory() / "scripts/rust-rev.test.sh"
+
+# Print the pinned Rust toolchain version (.rust-rev)
+[group('rust')]
+rust-rev:
+	@{{ rust_rev_sh }} read
+
+# Fail if the local toolchain is not the version CI installs
+[group('rust')]
+rust-check:
+	@{{ rust_rev_sh }} check
+
+# Repoint .rust-rev at a toolchain version (default: the local rustc)
+[group('rust')]
+rust-bump version='':
+	@{{ rust_rev_sh }} bump {{ version }}
+
+# Fail if any workflow installs a toolchain without the .rust-rev pin
+[group('rust')]
+rust-pin-audit:
+	@{{ rust_rev_sh }} check-workflows
+
+# Test the rust-rev tooling (throwaway fixtures, no network)
+[group('rust')]
+rust-rev-test:
+	@{{ rust_rev_test_sh }}
+
 # --- workspace-wide aggregates -------------------------------------------
+
+# `rust-check` sits at the front of the gate deliberately: every project's
+# check opens with `cargo fmt --check` / `cargo clippy`, and a toolchain off
+# the pin makes each of those results stop predicting CI. Better to say so
+# once, here, than to let a clean run mean less than it looks like it means.
 
 # Run every project's full check gate
 [group('quality')]
-check: forge-rev-test forge-pin-audit aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-web::check aciddog-cli::check
+check: forge-rev-test forge-pin-audit rust-rev-test rust-pin-audit rust-check aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-web::check aciddog-cli::check
 
 # Run every project's tests
 [group('test')]
-test: forge-rev-test forge-pin-audit aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-web::test aciddog-cli::test
+test: forge-rev-test forge-pin-audit rust-rev-test rust-pin-audit aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-web::test aciddog-cli::test

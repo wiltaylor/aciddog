@@ -140,6 +140,25 @@ RUN dnf -y install \
 # a future package rename fails this layer instead of the first `just check`.
 RUN cargo fmt --version && cargo clippy --version
 
+# ...and shipping them is only half the job: CI installs the version named in
+# `.rust-rev`, so the two lint sets agree only while this image ships that same
+# version. Fedora will move rust inside fedora:42 on its own at some point, and
+# the failure mode of that going unnoticed is the one t-3ad6065f176f closed —
+# clippy clean for an agent, red in CI. Break the image build instead, with the
+# new version in the message.
+#
+# `just rust-check` runs the same comparison from the local gate, which is what
+# catches the drift EARLIER: this workflow only runs on push to main, so this
+# layer fires after the merge.
+COPY .rust-rev /tmp/rust-rev
+RUN pinned="$(grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+$' /tmp/rust-rev)"; \
+    actual="$(rustc --version | cut -d' ' -f2)"; \
+    [ "$pinned" = "$actual" ] || { \
+      echo "rust-rev: image ships rustc $actual but .rust-rev pins $pinned." >&2; \
+      echo "  Fedora moved. Update .rust-rev to $actual (just rust-bump) so CI" >&2; \
+      echo "  keeps linting what agents lint." >&2; exit 1; }; \
+    rm -f /tmp/rust-rev
+
 # Shared libraries for playwright's downloaded Chromium + Firefox builds
 # (headless and headed under the per-workspace Xvnc desktops). WebKit is
 # deliberately not covered. Curated for Fedora 42; fonts so pages render

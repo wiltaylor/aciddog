@@ -1,0 +1,14 @@
+# The Rust toolchain version CI pins to.
+#
+# It MIRRORS what the agent image ships (fedora:42's `rust`/`cargo`/`rustfmt`/
+# `clippy` packages, aciddog-web/Dockerfile) so that an agent's local
+# `just check` and CI run the same lint set. Verified: Fedora's clippy
+# 1.95.0-5.fc42 and upstream clippy 1.95.0 have identical lint tables (1046
+# lints, same names, same default levels), so installing this version in CI
+# reproduces what an agent sees.
+#
+# Never edit by hand — `just rust-bump` rewrites it and re-checks the guards.
+# Note the release build stage (`FROM rust:1-trixie`) is deliberately NOT
+# pinned to this: it only compiles, never lints, so it cannot produce a lint
+# surprise. See t-3ad6065f176f.
+1.95.0
