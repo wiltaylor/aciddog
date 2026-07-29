@@ -587,12 +587,13 @@ function pushMessage(
   blocks: ChatBlock[],
   error?: string,
 ) {
+  const item = state.items.length;
   state.items.push({
     type: 'message',
     id: itemId(record),
     author,
     at: record.at,
-    blocks,
+    blocks: blocks.map((block, index) => keyed(block, item, index)),
     error,
   });
 }
@@ -625,9 +626,26 @@ function appendBlock(
     state.open.set(key, index);
   }
   const message = state.items[index] as ChatMessageData;
-  const blocks = [...(message.blocks ?? []), block];
+  const existing = message.blocks ?? [];
+  const blocks = [...existing, keyed(block, index, existing.length)];
   state.items[index] = { ...message, blocks };
   return { item: index, block: blocks.length - 1 };
+}
+
+/* Tool boxes remember whether the user expanded them, and that state is held
+   by ChatView against this key — because folding a page replaces the block,
+   its array and the message object, which rebuilds the box itself. Stamped
+   here, at the one place blocks are created, so the paths with no tool id of
+   their own (codex function calls, thinking, the generic fallback, orphaned
+   results) are covered too.
+
+   `<item index>#<block index>` is unique and stable: folding only ever
+   appends items and blocks, never reorders or drops them. The item's own id
+   is not enough — one record can produce several items (two orphaned tool
+   results in a turn share `ev-<seq>`), and those would collide. */
+function keyed(block: ChatBlock, item: number, index: number): ChatBlock {
+  if (block.kind !== 'tool') return block;
+  return { kind: 'tool', tool: { ...block.tool, key: `${item}#${index}` } };
 }
 
 function resolve(
@@ -655,7 +673,11 @@ function resolve(
   patchTool(state, slot, (tool) => ({ ...tool, status, result }));
   if (extra.length > 0) {
     const message = state.items[slot.item] as ChatMessageData;
-    state.items[slot.item] = { ...message, blocks: [...(message.blocks ?? []), ...extra] };
+    const blocks = message.blocks ?? [];
+    state.items[slot.item] = {
+      ...message,
+      blocks: [...blocks, ...extra.map((block, i) => keyed(block, slot.item, blocks.length + i))],
+    };
   }
   state.pending.delete(toolKey(record, id!));
 }

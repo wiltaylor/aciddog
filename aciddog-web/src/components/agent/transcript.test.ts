@@ -166,6 +166,74 @@ describe('incremental folding', () => {
   });
 });
 
+describe('tool-call keys', () => {
+  // ChatView holds each box's expanded/collapsed state against `tool.key`, so
+  // the key has to be unique in the transcript and survive re-folding — the
+  // box itself is rebuilt every time a page lands.
+  const keys = (out: unknown[]) =>
+    out.flatMap((item) =>
+      (message(item).blocks ?? [])
+        .filter((block) => block.kind === 'tool')
+        .map((block) => (block as { tool: ChatToolCallData }).tool.key),
+    );
+
+  it('stamps every tool block, whichever path built it', () => {
+    const out = items([
+      claude.turn('msg_1'), // a thinking box and a tool_use
+      claude.result(false),
+      claude.result(false), // no call left to pair with: an orphan result
+      event({
+        type: 'response_item',
+        payload: { type: 'function_call', name: 'shell', arguments: '{}', call_id: 'c1' },
+      }),
+      // Highest seq last — folding ignores anything at or below the cursor.
+      { record: 'event', seq: 900, kind: 'tool', content: 'ran something', raw: { name: 'sh' } },
+    ]);
+    const stamped = keys(out);
+    expect(stamped).toHaveLength(5);
+    expect(stamped.every((key) => typeof key === 'string' && key.length > 0)).toBe(true);
+    expect(new Set(stamped).size).toBe(stamped.length);
+  });
+
+  it('keeps keys distinct when one record yields several items', () => {
+    // Both results are orphans, so each becomes its own item — and both items
+    // carry the same `ev-<seq>` id.
+    const out = items([
+      event({
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 'gone_1', content: 'a' },
+            { type: 'tool_result', tool_use_id: 'gone_2', content: 'b' },
+          ],
+        },
+      }),
+    ]);
+    expect(out).toHaveLength(2);
+    expect(out[0].id).toBe(out[1].id);
+    const stamped = keys(out);
+    expect(stamped[0]).not.toBe(stamped[1]);
+  });
+
+  it('holds a call’s key steady when its result lands', () => {
+    const call = buildTranscript([claude.turn('msg_1')]);
+    const before = tool(call.items[0], 2).key;
+    expect(before).toBeDefined();
+
+    // Same page…
+    expect(tool(items([claude.turn('msg_2'), claude.result(false)])[0], 2).key).toBe(before);
+    // …and a later one, which is the case that actually collapsed the box.
+    const later = appendRecords(call, [claude.result(false)]);
+    expect(tool(later.items[0], 2)).toMatchObject({ status: 'success', key: before });
+  });
+
+  it('holds keys steady when the session is sealed', () => {
+    const open = buildTranscript([claude.turn('msg_1')]);
+    expect(tool(sealTranscript(open).items[0], 2).key).toBe(tool(open.items[0], 2).key);
+  });
+});
+
 describe('presentation helpers', () => {
   it('shortens mcp tool names', () => {
     expect(toolLabel('mcp__chrome__computer')).toBe('chrome/computer');
