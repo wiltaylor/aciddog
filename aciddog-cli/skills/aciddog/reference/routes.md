@@ -7,6 +7,46 @@ is POST JSON (snake_case). Success bodies are raw JSON on bridge routes and
 `{ok:true,data}` envelopes on forge routes (login/me/health/events) — the CLI
 unwraps both; `aciddog api` shows the raw wire form.
 
+## Scope: which routes a workspace-granted agent can reach
+
+If you hold a **workspace-scoped** `$ACIDDOG_TOKEN` (see SKILL.md → "Do you
+have access?"), the bridge refuses anything outside that workspace with
+**403 `outside this agent's grant`**. A **global** grant reaches everything
+below; a **human login** is unaffected by any of this.
+
+Reachable with a workspace grant (the request must name *your* workspace —
+by `workspace_id`, `workspace`, a board/task/column/tag/chat/agent id
+belonging to it, one of its tab/pane ids, or a path under its root):
+
+- `/api/workspace/{rename,agents,agent/*,agent_def/*,script_def/*,test_def/*,cron_def/*,package/*,packages/sync}`
+- `/api/tab/*`, `/api/pane/*`, `/api/layout/ratio`, `/api/term/{pane}`, `/api/agent/image`, `/api/desktop/ensure`
+- `/api/cron/run`, `/api/test/{run,cancel,runs,output}`
+- `/api/repo/*`, `/api/fs/*`, `/api/git/*` (confined to the workspace root)
+- `/api/chatlogs*`, `/api/memory/vaults`
+- `/api/task/{board,boards,board/*,create,update,delete,move,assign,unassign,reassign,block,unblock,questions/answer,worklog,attachment/*,column/*,tag/*,task,chats,chat,chat/*}`
+
+Always reachable: `GET /api/bridge/info`, `GET /api/task/info`, and
+`GET /api/state` — the state snapshot is **filtered** to your workspace
+rather than refused.
+
+Always **403** for a workspace grant (installation-wide, or not tied to a
+single workspace):
+
+- `/api/workspace/create`, `/api/workspace/close`
+- `/api/pkg/*` (including drafts and promote), `/api/subman/*`, `/api/playwright/*`
+- `/api/gitcred/*`, `/api/remote-control/*`, `/api/runner/harness-default{,s}`
+- `/api/memory/vault/create`, `/api/memory/vault/delete`
+- `/api/task/{defaults,agents,mailboxes}` and the whole mail surface
+  (`/api/task/mailbox*`) — mail is addressed to mailboxes, not workspaces
+- `/api/preview/session`, `/preview/*`
+
+The classification is **fail-closed**: any route not listed as reachable is
+refused, so a bridge route added after this document was written is a 403
+until someone classifies it.
+
+`/api/events` and `/api/ws` belong to forge, not the bridge, and sit outside
+this policy: `aciddog events` is **user-only**.
+
 ## Discovery, auth, events
 
 | Route | Command |
@@ -60,7 +100,14 @@ unwraps both; `aciddog api` shows the raw wire form.
 model?, prompt?, system_prompt?, system_prompt_mode?, subscription?,
 vaults: [{vault, access: "read"|"write"}], disabled_tools: [],
 remotes: [{machine, elevation, interactive, blocked_commands}],
+api?: {scope: "workspace"|"global"} | null,
 pinned, task_worktree, mailbox, leader, prev_name?}`.
+
+`api` is the aciddog API grant ("meta agent"): instances of the definition
+are spawned with `$ACIDDOG_TOKEN` + `$ACIDDOG_URL` and the bridge enforces
+the scope. `--api-scope workspace|global|none` is the flag form. An **agent**
+caller may edit definitions but cannot add or widen an `api` grant beyond its
+own scope — that attempt is a 403 naming the scope it tried to set.
 
 `cron_def save` body: `{workspace_id, name, enabled, prev_name?}` plus exactly
 one trigger — `schedule` (5-field cron, local time) or `every` (`"15m"|"2h"|

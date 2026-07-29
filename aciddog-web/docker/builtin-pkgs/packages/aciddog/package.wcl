@@ -2,7 +2,7 @@
 # aciddog-cli/skills/aciddog by the image build — keep the version here in
 # step with meaningful skill changes.
 package "aciddog" {
-  version     = "0.1.0"
+  version     = "0.2.0"
   description = "Drive this aciddog installation from an agent: workspaces, agents, kanban tasks, tests, packages and repos via the aciddog CLI"
 
   skill "aciddog" {

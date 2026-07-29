@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({
   deleteAgentDef: vi.fn(),
+  health: vi.fn(),
   memoryVaults: vi.fn(),
   pkgDiscoverTools: vi.fn(),
   pkgHarnesses: vi.fn(),
@@ -72,6 +73,7 @@ const editorName = (host: HTMLElement) =>
 
 beforeEach(() => {
   api.workspaceAgents.mockResolvedValue({ defs: [], scripts: [], sessions: [] });
+  api.health.mockResolvedValue({ apiGrantsEnforced: true });
   api.memoryVaults.mockResolvedValue([]);
   api.pkgHarnesses.mockResolvedValue([]);
   api.submanAccounts.mockResolvedValue([]);

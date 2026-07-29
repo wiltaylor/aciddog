@@ -604,6 +604,25 @@ impl Sessions {
             .flatten()
     }
 
+    /// The workspace a tab belongs to. Used by the API-grant policy layer to
+    /// decide whether a tab-keyed request stays inside an agent's scope.
+    pub fn tab_workspace(&self, tab_id: &str) -> Option<String> {
+        let s = self.state.lock().unwrap();
+        s.tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.workspace_id.clone())
+    }
+
+    /// The workspace a pane belongs to (same use as [`Self::tab_workspace`]).
+    pub fn pane_workspace(&self, pane_id: &str) -> Option<String> {
+        let s = self.state.lock().unwrap();
+        s.panes
+            .iter()
+            .find(|p| p.id == pane_id)
+            .map(|p| p.workspace_id.clone())
+    }
+
     pub fn workspace_root(&self, id: &str) -> Option<PathBuf> {
         let s = self.state.lock().unwrap();
         s.workspaces

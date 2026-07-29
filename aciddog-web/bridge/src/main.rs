@@ -8,6 +8,7 @@
 mod agent;
 mod agentmon;
 mod agentsock;
+mod apigrant;
 mod auth;
 mod chatlogs;
 mod config;
@@ -143,7 +144,39 @@ async fn main() -> Result<()> {
         runner_config_lock: Arc::new(tokio::sync::Mutex::new(())),
         tests: testrunner::TestRuns::new(cfg.clone(), bus.clone()),
         crons: cron::CronRuntime::default(),
+        api_tokens: apigrant::ApiTokens::load(cfg.api_tokens_file.clone()),
     };
+
+    // A declared api grant in open mode is unenforceable — the agent can drop
+    // the token and call anonymously. The grant is still issued (so the setup
+    // is demoable), but say so loudly at boot; the UI shows the same warning
+    // off `apiGrantsEnforced` on /api/bridge/info.
+    if cfg.jwt_secret.is_none() {
+        let granted: Vec<String> = state
+            .sessions
+            .snapshot()
+            .workspaces
+            .iter()
+            .filter_map(|w| {
+                let stored = workspace_store::read(std::path::Path::new(&w.root)).ok()?;
+                let names: Vec<String> = stored
+                    .agents
+                    .iter()
+                    .filter(|a| a.api.is_some())
+                    .map(|a| format!("{}/{}", w.id, a.name))
+                    .collect();
+                (!names.is_empty()).then_some(names)
+            })
+            .flatten()
+            .collect();
+        if !granted.is_empty() {
+            tracing::warn!(
+                agents = %granted.join(", "),
+                "agent definitions declare an aciddog api grant but FORGE_JWT_SECRET is unset — \
+                 the grant scope is NOT enforced (every route is open to everyone)"
+            );
+        }
+    }
 
     // Column automation: agent dispatch remains serialized; scripts spawn
     // independently so a long compile never stalls subsequent entries.

@@ -123,6 +123,10 @@ export interface AgentDef {
   // Harness tool ids disabled for instances (from the harness's catalog).
   disabled_tools?: string[];
   remotes?: RemoteGrant[];
+  // aciddog bridge-API grant ("meta agent"). Absent/null = no API access;
+  // instances of a granted definition are spawned with $ACIDDOG_TOKEN and
+  // $ACIDDOG_URL, and the bridge enforces the scope on every call.
+  api?: ApiGrant | null;
   pinned: boolean;
   // Task launches default to the task worktree; false starts in repo main.
   task_worktree?: boolean;
@@ -131,6 +135,14 @@ export interface AgentDef {
   mailbox?: boolean;
   // Leader agents get a workspace sidebar entry that opens their instance.
   leader?: boolean;
+}
+
+// How far a definition's aciddog-API grant reaches: only the workspace it
+// lives in, or the whole installation.
+export type ApiScope = 'workspace' | 'global';
+
+export interface ApiGrant {
+  scope: ApiScope;
 }
 
 export interface RemoteGrant {

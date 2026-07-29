@@ -46,6 +46,11 @@ pub struct AgentDef {
     /// Stable registered remote-machine grants for this definition.
     #[serde(default)]
     pub remotes: Vec<RemoteGrant>,
+    /// aciddog bridge-API capability ("meta agent"): instances are spawned
+    /// with `$ACIDDOG_TOKEN`/`$ACIDDOG_URL` and the bridge enforces the
+    /// scope. Absent = no API access at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<ApiGrant>,
     /// Keep one workspace-scoped instance running continuously.
     #[serde(default)]
     pub pinned: bool,
@@ -62,6 +67,41 @@ pub struct AgentDef {
     /// that opens/focuses its running instance.
     #[serde(default)]
     pub leader: bool,
+}
+
+/// How far an agent definition's aciddog-API capability reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiScope {
+    /// Only the workspace the definition lives in. Every installation-wide
+    /// route is refused.
+    Workspace,
+    /// The whole installation — equivalent to a logged-in user.
+    Global,
+}
+
+impl ApiScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ApiScope::Workspace => "workspace",
+            ApiScope::Global => "global",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<ApiScope> {
+        match value {
+            "workspace" => Some(ApiScope::Workspace),
+            "global" => Some(ApiScope::Global),
+            _ => None,
+        }
+    }
+}
+
+/// `api { scope = "workspace" }` inside an `agent` block. One grant per
+/// definition, full read+write inside the scope (there is no read/write axis).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ApiGrant {
+    pub scope: ApiScope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -718,6 +758,25 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
                     })
                 })
                 .collect(),
+            // Fail closed: an `api` block with an unknown or missing scope
+            // grants nothing rather than defaulting to the narrower value —
+            // a typo must never look like a working grant.
+            api: block
+                .blocks()
+                .find(|b| b.kind() == "api")
+                .and_then(|grant| {
+                    let scope = grant
+                        .field("scope")
+                        .and_then(|f| f.value().ok())
+                        .and_then(as_string)
+                        .as_deref()
+                        .and_then(ApiScope::parse);
+                    if scope.is_none() {
+                        tracing::warn!(path = %config.display(), agent = %name,
+                            "skipping api grant: scope must be \"workspace\" or \"global\"");
+                    }
+                    scope.map(|scope| ApiGrant { scope })
+                }),
             pinned: bool_field("pinned").unwrap_or(false),
             task_worktree: bool_field("task_worktree").unwrap_or(true),
             mailbox: bool_field("mailbox").unwrap_or(true),
@@ -1213,6 +1272,12 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
                 quote(&grant.access)
             ));
         }
+        if let Some(grant) = &agent.api {
+            content.push_str(&format!(
+                "  api {{ scope = {} }}\n",
+                quote(grant.scope.as_str())
+            ));
+        }
         content.push_str("}\n");
     }
     for script in &ws.scripts {
@@ -1680,6 +1745,9 @@ mod tests {
                     interactive: false,
                     blocked_commands: vec!["rm\\s+-rf".into()],
                 }],
+                api: Some(ApiGrant {
+                    scope: ApiScope::Workspace,
+                }),
                 pinned: true,
                 task_worktree: false,
                 mailbox: false,
@@ -1696,6 +1764,7 @@ mod tests {
                 vaults: Vec::new(),
                 disabled_tools: Vec::new(),
                 remotes: Vec::new(),
+                api: None,
                 pinned: false,
                 task_worktree: true,
                 mailbox: true,
@@ -1716,6 +1785,8 @@ mod tests {
         assert!(source.contains("mailbox = false"));
         assert_eq!(source.matches("leader =").count(), 1);
         assert!(source.contains("leader = true"));
+        assert_eq!(source.matches("api {").count(), 1);
+        assert!(source.contains("api { scope = \"workspace\" }"));
         let loaded = read(&ws.root).unwrap();
         assert_eq!(loaded.agents, ws.agents);
         assert_eq!(leader_names(&loaded.agents), vec!["testbot".to_string()]);
@@ -1746,6 +1817,7 @@ mod tests {
             vaults: Vec::new(),
             disabled_tools: Vec::new(),
             remotes: Vec::new(),
+            api: None,
             pinned: false,
             task_worktree: true,
             mailbox: true,
@@ -1991,6 +2063,58 @@ mod tests {
         let loaded = read(&ws.root).unwrap();
         assert_eq!(loaded.agents.len(), 1);
         assert_eq!(loaded.agents[0].harness, "claude");
+    }
+
+    #[test]
+    fn api_grants_parse_both_scopes_and_drop_invalid_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Meta").unwrap();
+        let content = format!(
+            "workspace {{\n  version = 1\n  id = \"{}\"\n  name = \"Meta\"\n}}\n\n\
+             agent \"scoped\" {{\n  harness = \"claude\"\n  api {{ scope = \"workspace\" }}\n}}\n\n\
+             agent \"admin\" {{\n  harness = \"claude\"\n  api {{ scope = \"global\" }}\n}}\n\n\
+             agent \"typo\" {{\n  harness = \"claude\"\n  api {{ scope = \"installation\" }}\n}}\n\n\
+             agent \"empty\" {{\n  harness = \"claude\"\n  api {{}}\n}}\n\n\
+             agent \"none\" {{\n  harness = \"claude\"\n}}\n",
+            ws.id
+        );
+        std::fs::write(ws.root.join("workspace.wcl"), content).unwrap();
+        let loaded = read(&ws.root).unwrap();
+        let grant = |name: &str| {
+            loaded
+                .agents
+                .iter()
+                .find(|a| a.name == name)
+                .unwrap_or_else(|| panic!("agent {name}"))
+                .api
+        };
+        assert_eq!(
+            grant("scoped"),
+            Some(ApiGrant {
+                scope: ApiScope::Workspace
+            })
+        );
+        assert_eq!(
+            grant("admin"),
+            Some(ApiGrant {
+                scope: ApiScope::Global
+            })
+        );
+        // Fail closed: an unparseable scope grants nothing, it does not fall
+        // back to the narrower value.
+        assert_eq!(grant("typo"), None);
+        assert_eq!(grant("empty"), None);
+        assert_eq!(grant("none"), None);
+
+        // Both scopes survive a write→read round-trip.
+        let mut ws = loaded;
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().agents, ws.agents);
+        ws.agents[0].api = None;
+        write(&ws).unwrap();
+        let source = std::fs::read_to_string(ws.root.join("workspace.wcl")).unwrap();
+        assert_eq!(source.matches("api {").count(), 1);
+        assert!(source.contains("api { scope = \"global\" }"));
     }
 
     #[test]

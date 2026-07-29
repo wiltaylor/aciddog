@@ -46,6 +46,16 @@ impl ApiError {
             message: message.into(),
         }
     }
+    /// Refused because the caller's capability does not reach this far — an
+    /// agent API grant outside its workspace. Distinct from `unauthorized`:
+    /// the credential is good, the target is not.
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "out_of_scope".into(),
+            message: message.into(),
+        }
+    }
     pub fn conflict(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,

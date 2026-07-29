@@ -266,6 +266,36 @@ fn write_file_sync(root: &Path, path: &str, content: &str) -> Result<Value, FsEr
 /// Confine a not-yet-existing file path: no relative/`.`/`..` forms, deepest
 /// existing ancestor must canonicalise under `root` (symlink-safe); missing
 /// intermediate directories are then created.
+/// Whether `path` lies under `root`, for paths that may not exist yet — the
+/// question `write_file` answers implicitly. Used by the API-grant policy
+/// layer to decide which workspace an fs/git request belongs to, so it must
+/// accept a new file inside the root while still refusing `..` escapes.
+/// Read-only: unlike [`new_file_target`] it creates nothing.
+pub(crate) fn contains(root: &Path, path: &str) -> bool {
+    use std::path::Component;
+    let p = PathBuf::from(expand_home(path));
+    if let Ok(canon) = std::fs::canonicalize(&p) {
+        return canon.starts_with(root);
+    }
+    // Not there yet: the deepest existing ancestor decides, and only for a
+    // lexically clean absolute path (canonicalising an ancestor cannot undo
+    // a `..` further down).
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return false;
+    }
+    let mut existing = p.as_path();
+    while !existing.exists() {
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => return false,
+        }
+    }
+    std::fs::canonicalize(existing).is_ok_and(|canon| canon.starts_with(root))
+}
+
 fn new_file_target(root: &Path, p: &Path) -> Result<PathBuf, FsError> {
     use std::path::Component;
     let lexically_clean = p.is_absolute()
@@ -519,6 +549,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::canonicalize(&root).unwrap()
+    }
+
+    #[test]
+    fn contains_accepts_new_paths_under_the_root_and_refuses_escapes() {
+        let root = test_root("contains");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/f.txt"), "x").unwrap();
+
+        // Existing file and directory.
+        assert!(contains(&root, root.join("sub/f.txt").to_str().unwrap()));
+        assert!(contains(&root, root.to_str().unwrap()));
+        // A file that doesn't exist yet — `fs/write` creates these, so the
+        // policy layer must still place it in the right workspace.
+        assert!(contains(&root, root.join("sub/new.txt").to_str().unwrap()));
+        assert!(contains(
+            &root,
+            root.join("brand/new/deep.txt").to_str().unwrap()
+        ));
+
+        // Outside the root, existing or not.
+        assert!(!contains(&root, "/etc/passwd"));
+        assert!(!contains(&root, "/etc/definitely-not-here.txt"));
+        // `..` cannot be laundered through a non-existent leaf.
+        assert!(!contains(
+            &root,
+            root.join("sub/../../escape.txt").to_str().unwrap()
+        ));
+        // Relative paths are refused outright.
+        assert!(!contains(&root, "sub/new.txt"));
     }
 
     #[test]

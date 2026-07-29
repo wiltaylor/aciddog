@@ -56,8 +56,11 @@ pub async fn term_ws(
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    // Agent capabilities are accepted here too: the policy layer has already
+    // resolved and scope-checked this token against the pane's workspace, so
+    // reaching the handler means the caller is allowed on this pane.
     let authed = authorized(state.cfg.jwt_secret.is_some(), query.as_deref(), |t| {
-        auth::check(&state.cfg, t)
+        auth::check(&state.cfg, t) || state.api_tokens.lookup(t).is_some()
     });
     let pty = state.sessions.pty(&pane_id);
 

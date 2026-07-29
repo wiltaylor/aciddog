@@ -39,6 +39,10 @@ pub(super) async fn bridge_info(_auth: AuthUser, State(state): State<AppState>) 
         "workspaces": snap.workspaces.len(),
         "panes": snap.panes.len(),
         "features": { "desktop": cfg.feature_desktop, "preview": cfg.feature_preview },
+        // False in open mode: capabilities are still issued, but an agent can
+        // simply drop the token and call freely, so the scope is advisory.
+        // The agent-definition editor shows a banner off this.
+        "apiGrantsEnforced": cfg.jwt_secret.is_some(),
         "previewDefaultUrl": cfg.preview_default_url,
         "tunnelUrl": tunnel_url,
     }))

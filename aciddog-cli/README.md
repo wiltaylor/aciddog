@@ -57,6 +57,24 @@ cli {
 Dir overrides for tests: `ACIDDOG_CLI_CONFIG_DIR`, `ACIDDOG_CLI_STATE_DIR`,
 `ACIDDOG_CLI_HOME_OVERRIDE`.
 
+### Agent API grants ("meta agents")
+
+An agent definition can be granted access to aciddog itself with
+`agent def save --api-scope workspace|global` (`none` revokes). Instances of a
+granted definition are spawned by the bridge with **`$ACIDDOG_TOKEN`** (an
+opaque, revocable capability — not a forge JWT) and **`$ACIDDOG_URL`** already
+in their environment, so the CLI needs no login there.
+
+The bridge enforces the scope server-side. A `workspace` grant reaches only
+the workspace its definition lives in; anything else is
+**403 `outside this agent's grant`** (exit 1), and `GET /api/state` comes back
+filtered to that workspace rather than refused. A `global` grant reaches the
+whole installation. Enforcement requires `FORGE_JWT_SECRET` on the bridge — in
+open mode the grant is issued but every route is open to everyone anyway.
+
+For an agent, **no `$ACIDDOG_TOKEN` + `$ACIDDOG_URL` means no access**: there
+is nothing to log in to. See `skills/aciddog/SKILL.md`.
+
 Secrets never ride on argv: `gitcred save` takes
 `--secret-file/--secret-stdin`, `subman login-key` takes
 `--key-file/--key-stdin`, `login` prefers `$ACIDDOG_PASSWORD` or

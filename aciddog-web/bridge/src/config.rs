@@ -78,6 +78,14 @@ pub struct Config {
     /// Persisted test-run history, one JSON file per workspace. Override:
     /// HERDR_WEB_TEST_RUNS_DIR.
     pub test_runs_dir: PathBuf,
+    /// Issued agent API capabilities (0600 JSON). Persisted so a bridge
+    /// restart does not 401 every already-running meta agent. Override:
+    /// HERDR_WEB_API_TOKENS_FILE.
+    pub api_tokens_file: PathBuf,
+    /// Base URL granted agents are handed as `$ACIDDOG_URL`. Derived from
+    /// `addr` (wildcard binds rewritten to loopback). Override:
+    /// HERDR_WEB_SELF_URL.
+    pub self_url: String,
 }
 
 impl Config {
@@ -164,6 +172,20 @@ impl Config {
             .join("aciddog-web/test-runs"),
         };
 
+        let api_tokens_file = match std::env::var("HERDR_WEB_API_TOKENS_FILE") {
+            Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+            _ => match std::env::var("XDG_DATA_HOME") {
+                Ok(d) if !d.trim().is_empty() => PathBuf::from(d),
+                _ => home.join(".local/share"),
+            }
+            .join("aciddog-web/api-tokens.json"),
+        };
+
+        let self_url = match std::env::var("HERDR_WEB_SELF_URL") {
+            Ok(u) if !u.trim().is_empty() => u.trim().trim_end_matches('/').to_string(),
+            _ => self_url_from_addr(&host, &port),
+        };
+
         let tunnel_url_file = match std::env::var("HERDR_WEB_TUNNEL_URL_FILE") {
             Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
             _ => webui_dir.join("cloudflared").join("url"),
@@ -234,7 +256,66 @@ impl Config {
             gitcred_dir,
             pkg_drafts_dir,
             test_runs_dir,
+            api_tokens_file,
+            self_url,
         })
+    }
+}
+
+#[cfg(test)]
+impl Config {
+    /// A minimal config rooted at `root`, for tests that need an `AppState`
+    /// (the API-grant policy layer). Nothing here touches the environment or
+    /// the user's real state directories.
+    pub fn for_tests(root: &Path, jwt_secret: Option<String>) -> Config {
+        Config {
+            addr: "127.0.0.1:0".into(),
+            shell: "/bin/sh".into(),
+            scrollback_bytes: 4096,
+            home: root.to_path_buf(),
+            jwt_secret,
+            token_ttl_secs: 3600,
+            feature_desktop: false,
+            feature_preview: false,
+            preview_default_url: String::new(),
+            agent_socket: root.join("agent.sock"),
+            pastes_dir: root.join("pastes"),
+            fs_root: root.to_path_buf(),
+            tunnel_url_file: root.join("tunnel-url"),
+            pkg_timeout_secs: 30,
+            pkg_bin: None,
+            aciddog_run_bin: "aciddog-run".into(),
+            aciddog_task_bin: "aciddog-task".into(),
+            subman_bin: None,
+            taskd_sock: root.join("taskd.sock"),
+            memory_sock: root.join("memory.sock"),
+            memory_admin_token: root.join("memory.token"),
+            remote_sock: root.join("remote.sock"),
+            remote_admin_token: root.join("remote.token"),
+            remote_native_url: "ws://127.0.0.1:8791".into(),
+            endpoint_bin_dir: root.join("endpoint"),
+            workspaces_dir: root.join("workspaces"),
+            gitcred_dir: root.join("gitcred"),
+            pkg_drafts_dir: root.join("pkg-drafts"),
+            test_runs_dir: root.join("test-runs"),
+            api_tokens_file: root.join("api-tokens.json"),
+            self_url: "http://127.0.0.1:8787".into(),
+        }
+    }
+}
+
+/// `http://{host}:{port}`, with a wildcard bind rewritten to loopback — a
+/// granted agent runs on this host, and `0.0.0.0` is not a dialable address.
+fn self_url_from_addr(host: &str, port: &str) -> String {
+    let host = match host.trim() {
+        "" | "0.0.0.0" | "::" | "[::]" | "*" => "127.0.0.1",
+        other => other,
+    };
+    // Bare IPv6 literals need brackets in a URL authority.
+    if host.contains(':') && !host.starts_with('[') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
     }
 }
 
@@ -337,6 +418,26 @@ fn env_or(key: &str, default: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_url_rewrites_wildcard_binds_to_loopback() {
+        assert_eq!(
+            self_url_from_addr("127.0.0.1", "8787"),
+            "http://127.0.0.1:8787"
+        );
+        assert_eq!(
+            self_url_from_addr("0.0.0.0", "8080"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(self_url_from_addr("::", "8080"), "http://127.0.0.1:8080");
+        assert_eq!(self_url_from_addr("", "8080"), "http://127.0.0.1:8080");
+        assert_eq!(
+            self_url_from_addr("bridge.internal", "9000"),
+            "http://bridge.internal:9000"
+        );
+        // A concrete IPv6 literal keeps its address but gains brackets.
+        assert_eq!(self_url_from_addr("::1", "8787"), "http://[::1]:8787");
+    }
 
     #[test]
     fn workspace_directory_defaults_and_expands_home() {

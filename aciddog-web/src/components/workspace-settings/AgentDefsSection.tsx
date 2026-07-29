@@ -4,6 +4,7 @@ import { Bot, Crown, Pin, Plus, ScanSearch, Trash2 } from 'lucide-solid';
 import { Badge, Button, Input } from '@forge/ui';
 import {
   deleteAgentDef,
+  health,
   memoryVaults,
   pkgDiscoverTools,
   pkgHarnesses,
@@ -14,6 +15,7 @@ import {
 } from '../../api/client';
 import type {
   AgentDef,
+  ApiScope,
   HarnessTool,
   MemoryVault,
   SubmanAccount,
@@ -48,6 +50,8 @@ interface DefEditor {
   vaults: VaultGrant[];
   disabledTools: string[];
   remotes: RemoteGrant[];
+  // aciddog API grant: '' = none.
+  apiScope: ApiScope | '';
   pinned: boolean;
   taskWorktree: boolean;
   mailbox: boolean;
@@ -70,6 +74,9 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
   const [harnessOptions, setHarnessOptions] = createSignal<string[]>(TASK_HARNESSES);
   const [availableVaults, setAvailableVaults] = createSignal<MemoryVault[]>([]);
   const [availableRemotes, setAvailableRemotes] = createSignal<RemoteMachine[]>([]);
+  // Open-mode bridges issue API grants but cannot enforce their scope; the
+  // editor says so rather than implying a boundary that isn't there.
+  const [apiGrantsEnforced, setApiGrantsEnforced] = createSignal(true);
   // harness name → toggleable-tool catalog, from /api/pkg/harnesses.
   const [harnessTools, setHarnessTools] = createSignal<Record<string, HarnessTool[]>>({});
   // harness name → when its tool list was discovered (null = static table).
@@ -109,6 +116,9 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
           setAvailableRemotes(result.machines.filter((machine) => machine.approved)),
         )
         .catch(() => setAvailableRemotes([]));
+      void health()
+        .then((info) => setApiGrantsEnforced(info.apiGrantsEnforced !== false))
+        .catch(() => setApiGrantsEnforced(true));
     },
   );
   // Detected harnesses for the editor select; fall back to the static list.
@@ -185,6 +195,7 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
             vaults: def.vaults ?? [],
             disabledTools: def.disabled_tools ?? [],
             remotes: def.remotes ?? [],
+            apiScope: def.api?.scope ?? '',
             pinned: def.pinned,
             taskWorktree: def.task_worktree ?? true,
             mailbox: def.mailbox ?? true,
@@ -202,6 +213,7 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
             vaults: [],
             disabledTools: [],
             remotes: [],
+            apiScope: '',
             pinned: false,
             taskWorktree: true,
             mailbox: true,
@@ -227,6 +239,7 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
           vaults: e.vaults,
           disabled_tools: e.disabledTools,
           remotes: e.remotes,
+          api: e.apiScope ? { scope: e.apiScope } : null,
           pinned: e.pinned,
           task_worktree: e.taskWorktree,
           mailbox: e.mailbox,
@@ -298,6 +311,13 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
             </Show>
             <Show when={def.remotes?.length}>
               <Badge tone="info">{def.remotes!.length} remote systems</Badge>
+            </Show>
+            <Show when={def.api}>
+              {(grant) => (
+                <Badge tone={grant().scope === 'global' ? 'danger' : 'warning'}>
+                  aciddog API · {grant().scope}
+                </Badge>
+              )}
             </Show>
             <Show when={def.system_prompt}>
               <Badge tone={def.system_prompt_mode === 'replace' ? 'warning' : 'info'}>
@@ -555,6 +575,33 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
                   );
                 }}
               </For>
+            </fieldset>
+            <fieldset class="agent-def-field">
+              <legend>aciddog API access</legend>
+              <p class="ws-settings-hint">
+                Instances are spawned with an API key and endpoint in their environment and can
+                drive aciddog itself — create tasks, spawn agents, edit definitions. Global reaches
+                the whole installation. The agent also has a shell here, so it can edit
+                workspace.wcl directly: this is a guard-rail, not a sandbox.
+              </p>
+              <select
+                class="agent-def-select"
+                value={e().apiScope}
+                onInput={(ev) =>
+                  setEditor({ ...e(), apiScope: ev.currentTarget.value as ApiScope | '' })
+                }
+              >
+                <option value="">None</option>
+                <option value="workspace">This workspace</option>
+                <option value="global">Global (whole installation)</option>
+              </select>
+              <Show when={e().apiScope && !apiGrantsEnforced()}>
+                <p class="ws-settings-hint">
+                  Auth is disabled on this bridge (no FORGE_JWT_SECRET), so the scope is{' '}
+                  <strong>not enforced</strong> — every route is open to everyone regardless of the
+                  grant.
+                </p>
+              </Show>
             </fieldset>
             <fieldset class="agent-def-field">
               <legend>Remote systems</legend>

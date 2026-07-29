@@ -13,17 +13,51 @@ fronts the task daemon (kanban + mail), remote-control, package manager,
 subscriptions and memory vaults. The `aciddog` binary is a pure HTTP client of that bridge — one
 command surface for everything the web UI can do.
 
+## Do you have access?
+
+**Check this first.** If you are an agent, the CLI is usable only when
+**both** `$ACIDDOG_TOKEN` and `$ACIDDOG_URL` are set in your environment:
+
+```sh
+[ -n "$ACIDDOG_TOKEN" ] && [ -n "$ACIDDOG_URL" ] && echo granted || echo "no grant"
+```
+
+- **Not set → you have not been granted aciddog API access.** Say so and
+  stop. Do **not** run `aciddog login`, do not ask the user for a password,
+  do not read credentials off disk, do not look for a token file. Access is
+  granted by a human on your agent definition (`api { scope }` in the
+  workspace's `workspace.wcl`, or the "aciddog API access" control in
+  workspace settings); nothing you can do from here creates one.
+- **Set →** `$ACIDDOG_TOKEN` is a scoped capability issued to your agent
+  definition. It is either **global** (the whole installation) or limited to
+  **one workspace**. `$ACIDDOG_URL` is the endpoint — always use it, never a
+  hardcoded address.
+- **403 "outside this agent's grant"** means the call is outside your scope.
+  That is a boundary, not a bug: report it and move on. Do not retry it, do
+  not reach for another route to the same thing, and do not edit
+  `workspace.wcl` to widen your own grant.
+- Never print, echo, log or forward the token, and never pass it on argv —
+  the CLI picks it up from the environment by itself.
+
+Your scope is enforced by the bridge, so you can simply try a call and read
+the answer. `reference/routes.md` marks which routes are installation-wide
+(always 403 for a workspace-scoped grant) so you can predict one first.
+
 ## Always start with discovery
 
 ```sh
 aciddog status        # bridge URL, reachable?, auth mode, token state
-aciddog state --json  # the full workspace/tab/pane snapshot
+aciddog state --json  # workspace/tab/pane snapshot (your workspace only,
+                      # if your grant is workspace-scoped)
 ```
 
 Connection settings: `--url` / `$ACIDDOG_URL` / `~/.config/aciddog-cli/config.wcl`
 (default `http://127.0.0.1:8787`).
 
-## Auth
+## Auth (interactive/human path — secondary)
+
+This is how a **person** logs in from a terminal. If you are an agent with a
+grant you already have credentials; skip this section entirely.
 
 - `auth_enabled: false` (open mode) → no login needed, skip straight to work.
 - Otherwise: `aciddog login <user>` with the password from `$ACIDDOG_PASSWORD`
@@ -66,6 +100,20 @@ aciddog agent stop <pid> -w "$WS"
 
 Complex definitions (vault/remote grants) are easiest via
 `--from-json` with the full request body — see `reference/routes.md`.
+
+Granting a definition aciddog API access ("meta agent") — a human decision,
+and `--api-scope global` hands out the keys to the whole installation:
+
+```sh
+aciddog agent def save ops -w "$WS" --harness claude --api-scope workspace
+aciddog agent def save ops -w "$WS" --harness claude --api-scope none   # revoke
+```
+
+Instances of a granted definition are spawned with `$ACIDDOG_TOKEN` and
+`$ACIDDOG_URL` already exported; the bridge enforces the scope on every call.
+A workspace-scoped agent cannot widen its own grant through the API. It can
+still edit `workspace.wcl` by hand — the grant is a guard-rail against
+accidental blast radius, not a sandbox.
 
 Tasks + mail (the kanban column a card sits in IS its status; the rightmost
 column is done):
@@ -135,6 +183,9 @@ end-to-end playbooks with expected JSON shapes are in
 
 - `workspace close` and `task board rm` require `--yes` — they destroy live
   state. Files on disk survive a workspace close.
+- `aciddog events` streams from forge's own event routes, which sit outside
+  the API-grant policy layer: it is **user-only**. An agent capability gets
+  401 there — poll with `--json` reads instead.
 - Secrets never go on argv: `gitcred save --secret-file/--secret-stdin`,
   `subman login-key --key-file/--key-stdin`, `login --password-stdin`.
 - Interactive subscription OAuth logins aren't wrapped — run

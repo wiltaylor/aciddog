@@ -23,6 +23,7 @@ use crate::term;
 mod agents;
 mod misc;
 mod panes;
+pub(crate) mod policy;
 mod vaults;
 mod workspace;
 
@@ -55,6 +56,8 @@ pub struct AppState {
     pub crons: crate::cron::CronRuntime,
     /// Serializes UI-owned aciddog-run harness-default writes.
     pub runner_config_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Capability tokens issued to agent definitions granted API access.
+    pub api_tokens: crate::apigrant::ApiTokens,
 }
 
 #[derive(Default)]
@@ -78,6 +81,12 @@ impl FromRef<AppState> for Arc<Config> {
 const IMAGE_BODY_LIMIT: usize = 32 * 1024 * 1024;
 
 pub fn router(state: AppState) -> Router {
+    // The policy layer wraps every bridge route: it resolves agent API
+    // capabilities and refuses anything outside a workspace-scoped grant.
+    // forge's own routes (login, /api/ws, /api/events, /api/desktop/vnc,
+    // /api/health) sit outside it and reject agent tokens through forge's
+    // middleware — `aciddog events` is therefore user-only.
+    let policy = axum::middleware::from_fn_with_state(state.clone(), policy::enforce);
     Router::new()
         // forge-server owns `/api/health` (liveness + auth_enabled); this is the
         // bridge's own info surface (features, preview default, tunnel URL).
@@ -508,5 +517,6 @@ pub fn router(state: AppState) -> Router {
             "/preview/{*target}",
             axum::routing::any(crate::preview::handle),
         )
+        .layer(policy)
         .with_state(state)
 }

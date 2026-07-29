@@ -13,11 +13,25 @@ use super::AppState;
 
 /* ---------------------------- session state ------------------------------ */
 
+/// The full session snapshot — except for a workspace-scoped agent, which
+/// gets only its own workspace. This is the one route the policy layer
+/// filters instead of refusing: `aciddog state --json` is the CLI's primary
+/// discovery call and a 403 here would leave a granted agent unable to find
+/// anything at all.
 pub(super) async fn state_snapshot(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
 ) -> Json<crate::sessions::StateSnapshot> {
-    Json(state.sessions.snapshot())
+    let mut snapshot = state.sessions.snapshot();
+    if let Some(workspace) = auth.0.scoped_workspace() {
+        snapshot.workspaces.retain(|w| w.id == workspace);
+        snapshot.tabs.retain(|t| t.workspace_id == workspace);
+        snapshot.panes.retain(|p| p.workspace_id == workspace);
+        let tabs: std::collections::HashSet<String> =
+            snapshot.tabs.iter().map(|t| t.id.clone()).collect();
+        snapshot.layouts.retain(|tab_id, _| tabs.contains(tab_id));
+    }
+    Json(snapshot)
 }
 
 #[derive(Deserialize)]

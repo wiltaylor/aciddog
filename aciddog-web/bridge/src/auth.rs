@@ -30,9 +30,41 @@ pub fn check(cfg: &Config, token: &str) -> bool {
     }
 }
 
-/// Extractor that proves the caller holds a valid forge JWT. Rejects with 401.
-/// Open (always allows) when auth is disabled.
-pub struct AuthUser;
+/// Who is behind a request. The bridge has two kinds of caller: a human with
+/// a forge JWT (or anyone at all, in open mode), and an agent instance
+/// presenting the capability its definition was granted (see
+/// [`crate::apigrant`]). The distinction matters because agent callers are
+/// scope-checked by [`crate::routes::policy`] and are refused API-grant
+/// escalation in `agent_def_save`.
+#[derive(Clone, Debug)]
+pub enum Caller {
+    User,
+    Agent(crate::apigrant::ApiSession),
+}
+
+impl Caller {
+    /// The workspace an agent caller is confined to, or `None` for a user and
+    /// for an installation-wide grant.
+    pub fn scoped_workspace(&self) -> Option<&str> {
+        match self {
+            Caller::Agent(session)
+                if session.scope == crate::workspace_store::ApiScope::Workspace =>
+            {
+                Some(&session.workspace)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Extractor that proves the caller holds a valid credential. Rejects with
+/// 401. Open (always allows) when auth is disabled.
+///
+/// Agent capabilities are resolved by the policy middleware, which is what
+/// enforces their scope; it leaves the resolved [`Caller`] in the request
+/// extensions and this extractor picks it up. Without that layer an agent
+/// token is just an invalid JWT — which fails closed, as it should.
+pub struct AuthUser(pub Caller);
 
 impl<S> FromRequestParts<S> for AuthUser
 where
@@ -42,18 +74,21 @@ where
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        if let Some(caller) = parts.extensions.get::<Caller>() {
+            return Ok(AuthUser(caller.clone()));
+        }
         let cfg = Arc::<Config>::from_ref(state);
         let Some(secret) = cfg.jwt_secret.as_deref() else {
-            return Ok(AuthUser); // open mode
+            return Ok(AuthUser(Caller::User)); // open mode
         };
         let token = bearer_token(parts).or_else(|| query_token(parts));
         let token = token.ok_or_else(ApiError::unauthorized)?;
         decode_token(&token, secret, None).map_err(|_| ApiError::unauthorized())?;
-        Ok(AuthUser)
+        Ok(AuthUser(Caller::User))
     }
 }
 
-fn bearer_token(parts: &Parts) -> Option<String> {
+pub fn bearer_token(parts: &Parts) -> Option<String> {
     let header = parts.headers.get(axum::http::header::AUTHORIZATION)?;
     let value = header.to_str().ok()?;
     value
@@ -62,7 +97,7 @@ fn bearer_token(parts: &Parts) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-fn query_token(parts: &Parts) -> Option<String> {
+pub fn query_token(parts: &Parts) -> Option<String> {
     query_param(parts.uri.query()?, "token")
 }
 

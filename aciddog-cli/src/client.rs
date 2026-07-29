@@ -230,6 +230,16 @@ fn status_error(status: StatusCode, body: &str) -> anyhow::Error {
             EXIT_AUTH,
             format!("{status}: {msg} — run: aciddog login <user>"),
         )
+    } else if status == StatusCode::FORBIDDEN && msg.contains("agent's grant") {
+        // A scoped agent capability hit its boundary. Say so plainly: this is
+        // not a transient failure and not a re-login — retrying or reaching
+        // for another route is the wrong response.
+        coded(
+            EXIT_API,
+            format!(
+                "{status}: {msg} — your API grant does not reach this; report it, don't route around it"
+            ),
+        )
     } else if status == StatusCode::SERVICE_UNAVAILABLE && msg.contains("taskd_unavailable") {
         coded(
             EXIT_API,

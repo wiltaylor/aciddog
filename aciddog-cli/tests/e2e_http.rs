@@ -96,7 +96,14 @@ async fn handler(State(stub): State<Stub>, req: Request<Body>) -> Response {
             envelope_err(StatusCode::SERVICE_UNAVAILABLE, "taskd_unavailable")
         }
         ("GET", "/api/gitcred/list") => {
-            if authed {
+            // Installation-wide: the bridge's policy layer refuses it to a
+            // workspace-scoped agent capability.
+            if auth.as_deref() == Some("Bearer aciddog_agt_scoped") {
+                envelope_err(
+                    StatusCode::FORBIDDEN,
+                    "/api/gitcred/list is outside this agent's grant (workspace ws1)",
+                )
+            } else if authed {
                 axum::Json(json!({"credentials": []})).into_response()
             } else {
                 envelope_err(StatusCode::UNAUTHORIZED, "missing or invalid token")
@@ -299,6 +306,25 @@ fn bad_credentials_map_to_exit_3() {
         .args(["login", "wil", "--password", "wrong"])
         .assert()
         .code(3);
+}
+
+#[test]
+fn an_out_of_scope_403_is_a_clean_message_not_a_panic_or_a_relogin() {
+    let env = setup(false);
+    cmd(&env)
+        .env("ACIDDOG_TOKEN", "aciddog_agt_scoped")
+        .args(["gitcred", "list"])
+        .assert()
+        // API error, not exit 3 — re-logging in would not help, and an agent
+        // must not be nudged towards credentials it does not have.
+        .code(1)
+        .stderr(predicates::str::contains("403"))
+        .stderr(predicates::str::contains("outside this agent's grant"))
+        .stderr(predicates::str::contains("don't route around it"));
+    // The capability travelled as a bearer token, unchanged.
+    let log = env.log.lock().unwrap();
+    let call = log.iter().find(|s| s.path == "/api/gitcred/list").unwrap();
+    assert_eq!(call.auth.as_deref(), Some("Bearer aciddog_agt_scoped"));
 }
 
 #[test]

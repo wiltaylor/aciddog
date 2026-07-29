@@ -137,6 +137,7 @@ async fn def(ctx: &Ctx, cmd: AgentDefCmd) -> Result<()> {
             vaults,
             disabled_tools,
             remotes,
+            api_scope,
             pinned,
             no_task_worktree,
             no_mailbox,
@@ -201,6 +202,19 @@ async fn def(ctx: &Ctx, cmd: AgentDefCmd) -> Result<()> {
                     })
                     .collect();
                 body.insert("remotes".into(), Value::Array(grants));
+            }
+            // `none` clears the grant, a scope sets it, omitted leaves
+            // whatever --from-json carried (so a round-trip preserves it).
+            if let Some(scope) = api_scope {
+                match scope.as_str() {
+                    "none" => {
+                        body.insert("api".into(), Value::Null);
+                    }
+                    "workspace" | "global" => {
+                        body.insert("api".into(), json!({ "scope": scope }));
+                    }
+                    other => bail!("--api-scope must be workspace, global or none, got {other:?}"),
+                }
             }
             // Server-mirrored defaults, set only when the flag or json didn't.
             for (key, default) in [

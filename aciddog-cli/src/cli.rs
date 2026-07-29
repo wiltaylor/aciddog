@@ -412,6 +412,12 @@ pub enum AgentDefCmd {
         /// Remote machine grant by name (repeatable; fine-grained opts via --from-json)
         #[arg(long = "remote")]
         remotes: Vec<String>,
+        /// Grant aciddog API access ("meta agent"): workspace | global | none.
+        /// Instances get $ACIDDOG_TOKEN/$ACIDDOG_URL; the bridge enforces the
+        /// scope. Like --vault/--remote this is a full replace: omitting it
+        /// clears any existing grant unless --from-json carries one.
+        #[arg(long = "api-scope")]
+        api_scope: Option<String>,
         /// Keep one instance always running
         #[arg(long)]
         pinned: bool,

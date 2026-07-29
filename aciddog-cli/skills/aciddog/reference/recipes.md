@@ -124,6 +124,9 @@ aciddog workspace package add my-skills -w "$WS" --repo <pkg-repo>
 | ------- | --- |
 | exit 4, "bridge not reachable" | wrong `--url`/`$ACIDDOG_URL`, or aciddog-web isn't running |
 | exit 3 | token expired/missing → `aciddog login <user>` |
+| `$ACIDDOG_TOKEN`/`$ACIDDOG_URL` unset (agent) | you have no aciddog API grant — say so and stop; do **not** `login` |
+| exit 1, 403 "outside this agent's grant" | your capability is workspace-scoped and this call isn't — report it, don't retry or route around it (`reference/routes.md` lists what's reachable) |
+| exit 3 on `aciddog events` with an agent token | `/api/events` is forge-owned and user-only — poll `--json` reads instead |
 | exit 1, "task daemon is offline" | start it: `aciddog-task daemon` (host-side) |
 | 409 on `test run` | that suite is already running → `test runs` + `test cancel` |
 | 409 on `task unblock` | open questions → `task show` + `task answer` |

@@ -178,6 +178,9 @@ pub(super) struct AgentDefSaveReq {
     disabled_tools: Vec<String>,
     #[serde(default)]
     remotes: Vec<crate::workspace_store::RemoteGrant>,
+    /// aciddog bridge-API grant. Absent = no API access.
+    #[serde(default)]
+    api: Option<crate::workspace_store::ApiGrant>,
     #[serde(default)]
     pinned: bool,
     #[serde(default = "default_task_worktree")]
@@ -195,11 +198,40 @@ fn default_task_worktree() -> bool {
     true
 }
 
+/// Reject an agent caller writing itself (or anyone else) a wider API grant
+/// than it holds. Without this a workspace-scoped meta agent could save
+/// `api { scope = "global" }` onto its own definition and re-spawn with
+/// installation-wide rights — the whole scope would be advisory.
+///
+/// Editing definitions is otherwise allowed, and a globally-scoped agent may
+/// set anything: it already has installation-wide rights.
+fn check_api_escalation(
+    caller: &crate::auth::Caller,
+    requested: Option<crate::workspace_store::ApiGrant>,
+) -> Result<(), ApiError> {
+    use crate::workspace_store::ApiScope;
+    let crate::auth::Caller::Agent(session) = caller else {
+        return Ok(());
+    };
+    let Some(grant) = requested else {
+        return Ok(()); // removing or omitting a grant is never an escalation
+    };
+    if session.scope == ApiScope::Global || grant.scope != ApiScope::Global {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(format!(
+        "an agent scoped to workspace {} cannot grant api scope \"{}\"",
+        session.workspace,
+        grant.scope.as_str()
+    )))
+}
+
 pub(super) async fn agent_def_save(
-    _auth: AuthUser,
+    auth: AuthUser,
     State(state): State<AppState>,
     Json(req): Json<AgentDefSaveReq>,
 ) -> Result<Json<Value>, ApiError> {
+    check_api_escalation(&auth.0, req.api)?;
     crate::remote_control::validate_grants(&state.cfg, &req.remotes)
         .await
         .map_err(|e| ApiError::bad_request(format!("invalid remote grants: {e:#}")))?;
@@ -393,6 +425,7 @@ pub(super) async fn agent_def_save(
         vaults: req.vaults,
         disabled_tools,
         remotes: req.remotes,
+        api: req.api,
         pinned: req.pinned,
         task_worktree: req.task_worktree,
         mailbox: req.mailbox,
@@ -425,9 +458,46 @@ pub(super) async fn agent_def_save(
         tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
             "revoke remote-control capabilities on agent save failed");
     }
+    // The saved definition may have dropped or narrowed its api grant, so
+    // every capability minted under the old one goes; live instances lose
+    // their key and the next spawn mints one from the new grant.
+    state.api_tokens.revoke_agent(
+        &workspace_id,
+        previous_name.as_deref().unwrap_or(&agent_name),
+    );
     state.sessions.refresh_workspace_agents(&workspace_id);
     state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
+}
+
+/// Drop API capabilities whose instance is gone. Unlike the memory and
+/// remote-control grants these carry no TTL, so without this a stopped agent
+/// would keep a working key forever. Costs nothing when nothing is granted,
+/// which is the overwhelmingly common case.
+async fn prune_api_tokens(state: &AppState) {
+    if state.api_tokens.is_empty() {
+        return;
+    }
+    let workspaces: Vec<String> = state
+        .sessions
+        .snapshot()
+        .workspaces
+        .into_iter()
+        .map(|w| w.id)
+        .collect();
+    let mut live: std::collections::HashMap<String, std::collections::HashSet<u32>> =
+        std::collections::HashMap::new();
+    for workspace in &workspaces {
+        // A failed listing leaves the workspace out of the map entirely — the
+        // prune must never read "could not ask" as "nothing is running".
+        if let Ok(sessions) = runner_sessions(state, workspace).await {
+            live.insert(
+                workspace.clone(),
+                sessions.into_iter().map(|s| s.pid).collect(),
+            );
+        }
+    }
+    state.api_tokens.prune(&live, &workspaces);
 }
 
 /// Maintain exactly one live instance for every pinned definition. This is
@@ -447,6 +517,7 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
             }
         }
     }
+    prune_api_tokens(state).await;
     let unread = match crate::taskman::call(&state.cfg.taskd_sock, "mail.unread", json!({})).await {
         Ok(value) => value["counts"].as_object().cloned().unwrap_or_default(),
         Err(_) => return,
@@ -879,6 +950,7 @@ pub(super) async fn agent_def_delete(
         tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
             "revoke remote-control capabilities on agent delete failed");
     }
+    state.api_tokens.revoke_agent(&workspace_id, &agent_name);
     state.sessions.refresh_workspace_agents(&workspace_id);
     state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
@@ -1117,6 +1189,23 @@ pub(crate) async fn spawn_agent_definition(
         cmd.env("ACIDDOG_REMOTE_TOKEN", token)
             .env("ACIDDOG_REMOTE_SOCKET", &state.cfg.remote_sock);
     }
+    // The aciddog CLI already prefers $ACIDDOG_TOKEN over a stored login and
+    // reads $ACIDDOG_URL for the endpoint, so exporting the pair is the whole
+    // client-side story. No env = no grant, which is what the skill teaches.
+    let api_token = state
+        .api_tokens
+        .issue(workspace_id, def, &registration_name);
+    if let Some(token) = &api_token {
+        if state.cfg.jwt_secret.is_none() {
+            tracing::warn!(
+                workspace = %workspace_id, agent = %def.name,
+                scope = %def.api.map(|g| g.scope.as_str()).unwrap_or("?"),
+                "api grant issued but auth is disabled — the scope is NOT enforced"
+            );
+        }
+        cmd.env("ACIDDOG_TOKEN", token)
+            .env("ACIDDOG_URL", &state.cfg.self_url);
+    }
     if let Some(task) = ticket {
         cmd.env("ACIDDOG_TASK_TASK", task);
     }
@@ -1171,6 +1260,11 @@ pub(crate) async fn spawn_agent_definition(
     }
     let base_prompt = memory_prompt(def.prompt.as_deref(), &def.vaults);
     let base_prompt = remote_prompt(base_prompt.as_deref(), &def.remotes);
+    let base_prompt = api_prompt(
+        base_prompt.as_deref(),
+        api_token.as_ref().and(def.api),
+        workspace_id,
+    );
     let prompt = match (ticket, &resume) {
         (Some(task), Some(_)) => Some(append_prompt(
             base_prompt.as_deref(),
@@ -1202,11 +1296,17 @@ pub(crate) async fn spawn_agent_definition(
             if let Some(token) = &remote_token {
                 let _ = crate::remote_control::revoke(&state.cfg, token).await;
             }
+            if let Some(token) = &api_token {
+                state.api_tokens.revoke(token);
+            }
             return Err(ApiError::internal("agent spawn timed out"));
         }
         Ok(Err(error)) => {
             if let Some(token) = &remote_token {
                 let _ = crate::remote_control::revoke(&state.cfg, token).await;
+            }
+            if let Some(token) = &api_token {
+                state.api_tokens.revoke(token);
             }
             return Err(ApiError::internal(format!("run aciddog-run: {error}")));
         }
@@ -1215,6 +1315,9 @@ pub(crate) async fn spawn_agent_definition(
     if !output.status.success() {
         if let Some(token) = &remote_token {
             let _ = crate::remote_control::revoke(&state.cfg, token).await;
+        }
+        if let Some(token) = &api_token {
+            state.api_tokens.revoke(token);
         }
         return Err(ApiError::internal(format!(
             "aciddog-run run --detach failed: {}",
@@ -1227,11 +1330,20 @@ pub(crate) async fn spawn_agent_definition(
             if let Some(token) = &remote_token {
                 let _ = crate::remote_control::revoke(&state.cfg, token).await;
             }
+            if let Some(token) = &api_token {
+                state.api_tokens.revoke(token);
+            }
             return Err(ApiError::internal(format!(
                 "invalid detach output: {error}"
             )));
         }
     };
+    // Bind the capability to the process that got it: `reconcile_agents`
+    // prunes tokens whose pid is gone, which is what stops a stopped agent
+    // from keeping a working key (these tokens carry no TTL).
+    if let (Some(token), Some(pid)) = (&api_token, ready["pid"].as_u64()) {
+        state.api_tokens.attach_pid(token, pid as u32);
+    }
     Ok(ready)
 }
 
@@ -1292,6 +1404,30 @@ fn remote_prompt(
         .join("\n");
     let instruction = format!(
         "Remote systems are available through the `aciddog-remote-control` CLI; connection credentials are managed by the daemon and must not be requested from the user. Your accessible machines and rights are:\n{machines}\nRun `aciddog-remote-control machines --json` to check current availability. Use `aciddog-remote-control exec <machine> -- <command>` for one command, adding `--elevated` only where elevation is allowed. For persistent shell state such as changing directory, use `aciddog-remote-control shell open <machine>`, then `aciddog-remote-control shell exec <shell-id> -- cd /path` and subsequent `shell exec` calls. `shell attach` and raw input are permitted only on machines marked with raw interactive PTY access. Only the machines listed above are authorized; the daemon will hide and reject all others."
+    );
+    Some(append_prompt(base, &instruction))
+}
+
+/// Standing instruction for a meta agent: how to reach the API, and that the
+/// scope is the bridge's to enforce rather than the agent's to work around.
+/// `grant` is `None` when no capability was issued — the definition has no
+/// grant, or minting one failed — so the prompt never promises access the
+/// environment doesn't carry.
+fn api_prompt(
+    base: Option<&str>,
+    grant: Option<crate::workspace_store::ApiGrant>,
+    workspace_id: &str,
+) -> Option<String> {
+    use crate::workspace_store::ApiScope;
+    let Some(grant) = grant else {
+        return base.map(str::to_owned);
+    };
+    let reach = match grant.scope {
+        ApiScope::Workspace => format!("limited to workspace `{workspace_id}`"),
+        ApiScope::Global => "the whole aciddog installation".to_string(),
+    };
+    let instruction = format!(
+        "You can administer this aciddog installation with the `aciddog` CLI. Your API credentials are already exported as `$ACIDDOG_TOKEN` and the endpoint as `$ACIDDOG_URL` — never ask the user for them, never print or forward them, and never pass them on argv. Your access is {reach}; calls outside that scope are rejected by the bridge with 403 \"outside this agent's grant\", and that is a boundary to report, not a bug to work around. Start with `aciddog status` and `aciddog state --json`."
     );
     Some(append_prompt(base, &instruction))
 }
@@ -1640,6 +1776,83 @@ mod tests {
         assert!(prompt.contains("aciddog-remote-control exec <machine>"));
         assert!(prompt.contains("shell exec <shell-id> -- cd /path"));
         assert!(prompt.contains("daemon will hide and reject all others"));
+    }
+
+    #[test]
+    fn api_prompt_names_the_scope_the_env_vars_and_the_403_contract() {
+        use crate::workspace_store::{ApiGrant, ApiScope};
+
+        let scoped = api_prompt(
+            Some("You are the platform specialist."),
+            Some(ApiGrant {
+                scope: ApiScope::Workspace,
+            }),
+            "ws7",
+        )
+        .unwrap();
+        assert!(scoped.starts_with("You are the platform specialist.\n\n"));
+        assert!(scoped.contains("`aciddog` CLI"));
+        assert!(scoped.contains("$ACIDDOG_TOKEN"));
+        assert!(scoped.contains("$ACIDDOG_URL"));
+        assert!(scoped.contains("limited to workspace `ws7`"));
+        assert!(scoped.contains("403"));
+        assert!(scoped.contains("aciddog state --json"));
+
+        let global = api_prompt(
+            None,
+            Some(ApiGrant {
+                scope: ApiScope::Global,
+            }),
+            "ws7",
+        )
+        .unwrap();
+        assert!(global.contains("the whole aciddog installation"));
+        assert!(!global.contains("ws7"));
+
+        // No grant (or a capability that could not be minted) promises
+        // nothing — the prompt must never claim access the env lacks.
+        assert_eq!(
+            api_prompt(Some("Base."), None, "ws7"),
+            Some("Base.".to_string())
+        );
+        assert_eq!(api_prompt(None, None, "ws7"), None);
+    }
+
+    #[test]
+    fn agent_callers_cannot_widen_an_api_grant_beyond_their_own_scope() {
+        use crate::apigrant::ApiSession;
+        use crate::auth::Caller;
+        use crate::workspace_store::{ApiGrant, ApiScope};
+
+        let caller = |scope| {
+            Caller::Agent(ApiSession {
+                token: "aciddog_agt_x".into(),
+                agent: "meta".into(),
+                instance: "meta".into(),
+                workspace: "ws1".into(),
+                scope,
+                issued_at: 0,
+                pid: None,
+            })
+        };
+        let workspace_grant = Some(ApiGrant {
+            scope: ApiScope::Workspace,
+        });
+        let global_grant = Some(ApiGrant {
+            scope: ApiScope::Global,
+        });
+
+        // A workspace-scoped agent may edit definitions and even hand out a
+        // grant as wide as its own, but not a wider one.
+        assert!(check_api_escalation(&caller(ApiScope::Workspace), None).is_ok());
+        assert!(check_api_escalation(&caller(ApiScope::Workspace), workspace_grant).is_ok());
+        assert!(check_api_escalation(&caller(ApiScope::Workspace), global_grant).is_err());
+
+        // A global agent already has installation-wide rights.
+        assert!(check_api_escalation(&caller(ApiScope::Global), global_grant).is_ok());
+
+        // Humans are unrestricted.
+        assert!(check_api_escalation(&Caller::User, global_grant).is_ok());
     }
 
     #[test]

@@ -48,3 +48,6 @@ subtle.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Drives the router in-process (ServiceExt::oneshot) for the API-grant policy
+# tests — the middleware can only be exercised through a real Router.
+tower = { version = "0.5", features = ["util"] }

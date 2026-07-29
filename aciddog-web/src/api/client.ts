@@ -125,6 +125,10 @@ export interface HealthResult {
   status?: string;
   features?: { desktop?: boolean; preview?: boolean };
   previewDefaultUrl?: string;
+  // False in open mode: agent API grants are still issued, but nothing stops
+  // an agent dropping the token and calling anonymously, so the scope is
+  // advisory. Drives the warning on the agent-definition editor.
+  apiGrantsEnforced?: boolean;
   // Public Cloudflare tunnel URL, when the container runs one.
   tunnelUrl?: string | null;
 }
@@ -181,6 +185,9 @@ export const saveAgentDef = (workspaceId: string, def: AgentDef, prevName?: stri
     vaults: def.vaults,
     disabled_tools: def.disabled_tools ?? [],
     remotes: def.remotes ?? [],
+    // Explicit null clears the grant — omitting the key would too, but the
+    // server reads `api` as Option and null is the unambiguous "none".
+    api: def.api ?? null,
     pinned: def.pinned,
     task_worktree: def.task_worktree ?? true,
     mailbox: def.mailbox ?? true,

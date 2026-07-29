@@ -95,6 +95,28 @@ env prefix is a legacy naming choice).
     on a live pairing code (`pair.check`, non-consuming) instead of a JWT. Error responses use the forge envelope
     (`{ok:false, error}`); success bodies are plain JSON with no `ok` key
     (`@forge/client` returns them raw).
+    **Agent API grants** (`bridge/src/apigrant.rs` + `bridge/src/routes/policy.rs`):
+    an agent definition may carry `api { scope = "workspace"|"global" }` in
+    workspace.wcl (`workspace_store::ApiGrant`, third capability grant beside
+    vaults and remotes). `spawn_agent_definition` mints an opaque, revocable
+    capability (`aciddog_agt_…`, /dev/urandom, no TTL) and exports it as
+    `ACIDDOG_TOKEN` + `ACIDDOG_URL` (`cfg.self_url`) so the `aciddog` CLI works
+    inside the instance with no login. `routes/policy.rs` is one
+    `from_fn` layer over the bridge router: it resolves the caller into
+    `auth::Caller::{User,Agent}` (the extension is set **only** for agents —
+    a `Caller::User` marker would tell `AuthUser` the request is already
+    authenticated) and, for a workspace-scoped grant, resolves each request to
+    a workspace (`workspace_id`/`workspace`/board/task/column+tag/chat/agent
+    ids, tab/pane ids, or an fs path confined to the workspace root) and 403s
+    anything else. The rule table is **fail-closed**: an unclassified path is
+    installation-wide. `GET /api/state` is the one filtered-not-refused route.
+    `agent_def_save` refuses an agent caller adding or widening an `api` grant
+    past its own scope; the store persists 0600 at
+    `HERDR_WEB_API_TOKENS_FILE` and `reconcile_agents` prunes capabilities
+    whose instance pid is gone (they have no TTL to expire). In open mode
+    grants are still issued, with a boot warning and
+    `apiGrantsEnforced: false` on `/api/bridge/info`. Not a sandbox — a
+    granted agent has a shell and can edit workspace.wcl directly.
   - Config from env only (`.env.example`): forge's `FORGE_JWT_SECRET`/
     `AUTH_USERS`/`HOST`/`PORT`/`VNC_ENABLE`/`DESKTOP_ALLOW_HOSTS` + app-specific
     `HERDR_WEB_FS_ROOT`/`SHELL`/`SCROLLBACK_BYTES`/…. **Unset FORGE_JWT_SECRET
