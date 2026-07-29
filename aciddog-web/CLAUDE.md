@@ -259,6 +259,13 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   viewer with All-files and Git-diff modes. Paths are canonicalised and
   confined to `HERDR_WEB_FS_ROOT` (default `$HOME`); workspace roots and
   workspace-scope deploys use the same confinement (`files::resolve`).
+  The same component is the sidebar's **Files** subnav entry (above the repo
+  entries), rendered by App.tsx as a `.main-body.is-index` sub-page rooted at
+  `Workspace.root` — `keyed` on the root *string* so a `state_changed`
+  refetch's fresh store proxies don't re-root it. Read-only, and the tree
+  shows the root as it is on disk (nested repo checkouts and `.tree/`
+  worktrees included); repo concepts — checkout selector, branch strip,
+  worktree/fetch/pull actions, code review — stay in `RepoView.tsx`.
 - **Settings** (`src/components/Settings.tsx`, topbar gear → full-screen
   `.view-layer` over the workspace view, which stays mounted): the package
   manager, backed by `aciddog-pkg` (`bridge/src/pkg.rs` → `/api/pkg/*`; read

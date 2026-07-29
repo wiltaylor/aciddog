@@ -26,7 +26,9 @@ import { deviconClass, fallbackLanguageName } from './filetypes';
 
 // A Files tab: expandable tree + read-only code viewer, with an all-files mode
 // and a git-diff mode. Starts in `dir` (the workspace's directory).
-export default function FileBrowser(props: { dir: string }) {
+// `class` is appended to the root container — a Files pane is sized by
+// PaneGrid's absolute leaf, the workspace sub-page needs its own sizing.
+export default function FileBrowser(props: { dir: string; class?: string }) {
   const [mode, setMode] = createSignal<'files' | 'git'>('files');
   const [selected, setSelected] = createSignal<string | null>(null);
   const [file, setFile] = createSignal<FsRead | null>(null);
@@ -70,7 +72,7 @@ export default function FileBrowser(props: { dir: string }) {
   };
 
   return (
-    <div class="files-view">
+    <div class={props.class ? `files-view ${props.class}` : 'files-view'}>
       <div class="files-bar">
         <button
           class="files-side-toggle"

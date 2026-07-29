@@ -1037,6 +1037,13 @@ body.pane-dragging .pane-frame-head {
   min-height: 0;
   background: var(--bg-0);
 }
+/* As a workspace sub-page the browser is a child of `.main-body.is-index`,
+   which start-aligns its children — stretch it back across the body (inside
+   a pane, PaneGrid's absolutely positioned leaf does the sizing). */
+.main-body.is-index > .workspace-files-view {
+  align-self: stretch;
+  min-width: 0;
+}
 .files-bar {
   display: flex;
   align-items: center;

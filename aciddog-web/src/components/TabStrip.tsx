@@ -1,5 +1,5 @@
 import { For, Show } from 'solid-js';
-import { Globe, Monitor, Plus, SquareTerminal, X } from 'lucide-solid';
+import { FolderTree, Globe, Monitor, Plus, SquareTerminal, X } from 'lucide-solid';
 
 import type { SessionStore } from '../state/session';
 import { dropTarget, paneDrag } from '../state/paneDrag';
@@ -105,6 +105,16 @@ export default function TabStrip(props: { session: SessionStore }) {
               <Globe size={14} strokeWidth={1.5} />
             </button>
           </Show>
+          {/* Ungated — unlike desktop/web, a files pane needs no bridge
+              feature, it just browses the workspace root. */}
+          <button
+            class="tab-add"
+            title="Add files pane"
+            aria-label="Add files pane"
+            onClick={() => void props.session.addPane('files')}
+          >
+            <FolderTree size={14} strokeWidth={1.5} />
+          </button>
         </div>
       </Show>
     </div>

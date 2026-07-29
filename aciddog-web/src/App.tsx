@@ -44,6 +44,7 @@ import UsagePill from './components/subman/UsagePill';
 import Consoles from './components/Consoles';
 import WorkspaceAgents from './components/WorkspaceAgents';
 import RepoView from './components/RepoView';
+import FileBrowser from './components/FileBrowser';
 import WorkspaceChatLogs from './components/WorkspaceChatLogs';
 import WorkspaceTests from './components/tests/WorkspaceTests';
 import { testsStore } from './state/tests';
@@ -183,6 +184,11 @@ function Dashboard() {
     const ws = activeWorkspace();
     if (ws && !ws.repos.some((r) => r.name === repo)) selectView('workspace');
   });
+  // The active workspace's root as a plain string. Every /api/state refetch
+  // replaces the store wholesale, so `activeWorkspace()` hands out a fresh
+  // proxy each time; memoising the string itself gives value equality, so the
+  // Files sub-page only re-roots when the workspace really changed.
+  const activeWorkspaceRoot = createMemo(() => activeWorkspace()?.root ?? null);
   const activeTab = createMemo(() => state.tabs.find((t) => t.id === state.activeTabId));
   const workspaceTabs = createMemo(() =>
     state.tabs.filter((t) => t.workspace_id === state.activeWorkspaceId),
@@ -452,6 +458,12 @@ function Dashboard() {
                 page={wsSettingsPage()}
                 onPage={setWsSettingsPage}
               />
+            </Show>
+            {/* The workspace root itself. Keyed on the root path so switching
+                workspaces re-roots the browser with a fresh tree instead of
+                leaving the previous workspace's file open. */}
+            <Show when={workspaceView() === 'files' ? activeWorkspaceRoot() : null} keyed>
+              {(root) => <FileBrowser dir={root} class="workspace-files-view" />}
             </Show>
             <Show when={workspaceView() === 'repo' && activeRepo()}>
               <RepoView

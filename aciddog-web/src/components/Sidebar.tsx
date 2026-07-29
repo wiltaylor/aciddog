@@ -15,6 +15,7 @@ import {
   Inbox,
   MessagesSquare,
   FlaskConical,
+  FolderTree,
 } from 'lucide-solid';
 
 import type { SessionStore } from '../state/session';
@@ -30,6 +31,7 @@ export type WorkspaceView =
   | 'consoles'
   | 'agents'
   | 'tests'
+  | 'files'
   | 'repo'
   | 'board'
   | 'mail'
@@ -279,6 +281,16 @@ export default function Sidebar(props: {
                     </Show>
                   </button>
                 </Show>
+                {/* The workspace root itself, then the repos checked out
+                    inside it. */}
+                <button
+                  classList={{ 'is-active': props.activeView === 'files' }}
+                  title={w.root}
+                  onClick={() => goView('files')}
+                >
+                  <FolderTree size={13} strokeWidth={1.5} />
+                  <span>Files</span>
+                </button>
                 <For each={w.repos}>
                   {(r) => (
                     <button
