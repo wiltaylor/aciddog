@@ -7,7 +7,7 @@ import {
   Plus,
 } from 'lucide-solid';
 
-import { Badge, Button } from '@forge/ui';
+import { Badge } from '@forge/ui';
 import { taskBlock, taskMove, taskUnblock } from '../../api/client';
 import type { TaskAgent, TaskItem } from '../../api/types';
 import {
@@ -125,11 +125,6 @@ export default function KanbanBoard(props: {
         <div>
           <h1>{boardName()}</h1>
         </div>
-        <div class="page-actions">
-          <Button variant="primary" size="sm" icon={Plus} onClick={() => setShowTaskForm(true)}>
-            Add task
-          </Button>
-        </div>
       </div>
 
       <div class="kanban-board">
@@ -172,6 +167,20 @@ export default function KanbanBoard(props: {
                   {col.max_tasks != null ? `/${col.max_tasks}` : ''}
                   {queuedCount(col.id) > 0 ? ` +${queuedCount(col.id)} queued` : ''}
                 </span>
+                {/* New tasks land in the leftmost column by default (the
+                  daemon picks `columns(board).first()`), so that column's
+                  heading carries the board's only add button. */}
+                <Show when={col.id === state.columns[0]?.id}>
+                  <button
+                    type="button"
+                    class="kanban-col-add"
+                    title="Add task"
+                    aria-label="Add task"
+                    onClick={() => setShowTaskForm(true)}
+                  >
+                    <Plus size={13} />
+                  </button>
+                </Show>
               </div>
               <div class="kanban-col-body">
                 <For each={columnTasks(col.id)}>

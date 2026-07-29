@@ -3112,6 +3112,27 @@ body.pane-dragging .pane-frame-head {
   color: var(--fg-2);
 }
 .kanban-col-count.is-full { color: var(--danger); font-weight: 600; }
+/* Add-task button, leftmost column only. Always visible (unlike the
+   hover-revealed card buttons) — it replaces a primary page button. */
+.kanban-col-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* A long "n/m +k queued" count must not squeeze the button away. */
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fg-2);
+  cursor: pointer;
+}
+.kanban-col-add:hover {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
 /* Settings → Board columns: the WIP-limit number input stays narrow. */
 .column-row .column-max-input { width: 64px; flex: 0 0 auto; }
 /* The column's bound agent (auto-assigned to tasks entering it). */
