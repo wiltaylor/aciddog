@@ -550,7 +550,10 @@ fn ambient_agent_environment_never_reaches_the_session() {
         "inherited ACIDDOG_CHAT_AGENT gave this task session a chat identity"
     );
     assert!(
-        std::fs::read_dir(&outer_chat_logs).unwrap().next().is_none(),
+        std::fs::read_dir(&outer_chat_logs)
+            .unwrap()
+            .next()
+            .is_none(),
         "transcripts were written into the outer session's chat-log dir"
     );
 
