@@ -297,6 +297,18 @@ fn run_host(
         run_socket: socket_path.display().to_string(),
         definition: params.agent_name.map(str::to_owned),
     };
+    // A session started in `/` is a session nobody meant to start there: the
+    // bridge spawns into a workspace directory, and a harness in `/` stops on
+    // its first-run folder-trust gate and never does any work (t-5fc2a90076df).
+    // Say so once, with the identity, so the next one is attributable.
+    if session_cwd == "/" {
+        tracing::warn!(
+            agent = ?params.agent_name,
+            task = ?task_activation.as_ref().and_then(|act| act.task.as_deref()),
+            "session starting in '/' — no spawner sets that cwd, and the harness \
+             will stop on its folder-trust prompt"
+        );
+    }
     // A dedicated chat instance deliberately has no daemon identity: nothing
     // can address it a ticket or mail, so chat never competes with them.
     let task_agent_id = task_activation

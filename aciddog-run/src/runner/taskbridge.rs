@@ -140,7 +140,6 @@ fn activation_in(flag: Option<&str>, cfg: &TaskConfig, env: &TaskEnv) -> Option<
         });
     }
     let env_id = env.agent.clone();
-    let task = env.task.clone();
     let mail_worker = env.mail_worker;
     let name = flag.map(str::to_owned).or_else(|| {
         if cfg.enabled {
@@ -152,6 +151,19 @@ fn activation_in(flag: Option<&str>, cfg: &TaskConfig, env: &TaskEnv) -> Option<
     if env_id.is_none() && name.is_none() {
         return None;
     }
+    // A session with no registration name of its own — neither `--task-agent`
+    // nor a configured one — is running on an *inherited* `ACIDDOG_TASK_AGENT`,
+    // because every tool an agent shells out to carries that variable and
+    // `ACIDDOG_TASK_TASK` beside it. It may re-announce the record it borrowed,
+    // but it must not present itself as the ticket's session: claiming the
+    // card, attaching its chat log to the worklog and nudging on the card all
+    // belong to the process the bridge actually spawned, which registers by
+    // its own unique name (t-5fc2a90076df).
+    let task = if name.is_some() {
+        env.task.clone()
+    } else {
+        None
+    };
     Some(Activation {
         env_id,
         name,
@@ -1148,6 +1160,57 @@ mod tests {
         // Nothing to tear down without an activation or a resolved agent id.
         assert_eq!(exit_teardown(None, Some("a-1")), None);
         assert_eq!(exit_teardown(Some(&own), None), None);
+    }
+
+    /// Anything an agent shells out to inherits `ACIDDOG_TASK_AGENT` and
+    /// `ACIDDOG_TASK_TASK`. Such a session may re-announce the record it
+    /// borrowed, but it must never present itself as the ticket's session:
+    /// the card, its worklog and its nudges belong to the process the bridge
+    /// spawned, which registers under its own unique name (t-5fc2a90076df).
+    #[test]
+    fn an_inherited_identity_cannot_present_as_the_ticket_session() {
+        let cfg = TaskConfig {
+            enabled: false,
+            agent_name: None,
+            nudge_interval_ms: 1000,
+            max_nudges: 2,
+        };
+        let inherited = TaskEnv {
+            agent: Some("a-outer".into()),
+            task: Some("t-outer".into()),
+            ..TaskEnv::default()
+        };
+        let meta = SessionMeta {
+            harness: "claude".into(),
+            cwd: "/".into(),
+            run_pid: 1,
+            run_socket: "/tmp/x.sock".into(),
+            definition: None,
+        };
+
+        let stray = activation_in(None, &cfg, &inherited).unwrap();
+        assert_eq!(stray.env_id.as_deref(), Some("a-outer"));
+        assert_eq!(stray.task, None, "a borrowed identity claimed a card");
+        let params = register_params(&stray, &meta);
+        assert_eq!(params["id"], "a-outer");
+        assert_eq!(params["task"], Value::Null);
+
+        // The instance the bridge spawned carries its own registration name,
+        // so it keeps the ticket — by flag, and by configured name.
+        let spawned = activation_in(Some("worker-t-outer-0000002a"), &cfg, &inherited).unwrap();
+        assert_eq!(spawned.task.as_deref(), Some("t-outer"));
+        let configured = TaskConfig {
+            enabled: true,
+            agent_name: Some("dev".into()),
+            ..cfg.clone()
+        };
+        assert_eq!(
+            activation_in(None, &configured, &inherited)
+                .unwrap()
+                .task
+                .as_deref(),
+            Some("t-outer")
+        );
     }
 
     #[test]

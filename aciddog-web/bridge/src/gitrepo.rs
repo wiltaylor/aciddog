@@ -1113,13 +1113,20 @@ pub async fn worktree_create_handler(
     })))
 }
 
+/// Where a named worktree lives inside a repo checkout. The single spelling
+/// of `.tree/<name>`, so the resolvers, the creator and the spawn-directory
+/// tests can never disagree about it.
+pub(crate) fn worktree_path(repo_dir: &Path, name: &str) -> PathBuf {
+    repo_dir.join(".tree").join(name)
+}
+
 /// Shared by the handler and agent spawn (`new_worktree`): create
 /// `<repo>/.tree/<name>` on branch `<name>` (reusing the branch if it already
 /// exists, else branching off the default branch). Caller holds the repo lock.
 pub(crate) async fn create_worktree(dir: &Path, name: &str) -> Result<PathBuf, GitError> {
     validate_name(name)
         .map_err(|_| GitError::InvalidInput("worktree name must be a kebab-case slug".into()))?;
-    let target = dir.join(".tree").join(name);
+    let target = worktree_path(dir, name);
     if target.exists() {
         return Err(GitError::InvalidInput(format!(
             "worktree \"{name}\" already exists"
@@ -1169,7 +1176,7 @@ pub async fn worktree_delete_handler(
     find_repo(&root, &req.repo)?;
     let dir = repo_dir(&state, &root, &req.repo)?;
     validate_name(&req.name).map_err(|_| ApiError::bad_request("invalid worktree name"))?;
-    let target = dir.join(".tree").join(&req.name);
+    let target = worktree_path(&dir, &req.name);
     if target.exists() && !req.force {
         let pids = sessions_under(&state, &req.workspace_id, &target).await?;
         if !pids.is_empty() {
@@ -1230,7 +1237,7 @@ pub async fn resolve_spawn_dir(
         )),
         (Some(wt), None) => {
             validate_name(wt).map_err(|_| ApiError::bad_request("invalid worktree name"))?;
-            let target = dir.join(".tree").join(wt);
+            let target = worktree_path(&dir, wt);
             if !target.is_dir() {
                 return Err(ApiError::not_found(format!("worktree {wt}")));
             }
@@ -1260,7 +1267,7 @@ pub(crate) async fn resolve_ticket_dir(
     find_repo(root, repo)?;
     let dir = repo_dir(state, root, repo)?;
     validate_name(ticket).map_err(|_| ApiError::bad_request("invalid ticket id for worktree"))?;
-    let target = dir.join(".tree").join(ticket);
+    let target = worktree_path(&dir, ticket);
     let _repo = state.git_locks.repo(&dir);
     let _repo = _repo.lock().await;
     if target.is_dir() {

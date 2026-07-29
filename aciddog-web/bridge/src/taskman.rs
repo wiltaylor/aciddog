@@ -966,6 +966,32 @@ pub async fn task_assign_handler(
     .await
 }
 
+/// Which directory a `Ticket`-purpose spawn runs in.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TicketSpawnTarget {
+    /// The card names no repository: the workspace root.
+    WorkspaceRoot,
+    /// `<repo>/.tree/<worktree>` — the card's own checkout.
+    Worktree,
+    /// The repo's main checkout, for a definition with
+    /// `task_worktree = false` (merge/review agents work from main).
+    MainCheckout,
+}
+
+/// The target for a ticket pickup. A spawn always resolves to one of these
+/// three directories inside the workspace — never the bridge's own cwd, which
+/// is `/` under supervisord (t-5fc2a90076df).
+pub(crate) fn ticket_spawn_target(
+    repository: Option<&str>,
+    task_worktree: bool,
+) -> TicketSpawnTarget {
+    match repository {
+        None => TicketSpawnTarget::WorkspaceRoot,
+        Some(_) if task_worktree => TicketSpawnTarget::Worktree,
+        Some(_) => TicketSpawnTarget::MainCheckout,
+    }
+}
+
 /// Launch a workspace agent definition onto an unassigned task. Shared by
 /// the web assign endpoint and the column-agent auto-dispatch worker.
 async fn assign_definition(state: &AppState, id: &str, definition: &str) -> Result<(), ApiError> {
@@ -1046,10 +1072,13 @@ async fn assign_definition(state: &AppState, id: &str, definition: &str) -> Resu
         .await?;
         return Ok(());
     }
-    let cwd = if repository.is_some() && !def.task_worktree {
-        crate::gitrepo::resolve_spawn_dir(state, &root, repository, None, None).await?
-    } else {
-        task_cwd
+    let cwd = match ticket_spawn_target(repository, def.task_worktree) {
+        TicketSpawnTarget::MainCheckout => {
+            crate::gitrepo::resolve_spawn_dir(state, &root, repository, None, None).await?
+        }
+        // `resolve_ticket_dir` already returned the workspace root for a card
+        // with no repository, so both remaining arms are `task_cwd`.
+        TicketSpawnTarget::Worktree | TicketSpawnTarget::WorkspaceRoot => task_cwd,
     };
     crate::routes::spawn_agent_definition(
         state,
@@ -1447,6 +1476,51 @@ mod tests {
         unsafe { std::env::set_var("HERDR_WEB_TASKD_SOCK", "/tmp/taskman-test.sock") };
         assert_eq!(socket_path(), PathBuf::from("/tmp/taskman-test.sock"));
         unsafe { std::env::remove_var("HERDR_WEB_TASKD_SOCK") };
+    }
+
+    /// Where a ticket pickup runs. Every arm resolves to a directory inside
+    /// the workspace — the fault this pins is a spawn landing in `/`, the
+    /// bridge's own cwd under supervisord (t-5fc2a90076df).
+    #[test]
+    fn ticket_spawn_targets_resolve_inside_the_workspace() {
+        let root = PathBuf::from("/home/overseer/workspaces/aciddog");
+        let repo_dir = root.join("aciddog");
+
+        // A repository card: the definition's own worktree for the ticket…
+        assert_eq!(
+            ticket_spawn_target(Some("aciddog"), true),
+            TicketSpawnTarget::Worktree
+        );
+        let worktree = crate::gitrepo::worktree_path(&repo_dir, "t-5fc2a90076df");
+        assert_eq!(
+            worktree,
+            root.join("aciddog/.tree/t-5fc2a90076df"),
+            "a ticket agent works in its card's worktree"
+        );
+        // …and the repo's main checkout for a merge/review definition.
+        assert_eq!(
+            ticket_spawn_target(Some("aciddog"), false),
+            TicketSpawnTarget::MainCheckout
+        );
+        // A card with no repository has no worktree: the workspace root.
+        assert_eq!(
+            ticket_spawn_target(None, true),
+            TicketSpawnTarget::WorkspaceRoot
+        );
+        assert_eq!(
+            ticket_spawn_target(None, false),
+            TicketSpawnTarget::WorkspaceRoot
+        );
+
+        for dir in [&worktree, &repo_dir, &root] {
+            assert!(dir.is_absolute(), "{} is not absolute", dir.display());
+            assert!(
+                dir.starts_with(&root),
+                "{} escaped the workspace",
+                dir.display()
+            );
+            assert_ne!(dir, Path::new("/"));
+        }
     }
 
     #[test]
