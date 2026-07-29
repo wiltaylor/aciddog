@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde_json::{Value, json};
 
+mod common;
+use common::scrub_ambient_env;
+
 /// A minimal aciddog-task daemon: records every call, serves canned data.
 struct MockDaemon {
     socket: PathBuf,
@@ -170,19 +173,27 @@ fn start_session(daemon: &MockDaemon) -> TestSession {
 }
 
 fn start_session_mode(daemon: &MockDaemon, mail_worker: bool) -> TestSession {
-    start_session_opts(daemon, mail_worker, None)
+    start_session_opts(daemon, mail_worker, None, &[])
 }
 
 /// A dedicated chat instance: `ACIDDOG_CHAT_ID` scoped, and deliberately
 /// launched *without* `--task-agent` — it must never register an identity.
 fn start_chat_session(daemon: &MockDaemon, chat_id: &str) -> TestSession {
-    start_session_opts(daemon, false, Some(chat_id))
+    start_session_opts(daemon, false, Some(chat_id), &[])
+}
+
+/// Like `start_session`, but with `ambient` planted on the child environment
+/// *before* the scrub — standing in for the variables a test run from inside
+/// an agent session would otherwise inherit.
+fn start_session_with_ambient(daemon: &MockDaemon, ambient: &[(&str, &str)]) -> TestSession {
+    start_session_opts(daemon, false, None, ambient)
 }
 
 fn start_session_opts(
     daemon: &MockDaemon,
     mail_worker: bool,
     chat_id: Option<&str>,
+    ambient: &[(&str, &str)],
 ) -> TestSession {
     let tmp = tempfile::tempdir().expect("tempdir");
     let base = tmp.path();
@@ -221,6 +232,15 @@ runner {{
         .expect("openpty");
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    // `CommandBuilder` seeds its env from this process, so anything planted
+    // here is indistinguishable from what a run inside an agent session
+    // inherits — the scrub has to clear both alike.
+    for (key, value) in ambient {
+        cmd.env(key, value);
+    }
+    // Before the test's own cmd.env calls: the identity this session runs
+    // under is the one set below, never the one the test runner inherited.
+    scrub_ambient_env(&mut cmd);
     cmd.args(["--config", config_path.to_str().unwrap(), "run", "fake"]);
     match chat_id {
         Some(id) => {
@@ -453,6 +473,102 @@ fn registers_delivers_mail_and_deregisters() {
     let _ = session.child.wait();
 }
 
+/// A test run from inside an aciddog-run agent session inherits that session's
+/// `ACIDDOG_TASK_*`/`ACIDDOG_CHAT_*` environment. None of it may reach a test
+/// session: an inherited `ACIDDOG_TASK_AGENT` alone makes the child register by
+/// `id` (a reconnect) instead of by the `--task-agent` name, and an inherited
+/// `ACIDDOG_CHAT_ID` makes it chat-only with no task identity at all.
+#[test]
+fn ambient_agent_environment_never_reaches_the_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = MockDaemon::start(&tmp.path().join("taskd"));
+    let outer_chat_logs = tmp.path().join("outer-chat-logs");
+    std::fs::create_dir_all(&outer_chat_logs).unwrap();
+
+    let mut session = start_session_with_ambient(
+        &daemon,
+        &[
+            ("ACIDDOG_TASK_AGENT", "a-outer"),
+            ("ACIDDOG_TASK_TASK", "t-outer"),
+            ("ACIDDOG_TASK_RUNTIME_DIR", tmp.path().to_str().unwrap()),
+            ("ACIDDOG_MAIL_WORKER", "1"),
+            ("ACIDDOG_PINNED_AGENT", "1"),
+            ("ACIDDOG_CHAT_AGENT", "outer-agent"),
+            ("ACIDDOG_CHAT_ID", "ch-outer"),
+            ("ACIDDOG_CHAT_LOG_DIR", outer_chat_logs.to_str().unwrap()),
+        ],
+    );
+
+    // Registering at all proves `ACIDDOG_CHAT_ID` was dropped — a chat-only
+    // session never registers. Registering by name proves the two
+    // `ACIDDOG_TASK_*` were too.
+    assert!(
+        daemon.wait_for("agent.register", Duration::from_secs(10)),
+        "no registration: an inherited ACIDDOG_CHAT_ID made this chat-only"
+    );
+    let reg = daemon.call_params("agent.register").unwrap();
+    assert_eq!(reg["name"], "tester");
+    assert_eq!(
+        reg["id"],
+        Value::Null,
+        "inherited ACIDDOG_TASK_AGENT reached the session: {reg}"
+    );
+    assert_eq!(
+        reg["task"],
+        Value::Null,
+        "inherited ACIDDOG_TASK_TASK reached the session: {reg}"
+    );
+
+    // The registry entry carries the flags the remaining variables would flip.
+    let entry = registry_entry(&session.socket);
+    assert_eq!(
+        entry["mail_worker"], false,
+        "inherited ACIDDOG_MAIL_WORKER made this a drain-then-exit worker: {entry}"
+    );
+    assert_eq!(
+        entry["pinned"], false,
+        "inherited ACIDDOG_PINNED_AGENT reached the session: {entry}"
+    );
+    assert_eq!(entry["chat"], false, "{entry}");
+    assert_eq!(entry["chat_id"], Value::Null, "{entry}");
+
+    assert!(
+        !daemon.saw("chat.pending"),
+        "inherited ACIDDOG_CHAT_AGENT gave this task session a chat identity"
+    );
+    assert!(
+        std::fs::read_dir(&outer_chat_logs).unwrap().next().is_none(),
+        "transcripts were written into the outer session's chat-log dir"
+    );
+
+    rpc(
+        &session.socket,
+        "keys.send",
+        json!({"input": [{"text": "exit 0"}, {"key": "Enter"}]}),
+    );
+    let _ = session.child.wait();
+}
+
+/// The session's `<pid>.json` registry entry, written next to its socket.
+fn registry_entry(socket: &Path) -> Value {
+    let path = socket.with_extension("json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(entry) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        {
+            return entry;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "registry entry {} never appeared",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn nudges_idle_agent_with_assigned_task() {
     let tmp = tempfile::tempdir().unwrap();
@@ -479,4 +595,10 @@ fn nudges_idle_agent_with_assigned_task() {
 
     let _ = session.child.kill();
     let _ = session.child.wait();
+}
+
+/// Same guard as e2e_runner: no spawn may inherit the ambient environment.
+#[test]
+fn every_aciddog_run_spawn_scrubs_the_ambient_environment() {
+    common::assert_spawns_are_scrubbed(include_str!("e2e_taskbridge.rs"));
 }

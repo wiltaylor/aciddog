@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde_json::{Value, json};
 
+mod common;
+use common::scrub_ambient_env;
+
 struct TestSession {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     // Keep the master alive or the session gets EOF/EIO.
@@ -72,6 +75,9 @@ runner {{
         .expect("openpty");
 
     let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    // These sessions want no task identity at all: without this they would
+    // inherit an outer agent's and talk to the real daemon on its socket.
+    scrub_ambient_env(&mut cmd);
     cmd.args(["--config", config_path.to_str().unwrap(), "run"]);
     cmd.args(run_flags.iter().copied());
     cmd.arg("fake");
@@ -262,7 +268,9 @@ fn mirrored_terminals_use_smallest_size() {
 fn sessions_json_reports_live_state_and_attachments() {
     let session = start_session(Some("sleep 5000"));
     wait_for_attachments(&session.socket, 1);
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"))
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    scrub_ambient_env(&mut cmd);
+    let output = cmd
         .args(["sessions", "--json"])
         .env("ACIDDOG_RUN_RUNTIME_DIR", session._tmp.path().join("rt"))
         .output()
@@ -554,7 +562,9 @@ fn main() -> Result[unit, string] {
         .and_then(|s| s.to_str())
         .and_then(|s| s.parse().ok())
         .expect("socket name is <pid>.sock");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"))
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    scrub_ambient_env(&mut cmd);
+    let output = cmd
         .args([
             "script",
             "run",
@@ -611,6 +621,7 @@ fn detach_spawns_headless_and_stop_cleans_up() {
 
     // Plain process, no PTY — this is exactly the bridge's spawn path.
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    scrub_ambient_env(&mut cmd);
     cmd.args([
         "--config",
         config_path.to_str().unwrap(),
@@ -654,6 +665,7 @@ fn detach_spawns_headless_and_stop_cleans_up() {
 
     // sessions --json exposes the tag too.
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    scrub_ambient_env(&mut cmd);
     cmd.args(["sessions", "--json"]);
     for (k, v) in &envs {
         cmd.env(k, v);
@@ -666,6 +678,7 @@ fn detach_spawns_headless_and_stop_cleans_up() {
 
     // stop: clean SIGTERM teardown, registry entry + socket gone.
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    scrub_ambient_env(&mut cmd);
     cmd.args(["stop", "--session", &pid.to_string()]);
     for (k, v) in &envs {
         cmd.env(k, v);
@@ -809,6 +822,7 @@ fn subscription_isolation_materializes_and_collects() {
     ];
     let start = || {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+        scrub_ambient_env(&mut cmd);
         cmd.args([
             "--config",
             config_path.to_str().unwrap(),
@@ -906,6 +920,7 @@ fn subscription_isolation_materializes_and_collects() {
 
     let stop = |pid: u32, socket: &Path| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+        scrub_ambient_env(&mut cmd);
         cmd.args(["stop", "--session", &pid.to_string()]);
         for (key, value) in &envs {
             cmd.env(key, value);
@@ -1033,6 +1048,7 @@ fn discover_models_scrapes_the_fake_picker() {
     let (config_path, envs) = discover_tree(base);
 
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    scrub_ambient_env(&mut cmd);
     cmd.args([
         "--config",
         config_path.to_str().unwrap(),
@@ -1071,6 +1087,7 @@ fn discover_models_fails_loud_when_never_ready() {
     let (config_path, envs) = discover_tree(base);
 
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    scrub_ambient_env(&mut cmd);
     cmd.args([
         "--config",
         config_path.to_str().unwrap(),
@@ -1119,6 +1136,7 @@ fn detach_startup_failure_quotes_the_child_error() {
     std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aciddog-run"));
+    scrub_ambient_env(&mut cmd);
     cmd.args(["run", "--detach", "--subscription", "alt", "claude"])
         .stdin(std::process::Stdio::null());
     for (key, sub) in [
@@ -1145,4 +1163,13 @@ fn detach_startup_failure_quotes_the_child_error() {
         !stderr.contains("failed during startup (see"),
         "should quote the reason, not point at the log: {stderr}"
     );
+}
+
+/// Every spawn here must start from an explicit aciddog environment: this file
+/// runs `aciddog-run` through both builders and most of those sites set no
+/// `ACIDDOG_TASK_SOCKET` of their own, so an unscrubbed one reaches the real
+/// task daemon and registers over the top of the outer agent's record.
+#[test]
+fn every_aciddog_run_spawn_scrubs_the_ambient_environment() {
+    common::assert_spawns_are_scrubbed(include_str!("e2e_runner.rs"));
 }
