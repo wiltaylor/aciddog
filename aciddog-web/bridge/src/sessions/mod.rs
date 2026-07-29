@@ -135,9 +135,18 @@ pub struct Pane {
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// Harness name when this terminal runs `aciddog-run run <harness>`.
+    /// Harness name when this terminal runs `aciddog-run run <harness>` —
+    /// the harness, never the definition name (see `agent_name`). Attach
+    /// panes carry the harness parsed out of `attach:<pid>:<harness>`, so
+    /// both branches agree and the frontend can pass it as `harness`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Workspace agent-definition name of the session this pane hosts
+    /// (`aciddog-run run --agent-name`). Display only: the title prefers it
+    /// over the harness. Absent for untagged sessions and plain
+    /// `run <harness>` panes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
     /// Latest agent state (idle|working|blocked|waiting_subagents|error),
     /// kept in the snapshot so late-joining browsers converge.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,6 +222,12 @@ pub struct OpenPane {
     pub target: Option<SplitTarget>,
     /// Launch `aciddog-run run <harness>` instead of the shell.
     pub agent: Option<String>,
+    /// Workspace agent-definition name of the session this pane hosts
+    /// (`aciddog-run run --agent-name`). Display only: the title prefers it
+    /// over the harness. Absent for untagged sessions and plain `run
+    /// <harness>` panes. Not to be confused with `agent`, which is the
+    /// harness.
+    pub agent_name: Option<String>,
     /// Launch `aciddog-subman login <provider> --name <name>` instead of the
     /// shell — subscription logins are interactive OAuth flows that need a
     /// real terminal. Mutually exclusive with `agent`.
@@ -488,6 +503,7 @@ impl Sessions {
             url: None,
             target: None,
             agent: None,
+            agent_name: None,
             subman_login: None,
         }) {
             tracing::warn!("seed terminal for {ws_id}: {e}");
@@ -976,10 +992,17 @@ impl Sessions {
                 _ => None,
             };
             let title = match (&req.agent, &req.subman_login) {
-                (Some(_), _) if attached_agent.is_some() => {
-                    let (harness, pid) = attached_agent.as_ref().unwrap();
-                    format!("{harness} · {pid}")
-                }
+                (Some(_), _) if attached_agent.is_some() => match &req.agent_name {
+                    // A definition-tagged session: its name is what the user
+                    // spawned and what stays true across a respawn.
+                    Some(name) => name.clone(),
+                    // Untagged session (a hand-run harness): the pid is what
+                    // distinguishes two panes on the same harness.
+                    None => {
+                        let (harness, pid) = attached_agent.as_ref().unwrap();
+                        format!("{harness} · {pid}")
+                    }
+                },
                 (Some(agent), _) => agent.clone(),
                 (None, Some(login)) => format!("login: {}", login.provider),
                 (None, None) => default_title(req.kind, url.as_deref(), &self.shell),
@@ -996,6 +1019,7 @@ impl Sessions {
                     .as_ref()
                     .map(|v| v.0.clone())
                     .or_else(|| req.agent.clone()),
+                agent_name: req.agent_name.clone(),
                 // aciddog-run's initial state is `working` until the harness
                 // settles; the monitor task corrects this shortly.
                 agent_state: req.agent.as_ref().map(|_| "working".to_string()),
@@ -1473,6 +1497,7 @@ impl Sessions {
             url: Some(url.to_string()),
             target: None,
             agent: None,
+            agent_name: None,
             subman_login: None,
         })?;
         Ok((tab_id, pane.id))
@@ -1501,6 +1526,7 @@ impl Sessions {
             url: None,
             target: None,
             agent: None,
+            agent_name: None,
             subman_login: None,
         })?;
         Ok((tab_id, pane.id))
@@ -1607,6 +1633,24 @@ mod tests {
         make_with_gitcred(PathBuf::from("/nonexistent-gitcred"))
     }
 
+    /// A `Sessions` whose `aciddog-run` is a binary that certainly exists, so
+    /// agent panes really spawn where the real one is absent (it exits at
+    /// once — the assertions are on the `Pane` open_pane returns, not on a
+    /// live session).
+    fn make_with_run_bin(bin: &str) -> Arc<Sessions> {
+        let (sessions, _exit_rx) = Sessions::new(
+            "/bin/sh".into(),
+            4096,
+            PathBuf::from("/"),
+            PathBuf::from("/"),
+            bin.into(),
+            "aciddog-subman".into(),
+            PathBuf::from("/nonexistent-gitcred"),
+            EventBus::new(),
+        );
+        sessions
+    }
+
     fn make_with_gitcred(gitcred_dir: PathBuf) -> Arc<Sessions> {
         let (sessions, _exit_rx) = Sessions::new(
             "/bin/sh".into(),
@@ -1629,6 +1673,7 @@ mod tests {
             url: Some("http://example.com/x".into()),
             target: None,
             agent: None,
+            agent_name: None,
             subman_login: None,
         })
         .unwrap()
@@ -1778,6 +1823,7 @@ mod tests {
                     position: Position::Before,
                 }),
                 agent: None,
+                agent_name: None,
                 subman_login: None,
             })
             .unwrap();
@@ -2023,6 +2069,7 @@ mod tests {
                 url: None,
                 target: None,
                 agent: None,
+                agent_name: None,
                 subman_login: None,
             })
             .unwrap();
@@ -2073,6 +2120,7 @@ mod tests {
                 url: None,
                 target: None,
                 agent: Some("rm -rf /".into()),
+                agent_name: None,
                 subman_login: None,
             }),
             Err(SessionError::BadRequest(_))
@@ -2085,6 +2133,7 @@ mod tests {
                 url: None,
                 target: None,
                 agent: Some("claude".into()),
+                agent_name: None,
                 subman_login: None,
             }),
             Err(SessionError::BadRequest(_))
@@ -2100,6 +2149,7 @@ mod tests {
             url: None,
             target: None,
             agent: Some("claude".into()),
+            agent_name: None,
             subman_login: None,
         }) {
             Ok(p) => {
@@ -2110,6 +2160,56 @@ mod tests {
             Err(SessionError::Spawn(_)) => {} // binary not on PATH here
             Err(e) => panic!("unexpected error: {e}"),
         }
+    }
+
+    #[test]
+    fn attached_agent_pane_is_titled_by_its_definition_name() {
+        let s = make_with_run_bin("/bin/sh");
+        let _ws = s.create_workspace(None, None).unwrap();
+        let tab = s.snapshot().tabs[0].id.clone();
+
+        let p = s
+            .open_pane(OpenPane {
+                tab_id: tab,
+                kind: PaneKind::Terminal,
+                cwd: None,
+                url: None,
+                target: None,
+                agent: Some("attach:4242:claude".into()),
+                agent_name: Some("aciddog-worker".into()),
+                subman_login: None,
+            })
+            .unwrap();
+        // The definition name is the title; the harness and the session pid
+        // stay on the pane as their own fields (header chips).
+        assert_eq!(p.title, "aciddog-worker");
+        assert_eq!(p.agent_name.as_deref(), Some("aciddog-worker"));
+        assert_eq!(p.agent.as_deref(), Some("claude"));
+        assert_eq!(p.agent_session_pid, Some(4242));
+    }
+
+    #[test]
+    fn attached_agent_pane_without_a_name_falls_back_to_harness_and_pid() {
+        let s = make_with_run_bin("/bin/sh");
+        let _ws = s.create_workspace(None, None).unwrap();
+        let tab = s.snapshot().tabs[0].id.clone();
+
+        // A hand-run, untagged session has no name to show, and the pid is
+        // the only thing telling two panes on one harness apart.
+        let p = s
+            .open_pane(OpenPane {
+                tab_id: tab,
+                kind: PaneKind::Terminal,
+                cwd: None,
+                url: None,
+                target: None,
+                agent: Some("attach:4242:claude".into()),
+                agent_name: None,
+                subman_login: None,
+            })
+            .unwrap();
+        assert_eq!(p.title, "claude · 4242");
+        assert!(p.agent_name.is_none());
     }
 
     #[test]

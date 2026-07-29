@@ -1220,6 +1220,7 @@ mod tests {
                 url: None,
                 target: None,
                 agent: None,
+                agent_name: None,
                 subman_login: None,
             })
             .unwrap()

@@ -71,6 +71,11 @@ pub(super) struct PaneOpenReq {
     /// Launch `aciddog-run run <harness>` in the pane instead of the shell.
     #[serde(default)]
     agent: Option<String>,
+    /// Agent-definition name of the session being attached to, used as the
+    /// pane title (see `Pane.agent_name`). Optional: the attach route fills
+    /// it from the session registry, plain harness panes have none.
+    #[serde(default)]
+    agent_name: Option<String>,
     /// Launch `aciddog-subman login <provider> --name <name>` in the pane
     /// (interactive subscription login). Mutually exclusive with `agent`.
     #[serde(default)]
@@ -90,6 +95,7 @@ pub(super) async fn pane_open(
         url: req.url,
         target: req.target,
         agent: req.agent,
+        agent_name: req.agent_name,
         subman_login: req.subman_login,
     })?;
     // Agent panes exec the harness directly (no bashrc `webui display`), so

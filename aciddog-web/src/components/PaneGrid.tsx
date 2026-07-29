@@ -278,6 +278,18 @@ export default function PaneGrid(props: { session: SessionStore; tabId: string }
                         <span class="pane-frame-agent-meta col-mono" title="harness">
                           {pane()?.agent}
                         </span>
+                        {/* The title is the agent's name now, so the session
+                            pid lives here — it is what `aciddog-run
+                            attach/stop` take and how two instances of one
+                            definition tell themselves apart. */}
+                        <Show when={pane()?.agent_session_pid}>
+                          <span
+                            class="pane-frame-agent-meta col-mono"
+                            title="aciddog-run session pid"
+                          >
+                            {pane()?.agent_session_pid}
+                          </span>
+                        </Show>
                         <Show when={pane()?.agent_model}>
                           <span class="pane-frame-agent-meta col-mono" title="model">
                             {pane()?.agent_model}

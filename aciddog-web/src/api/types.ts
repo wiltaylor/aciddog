@@ -79,6 +79,9 @@ export interface Pane {
   cwd?: string; // terminal/files
   url?: string; // web
   agent?: string; // harness name when the pane runs `aciddog-run run <harness>`
+  // Agent-definition name of the session the pane hosts (`run --agent-name`);
+  // the pane title. Absent for untagged sessions and plain harness panes.
+  agent_name?: string | null;
   agent_state?: AgentState;
   agent_session_pid?: number;
   // Session metadata from the agent monitor's session.info fetch: the

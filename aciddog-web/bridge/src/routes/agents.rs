@@ -1806,6 +1806,9 @@ pub(super) async fn workspace_agent_attach(
         url: None,
         target: None,
         agent: Some(format!("attach:{}:{}", agent.pid, agent.harness)),
+        // The definition tag the session was spawned with, when it has one:
+        // the pane titles off it instead of `harness · pid`.
+        agent_name: agent.agent_name.clone(),
         subman_login: None,
     })?;
     // Self-heal the workspace desktop the attached agent's DISPLAY points at.
