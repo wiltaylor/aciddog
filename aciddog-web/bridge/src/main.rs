@@ -19,6 +19,7 @@ mod files;
 mod gitcred;
 mod gitrepo;
 mod memory;
+mod overview;
 mod pkg;
 mod pkg_sync;
 mod pkgcred;

@@ -71,6 +71,7 @@ env prefix is a legacy naming choice).
     which validates forge JWTs via forge's own `decode_token`): `GET /api/state`
     (flat snapshot), POST mutations `workspace|tab/create|close|rename`,
     `pane/open|close|rename|focus|set_url`, `layout/ratio`, `/api/agent/image`,
+    `GET /api/overview` (the dashboard's cross-workspace snapshot),
     `/api/fs/*`, `/api/git/*`, `/api/pkg/*`, `/api/desktop/ensure`,
     `GET /api/bridge/info` (features/tunnel URL — forge owns `/api/health`),
     `POST /api/preview/session` (mints the preview cookie from the caller's
@@ -292,6 +293,38 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   shows the root as it is on disk (nested repo checkouts and `.tree/`
   worktrees included); repo concepts — checkout selector, branch strip,
   worktree/fetch/pull actions, code review — stay in `RepoView.tsx`.
+- **Dashboard** (`src/components/Dashboard.tsx`): the app-global landing
+  screen — `App.tsx`'s `appView` signal (`'dashboard' | 'workspace'`, default
+  `'dashboard'`) is the first *scope* above `workspaceView`, and `selectView()`
+  is the single place that leaves it, so no navigation call site can miss it.
+  Both scopes stay mounted (the tab strip and per-tab PaneGrids hide with
+  `display:none`, so terminal WebSockets / VNC / iframes survive the visit —
+  the Settings-overlay trick). The sidebar entry sits above the Workspaces head
+  and does **not** change `activeWorkspaceId`; `session.ts`'s
+  default-workspace selection is untouched, the dashboard just renders over it.
+  Cards: **Agents** (live `aciddog-run` sessions, not daemon-registered agents:
+  registration misses chat/mail-worker/unregistered ones), **Tasks** and one
+  per subscription usage report. The kanban model has no status enum, so
+  "running tasks" is modelled as *active* = not in the board's done column,
+  with mutually exclusive blocked/queued/working/waiting chips (that priority
+  order, so they sum to active) and a separate done count. Read-only; rows
+  click through into the workspace surface that owns the detail.
+  Backend `bridge/src/overview.rs` → `GET /api/overview`: one
+  `runner_sessions_all()` shell-out mapped to workspaces by canonicalised cwd
+  prefix (longest root wins — `<ws>/<repo>/.tree/<wt>` belongs to `<ws>`), plus
+  `board.list`/`column.list`/`task.list`/`agent.list` bucketed in Rust (no
+  daemon change; all four accept the unscoped form). taskd down =
+  `{"available": false, "boards": []}` and **HTTP 200** — the dashboard must
+  render when the daemon is off. Frontend state is `src/state/overview.ts`
+  (module singleton, pure derivations unit-tested); it rides the **existing**
+  event socket (session.ts forwards `state_changed`/`agent_state`/
+  `task_changed`) plus a 30 s interval, and only while the component is
+  mounted — `start()`/`stop()` from its `onMount`/`onCleanup`, so the shell-out
+  never runs for users who stay in a workspace. Subscription usage reuses the
+  shared `src/state/subman.ts` store (no new backend, same 5-minute cadence as
+  the topbar pill). Agent-state → badge tone lives in `src/state/agentBadge.ts`,
+  shared by session.ts, taskman.ts and the dashboard (it can't live in either
+  store — session.ts imports taskman.ts).
 - **Settings** (`src/components/Settings.tsx`, topbar gear → full-screen
   `.view-layer` over the workspace view, which stays mounted): the package
   manager, backed by `aciddog-pkg` (`bridge/src/pkg.rs` → `/api/pkg/*`; read

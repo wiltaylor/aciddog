@@ -26,6 +26,7 @@ import {
 import { createSessionStore, paneById, tabPanes } from './state/session';
 import { useIsMobile } from './state/mobile';
 import Login from './components/Login';
+import Dashboard from './components/Dashboard';
 import Sidebar from './components/Sidebar';
 import type { WorkspaceView } from './components/Sidebar';
 import TabStrip from './components/TabStrip';
@@ -69,12 +70,12 @@ function Root() {
   const auth = useAuth();
   return (
     <Show when={auth.token()} fallback={<Login />}>
-      <Dashboard />
+      <Shell />
     </Show>
   );
 }
 
-function Dashboard() {
+function Shell() {
   const auth = useAuth();
   const session = createSessionStore();
   const state = session.state;
@@ -84,16 +85,25 @@ function Dashboard() {
   const [settingsOpen, setSettingsOpen] = createSignal(false);
   const [settingsPage, setSettingsPage] = createSignal<SettingsPage>('packages');
   const [workspaceView, setWorkspaceView] = createSignal<WorkspaceView>('workspace');
+  // App-level scope. The dashboard is container-global (not a workspace
+  // sub-page), and it is the screen every app load opens to. Both scopes stay
+  // mounted — the tab strip and per-tab PaneGrids are hidden with display:none
+  // so terminal WebSockets, VNC and iframes survive the visit, the same trick
+  // the Settings overlay relies on.
+  const [appView, setAppView] = createSignal<'dashboard' | 'workspace'>('dashboard');
   // The repo shown when workspaceView is 'repo' (a name from workspace.repos).
   const [activeRepo, setActiveRepo] = createSignal<string | null>(null);
   const [activeChatLog, setActiveChatLog] = createSignal<string | null>(null);
   // The section shown by the workspace settings view (deep-linkable).
   const [wsSettingsPage, setWsSettingsPage] = createSignal<WorkspaceSettingsPage>('general');
+  // Every workspace navigation funnels through here, so leaving the dashboard
+  // scope is handled in one place instead of at each call site.
   const selectView = (view: WorkspaceView, repo?: string) => {
     setActiveRepo(view === 'repo' ? (repo ?? null) : null);
     // Navigating anywhere dismisses the global Settings overlay — it must
     // never stay stacked above the view the user just selected.
     setSettingsOpen(false);
+    setAppView('workspace');
     setWorkspaceView(view);
   };
   const openWsSettings = (page: WorkspaceSettingsPage) => {
@@ -190,11 +200,15 @@ function Dashboard() {
   // key on `activeWorkspace()`: that leans on doRefresh's reconcile() keeping
   // the proxy identity stable, and a re-root drops the tree and open file.)
   const activeWorkspaceRoot = createMemo(() => activeWorkspace()?.root ?? null);
+  // The workspace sub-page actually on screen — null while the app-global
+  // dashboard owns the body. Everything else stays mounted behind it.
+  const bodyView = createMemo(() => (appView() === 'dashboard' ? null : workspaceView()));
   const activeTab = createMemo(() => state.tabs.find((t) => t.id === state.activeTabId));
   const workspaceTabs = createMemo(() =>
     state.tabs.filter((t) => t.workspace_id === state.activeWorkspaceId),
   );
   const crumbTail = createMemo(() => {
+    if (appView() === 'dashboard') return 'Dashboard';
     if (workspaceView() === 'workspace') return activeTab()?.name;
     if (workspaceView() === 'repo') return activeRepo() ?? 'repo';
     return workspaceView();
@@ -237,7 +251,8 @@ function Dashboard() {
         </div>
         <div class="ftopbar-crumbs">
           <span>aciddog</span>
-          <Show when={activeWorkspace()}>
+          {/* The dashboard is app-global: no workspace/tab crumbs there. */}
+          <Show when={appView() === 'workspace' && activeWorkspace()}>
             <span class="sep">/</span>
             <span>{activeWorkspace()!.name}</span>
           </Show>
@@ -350,6 +365,11 @@ function Dashboard() {
         activeRepo={activeRepo()}
         onView={selectView}
         onLeader={(workspaceId, name) => void openLeader(workspaceId, name)}
+        dashboardActive={appView() === 'dashboard'}
+        onDashboard={() => {
+          setSettingsOpen(false);
+          setAppView('dashboard');
+        }}
       />
       <Show when={isMobile() && drawerOpen()}>
         <div class="app-backdrop" onClick={() => setDrawerOpen(false)} />
@@ -404,25 +424,46 @@ function Dashboard() {
               </button>
             </div>
           </Show>
-          <Show when={workspaceView() === 'workspace'}>
+          <Show when={bodyView() === 'workspace'}>
             <TabStrip session={session} />
             {/* Mobile-only per-pane switcher (panes can't sit side-by-side). */}
             <Show when={isMobile() && tabPanes(state, state.activeTabId).length > 1}>
               <PaneTabs session={session} />
             </Show>
           </Show>
-          <div class="main-body" classList={{ 'is-index': workspaceView() !== 'workspace' }}>
-            <Show when={workspaceView() === 'consoles'}>
+          <div class="main-body" classList={{ 'is-index': bodyView() !== 'workspace' }}>
+            {/* The app-global landing screen, a sibling of the workspace views
+                (which stay mounted underneath it). */}
+            <Show when={appView() === 'dashboard'}>
+              <Dashboard
+                onOpenAgents={(workspaceId) => {
+                  session.selectWorkspace(workspaceId);
+                  selectView('agents');
+                }}
+                onOpenBoard={(workspaceId, boardId) => {
+                  session.selectWorkspace(workspaceId);
+                  // Point the store at the workspace *before* the board: the
+                  // effect below would otherwise run after this and reset the
+                  // selection to the default board. setWorkspace is
+                  // idempotent, so the effect then no-ops.
+                  taskman.setWorkspace(workspaceId);
+                  if (boardId) taskman.setBoard(boardId);
+                  selectView('board');
+                }}
+                onOpenSubscriptions={() => openSettings('subscriptions')}
+              />
+            </Show>
+            <Show when={bodyView() === 'consoles'}>
               <Consoles session={session} onOpen={() => setWorkspaceView('workspace')} />
             </Show>
-            <Show when={workspaceView() === 'agents'}>
+            <Show when={bodyView() === 'agents'}>
               <WorkspaceAgents
                 session={session}
                 onOpen={() => setWorkspaceView('workspace')}
                 onOpenSettings={() => openWsSettings('agents')}
               />
             </Show>
-            <Show when={workspaceView() === 'board'}>
+            <Show when={bodyView() === 'board'}>
               <WorkspaceBoard
                 session={session}
                 onOpenChatLog={(id) => {
@@ -432,17 +473,17 @@ function Dashboard() {
                 onOpenWorkspace={() => setWorkspaceView('workspace')}
               />
             </Show>
-            <Show when={workspaceView() === 'chatlogs'}>
+            <Show when={bodyView() === 'chatlogs'}>
               <WorkspaceChatLogs
                 workspaceId={state.activeWorkspaceId!}
                 initialLogId={activeChatLog()}
                 onSelected={() => setActiveChatLog(null)}
               />
             </Show>
-            <Show when={workspaceView() === 'tests'}>
+            <Show when={bodyView() === 'tests'}>
               <WorkspaceTests session={session} onOpenSettings={() => openWsSettings('tests')} />
             </Show>
-            <Show when={workspaceView() === 'mail'}>
+            <Show when={bodyView() === 'mail'}>
               <WorkspaceMail
                 onOpenTask={(taskId) => {
                   selectView('board');
@@ -450,10 +491,10 @@ function Dashboard() {
                 }}
               />
             </Show>
-            <Show when={workspaceView() === 'chats'}>
+            <Show when={bodyView() === 'chats'}>
               <WorkspaceChats />
             </Show>
-            <Show when={workspaceView() === 'settings'}>
+            <Show when={bodyView() === 'settings'}>
               <WorkspaceSettings
                 session={session}
                 page={wsSettingsPage()}
@@ -463,10 +504,10 @@ function Dashboard() {
             {/* The workspace root itself. Keyed on the root path so switching
                 workspaces re-roots the browser with a fresh tree instead of
                 leaving the previous workspace's file open. */}
-            <Show when={workspaceView() === 'files' ? activeWorkspaceRoot() : null} keyed>
+            <Show when={bodyView() === 'files' ? activeWorkspaceRoot() : null} keyed>
               {(root) => <FileBrowser dir={root} class="workspace-files-view" />}
             </Show>
-            <Show when={workspaceView() === 'repo' && activeRepo()}>
+            <Show when={bodyView() === 'repo' && activeRepo()}>
               <RepoView
                 session={session}
                 repo={activeRepo()!}
@@ -483,9 +524,7 @@ function Dashboard() {
                   class="view-layer"
                   style={{
                     display:
-                      workspaceView() === 'workspace' && state.activeTabId === tabId
-                        ? 'flex'
-                        : 'none',
+                      bodyView() === 'workspace' && state.activeTabId === tabId ? 'flex' : 'none',
                   }}
                 >
                   <PaneGrid session={session} tabId={tabId} />
@@ -494,7 +533,7 @@ function Dashboard() {
             </For>
             {/* A workspace is allowed to have no tabs at all — closing the
                 last one leaves it empty rather than conjuring a replacement. */}
-            <Show when={workspaceView() === 'workspace' && workspaceTabs().length === 0}>
+            <Show when={bodyView() === 'workspace' && workspaceTabs().length === 0}>
               <div class="view-layer" style={{ display: 'flex' }}>
                 {/* Same shape as PaneGrid's own empty-tab prompt. */}
                 <div class="canvas-empty">

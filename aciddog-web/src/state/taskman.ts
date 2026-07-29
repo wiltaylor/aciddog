@@ -8,6 +8,7 @@
 
 import { createStore, reconcile } from 'solid-js/store';
 
+import { agentStateBadge, type AgentBadge } from './agentBadge';
 import {
   taskAgents,
   taskBoard,
@@ -141,26 +142,13 @@ export interface TaskmanState {
 }
 
 // Badge for an agent row: offline agents are neutral, online ones surface
-// their live aciddog-run state (unknown → plain "online"). Duplicates the
-// tone mapping in session.ts's agentBadge — importing it would create a
-// session ↔ taskman module cycle (session.ts wires our task_changed events).
-export type BadgeTone = 'neutral' | 'success' | 'warning' | 'danger' | 'info' | 'accent';
-export function taskAgentBadge(agent: TaskAgent): { label: string; tone: BadgeTone } {
+// their live aciddog-run state (unreported → plain "online"). The state → tone
+// mapping is shared (state/agentBadge.ts) — it can't live in session.ts, which
+// imports this module to wire our task_changed events.
+export type { BadgeTone } from './agentBadge';
+export function taskAgentBadge(agent: TaskAgent): AgentBadge {
   if (agent.status === 'offline') return { label: 'offline', tone: 'neutral' };
-  switch (agent.run_state) {
-    case 'idle':
-      return { label: 'idle', tone: 'success' };
-    case 'working':
-      return { label: 'working', tone: 'info' };
-    case 'blocked':
-      return { label: 'blocked', tone: 'warning' };
-    case 'waiting_subagents':
-      return { label: 'subagents', tone: 'neutral' };
-    case 'error':
-      return { label: 'error', tone: 'danger' };
-    default:
-      return { label: 'online', tone: 'success' };
-  }
+  return agentStateBadge(agent.run_state) ?? { label: 'online', tone: 'success' };
 }
 
 export function createTaskmanStore() {

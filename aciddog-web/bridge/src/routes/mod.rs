@@ -28,8 +28,8 @@ mod vaults;
 mod workspace;
 
 pub(crate) use agents::{
-    agent_defs, ensure_pinned_agent, reconcile_agents, runner_sessions, script_defs,
-    spawn_agent_definition, stop_runner_session, AgentSpawnPurpose,
+    agent_defs, ensure_pinned_agent, reconcile_agents, runner_sessions, runner_sessions_all,
+    script_defs, spawn_agent_definition, stop_runner_session, AgentSpawnPurpose,
 };
 pub use misc::PREVIEW_COOKIE;
 
@@ -103,6 +103,8 @@ pub fn router(state: AppState) -> Router {
             "/api/remote-control/endpoint/install-ssh",
             post(crate::remote_control::install_ssh),
         )
+        // The container-global dashboard snapshot (every workspace at once).
+        .route("/api/overview", get(crate::overview::overview_handler))
         // Session state + mutations (the bridge owns the model).
         .route("/api/state", get(workspace::state_snapshot))
         .route("/api/workspace/create", post(workspace::workspace_create))

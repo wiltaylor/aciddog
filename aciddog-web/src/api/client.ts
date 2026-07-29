@@ -9,6 +9,7 @@ import { createClient } from '@forge/client';
 import type {
   AgentDef,
   MemoryVault,
+  OverviewSnapshot,
   AvailablePackage,
   BridgeState,
   ChatLogManifest,
@@ -152,6 +153,10 @@ export async function authEnabled(): Promise<boolean> {
 const post = <T>(path: string, body?: unknown) => api.request<T>('POST', path, body ?? {});
 
 export const fetchState = () => api.request<BridgeState>('GET', '/api/state');
+
+// The dashboard's cross-workspace snapshot: agents, task counts and the
+// workspace list in one round trip (everything else here is workspace-scoped).
+export const overview = () => api.request<OverviewSnapshot>('GET', '/api/overview');
 
 export const createWorkspace = (name?: string) =>
   post<{ workspace_id: string }>('/api/workspace/create', {

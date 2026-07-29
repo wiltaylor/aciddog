@@ -29,7 +29,7 @@ struct RunnerSessionsOutput {
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub(crate) struct RunnerSession {
     pub(crate) pid: u32,
-    harness: String,
+    pub(crate) harness: String,
     pub(crate) cwd: String,
     started_at: String,
     /// `run --model` value; absent = the harness default.
@@ -44,13 +44,13 @@ pub(crate) struct RunnerSession {
     #[serde(default)]
     pub(crate) pinned: bool,
     #[serde(default)]
-    mail_worker: bool,
+    pub(crate) mail_worker: bool,
     #[serde(default)]
-    chat: bool,
+    pub(crate) chat: bool,
     /// The chat a `chat` instance serves; one instance per open chat.
     #[serde(default)]
     chat_id: Option<String>,
-    state: Option<String>,
+    pub(crate) state: Option<String>,
     attachments: Option<u64>,
 }
 
@@ -76,16 +76,10 @@ fn has_pinned_instance(sessions: &[RunnerSession], name: &str) -> bool {
         .any(|session| session.pinned && session.agent_name.as_deref() == Some(name))
 }
 
-pub(crate) async fn runner_sessions(
-    state: &AppState,
-    workspace_id: &str,
-) -> Result<Vec<RunnerSession>, ApiError> {
-    let root = state
-        .sessions
-        .workspace_root(workspace_id)
-        .ok_or_else(|| ApiError::not_found(format!("workspace {workspace_id}")))?;
-    let root = std::fs::canonicalize(&root)
-        .map_err(|e| ApiError::internal(format!("canonicalize workspace root: {e}")))?;
+/// Every live `aciddog-run` session on the machine, workspace or not. The
+/// command is global, so per-workspace views are a filter over this (and the
+/// dashboard's `/api/overview` takes the unfiltered list).
+pub(crate) async fn runner_sessions_all(state: &AppState) -> Result<Vec<RunnerSession>, ApiError> {
     let output = tokio::process::Command::new(&state.cfg.aciddog_run_bin)
         .args(["sessions", "--json"])
         .output()
@@ -99,8 +93,21 @@ pub(crate) async fn runner_sessions(
     }
     let parsed: RunnerSessionsOutput = serde_json::from_slice(&output.stdout)
         .map_err(|e| ApiError::internal(format!("invalid aciddog-run session output: {e}")))?;
-    Ok(parsed
+    Ok(parsed.sessions)
+}
+
+pub(crate) async fn runner_sessions(
+    state: &AppState,
+    workspace_id: &str,
+) -> Result<Vec<RunnerSession>, ApiError> {
+    let root = state
         .sessions
+        .workspace_root(workspace_id)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {workspace_id}")))?;
+    let root = std::fs::canonicalize(&root)
+        .map_err(|e| ApiError::internal(format!("canonicalize workspace root: {e}")))?;
+    Ok(runner_sessions_all(state)
+        .await?
         .into_iter()
         .filter(|session| cwd_belongs_to_workspace(&root, PathBuf::from(&session.cwd).as_path()))
         .collect())

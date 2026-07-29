@@ -45,10 +45,12 @@ function mount(opts: {
   workspaces: Workspace[];
   activeWorkspaceId: string | null;
   activeView?: WorkspaceView;
+  dashboardActive?: boolean;
 }) {
   const host = document.createElement('div');
   document.body.append(host);
   const onView = vi.fn();
+  const onDashboard = vi.fn();
   const session = {
     state: {
       workspaces: opts.workspaces,
@@ -58,10 +60,18 @@ function mount(opts: {
     selectWorkspace: vi.fn(),
   } as unknown as SessionStore;
   dispose = render(
-    () => <Sidebar session={session} activeView={opts.activeView ?? 'workspace'} onView={onView} />,
+    () => (
+      <Sidebar
+        session={session}
+        activeView={opts.activeView ?? 'workspace'}
+        onView={onView}
+        dashboardActive={opts.dashboardActive}
+        onDashboard={onDashboard}
+      />
+    ),
     host,
   );
-  return { host, onView };
+  return { host, onView, onDashboard, session };
 }
 
 const subnavLabels = (host: HTMLElement) =>
@@ -71,6 +81,47 @@ const subnavButton = (host: HTMLElement, label: string) =>
   [...host.querySelectorAll<HTMLButtonElement>('.workspace-subnav > button')].find(
     (b) => b.textContent?.trim() === label,
   );
+
+describe('Sidebar Dashboard entry', () => {
+  it('sits above the Workspaces section head', () => {
+    const { host } = mount({ workspaces: [workspace()], activeWorkspaceId: 'ws-1' });
+    const entry = host.querySelector('.side-dashboard')!;
+    expect(entry.textContent?.trim()).toBe('Dashboard');
+    expect(entry.compareDocumentPosition(host.querySelector('.side-head')!)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  });
+
+  it('switches to the dashboard scope without changing the active workspace', () => {
+    const { host, onDashboard, onView, session } = mount({
+      workspaces: [workspace()],
+      activeWorkspaceId: 'ws-1',
+    });
+    host.querySelector<HTMLButtonElement>('.side-dashboard')!.click();
+    expect(onDashboard).toHaveBeenCalledTimes(1);
+    expect(onView).not.toHaveBeenCalled();
+    expect(session.selectWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('is active only while the dashboard scope is showing', () => {
+    const inactive = mount({ workspaces: [workspace()], activeWorkspaceId: 'ws-1' });
+    expect(inactive.host.querySelector('.side-dashboard')!.classList.contains('is-active')).toBe(
+      false,
+    );
+    dispose?.();
+    dispose = undefined;
+    document.body.replaceChildren();
+
+    const active = mount({
+      workspaces: [workspace()],
+      activeWorkspaceId: 'ws-1',
+      dashboardActive: true,
+    });
+    expect(active.host.querySelector('.side-dashboard')!.classList.contains('is-active')).toBe(
+      true,
+    );
+  });
+});
 
 describe('Sidebar workspace Files entry', () => {
   it('lists Files above the repo entries for the active workspace', () => {

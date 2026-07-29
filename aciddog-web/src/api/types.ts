@@ -514,6 +514,56 @@ export interface SubmanUsageReport {
   fetched_at: string;
 }
 
+// --- dashboard overview (GET /api/overview) ----------------------------------
+// The one container-global snapshot: every workspace, every live aciddog-run
+// session, and per-board task counts. Mirrors bridge/src/overview.rs.
+
+export interface OverviewWorkspace {
+  id: string;
+  name: string;
+}
+
+export interface OverviewAgent {
+  // The workspace whose root contains the session's cwd; null when it runs
+  // outside every workspace.
+  workspace_id: string | null;
+  pid: number;
+  harness: string;
+  agent_name: string | null;
+  state: AgentState | null;
+  pinned: boolean;
+  mail_worker: boolean;
+  chat: boolean;
+  cwd: string;
+}
+
+// Per-board counts. `active` = cards outside the board's done column and
+// equals blocked + queued + working + waiting; `done` is counted separately.
+export interface OverviewBoard {
+  id: string;
+  workspace: string;
+  name: string;
+  active: number;
+  done: number;
+  blocked: number;
+  queued: number;
+  working: number;
+  waiting: number;
+}
+
+export interface OverviewTasks {
+  // False when the task daemon is unreachable (the card shows the offline
+  // hint; the route still answers 200).
+  available: boolean;
+  boards: OverviewBoard[];
+}
+
+export interface OverviewSnapshot {
+  workspaces: OverviewWorkspace[];
+  agents: OverviewAgent[];
+  tasks: OverviewTasks;
+}
+
 // --- aciddog-task (per-workspace boards) --------------------------------------
 // Shapes mirror aciddog-task's daemon model (aciddog-task/src/model.rs),
 // proxied by the bridge's /api/task/* routes. A workspace has one *default*

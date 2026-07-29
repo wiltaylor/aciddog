@@ -16,6 +16,7 @@ import {
   MessagesSquare,
   FlaskConical,
   FolderTree,
+  LayoutDashboard,
 } from 'lucide-solid';
 
 import type { SessionStore } from '../state/session';
@@ -39,8 +40,9 @@ export type WorkspaceView =
   | 'chatlogs'
   | 'settings';
 
-// Left nav: the workspace list. On mobile it becomes an off-canvas drawer
-// (open/onClose) and hosts the topbar actions in a footer.
+// Left nav: the container-global Dashboard entry, then the workspace list. On
+// mobile it becomes an off-canvas drawer (open/onClose) and hosts the topbar
+// actions in a footer.
 export default function Sidebar(props: {
   session: SessionStore;
   open?: boolean;
@@ -54,6 +56,9 @@ export default function Sidebar(props: {
   activeRepo?: string | null;
   onView?: (view: WorkspaceView, repo?: string) => void;
   onLeader?: (workspaceId: string, name: string) => void;
+  // App-level scope: true while the container-global dashboard is showing.
+  dashboardActive?: boolean;
+  onDashboard?: () => void;
 }) {
   const state = props.session.state;
   const isMobile = useIsMobile();
@@ -95,6 +100,20 @@ export default function Sidebar(props: {
 
   return (
     <nav class="fsidebar" classList={{ 'is-open': props.open }}>
+      {/* App-global, above the workspace list: it does not change the active
+          workspace, so the subnav and the taskman/tests stores keep working. */}
+      <button
+        class="side-dashboard"
+        classList={{ 'is-active': props.dashboardActive }}
+        onClick={() => {
+          props.onDashboard?.();
+          props.onClose?.();
+        }}
+      >
+        <LayoutDashboard size={14} strokeWidth={1.5} />
+        <span>Dashboard</span>
+      </button>
+
       <div class="side-head">
         <span class="fsidebar-section">Workspaces</span>
         <button

@@ -36,6 +36,7 @@ import type {
   Workspace,
 } from '../api/types';
 import { layoutLeaves, withRatio } from './layout';
+import { overviewStore } from './overview';
 import { taskman } from './taskman';
 import { testsStore } from './tests';
 
@@ -68,24 +69,12 @@ export interface SessionState {
   tunnelUrl: string;
 }
 
-// Badge label + @forge/ui tone for an agent state.
-export type BadgeTone = 'neutral' | 'success' | 'warning' | 'danger' | 'info' | 'accent';
-export function agentBadge(state: AgentState): { label: string; tone: BadgeTone } {
-  switch (state) {
-    case 'idle':
-      return { label: 'idle', tone: 'success' };
-    case 'working':
-      return { label: 'working', tone: 'info' };
-    case 'blocked':
-      return { label: 'blocked', tone: 'warning' };
-    case 'waiting_subagents':
-      return { label: 'subagents', tone: 'neutral' };
-    case 'error':
-      return { label: 'error', tone: 'danger' };
-    case 'auth':
-      return { label: 'login required', tone: 'danger' };
-  }
-}
+// Badge label + @forge/ui tone for an agent state. The mapping itself lives in
+// state/agentBadge.ts (shared with taskman.ts and the dashboard overview);
+// re-exported here because pane views have always imported it from the session
+// store.
+export type { BadgeTone } from './agentBadge';
+export { agentBadge } from './agentBadge';
 
 // Display title for a pane: its server title, else the tail of its id.
 export function paneTitle(state: SessionState, paneId: string): string {
@@ -481,8 +470,13 @@ export function createSessionStore() {
         forceUnauthorized();
       }
     });
-    // state_changed / pane_exited → converge via debounced refetch.
-    socket.onEvent('state_changed', () => scheduleRefresh());
+    // state_changed / pane_exited → converge via debounced refetch. The
+    // dashboard's cross-workspace snapshot rides the same events (it only
+    // refetches while mounted; see state/overview.ts).
+    socket.onEvent('state_changed', () => {
+      scheduleRefresh();
+      overviewStore.scheduleRefresh();
+    });
     socket.onEvent('pane_exited', (data) => {
       const ev = (data ?? {}) as Record<string, unknown>;
       if (typeof ev.pane_id === 'string') {
@@ -497,10 +491,14 @@ export function createSessionStore() {
       if (typeof ev.pane_id === 'string' && typeof ev.state === 'string') {
         setState('agentStates', ev.pane_id, ev.state as AgentState);
       }
+      overviewStore.scheduleRefresh();
     });
     // Task-manager changes (kanban/mailboxes/agents): the taskman store owns
     // the debounced, kind-scoped refetch.
-    socket.onEvent('task_changed', (data) => taskman.notifyTaskChanged(data));
+    socket.onEvent('task_changed', (data) => {
+      taskman.notifyTaskChanged(data);
+      overviewStore.scheduleRefresh();
+    });
     // Test-runner changes: status transitions + live output chunks.
     socket.onEvent('test_changed', (data) => testsStore.notifyTestChanged(data));
     socket.onEvent('test_output', (data) => testsStore.notifyTestOutput(data));
