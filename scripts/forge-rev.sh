@@ -14,7 +14,8 @@
 #   forge-rev.sh bump [rev]  repoint .forge-rev at a PUBLISHED forge commit
 #
 # Test hooks, unset in normal use: ACIDDOG_FORGE_REV_FILE overrides the
-# .forge-rev path, ACIDDOG_FORGE_DIR overrides the sibling checkout.
+# .forge-rev path, ACIDDOG_FORGE_DIR overrides the sibling checkout,
+# ACIDDOG_FORGE_REMOTE overrides the canonical wiltaylor/forge URL.
 set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -25,6 +26,12 @@ repo_root=$(dirname -- "$script_dir")
 # every `<repo>/.tree/<ticket>` shares one `<repo>/.tree/forge`.
 REV_FILE=${ACIDDOG_FORGE_REV_FILE:-$repo_root/.forge-rev}
 FORGE_DIR=${ACIDDOG_FORGE_DIR:-$(dirname -- "$repo_root")/forge}
+
+# The remote a pin has to be published to, which is the one CI's
+# `actions/checkout` fetches — NOT whatever `origin` happens to be in the
+# sibling checkout. On a fork-based sibling those differ, and proving a SHA
+# against the fork would bless a pin CI cannot resolve.
+FORGE_REMOTE=${ACIDDOG_FORGE_REMOTE:-https://github.com/wiltaylor/forge.git}
 
 say() { printf 'forge-rev: %s\n' "$*"; }
 note() { printf '%s\n' "$*"; }
@@ -76,30 +83,39 @@ $1
 EOF
 }
 
-# True when the remote can prove it has the commit. A branch tip settles it
-# outright; otherwise we ask the remote to serve the object directly, which
+# True when wiltaylor/forge can prove it has the commit. A branch tip settles
+# it outright; otherwise we ask the remote to serve the object directly, which
 # GitHub only honours for commits reachable from a ref
 # (uploadpack.allowReachableSHA1InWant). A successful fetch is therefore the
 # reachability proof, and it works from a shallow clone, which `git branch -r
 # --contains` does not. An unpushed local commit can never satisfy it.
+#
+# Asked of $FORGE_REMOTE by URL, never of the sibling's `origin`: origin is a
+# fork on plenty of setups, and "published to the fork" is not the property CI
+# depends on. Querying the canonical remote IS the proof; matching origin's URL
+# against a list of spellings would only be a proxy for it.
 remote_has_rev() {
 	local rev=$1
-	if forge_git ls-remote --heads origin | grep -q "^$rev[[:space:]]"; then
+	if forge_git ls-remote --heads "$FORGE_REMOTE" | grep -q "^$rev[[:space:]]"; then
 		return 0
 	fi
-	forge_git fetch --quiet --depth=1 origin "$rev" >/dev/null 2>&1
+	forge_git fetch --quiet --depth=1 "$FORGE_REMOTE" "$rev" >/dev/null 2>&1
 }
 
 # Make the commit available locally. Both live sibling checkouts are shallow,
 # so the pinned SHA is usually absent and a bare `git checkout` would not find
-# it.
+# it. `origin` first because it is the cheap, usually-right answer; the
+# canonical remote after it, so a fork-based sibling can still reach a pin only
+# upstream carries.
 fetch_rev() {
 	local rev=$1
 	if forge_git cat-file -e "$rev^{commit}" 2>/dev/null; then
 		return 0
 	fi
 	say "fetching $rev from $(forge_git remote get-url origin 2>/dev/null || echo origin)"
-	forge_git fetch --quiet --depth=1 origin "$rev" >/dev/null 2>&1 || die \
+	forge_git fetch --quiet --depth=1 origin "$rev" >/dev/null 2>&1 && return 0
+	say "origin cannot serve it — trying $FORGE_REMOTE"
+	forge_git fetch --quiet --depth=1 "$FORGE_REMOTE" "$rev" >/dev/null 2>&1 || die \
 		"$FORGE_DIR does not have $rev and the remote would not serve it" \
 		"  The pin names a commit that is not published to wiltaylor/forge." \
 		"  Push it, or re-pin with: just forge-bump"
@@ -109,6 +125,11 @@ fetch_rev() {
 # verbatim (remote_has_rev judges it), then remote branches and tags, then a
 # local revision expression — `just forge-bump HEAD` is the natural way to pin
 # what you have checked out, and the guard is what stops it when unpushed.
+#
+# Branches and tags come from $FORGE_REMOTE, so `just forge-bump main` means
+# wiltaylor/forge's main even on a fork-based sibling. The local fallback stays:
+# it is how `forge-bump HEAD` reaches the publish guard rather than failing to
+# resolve at all.
 resolve_rev() {
 	local input=$1 short=${1#origin/} sha
 	if [[ $input =~ ^[0-9a-f]{40}$ ]]; then
@@ -117,10 +138,10 @@ resolve_rev() {
 	fi
 	# ls-remote exits non-zero when a pattern matches nothing; falling through
 	# to the next lookup is the point, so do not let that abort the script.
-	sha=$(forge_git ls-remote origin "refs/heads/$short" 2>/dev/null | head -1 | cut -f1 || true)
+	sha=$(forge_git ls-remote "$FORGE_REMOTE" "refs/heads/$short" 2>/dev/null | head -1 | cut -f1 || true)
 	if [ -z "$sha" ]; then
 		# Prefer an annotated tag's peeled commit over the tag object.
-		sha=$(forge_git ls-remote origin "refs/tags/$short" "refs/tags/$short^{}" 2>/dev/null |
+		sha=$(forge_git ls-remote "$FORGE_REMOTE" "refs/tags/$short" "refs/tags/$short^{}" 2>/dev/null |
 			awk '$2 ~ /\^\{\}$/ { print $1; peeled = 1; exit } { plain = $1 }
 			     END { if (!peeled) print plain }' || true)
 	fi
@@ -187,12 +208,14 @@ cmd_bump() {
 	require_forge_dir
 	rev=$(resolve_rev "$requested")
 	remote_has_rev "$rev" || die \
-		"refusing to pin $rev — it is not published" \
-		"  It is not a branch tip on wiltaylor/forge and the remote will not" \
-		"  serve it, so nothing there can reach it. Almost always this is a" \
-		"  forge commit that is still only on your disk." \
+		"refusing to pin $rev — it is not published to wiltaylor/forge" \
+		"  It is not a branch tip there and the remote will not serve it, so" \
+		"  nothing there can reach it. Almost always this is a forge commit" \
+		"  that is still only on your disk — or one pushed to a fork only," \
+		"  which is just as unreachable for CI." \
+		"  Asked: $FORGE_REMOTE" \
 		"" \
-		"  Push it from $FORGE_DIR first, then re-run this." \
+		"  Push it to wiltaylor/forge from $FORGE_DIR first, then re-run this." \
 		"  (aciddog CI checks out wiltaylor/forge, so a commit it cannot fetch" \
 		"  would turn main red with no aciddog change involved — that is exactly" \
 		"  the failure this pin exists to stop.)"

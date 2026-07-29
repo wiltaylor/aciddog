@@ -85,7 +85,52 @@ new_fixture() {
 	# a local-path clone would just hardlink the whole object store.
 	git clone --quiet --depth=1 "file://$remote" "$work"
 
+	# The publish guard asks the CANONICAL remote, not the sibling's `origin`,
+	# so the stand-in has to be named as such — `origin` merely happens to be
+	# the same repository here.
 	export ACIDDOG_FORGE_REV_FILE=$pin ACIDDOG_FORGE_DIR=$work
+	export ACIDDOG_FORGE_REMOTE=file://$remote
+}
+
+# The fork case: a sibling checkout whose `origin` is NOT wiltaylor/forge.
+# Three repositories, and each of the three commits below matters —
+#   upstream : commits 1-3, then commit 4 after the fork was taken
+#   fork     : clone of upstream at commit 3, plus one commit of its own
+#   work     : sibling checkout, cloned shallow FROM THE FORK
+# so `fork_only` is unreachable from upstream (bump must refuse it) and
+# `upstream_only` is unreachable from the fork (sync must still fetch it).
+new_fork_fixture() {
+	fixture=$(mktemp -d "$tmp_root/fork.XXXXXX")
+	upstream=$fixture/upstream
+	fork=$fixture/fork
+	work=$fixture/forge
+	pin=$fixture/.forge-rev
+
+	git init --quiet -b main "$upstream"
+	git -C "$upstream" config uploadpack.allowReachableSHA1InWant true
+	local n
+	for n in 1 2 3; do
+		printf 'commit %s\n' "$n" >"$upstream/file$n"
+		git -C "$upstream" add -A
+		git -C "$upstream" commit --quiet -m "commit $n"
+	done
+
+	git clone --quiet "file://$upstream" "$fork"
+	git -C "$fork" config uploadpack.allowReachableSHA1InWant true
+	printf 'fork work\n' >"$fork/fork-file"
+	git -C "$fork" add -A
+	git -C "$fork" commit --quiet -m 'a commit pushed only to the fork'
+	fork_only=$(git -C "$fork" rev-parse HEAD)
+
+	printf 'commit 4\n' >"$upstream/file4"
+	git -C "$upstream" add -A
+	git -C "$upstream" commit --quiet -m 'commit 4'
+	upstream_only=$(git -C "$upstream" rev-parse HEAD)
+
+	git clone --quiet --depth=1 "file://$fork" "$work"
+
+	export ACIDDOG_FORGE_REV_FILE=$pin ACIDDOG_FORGE_DIR=$work
+	export ACIDDOG_FORGE_REMOTE=file://$upstream
 }
 
 write_pin() { printf '# comment header\n%s\n' "$1" >"$pin"; }
@@ -226,6 +271,47 @@ run bump no-such-branch
 expect_fail
 expect_output 'cannot resolve'
 expect_eq "$("$subject" read)" "$tip"
+
+# --- the sibling checkout's origin is not necessarily wiltaylor/forge ------
+
+start 'bump refuses a commit published only to a fork'
+# `origin` here is a fork, so "published" against it proves nothing: CI checks
+# wiltaylor/forge out and could not fetch this SHA.
+new_fork_fixture
+write_pin "$upstream_only"
+git -C "$upstream" cat-file -e "$fork_only^{commit}" 2>/dev/null &&
+	fail 'fixture is wrong — upstream can reach the fork-only commit'
+run bump "$fork_only"
+expect_fail
+expect_output 'refusing to pin'
+expect_output 'not published to wiltaylor/forge'
+expect_eq "$("$subject" read)" "$upstream_only" # .forge-rev untouched
+
+start 'bump still accepts a commit that IS on the canonical remote'
+# Same fork-origin sibling: the guard has to refuse the fork's commit without
+# refusing everything, or it is just an outage.
+write_pin "$fork_only"
+run bump "$upstream_only"
+expect_ok
+expect_output 'pinned forge at'
+expect_eq "$("$subject" read)" "$upstream_only"
+
+start 'bump main follows wiltaylor/forge main, not the fork the sibling was cloned from'
+new_fork_fixture
+write_pin "$fork_only"
+run bump
+expect_ok
+expect_eq "$("$subject" read)" "$upstream_only"
+
+start 'sync fetches a pin the fork origin cannot serve'
+new_fork_fixture
+write_pin "$upstream_only"
+git -C "$fork" cat-file -e "$upstream_only^{commit}" 2>/dev/null &&
+	fail 'fixture is wrong — the fork already has the upstream-only commit'
+run sync
+expect_ok
+expect_output 'origin cannot serve it'
+expect_eq "$(git -C "$work" rev-parse HEAD)" "$upstream_only"
 
 # --- misc ------------------------------------------------------------------
 
