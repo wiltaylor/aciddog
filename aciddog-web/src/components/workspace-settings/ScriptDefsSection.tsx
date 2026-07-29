@@ -1,9 +1,10 @@
-import { createEffect, createSignal, For, Show } from 'solid-js';
+import { createSignal, For, Show } from 'solid-js';
 import { FileCode2, Plus, Trash2 } from 'lucide-solid';
 
 import { Badge, Button, Input } from '@forge/ui';
 import { deleteScriptDef, saveScriptDef, workspaceAgents } from '../../api/client';
 import type { ScriptDef } from '../../api/types';
+import { createValueEffect } from '../../state/props';
 import type { Notify } from '../taskman/notify';
 
 interface ScriptEditor {
@@ -19,19 +20,23 @@ export default function ScriptDefsSection(props: { workspaceId: string; notify: 
   const [editor, setEditor] = createSignal<ScriptEditor | null>(null);
   const [saving, setSaving] = createSignal(false);
 
-  createEffect(() => {
-    const workspaceId = props.workspaceId;
-    setEditor(null);
-    void workspaceAgents(workspaceId)
-      .then((response) => setScripts(response.scripts ?? []))
-      .catch((e) => {
-        setScripts([]);
-        props.notify(
-          'danger',
-          `Failed to load scripts: ${e instanceof Error ? e.message : String(e)}`,
-        );
-      });
-  });
+  // Guarded on the id's value: background /api/state refreshes must not close
+  // an open editor (see state/props.ts).
+  createValueEffect(
+    () => props.workspaceId,
+    (workspaceId) => {
+      setEditor(null);
+      void workspaceAgents(workspaceId)
+        .then((response) => setScripts(response.scripts ?? []))
+        .catch((e) => {
+          setScripts([]);
+          props.notify(
+            'danger',
+            `Failed to load scripts: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        });
+    },
+  );
 
   const openEditor = (script?: ScriptDef) =>
     setEditor(

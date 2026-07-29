@@ -1,9 +1,10 @@
-import { createEffect, createSignal, For } from 'solid-js';
+import { createSignal, For } from 'solid-js';
 import { Plus, Trash2 } from 'lucide-solid';
 
 import { Badge, Button } from '@forge/ui';
 import { createMemoryVault, deleteMemoryVault, memoryVaults } from '../../api/client';
 import type { MemoryVault } from '../../api/types';
+import { createValueEffect } from '../../state/props';
 import type { Notify } from '../taskman/notify';
 
 export default function WorkspaceVaultsSection(props: { workspaceId: string; notify: Notify }) {
@@ -14,16 +15,20 @@ export default function WorkspaceVaultsSection(props: { workspaceId: string; not
     memoryVaults(workspaceId).then((items) =>
       setVaults(items.filter((vault) => vault.scope === 'workspace')),
     );
-  createEffect(() => {
-    const workspaceId = props.workspaceId;
-    void load(workspaceId).catch((e) => {
-      setVaults([]);
-      props.notify(
-        'danger',
-        `Failed to load memory vaults: ${e instanceof Error ? e.message : String(e)}`,
-      );
-    });
-  });
+  // Guarded on the id's value: one fetch per workspace, not one per background
+  // /api/state refresh (see state/props.ts).
+  createValueEffect(
+    () => props.workspaceId,
+    (workspaceId) => {
+      void load(workspaceId).catch((e) => {
+        setVaults([]);
+        props.notify(
+          'danger',
+          `Failed to load memory vaults: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      });
+    },
+  );
   const add = async () => {
     if (!name().trim()) return;
     setBusy(true);

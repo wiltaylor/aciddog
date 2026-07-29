@@ -1,6 +1,7 @@
-import { createEffect, createSignal } from 'solid-js';
+import { createSignal } from 'solid-js';
 
 import { Button, Input } from '@forge/ui';
+import { createValueEffect } from '../../state/props';
 import type { SessionStore } from '../../state/session';
 
 export default function GeneralSection(props: {
@@ -9,7 +10,13 @@ export default function GeneralSection(props: {
   name: string;
 }) {
   const [name, setName] = createSignal(props.name);
-  createEffect(() => setName(props.name));
+  // Adopt the server's name only when it actually changes (another client
+  // renamed it, or the workspace switched) — a background /api/state refresh
+  // must not overwrite what the user is typing.
+  createValueEffect(
+    () => props.name,
+    (value) => setName(value),
+  );
   const dirty = () => name().trim() !== props.name && name().trim().length > 0;
   return (
     <div class="ws-settings-section">

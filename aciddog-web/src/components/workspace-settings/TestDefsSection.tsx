@@ -1,9 +1,10 @@
-import { createEffect, createSignal, For, on, Show } from 'solid-js';
+import { createEffect, createSignal, For, Show } from 'solid-js';
 import { FlaskConical, Plus, Trash2 } from 'lucide-solid';
 
 import { Badge, Button, Input } from '@forge/ui';
 import { deleteTestDef, saveTestDef } from '../../api/client';
 import type { RepoDef, TestDef } from '../../api/types';
+import { createValueEffect } from '../../state/props';
 import type { Notify } from '../taskman/notify';
 
 interface TestEditor {
@@ -40,11 +41,11 @@ export default function TestDefsSection(props: {
   const [editor, setEditor] = createSignal<TestEditor | null>(null);
   const [saving, setSaving] = createSignal(false);
 
-  createEffect(
-    on(
-      () => props.workspaceId,
-      () => setEditor(null),
-    ),
+  // Guarded on the id's value: background /api/state refreshes must not close
+  // an open editor (see state/props.ts — `on()` alone does not guard this).
+  createValueEffect(
+    () => props.workspaceId,
+    () => setEditor(null),
   );
   createEffect(() => setTests(props.tests));
 

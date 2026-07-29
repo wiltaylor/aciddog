@@ -14,6 +14,7 @@ import {
 import { Badge, Button } from '@forge/ui';
 import { pkgAvailable, wsPackageAdd, wsPackageRemove, wsPackagesSync } from '../api/client';
 import type { AvailablePackage, PackageDecl, Workspace } from '../api/types';
+import { createValueEffect } from '../state/props';
 import type { SessionStore } from '../state/session';
 import type { Notify } from './taskman/notify';
 
@@ -65,17 +66,16 @@ export default function WorkspacePackagesSection(props: {
     }
   }
 
-  createEffect(
-    on(
-      () => props.workspace.id,
-      () => {
-        setSearch('');
-        setSelectedPackage('');
-        setSelectedTarget('');
-        void loadCatalog('', true);
-      },
-      { defer: false },
-    ),
+  // Guarded on the id's value: a background /api/state refresh must not wipe
+  // the search term or the package/target selection (see state/props.ts).
+  createValueEffect(
+    () => props.workspace.id,
+    () => {
+      setSearch('');
+      setSelectedPackage('');
+      setSelectedTarget('');
+      void loadCatalog('', true);
+    },
   );
   onCleanup(() => {
     if (searchTimer !== undefined) window.clearTimeout(searchTimer);

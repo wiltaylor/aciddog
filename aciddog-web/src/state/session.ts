@@ -3,7 +3,7 @@
 // fresh by a debounced refetch on every `state_changed` event from the forge
 // event socket (/api/ws; auto-reconnecting, works through Cloudflare tunnels).
 
-import { createStore } from 'solid-js/store';
+import { createStore, reconcile } from 'solid-js/store';
 import type { ForgeSocket } from '@forge/client';
 
 import {
@@ -167,14 +167,20 @@ export function createSessionStore() {
       for (const p of snap.panes) {
         if (p.agent && p.agent_state) agentStates[p.id] = p.agent_state;
       }
-      setState({
-        workspaces: snap.workspaces,
-        tabs: snap.tabs,
-        panes: snap.panes,
-        layouts: snap.layouts,
-        agentStates,
-        error: null,
-      });
+      // Reconcile instead of replacing wholesale. This runs on every
+      // background `state_changed` event, and a plain setState hands out fresh
+      // proxies even for a byte-identical payload — every memo derived from
+      // the snapshot (e.g. WorkspaceSettings' `workspaces.find(...)`) would
+      // then re-notify on each refresh and re-run effects that reset open
+      // editors. Keyed by `id`, which layout split nodes carry too, so
+      // unchanged entities keep their identity and changed ones are patched
+      // in place (no pane/tab remounts, stable split ids for divider drags).
+      setState('workspaces', reconcile(snap.workspaces, { key: 'id' }));
+      setState('tabs', reconcile(snap.tabs, { key: 'id' }));
+      setState('panes', reconcile(snap.panes, { key: 'id' }));
+      setState('layouts', reconcile(snap.layouts, { key: 'id' }));
+      setState('agentStates', reconcile(agentStates, { key: 'id' }));
+      setState('error', null);
 
       // Keep the selection valid; default to the first workspace/tab.
       let wsId = state.activeWorkspaceId;

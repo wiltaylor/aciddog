@@ -1,9 +1,10 @@
-import { createEffect, createSignal, For, on, Show } from 'solid-js';
+import { createEffect, createSignal, For, Show } from 'solid-js';
 import { Clock, Play, Plus, Trash2 } from 'lucide-solid';
 
 import { Badge, Button, Input } from '@forge/ui';
 import { cronRun, deleteCronDef, saveCronDef, workspaceAgents } from '../../api/client';
 import type { CronDef, CronRunStatus } from '../../api/types';
+import { createValueEffect } from '../../state/props';
 import type { Notify } from '../taskman/notify';
 
 type CronTrigger = 'schedule' | 'every';
@@ -76,19 +77,21 @@ export default function CronDefsSection(props: {
   const [runningNow, setRunningNow] = createSignal<string | null>(null);
   const [scriptNames, setScriptNames] = createSignal<string[]>([]);
 
-  createEffect(
-    on(
-      () => props.workspaceId,
-      () => setEditor(null),
-    ),
+  // Guarded on the id's value: background /api/state refreshes must not close
+  // an open editor (see state/props.ts — `on()` alone does not guard this).
+  createValueEffect(
+    () => props.workspaceId,
+    () => setEditor(null),
   );
   createEffect(() => setCrons(props.crons));
-  createEffect(() => {
-    const workspaceId = props.workspaceId;
-    void workspaceAgents(workspaceId)
-      .then((response) => setScriptNames((response.scripts ?? []).map((s) => s.name)))
-      .catch(() => setScriptNames([]));
-  });
+  createValueEffect(
+    () => props.workspaceId,
+    (workspaceId) => {
+      void workspaceAgents(workspaceId)
+        .then((response) => setScriptNames((response.scripts ?? []).map((s) => s.name)))
+        .catch(() => setScriptNames([]));
+    },
+  );
 
   const lastRun = (name: string) => props.cronRuns.find((r) => r.name === name);
 

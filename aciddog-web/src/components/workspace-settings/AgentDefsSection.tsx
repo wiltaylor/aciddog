@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, Show } from 'solid-js';
+import { createSignal, For, Show } from 'solid-js';
 import { Bot, Crown, Pin, Plus, ScanSearch, Trash2 } from 'lucide-solid';
 
 import { Badge, Button, Input } from '@forge/ui';
@@ -23,6 +23,7 @@ import type {
   RemoteMachine,
 } from '../../api/types';
 import { PROVIDERS_FOR_HARNESS, TASK_HARNESSES } from '../../api/types';
+import { createValueEffect } from '../../state/props';
 import {
   accountsNeedingEnable,
   accountsUsableBy,
@@ -80,29 +81,36 @@ export default function AgentDefsSection(props: { workspaceId: string; notify: N
   // Subscription accounts for the picker; [] when subman is unavailable.
   const [accounts, setAccounts] = createSignal<SubmanAccount[]>([]);
 
-  createEffect(() => {
-    setEditor(null);
-    void workspaceAgents(props.workspaceId)
-      .then((r) => setDefs(r.defs))
-      .catch((e) =>
-        props.notify(
-          'danger',
-          `Failed to load agents: ${e instanceof Error ? e.message : String(e)}`,
-        ),
-      );
-    void memoryVaults(props.workspaceId)
-      .then(setAvailableVaults)
-      .catch((e) => {
-        setAvailableVaults([]);
-        props.notify(
-          'danger',
-          `Failed to load memory vaults: ${e instanceof Error ? e.message : String(e)}`,
+  // Only a real workspace change reloads and closes the editor — a background
+  // /api/state refresh must leave an open form (and its unsaved edits) alone.
+  createValueEffect(
+    () => props.workspaceId,
+    (workspaceId) => {
+      setEditor(null);
+      void workspaceAgents(workspaceId)
+        .then((r) => setDefs(r.defs))
+        .catch((e) =>
+          props.notify(
+            'danger',
+            `Failed to load agents: ${e instanceof Error ? e.message : String(e)}`,
+          ),
         );
-      });
-    void remoteControlCall<{ machines: RemoteMachine[] }>('machine.list')
-      .then((result) => setAvailableRemotes(result.machines.filter((machine) => machine.approved)))
-      .catch(() => setAvailableRemotes([]));
-  });
+      void memoryVaults(workspaceId)
+        .then(setAvailableVaults)
+        .catch((e) => {
+          setAvailableVaults([]);
+          props.notify(
+            'danger',
+            `Failed to load memory vaults: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        });
+      void remoteControlCall<{ machines: RemoteMachine[] }>('machine.list')
+        .then((result) =>
+          setAvailableRemotes(result.machines.filter((machine) => machine.approved)),
+        )
+        .catch(() => setAvailableRemotes([]));
+    },
+  );
   // Detected harnesses for the editor select; fall back to the static list.
   // Re-run after tool discovery so the checkboxes reflect the new catalog.
   const refreshHarnesses = () =>
