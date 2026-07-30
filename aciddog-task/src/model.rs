@@ -293,6 +293,13 @@ pub struct Task {
     /// by this timestamp (ties by id). `None` = active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_at: Option<String>,
+    /// Filed off the board while `Some`: hidden from the board snapshot and
+    /// from default listings, never deleted. The card keeps its column,
+    /// worklog, attachments, questions and `worktree` reservation —
+    /// archiving is a view concern, not a lifecycle one. `Message::archived_at`
+    /// is the precedent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
     /// Harness-native session id per agent definition that worked this
     /// task — spawns of the same definition resume that session instead of
     /// starting cold when the card comes back.
@@ -707,6 +714,48 @@ mod tests {
         )
         .unwrap();
         assert!(old.subject.is_none() && old.attachments.is_empty() && old.archived_at.is_none());
+    }
+
+    #[test]
+    fn task_archived_at_is_omitted_when_unset_and_defaults_on_load() {
+        let task = Task {
+            id: "t-1".into(),
+            board: "ws1".into(),
+            parent: None,
+            title: "hello".into(),
+            description: String::new(),
+            column: "c-1".into(),
+            assignee: None,
+            repository: None,
+            worktree: None,
+            tags: vec![],
+            worklog: vec![],
+            attachments: vec![],
+            blocked: None,
+            questions: vec![],
+            queued_at: None,
+            archived_at: None,
+            agent_sessions: Default::default(),
+            created_at: now_iso(),
+            updated_at: now_iso(),
+        };
+        let v = serde_json::to_value(&task).unwrap();
+        assert!(v.get("archived_at").is_none(), "{v}");
+        // Old on-disk tasks carry no `archived_at`; they load as active.
+        let old: Task = serde_json::from_str(
+            r#"{"id":"t-2","board":"ws1","title":"x","column":"c-1",
+                "created_at":"t","updated_at":"t"}"#,
+        )
+        .unwrap();
+        assert!(old.archived_at.is_none());
+        let archived = Task {
+            archived_at: Some("2026-07-30T00:00:00Z".into()),
+            ..task
+        };
+        assert_eq!(
+            serde_json::to_value(&archived).unwrap()["archived_at"],
+            "2026-07-30T00:00:00Z"
+        );
     }
 
     #[test]

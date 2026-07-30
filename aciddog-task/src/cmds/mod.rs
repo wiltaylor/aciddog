@@ -435,33 +435,85 @@ fn run_task(cmd: TaskCmd, dirs: &Dirs, json_out: bool) -> Result<()> {
             assignee,
             mine,
             parent,
+            archived,
         } => {
             let board = board.or_else(env_workspace);
             let assignee = if mine { Some(identity()) } else { assignee };
             let result = client.call(
                 "task.list",
-                json!({"board": board, "column": column, "assignee": assignee, "parent": parent}),
+                json!({"board": board, "column": column, "assignee": assignee, "parent": parent, "archived": archived}),
             )?;
             done(json_out, &result, || {
                 let tasks = result["tasks"].as_array().cloned().unwrap_or_default();
                 if tasks.is_empty() {
-                    println!("no tasks");
+                    println!(
+                        "{}",
+                        if archived {
+                            "no archived tasks"
+                        } else {
+                            "no tasks"
+                        }
+                    );
                     return;
                 }
-                println!(
-                    "{:<16} {:<12} {:<16} {:<16} TITLE",
-                    "ID", "BOARD", "COLUMN", "ASSIGNEE"
-                );
+                if archived {
+                    println!(
+                        "{:<16} {:<12} {:<16} {:<22} TITLE",
+                        "ID", "BOARD", "COLUMN", "ARCHIVED"
+                    );
+                } else {
+                    println!(
+                        "{:<16} {:<12} {:<16} {:<16} TITLE",
+                        "ID", "BOARD", "COLUMN", "ASSIGNEE"
+                    );
+                }
                 for t in tasks {
                     println!(
-                        "{:<16} {:<12} {:<16} {:<16} {}",
+                        "{:<16} {:<12} {:<16} {:<width$} {}",
                         t["id"].as_str().unwrap_or("?"),
                         t["board"].as_str().unwrap_or("?"),
                         t["column"].as_str().unwrap_or("?"),
-                        t["assignee"].as_str().unwrap_or("-"),
+                        if archived {
+                            t["archived_at"].as_str().unwrap_or("?")
+                        } else {
+                            t["assignee"].as_str().unwrap_or("-")
+                        },
                         t["title"].as_str().unwrap_or("?"),
+                        width = if archived { 22 } else { 16 },
                     );
                 }
+            });
+        }
+        TaskCmd::ArchiveColumn { column, board } => {
+            let board = board.or_else(env_workspace);
+            let result = client.call(
+                "task.archive_column",
+                json!({"column": column, "board": board}),
+            )?;
+            done(json_out, &result, || {
+                let skipped = result["skipped"].as_array().cloned().unwrap_or_default();
+                println!(
+                    "archived {} task(s), skipped {}",
+                    result["archived"].as_u64().unwrap_or(0),
+                    skipped.len()
+                );
+                // A silent skip reads as a bug: name every card left behind.
+                for s in skipped {
+                    println!(
+                        "  {}: {}",
+                        s["task"].as_str().unwrap_or("?"),
+                        s["reason"].as_str().unwrap_or("?")
+                    );
+                }
+            });
+        }
+        TaskCmd::Unarchive { id } => {
+            let result = client.call("task.unarchive", json!({"id": id}))?;
+            done(json_out, &result, || {
+                println!(
+                    "unarchived {} task(s)",
+                    result["unarchived"].as_u64().unwrap_or(0)
+                );
             });
         }
         TaskCmd::Edit {

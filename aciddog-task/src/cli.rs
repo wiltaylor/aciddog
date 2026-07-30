@@ -207,7 +207,21 @@ pub enum TaskCmd {
         /// Filter by parent task id
         #[arg(long)]
         parent: Option<String>,
+        /// Show archived tasks instead of active ones
+        #[arg(long)]
+        archived: bool,
     },
+    /// Archive every settled task in a column (intended for Done): the cards
+    /// are hidden from the board, never deleted
+    ArchiveColumn {
+        /// Column id or name
+        column: String,
+        /// Board (workspace) id; needed to resolve a column *name*
+        #[arg(long)]
+        board: Option<String>,
+    },
+    /// Restore an archived task (and its subtasks) to its column
+    Unarchive { id: String },
     /// Edit task fields
     Edit {
         id: String,

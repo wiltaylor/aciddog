@@ -532,6 +532,14 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let column = p_str(&params, "column");
             let assignee = p_str(&params, "assignee");
             let parent = p_str(&params, "parent");
+            // Archived cards are off the board, so they are out of the default
+            // listing: `archived: true` returns only them (newest first),
+            // `include_archived: true` returns both and wins over `archived`.
+            // The one caller that needs both is the bridge's orphan-worktree
+            // sweep, which must keep seeing an archived card's worktree as
+            // claimed.
+            let archived_only = p_bool(&params, "archived").unwrap_or(false);
+            let include_archived = p_bool(&params, "include_archived").unwrap_or(false);
             let tasks = shared.read(|s| {
                 // Column keys may be names; they only make sense with a board.
                 let column_id = column.as_deref().map(|k| {
@@ -546,7 +554,8 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
                         .map(|a| a.id.clone())
                         .unwrap_or_else(|_| k.to_string())
                 });
-                s.tasks()
+                let mut tasks = s
+                    .tasks()
                     .iter()
                     .filter(|t| board.as_deref().is_none_or(|b| t.board == b))
                     .filter(|t| column_id.as_deref().is_none_or(|c| t.column == c))
@@ -560,10 +569,42 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
                             .as_deref()
                             .is_none_or(|p| t.parent.as_deref() == Some(p))
                     })
+                    .filter(|t| include_archived || t.archived_at.is_some() == archived_only)
                     .cloned()
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                // Only the archives view is re-ordered; the default listing's
+                // order (store order) must not change.
+                if archived_only && !include_archived {
+                    tasks.sort_by(|a, b| b.archived_at.cmp(&a.archived_at).then(a.id.cmp(&b.id)));
+                }
+                tasks
             });
             Ok(json!({"tasks": tasks}))
+        }
+        "task.archive_column" => {
+            // A column id, or a name when `board` is given too — same
+            // resolution `task.list` does for its column filter.
+            let key = p_str_req(&params, "column")?;
+            let board = p_str(&params, "board");
+            let outcome = shared.mutate(|s| {
+                let column_id = board
+                    .as_deref()
+                    .and_then(|b| s.resolve_column(b, &key))
+                    .map(|c| c.id.clone())
+                    .unwrap_or_else(|| key.clone());
+                s.archive_column(&column_id)
+            })?;
+            let skipped: Vec<Value> = outcome
+                .skipped
+                .iter()
+                .map(|s| json!({"task": s.task, "reason": s.reason}))
+                .collect();
+            Ok(json!({"archived": outcome.archived.len(), "skipped": skipped}))
+        }
+        "task.unarchive" => {
+            let id = p_str_req(&params, "id")?;
+            let tasks = shared.mutate(|s| s.unarchive_task(&id))?;
+            Ok(json!({"unarchived": tasks.len(), "tasks": tasks}))
         }
         "task.update" => {
             let id = p_str_req(&params, "id")?;
@@ -995,6 +1036,8 @@ mod tests {
                 "missing 'definitions'",
             ),
             ("defaults.set", json!({}), "missing 'columns'"),
+            ("task.archive_column", json!({}), "missing 'column'"),
+            ("task.unarchive", json!({}), "missing 'id'"),
         ] {
             let err = dispatch(&sh, method, params).await.unwrap_err();
             assert_eq!(err.code, -32602, "{method}: {}", err.message);
@@ -1036,6 +1079,101 @@ mod tests {
         assert_eq!(got["task"]["title"], "wire the rpc tests");
         assert_eq!(got["workspace"], "ws1");
         assert_eq!(got["children"], json!([]));
+    }
+
+    /// `task.list` defaults to the active cards; `archived: true` returns only
+    /// the filed ones (newest first) and `include_archived: true` returns both.
+    #[tokio::test]
+    async fn task_list_partitions_active_and_archived() {
+        let (_tmp, sh) = shared();
+        // Materialize ws1's default board (and its Done column).
+        dispatch(&sh, "board.list", json!({"workspace": "ws1"}))
+            .await
+            .unwrap();
+        let ids = |v: &Value| -> Vec<String> {
+            v["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let mk = async |title: &str| -> String {
+            dispatch(
+                &sh,
+                "task.create",
+                json!({"board": "ws1", "title": title, "column": "Done"}),
+            )
+            .await
+            .unwrap()["task"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let first = mk("first").await;
+        dispatch(
+            &sh,
+            "task.archive_column",
+            json!({"board": "ws1", "column": "Done"}),
+        )
+        .await
+        .unwrap();
+        let second = mk("second").await;
+        let out = dispatch(
+            &sh,
+            "task.archive_column",
+            json!({"board": "ws1", "column": "Done"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["archived"], 1);
+        assert_eq!(out["skipped"], json!([]));
+        let live = mk("live").await;
+
+        assert_eq!(
+            ids(&dispatch(&sh, "task.list", json!({})).await.unwrap()),
+            std::slice::from_ref(&live)
+        );
+        // Newest archived first — the two batches carry different stamps only
+        // when the clock ticks between them, so assert membership plus the
+        // absence of the live card rather than a strict order.
+        let archived = ids(&dispatch(&sh, "task.list", json!({"archived": true}))
+            .await
+            .unwrap());
+        assert_eq!(archived.len(), 2, "{archived:?}");
+        assert!(archived.contains(&first) && archived.contains(&second));
+        let both = ids(
+            &dispatch(&sh, "task.list", json!({"include_archived": true}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(both.len(), 3, "{both:?}");
+        // include_archived wins over archived.
+        let both = ids(&dispatch(
+            &sh,
+            "task.list",
+            json!({"archived": true, "include_archived": true}),
+        )
+        .await
+        .unwrap());
+        assert_eq!(both.len(), 3, "{both:?}");
+
+        // Unarchive puts a card back in the default listing.
+        let restored = dispatch(&sh, "task.unarchive", json!({"id": first}))
+            .await
+            .unwrap();
+        assert_eq!(restored["unarchived"], 1);
+        assert_eq!(restored["tasks"][0]["id"], first);
+        assert_eq!(
+            ids(&dispatch(&sh, "task.list", json!({})).await.unwrap()).len(),
+            2
+        );
+
+        // An unknown column is a clean not-found, not a silent zero.
+        let err = dispatch(&sh, "task.archive_column", json!({"column": "c-nope"}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32004, "{}", err.message);
     }
 
     #[tokio::test]

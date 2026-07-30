@@ -185,7 +185,15 @@ impl Store {
             .iter()
             .filter(|a| a.workspace.as_deref().is_none_or(|w| w == board.workspace))
             .collect();
-        let tasks: Vec<&Task> = self.state.tasks.iter().filter(|t| t.board == id).collect();
+        // Archived cards are filed off the board: this one filter is what
+        // makes them vanish from the board UI, the column counts and every
+        // other snapshot consumer without a change of their own.
+        let tasks: Vec<&Task> = self
+            .state
+            .tasks
+            .iter()
+            .filter(|t| t.board == id && t.archived_at.is_none())
+            .collect();
         Ok(json!({
             "board": board,
             "columns": self.columns(id),

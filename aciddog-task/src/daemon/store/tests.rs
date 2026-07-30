@@ -1783,3 +1783,356 @@ fn questions_auto_block_and_answer_sends_mail() {
     assert!(answered.blocked.is_none());
     assert_eq!(s.list_mail(&agent.id, true).len(), 1, "no extra mail");
 }
+
+/* ----- archive ----------------------------------------------------------- */
+
+/// A Done-column task on ws1 (created straight into Done — no transition
+/// hop needed for a fixture).
+fn done_task(s: &mut Store, title: &str, parent: Option<String>) -> Task {
+    s.create_task("ws1", title, String::new(), parent, Some("Done"))
+        .unwrap()
+}
+
+fn done_id(s: &Store) -> String {
+    s.done_column("ws1").unwrap().id.clone()
+}
+
+#[test]
+fn archive_column_files_settled_cards_and_reports_the_rest() {
+    let (_tmp, mut s) = store_ws1();
+    let done = done_id(&s);
+    let settled = done_task(&mut s, "settled", None);
+    let assigned = done_task(&mut s, "assigned", None);
+    let blocked = done_task(&mut s, "blocked", None);
+    let asked = done_task(&mut s, "asked", None);
+    let running = done_task(&mut s, "running", None);
+    s.register_agent(RegisterAgentParams {
+        id: None,
+        name: Some("dev"),
+        workspace: Some("ws1".into()),
+        harness: None,
+        cwd: None,
+        run_pid: None,
+        run_socket: None,
+        incumbent_route_live: false,
+    })
+    .unwrap();
+    s.assign_task(&assigned.id, "dev").unwrap();
+    s.block_task(&blocked.id, "needs a human", ACTOR_USER)
+        .unwrap();
+    s.add_question(
+        &asked.id,
+        ACTOR_USER,
+        "ship it?",
+        QuestionKind::Boolean,
+        vec![],
+    )
+    .unwrap();
+    // An instance registered *for* the card: it claims the ticket, then the
+    // assignee is released while the session is still online. Only the
+    // Agent.task check catches this one.
+    s.register_agent_for_task(RegisterAgentForTaskParams {
+        id: None,
+        name: Some("worker-run"),
+        workspace: "ws1".into(),
+        harness: Some("claude".into()),
+        cwd: None,
+        run_pid: Some(4242),
+        run_socket: Some("/run/live.sock".into()),
+        task_id: &running.id,
+        definition: Some("worker".into()),
+        incumbent_route_live: false,
+    })
+    .unwrap();
+    s.unassign_task(&running.id).unwrap();
+    assert!(s.task(&running.id).unwrap().assignee.is_none());
+    s.commit().unwrap();
+
+    let outcome = s.archive_column(&done).unwrap();
+    assert_eq!(outcome.archived, vec![settled.id.clone()]);
+    let mut skipped: Vec<(String, String)> = outcome
+        .skipped
+        .iter()
+        .map(|sk| (sk.task.clone(), sk.reason.clone()))
+        .collect();
+    skipped.sort();
+    let mut want = vec![
+        (assigned.id.clone(), "assigned".to_string()),
+        (blocked.id.clone(), "blocked".to_string()),
+        (asked.id.clone(), "blocked".to_string()),
+        (running.id.clone(), "agent running".to_string()),
+    ];
+    want.sort();
+    assert_eq!(skipped, want, "{:?}", outcome.skipped);
+    assert!(s.task(&settled.id).unwrap().archived_at.is_some());
+    assert!(s.task(&assigned.id).unwrap().archived_at.is_none());
+
+    // One event for the batch, carrying the board so the web UI can scope its
+    // refetch.
+    let events = s.commit().unwrap();
+    let archived = events.iter().find(|e| e.kind == "task.archived").unwrap();
+    assert_eq!(archived.payload["board"], "ws1");
+    assert_eq!(archived.payload["column"], done);
+    assert_eq!(archived.payload["count"], 1);
+    assert_eq!(archived.payload["skipped"], 4);
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "task.archived").count(),
+        1
+    );
+
+    // Re-archiving is a no-op, not a pile of "already archived" skips.
+    let again = s.archive_column(&done).unwrap();
+    assert!(again.archived.is_empty());
+    assert_eq!(again.skipped.len(), 4);
+    assert!(s.commit().unwrap().is_empty(), "no event for a no-op");
+}
+
+#[test]
+fn open_questions_alone_skip_a_card() {
+    // Belt and braces: `add_question` auto-blocks, so the question check only
+    // shows up on a card that was already blocked for another reason. Force
+    // the state the check exists for.
+    let (_tmp, mut s) = store_ws1();
+    let done = done_id(&s);
+    let t = done_task(&mut s, "asked", None);
+    s.add_question(&t.id, ACTOR_USER, "ship it?", QuestionKind::Boolean, vec![])
+        .unwrap();
+    s.state
+        .tasks
+        .iter_mut()
+        .find(|task| task.id == t.id)
+        .unwrap()
+        .blocked = None;
+    let outcome = s.archive_column(&done).unwrap();
+    assert!(outcome.archived.is_empty());
+    assert_eq!(outcome.skipped[0].reason, "open questions");
+}
+
+#[test]
+fn archive_is_subtree_atomic() {
+    let (_tmp, mut s) = store_ws1();
+    let done = done_id(&s);
+    let parent = done_task(&mut s, "parent", None);
+    let kid_a = done_task(&mut s, "kid a", Some(parent.id.clone()));
+    let kid_b = done_task(&mut s, "kid b", Some(parent.id.clone()));
+    let grandkid = done_task(&mut s, "grandkid", Some(kid_a.id.clone()));
+    s.commit().unwrap();
+
+    let outcome = s.archive_column(&done).unwrap();
+    // The root is what is reported; the whole subtree goes with it.
+    assert_eq!(outcome.archived, vec![parent.id.clone()]);
+    assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+    let stamps: Vec<String> = [&parent.id, &kid_a.id, &kid_b.id, &grandkid.id]
+        .iter()
+        .map(|id| s.task(id).unwrap().archived_at.clone().unwrap())
+        .collect();
+    assert_eq!(
+        stamps
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        1
+    );
+    let events = s.commit().unwrap();
+    let archived = events.iter().find(|e| e.kind == "task.archived").unwrap();
+    assert_eq!(archived.payload["count"], 4, "every member is in the batch");
+}
+
+#[test]
+fn a_subtree_reaching_out_of_the_column_archives_nothing() {
+    let (_tmp, mut s) = store_ws1();
+    let done = done_id(&s);
+    let parent = done_task(&mut s, "parent", None);
+    let kid = s
+        .create_task(
+            "ws1",
+            "still working",
+            String::new(),
+            Some(parent.id.clone()),
+            Some("In Progress"),
+        )
+        .unwrap();
+    s.commit().unwrap();
+
+    let outcome = s.archive_column(&done).unwrap();
+    assert!(outcome.archived.is_empty());
+    assert_eq!(outcome.skipped.len(), 1);
+    assert_eq!(outcome.skipped[0].task, parent.id);
+    assert_eq!(
+        outcome.skipped[0].reason,
+        format!("subtask {} not settled", kid.id)
+    );
+    assert!(s.task(&parent.id).unwrap().archived_at.is_none());
+    assert!(s.task(&kid.id).unwrap().archived_at.is_none());
+}
+
+#[test]
+fn a_done_subtask_of_a_live_parent_is_never_archived_alone() {
+    let (_tmp, mut s) = store_ws1();
+    let done = done_id(&s);
+    let parent = s
+        .create_task("ws1", "parent", String::new(), None, Some("In Progress"))
+        .unwrap();
+    let kid = done_task(&mut s, "kid", Some(parent.id.clone()));
+    s.commit().unwrap();
+
+    let outcome = s.archive_column(&done).unwrap();
+    assert!(outcome.archived.is_empty());
+    assert_eq!(outcome.skipped.len(), 1);
+    assert_eq!(outcome.skipped[0].task, kid.id);
+    assert_eq!(outcome.skipped[0].reason, "subtask of a live card");
+    // Invariant: a live parent never has an archived child, so its
+    // `done/total subtasks` counter is unchanged.
+    assert!(s.task(&kid.id).unwrap().archived_at.is_none());
+    assert!(s.task(&parent.id).unwrap().archived_at.is_none());
+}
+
+#[test]
+fn archive_column_rejects_an_unknown_column_and_shrugs_at_an_empty_one() {
+    let (_tmp, mut s) = store_ws1();
+    assert!(matches!(
+        s.archive_column("c-nope").unwrap_err(),
+        StoreError::NotFound(_)
+    ));
+    let outcome = s.archive_column(&done_id(&s)).unwrap();
+    assert!(outcome.archived.is_empty() && outcome.skipped.is_empty());
+}
+
+#[test]
+fn archived_cards_leave_the_board_snapshot_but_stay_readable() {
+    let (_tmp, mut s) = store_ws1();
+    let done = done_id(&s);
+    let t = done_task(&mut s, "filed", None);
+    let live = s
+        .create_task("ws1", "still here", String::new(), None, None)
+        .unwrap();
+    s.archive_column(&done).unwrap();
+    s.commit().unwrap();
+
+    let board = s.board("ws1").unwrap();
+    let ids: Vec<&str> = board["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![live.id.as_str()]);
+    // Id lookups, worklog and updates keep working on an archived card.
+    assert!(s.task(&t.id).is_some());
+    s.worklog_append(&t.id, ACTOR_USER, "still filing notes")
+        .unwrap();
+    s.update_task(&t.id, Some("renamed".into()), None, None, None)
+        .unwrap();
+    assert_eq!(s.task(&t.id).unwrap().title, "renamed");
+}
+
+#[test]
+fn archived_cards_refuse_board_state_changes() {
+    let (_tmp, mut s) = store_ws1();
+    let done = done_id(&s);
+    let t = done_task(&mut s, "filed", None);
+    s.register_agent(RegisterAgentParams {
+        id: None,
+        name: Some("dev"),
+        workspace: Some("ws1".into()),
+        harness: None,
+        cwd: None,
+        run_pid: None,
+        run_socket: None,
+        incumbent_route_live: false,
+    })
+    .unwrap();
+    s.archive_column(&done).unwrap();
+    s.commit().unwrap();
+
+    let review = s.resolve_column("ws1", "Review").unwrap().id.clone();
+    for err in [
+        s.move_task(&t.id, &review).unwrap_err(),
+        // Same-column move: the guard must beat the "already there" early
+        // return, or `task.done` would report success on an archived card.
+        s.complete_task(&t.id).unwrap_err(),
+        s.assign_task(&t.id, "dev").unwrap_err(),
+        s.block_task(&t.id, "why not", ACTOR_USER).unwrap_err(),
+        s.unblock_task(&t.id, ACTOR_USER).unwrap_err(),
+        s.add_question(&t.id, ACTOR_USER, "eh?", QuestionKind::Boolean, vec![])
+            .unwrap_err(),
+        s.reassign_task(&t.id, "ws2", ACTOR_USER).unwrap_err(),
+    ] {
+        assert!(
+            matches!(&err, StoreError::Conflict(m) if m.contains("is archived")),
+            "{err:?}"
+        );
+    }
+    assert_eq!(s.task(&t.id).unwrap().column, done);
+}
+
+#[test]
+fn unarchive_restores_the_subtree_and_refuses_a_child_alone() {
+    let (_tmp, mut s) = store_ws1();
+    let done = done_id(&s);
+    let parent = done_task(&mut s, "parent", None);
+    let kid = done_task(&mut s, "kid", Some(parent.id.clone()));
+    s.archive_column(&done).unwrap();
+    s.commit().unwrap();
+
+    // A child of an archived parent points at the parent instead of orphaning
+    // itself back onto the board.
+    let err = s.unarchive_task(&kid.id).unwrap_err();
+    assert!(
+        matches!(&err, StoreError::Conflict(m) if m.contains(&parent.id)),
+        "{err:?}"
+    );
+
+    let restored = s.unarchive_task(&parent.id).unwrap();
+    assert_eq!(restored.len(), 2);
+    assert!(s.task(&parent.id).unwrap().archived_at.is_none());
+    assert!(s.task(&kid.id).unwrap().archived_at.is_none());
+    // Back in the column it was archived from, and back on the board.
+    assert_eq!(s.task(&parent.id).unwrap().column, done);
+    assert_eq!(
+        s.board("ws1").unwrap()["tasks"].as_array().unwrap().len(),
+        2
+    );
+    let events = s.commit().unwrap();
+    let ev = events.iter().find(|e| e.kind == "task.unarchived").unwrap();
+    assert_eq!(ev.payload["task"]["board"], "ws1");
+    assert_eq!(ev.payload["task_ids"].as_array().unwrap().len(), 2);
+
+    // Idempotent: not archived is a no-op, not an error.
+    assert!(s.unarchive_task(&parent.id).unwrap().is_empty());
+    assert!(s.commit().unwrap().is_empty());
+    assert!(matches!(
+        s.unarchive_task("t-nope").unwrap_err(),
+        StoreError::NotFound(_)
+    ));
+}
+
+#[test]
+fn archiving_frees_the_wip_slot_it_held() {
+    let (_tmp, mut s) = store_ws1();
+    let done = done_id(&s);
+    s.update_column(
+        &done,
+        UpdateColumnParams {
+            max_tasks: Some(Some(1)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let first = done_task(&mut s, "first", None);
+    let queued = done_task(&mut s, "queued", None);
+    assert!(queued.queued_at.is_some(), "the limit is doing its job");
+    s.commit().unwrap();
+
+    // The queued card is not settled, so it stays; archiving the active one
+    // frees its slot and the queue drains.
+    let outcome = s.archive_column(&done).unwrap();
+    assert_eq!(outcome.archived, vec![first.id.clone()]);
+    assert_eq!(outcome.skipped[0].reason, "queued");
+    assert!(
+        s.task(&queued.id).unwrap().queued_at.is_none(),
+        "an archived card must not keep holding the slot"
+    );
+    let events = s.commit().unwrap();
+    assert!(events.iter().any(|e| e.kind == "task.dequeued"));
+}

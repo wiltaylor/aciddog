@@ -81,6 +81,18 @@ impl Daemon {
         resp["result"].clone()
     }
 
+    /// Stop this daemon and start a fresh one on the same state directory —
+    /// what survives a restart is what is really persisted. The tempdir is
+    /// moved out before `Drop` so it outlives the old process; the placeholder
+    /// left behind is what `Drop` cleans up.
+    fn restart(mut self) -> Daemon {
+        let tmp = std::mem::replace(&mut self.tmp, tempfile::TempDir::new().unwrap());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        drop(self);
+        Daemon::start_in(tmp)
+    }
+
     fn cli(&self) -> assert_cmd::Command {
         let mut cmd = assert_cmd::Command::cargo_bin("aciddog-task").unwrap();
         cmd.env("ACIDDOG_TASK_SOCKET", &self.socket);
@@ -1021,5 +1033,140 @@ fn second_daemon_is_refused() {
         String::from_utf8_lossy(&out.stderr).contains("already running"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The whole archive round trip against the real daemon: the Done column is
+/// filed away, the cards leave the board snapshot but stay listable and
+/// readable, the state survives a daemon restart, and unarchiving puts the
+/// card back where it was.
+#[test]
+fn archive_and_unarchive_survive_a_restart() {
+    let d = Daemon::start();
+    d.rpc("board.get", json!({"board": "ws1"}));
+    let done = col_id(&d, "ws1", "Done");
+
+    let filed = d.rpc(
+        "task.create",
+        json!({"board": "ws1", "title": "finished work", "column": "Done"}),
+    )["task"]
+        .clone();
+    let filed_id = filed["id"].as_str().unwrap().to_string();
+    d.rpc(
+        "task.worklog.append",
+        json!({"id": filed_id, "text": "shipped it"}),
+    );
+    // A card still in flight must be untouched by a Done archive.
+    let live = d.rpc(
+        "task.create",
+        json!({"board": "ws1", "title": "still going", "column": "In Progress"}),
+    )["task"]
+        .clone();
+    // …and a Done card with an assignee stays put and is reported.
+    d.rpc(
+        "agent.register",
+        json!({"name": "worker", "workspace": "ws1"}),
+    );
+    let busy = d.rpc(
+        "task.create",
+        json!({"board": "ws1", "title": "done but assigned", "column": "Done"}),
+    )["task"]
+        .clone();
+    let busy_id = busy["id"].as_str().unwrap().to_string();
+    d.rpc("task.assign", json!({"id": busy_id, "agent": "worker"}));
+
+    // The default CLI listing shows all three, with no archive column.
+    let listing = d
+        .cli()
+        .args(["task", "list", "--board", "ws1"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let listing = String::from_utf8(listing).unwrap();
+    assert!(
+        listing.contains("ASSIGNEE") && !listing.contains("ARCHIVED"),
+        "{listing}"
+    );
+    assert_eq!(listing.matches("t-").count(), 3, "{listing}");
+
+    // Archive the column: one card files away, the assigned one is reported.
+    d.cli()
+        .args(["task", "archive-column", "Done", "--board", "ws1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("archived 1 task(s), skipped 1"))
+        .stdout(predicates::str::contains("assigned"));
+
+    // Gone from the board snapshot (and therefore the column counts).
+    let board = d.rpc("board.get", json!({"board": "ws1"}));
+    let ids: Vec<&str> = board["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert!(!ids.contains(&filed_id.as_str()), "{ids:?}");
+    assert!(ids.contains(&live["id"].as_str().unwrap()), "{ids:?}");
+    assert!(ids.contains(&busy_id.as_str()), "{ids:?}");
+
+    // Absent from the default listing, present with --archived.
+    d.cli()
+        .args(["task", "list", "--board", "ws1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("finished work").not());
+    d.cli()
+        .args(["task", "list", "--board", "ws1", "--archived"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("ARCHIVED"))
+        .stdout(predicates::str::contains("finished work"));
+    // Still readable by id, worklog intact.
+    d.cli()
+        .args(["task", "show", &filed_id])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("shipped it"));
+    // Board-state changes are refused while archived.
+    let review = col_id(&d, "ws1", "Review");
+    let resp = d.rpc_raw("task.move", json!({"id": filed_id, "to": review}));
+    assert_eq!(resp["error"]["code"], -32009, "{resp}");
+
+    // Restart: archived is persisted state, not a runtime flag.
+    let d = d.restart();
+    let archived = d.rpc("task.list", json!({"board": "ws1", "archived": true}));
+    assert_eq!(archived["tasks"].as_array().unwrap().len(), 1, "{archived}");
+    assert_eq!(archived["tasks"][0]["id"], filed_id);
+    assert!(archived["tasks"][0]["archived_at"].is_string());
+    assert!(
+        !d.rpc("board.get", json!({"board": "ws1"}))["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == filed_id.as_str())
+    );
+
+    // Unarchive puts it back in the column it was archived from.
+    d.cli()
+        .args(["task", "unarchive", &filed_id])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("unarchived 1 task(s)"));
+    let board = d.rpc("board.get", json!({"board": "ws1"}));
+    let back = board["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == filed_id.as_str())
+        .expect("back on the board");
+    assert_eq!(back["column"], done);
+    assert!(back.get("archived_at").is_none(), "{back}");
+    assert!(
+        d.rpc("task.list", json!({"board": "ws1", "archived": true}))["tasks"]
+            .as_array()
+            .unwrap()
+            .is_empty()
     );
 }
