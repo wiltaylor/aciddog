@@ -457,6 +457,12 @@ pub fn router(state: AppState) -> Router {
             post(taskman::board_delete_handler),
         )
         .route("/api/task/task", get(taskman::task_get_handler))
+        .route("/api/task/archived", get(taskman::archived_handler))
+        .route(
+            "/api/task/archive_column",
+            post(taskman::task_archive_column_handler),
+        )
+        .route("/api/task/unarchive", post(taskman::task_unarchive_handler))
         .route("/api/task/agents", get(taskman::agents_handler))
         .route(
             "/api/task/defaults",

@@ -1,14 +1,16 @@
 import { createSignal, For, Show } from 'solid-js';
 import {
+  Archive,
   CornerDownRight,
   GitBranch,
+  History,
   MessageCircleQuestion,
   OctagonPause,
   Plus,
 } from 'lucide-solid';
 
 import { Badge } from '@forge/ui';
-import { taskBlock, taskMove, taskUnblock } from '../../api/client';
+import { taskArchiveColumn, taskBlock, taskMove, taskUnblock } from '../../api/client';
 import type { TaskAgent, TaskItem } from '../../api/types';
 import {
   allowedTransitions,
@@ -27,6 +29,7 @@ import {
   taskDragPos,
 } from '../../state/taskDrag';
 import type { Notify } from './notify';
+import ArchivesModal from './ArchivesModal';
 import TaskDetail from './TaskDetail';
 import TaskForm from './TaskForm';
 import TagChip from './TagChip';
@@ -46,6 +49,7 @@ export default function KanbanBoard(props: {
 }) {
   const state = taskman.state;
   const [showTaskForm, setShowTaskForm] = createSignal(false);
+  const [showArchives, setShowArchives] = createSignal(false);
 
   // The registered agent behind a task's assignee id, when the board snapshot
   // still knows it — cards fall back to the bare id (see `assigneeId`).
@@ -116,6 +120,36 @@ export default function KanbanBoard(props: {
   const queuedCount = (colId: string) =>
     state.tasks.filter((t) => t.column === colId && t.queued_at).length;
   const doneId = () => doneColumnId(state.columns);
+
+  // Bulk-file the Done column. The confirm names the count because this acts on
+  // the whole column, and the daemon leaves anything unsettled (assigned,
+  // blocked, queued, awaiting answers, agent still running) behind — the
+  // notification has to say so, or a partial archive reads as a bug.
+  const archiveDone = async (columnId: string) => {
+    const count = columnTasks(columnId).length;
+    if (
+      !window.confirm(`Archive ${count} card(s) in Done? They stay readable under View archives.`)
+    )
+      return;
+    const result = await taskman.mutate(() => taskArchiveColumn(columnId));
+    if (!result) return;
+    const skipped = result.skipped?.length ?? 0;
+    if (result.archived === 0 && skipped > 0) {
+      // Nothing moved: the click looks ignored unless the toast says why.
+      props.notify(
+        'danger',
+        `Nothing to archive — ${skipped} card(s) are still assigned, blocked or running`,
+      );
+    } else if (skipped > 0) {
+      props.notify(
+        'success',
+        `Archived ${result.archived}, skipped ${skipped} (assigned, blocked or still running)`,
+      );
+    } else {
+      props.notify('success', `Archived ${result.archived}`);
+    }
+  };
+
   const boardName = () =>
     state.boards.find((b) => b.id === taskman.activeBoardId())?.name ?? 'Board';
 
@@ -167,6 +201,31 @@ export default function KanbanBoard(props: {
                   {col.max_tasks != null ? `/${col.max_tasks}` : ''}
                   {queuedCount(col.id) > 0 ? ` +${queuedCount(col.id)} queued` : ''}
                 </span>
+                {/* Archiving is a Done-column concept, so its buttons live in
+                  that column's heading rather than the page head. View
+                  archives stays enabled on an empty Done — there may still be
+                  archives to read. */}
+                <Show when={col.id === doneId()}>
+                  <button
+                    type="button"
+                    class="kanban-col-add"
+                    title="Archive every settled card in Done"
+                    aria-label="Archive Done"
+                    disabled={columnTasks(col.id).length === 0}
+                    onClick={() => void archiveDone(col.id)}
+                  >
+                    <Archive size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    class="kanban-col-add"
+                    title="View archived cards"
+                    aria-label="View archives"
+                    onClick={() => setShowArchives(true)}
+                  >
+                    <History size={13} />
+                  </button>
+                </Show>
                 {/* New tasks land in the leftmost column by default (the
                   daemon picks `columns(board).first()`), so that column's
                   heading carries the board's only add button. */}
@@ -231,6 +290,9 @@ export default function KanbanBoard(props: {
           notify={props.notify}
           onClose={() => setShowTaskForm(false)}
         />
+      </Show>
+      <Show when={showArchives()}>
+        <ArchivesModal notify={props.notify} onClose={() => setShowArchives(false)} />
       </Show>
     </div>
   );

@@ -61,7 +61,8 @@ pub(crate) enum Carrier {
     BoardAsId,
     /// A task id in `id`.
     Task,
-    /// A column or tag id in `id` — resolved by scanning the caller's own
+    /// A column or tag id in `id`, else in `column` (`/api/task/archive_column`
+    /// names its column that way) — resolved by scanning the caller's own
     /// boards, so it answers "is this mine?" rather than "whose is it?".
     BoardChild,
     /// A chat id in `id`.
@@ -148,6 +149,7 @@ pub(crate) fn rule_for(path: &str) -> Rule {
 
         // --- task-daemon proxies with the `board`-else-`workspace` shape --
         "/api/task/board"
+        | "/api/task/archived"
         | "/api/task/create"
         | "/api/task/tag/create"
         | "/api/task/tag/add_defaults"
@@ -166,6 +168,7 @@ pub(crate) fn rule_for(path: &str) -> Rule {
         | "/api/task/unassign"
         | "/api/task/block"
         | "/api/task/unblock"
+        | "/api/task/unarchive"
         | "/api/task/questions/answer"
         | "/api/task/worklog"
         | "/api/task/attachment/add"
@@ -176,7 +179,9 @@ pub(crate) fn rule_for(path: &str) -> Rule {
         "/api/task/column/update"
         | "/api/task/column/delete"
         | "/api/task/tag/update"
-        | "/api/task/tag/delete" => Some(Workspace(BoardChild)),
+        | "/api/task/tag/delete"
+        // Keyed on a column, which `BoardChild` resolves like any other.
+        | "/api/task/archive_column" => Some(Workspace(BoardChild)),
 
         "/api/task/chat" | "/api/task/chat/post" | "/api/task/chat/close" => Some(Workspace(Chat)),
 
@@ -387,6 +392,13 @@ fn field<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
     params.get(key).and_then(Value::as_str)
 }
 
+/// The board child a [`Carrier::BoardChild`] request names: `id` for the
+/// column/tag routes, `column` for `/api/task/archive_column`, which has no
+/// `id` of its own.
+fn board_child_id(params: &Value) -> Option<&str> {
+    field(params, "id").or_else(|| field(params, "column"))
+}
+
 /// Resolve a request to the workspace it acts on. `None` means "could not be
 /// tied to any workspace", which the caller turns into a 403 — never an
 /// allow.
@@ -449,7 +461,7 @@ async fn resolve(
             }
             None => None,
         },
-        Carrier::BoardChild => match field(params, "id") {
+        Carrier::BoardChild => match board_child_id(params) {
             Some(id) => board_child_workspace(state, id).await?,
             None => None,
         },
@@ -698,6 +710,21 @@ mod tests {
             Rule::Workspace(Carrier::BoardOrWorkspace)
         );
         assert_eq!(rule_for("/api/task/move"), Rule::Workspace(Carrier::Task));
+        // Archive: the listing is board-scoped, the bulk archive is keyed on a
+        // column and the restore on a task. All three are classified, because
+        // an unclassified route is installation-wide.
+        assert_eq!(
+            rule_for("/api/task/archived"),
+            Rule::Workspace(Carrier::BoardOrWorkspace)
+        );
+        assert_eq!(
+            rule_for("/api/task/archive_column"),
+            Rule::Workspace(Carrier::BoardChild)
+        );
+        assert_eq!(
+            rule_for("/api/task/unarchive"),
+            Rule::Workspace(Carrier::Task)
+        );
         // Two-ended moves check both ends.
         assert_eq!(
             rule_for("/api/pane/move"),
@@ -710,6 +737,28 @@ mod tests {
         assert_eq!(rule_for("/api/term/p7"), Rule::Workspace(Carrier::PanePath));
         assert_eq!(rule_for("/api/fs/read"), Rule::Workspace(Carrier::FsPath));
         assert_eq!(rule_for("/api/git/status"), Rule::Workspace(Carrier::FsDir));
+    }
+
+    /// `BoardChild` reads `id` — except on `/api/task/archive_column`, whose
+    /// only board child is `column`. Without the fallback that request
+    /// resolves to no workspace at all, which is a 403 for a legitimate
+    /// workspace-scoped agent.
+    #[test]
+    fn board_child_falls_back_to_the_column_field() {
+        assert_eq!(
+            board_child_id(&serde_json::json!({"id": "c-1"})),
+            Some("c-1")
+        );
+        assert_eq!(
+            board_child_id(&serde_json::json!({"column": "c-done", "board": "ws1"})),
+            Some("c-done")
+        );
+        // An explicit `id` still wins, and neither key is not a resolution.
+        assert_eq!(
+            board_child_id(&serde_json::json!({"id": "c-1", "column": "c-2"})),
+            Some("c-1")
+        );
+        assert_eq!(board_child_id(&serde_json::json!({"board": "ws1"})), None);
     }
 
     #[test]

@@ -244,6 +244,10 @@ async fn task_overview(state: &AppState) -> OverviewTasks {
             }
         }
     }
+    // No `include_archived` here, deliberately: archived cards are filed away,
+    // so the dashboard's per-workspace counts (done included) stop counting
+    // them the moment a column is archived. The orphan-worktree sweep is the
+    // one caller that needs them (see `TaskdBoard::list_tasks`).
     let tasks: Vec<TaskRow> = match crate::taskman::call(sock, "task.list", json!({})).await {
         Ok(value) => serde_json::from_value(value["tasks"].clone()).unwrap_or_default(),
         Err(error) => {

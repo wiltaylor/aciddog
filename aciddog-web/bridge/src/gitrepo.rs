@@ -1736,6 +1736,13 @@ async fn orphan_card_description(
     )
 }
 
+/// The `task.list` params the sweep enumerates live tickets with. Its own
+/// function so the flag is testable without a daemon — see
+/// [`TaskdBoard::list_tasks`] for why losing it destroys work.
+fn sweep_task_list_params() -> Value {
+    json!({"include_archived": true})
+}
+
 /// [`SweepBoard`] over the real task daemon.
 struct TaskdBoard<'a> {
     sock: &'a Path,
@@ -1747,7 +1754,14 @@ struct TaskdBoard<'a> {
 
 impl SweepBoard for TaskdBoard<'_> {
     async fn list_tasks(&self) -> Result<Vec<TaskRow>, String> {
-        let value = crate::taskman::call(self.sock, "task.list", json!({}))
+        // `include_archived` is load-bearing, not decoration: `task.list`
+        // excludes archived cards by default, and every `.tree/t-*` this list
+        // does not name is an orphan candidate — a merged branch and a clean
+        // tree then get the worktree removed and the branch deleted. Drop the
+        // flag and archiving a Done card silently makes its checkout reapable
+        // on the next sweep tick. An archived card is filed away, not gone:
+        // it keeps its worktree reservation.
+        let value = crate::taskman::call(self.sock, "task.list", sweep_task_list_params())
             .await
             .map_err(|e| format!("{e:?}"))?;
         let tasks = value["tasks"]
@@ -2759,6 +2773,16 @@ mod tests {
             board
         }
 
+        /// The rows `task.list {include_archived: true}` returns for cards that
+        /// have been archived: still present, still claiming their worktree.
+        /// The sweep reads the same three fields either way — being handed the
+        /// row at all is the guarantee.
+        fn with_archived_tasks(names: &[&str]) -> Self {
+            let board = FakeBoard::with_tasks(names);
+            board.move_all_to("Done");
+            board
+        }
+
         fn cards(&self) -> Vec<String> {
             self.rows
                 .lock()
@@ -2861,6 +2885,40 @@ mod tests {
         // Idempotent: a second sweep finds nothing left to do.
         let again = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
         assert!(again.is_noop(), "{again:?}");
+    }
+
+    /// An archived card is filed off the board, not gone: it keeps its
+    /// worktree reservation, so the sweep must leave its checkout alone. The
+    /// two halves of that guarantee: the sweep treats every row it is handed
+    /// as a live claim (here an archived one), and the real board asks for the
+    /// archived rows in the first place. Without the flag `task.list` hides
+    /// them and a merged, clean archived worktree is reaped within a tick.
+    #[tokio::test]
+    async fn sweep_leaves_an_archived_cards_worktree_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
+        let board = FakeBoard::with_archived_tasks(&[ORPHAN]);
+
+        let report = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+
+        assert!(report.reaped.is_empty(), "{report:?}");
+        assert!(report.unsafe_.is_empty(), "{report:?}");
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.name == ORPHAN && s.reason.contains("live ticket")),
+            "{report:?}"
+        );
+        assert!(worktree_exists(&repo, ORPHAN));
+        assert!(branch_exists(&repo, ORPHAN).await);
+        assert_eq!(board.cards(), Vec::<String>::new(), "nothing to report");
+
+        assert_eq!(
+            sweep_task_list_params()["include_archived"],
+            serde_json::json!(true),
+            "the sweep must ask the daemon for archived cards too"
+        );
     }
 
     #[tokio::test]

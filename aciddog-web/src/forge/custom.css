@@ -3276,9 +3276,14 @@ body.pane-dragging .pane-frame-head {
   color: var(--fg-2);
   cursor: pointer;
 }
-.kanban-col-add:hover {
+.kanban-col-add:hover:not(:disabled) {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+/* Archive on an empty Done column: still there, visibly inert. */
+.kanban-col-add:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 /* Settings → Board columns: the WIP-limit number input stays narrow. */
 .column-row .column-max-input { width: 64px; flex: 0 0 auto; }
@@ -3877,6 +3882,58 @@ body.pane-dragging .pane-frame-head {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* Archived cards (ArchivesModal): one flat scrollable list, newest first. */
+.taskman-archives-modal {
+  width: min(620px, calc(100vw - 32px));
+}
+.taskman-archives-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+.taskman-archive-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md, 8px);
+  background: var(--bg-0);
+  cursor: pointer;
+}
+.taskman-archive-row:hover {
+  border-color: var(--accent);
+}
+.taskman-archive-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.taskman-archive-title {
+  font-size: 13px;
+  color: var(--fg-0);
+}
+.taskman-archive-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 11px;
+  color: var(--fg-2);
+}
+.taskman-archive-at {
+  color: var(--fg-2);
+}
+.taskman-archives-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-2);
 }
 .task-card-questions {
   display: inline-flex;

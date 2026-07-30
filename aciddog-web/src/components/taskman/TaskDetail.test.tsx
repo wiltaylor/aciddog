@@ -239,3 +239,78 @@ describe('TaskDetail assigned agent', () => {
     expect(hoisted.client.chatLogs).not.toHaveBeenCalled();
   });
 });
+
+// An archived card is off the board: the daemon refuses every board-state
+// change on it, but `state.columns` still resolves the column, so the controls
+// that would 409 have to be hidden here rather than merely fail politely.
+describe('TaskDetail archived card', () => {
+  const mountArchived = async (over: Partial<TaskItem> = {}) => {
+    hoisted.taskState.agents = [];
+    hoisted.taskState.columns = [
+      { id: 'c-doing', board: 'ws-1', name: 'Doing', order: 0, description: '' },
+      { id: 'c-done', board: 'ws-1', name: 'Done', order: 1, description: '' },
+    ];
+    hoisted.taskState.boards = [
+      { id: 'ws-1', name: 'Main' },
+      { id: 'b-2', name: 'Other' },
+    ];
+    hoisted.taskState.detail = {
+      task: task({ column: 'c-done', assignee: null, ...over }),
+      children: [],
+    };
+    const host = document.createElement('div');
+    document.body.append(host);
+    dispose = render(
+      () => <TaskDetail session={sessionStub([]) as unknown as SessionStore} notify={vi.fn()} />,
+      host,
+    );
+    await flush();
+    return host;
+  };
+  const buttonNamed = (host: HTMLElement, name: RegExp) =>
+    [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      name.test(b.textContent ?? ''),
+    );
+
+  afterEach(() => {
+    hoisted.taskState.columns = [];
+    hoisted.taskState.boards = [];
+  });
+
+  it('badges the card, drops the board-state controls and offers Unarchive', async () => {
+    const host = await mountArchived({ archived_at: '2026-07-30T06:00:00Z' });
+
+    const badges = [...host.querySelectorAll('.task-detail-meta .fbadge')].map((b) =>
+      b.textContent?.trim(),
+    );
+    expect(badges).toContain('archived');
+    expect(
+      host.querySelector('.task-detail-meta [title="Archived 2026-07-30T06:00:00Z"]'),
+    ).not.toBeNull();
+    expect(buttonNamed(host, /^Unarchive$/)).not.toBeUndefined();
+    // Move-to-column, move-to-board and Block would all be refused with a 409.
+    expect([...host.querySelectorAll('option')].map((o) => o.textContent)).not.toContain(
+      'Move to…',
+    );
+    expect([...host.querySelectorAll('option')].map((o) => o.textContent)).not.toContain(
+      'Move to board…',
+    );
+    expect(buttonNamed(host, /^Block$/)).toBeUndefined();
+    // The assign picker is gone too — the card can no longer take an agent.
+    expect(buttonNamed(host, /Launch & assign/)).toBeUndefined();
+    // Reading and maintaining it stays open.
+    expect(buttonNamed(host, /^Log$/)).not.toBeUndefined();
+    expect(buttonNamed(host, /Delete task/)).not.toBeUndefined();
+  });
+
+  it('keeps every control on a live card', async () => {
+    const host = await mountArchived();
+    expect(
+      [...host.querySelectorAll('.task-detail-meta .fbadge')].map((b) => b.textContent?.trim()),
+    ).not.toContain('archived');
+    expect(buttonNamed(host, /^Unarchive$/)).toBeUndefined();
+    expect([...host.querySelectorAll('option')].map((o) => o.textContent)).toContain('Move to…');
+    expect(buttonNamed(host, /^Block$/)).not.toBeUndefined();
+    expect(buttonNamed(host, /Launch & assign/)).not.toBeUndefined();
+  });
+});

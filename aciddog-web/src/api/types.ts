@@ -845,6 +845,9 @@ export interface TaskItem {
   questions?: TaskQuestion[];
   // Set while the card waits for a WIP slot in its column (FIFO dequeue).
   queued_at?: string | null;
+  // Set while the card is filed off the board: absent from the board snapshot
+  // and from default listings, but never deleted (see the archives modal).
+  archived_at?: string | null;
   created_at: string;
   updated_at: string;
 }

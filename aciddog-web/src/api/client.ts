@@ -1141,6 +1141,28 @@ export const taskBoardDelete = (board: string) =>
 export const taskGet = (id: string) =>
   apiGet<{ task: TaskItem; children: TaskItem[] }>('/api/task/task', { id });
 
+// A board's archived cards, newest filed first. Deliberately its own fetch:
+// archived cards are absent from the board snapshot, so they cannot be derived
+// from the store.
+export const taskArchived = (workspace: string, board?: string) =>
+  apiGet<{ tasks: TaskItem[] }>(
+    '/api/task/archived',
+    board ? { workspace, board } : { workspace },
+  ).then((r) => r.tasks ?? []);
+
+// Archive every settled card in a column (the board's Done column). Cards that
+// are assigned, blocked, queued, awaiting answers or still running an agent
+// stay put and come back in `skipped`.
+export const taskArchiveColumn = (column: string) =>
+  post<{ archived: number; skipped: { task: string; reason: string }[] }>(
+    '/api/task/archive_column',
+    { column },
+  );
+
+// Restore an archived card (and its subtasks) to the column it was filed from.
+export const taskUnarchive = (id: string) =>
+  post<{ unarchived: number }>('/api/task/unarchive', { id });
+
 // All registered agents, each carrying its `workspace` — mail views and
 // per-workspace unread badges need the global list.
 export const taskAgents = () =>

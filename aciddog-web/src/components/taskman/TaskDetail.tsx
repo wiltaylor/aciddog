@@ -21,6 +21,7 @@ import {
   taskMove,
   taskReassign,
   taskUnassign,
+  taskUnarchive,
   taskUnblock,
   taskUpdate,
   taskWorklog,
@@ -112,10 +113,14 @@ export default function TaskDetail(props: {
 
   const column = createMemo(() => state.columns.find((c) => c.id === task()?.column));
   const doneId = createMemo(() => doneColumnId(state.columns));
+  // An archived card is off the board: the daemon refuses every board-state
+  // change on it (move, assign, block, ask), and `state.columns` still
+  // resolves, so those controls have to be hidden here or they render and 409.
+  const archived = createMemo(() => !!task()?.archived_at);
   // Moves follow the column's transition rules (adjacent by default).
   const moveTargets = createMemo(() => {
     const t = task();
-    if (!t) return [];
+    if (!t || archived()) return [];
     return allowedTransitions(state.columns, t.column);
   });
   const openQuestions = createMemo(() => (task() ? unansweredQuestions(task()!) : []));
@@ -298,6 +303,21 @@ export default function TaskDetail(props: {
             <Show when={task()!.queued_at}>
               <Badge tone="neutral">queued</Badge>
             </Show>
+            <Show when={archived()}>
+              {/* Badge takes no title, so the date rides on a wrapper. */}
+              <span title={`Archived ${task()!.archived_at}`}>
+                <Badge tone="neutral">archived</Badge>
+              </span>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() =>
+                  void run(() => taskUnarchive(task()!.id), 'Task restored to the board')
+                }
+              >
+                Unarchive
+              </Button>
+            </Show>
             <Show when={moveTargets().length > 0}>
               <select
                 class="task-select"
@@ -318,7 +338,7 @@ export default function TaskDetail(props: {
                 </For>
               </select>
             </Show>
-            <Show when={!task()!.blocked}>
+            <Show when={!task()!.blocked && !archived()}>
               <Button
                 variant="ghost"
                 size="sm"
@@ -330,7 +350,7 @@ export default function TaskDetail(props: {
             </Show>
           </div>
 
-          <Show when={showBlockInput() && !task()!.blocked}>
+          <Show when={showBlockInput() && !task()!.blocked && !archived()}>
             <div class="task-detail-section">
               <div class="eyebrow">Block task</div>
               <div class="task-assign-row">
@@ -388,7 +408,7 @@ export default function TaskDetail(props: {
                     Review answers ({answeredQuestions().length})
                   </Button>
                 </Show>
-                <Show when={task()!.blocked && openQuestions().length === 0}>
+                <Show when={task()!.blocked && openQuestions().length === 0 && !archived()}>
                   <Button
                     variant="secondary"
                     size="sm"
@@ -404,7 +424,7 @@ export default function TaskDetail(props: {
           {/* Kept at the top: on a long task these would otherwise sit past the
             end of the worklog and need scrolling to reach. */}
           <div class="task-detail-actions">
-            <Show when={otherBoards().length > 0 || otherWorkspaces().length > 0}>
+            <Show when={!archived() && (otherBoards().length > 0 || otherWorkspaces().length > 0)}>
               <select
                 class="task-select"
                 value=""
@@ -441,33 +461,38 @@ export default function TaskDetail(props: {
             <Show
               when={assignee()}
               fallback={
-                <div class="task-assign-row">
-                  <select
-                    class="task-select"
-                    value={assignTarget()}
-                    onInput={(e) => setAssignTarget(e.currentTarget.value)}
-                  >
-                    <option value="">Choose an agent…</option>
-                    <For each={assignableAgents()}>
-                      {(a) => (
-                        <option value={a.name}>
-                          {a.name} · {a.harness}
-                        </option>
-                      )}
-                    </For>
-                  </select>
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={!assignTarget() || launching()}
-                    onClick={() => void assign()}
-                  >
-                    {launching() ? 'Launching…' : 'Launch & assign'}
-                  </Button>
-                  <Show when={agentDefs.error()}>
-                    <small>Couldn't load agents: {agentDefs.error()}</small>
-                  </Show>
-                </div>
+                <Show
+                  when={!archived()}
+                  fallback={<span class="col-mono">unassigned — the card is archived</span>}
+                >
+                  <div class="task-assign-row">
+                    <select
+                      class="task-select"
+                      value={assignTarget()}
+                      onInput={(e) => setAssignTarget(e.currentTarget.value)}
+                    >
+                      <option value="">Choose an agent…</option>
+                      <For each={assignableAgents()}>
+                        {(a) => (
+                          <option value={a.name}>
+                            {a.name} · {a.harness}
+                          </option>
+                        )}
+                      </For>
+                    </select>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={!assignTarget() || launching()}
+                      onClick={() => void assign()}
+                    >
+                      {launching() ? 'Launching…' : 'Launch & assign'}
+                    </Button>
+                    <Show when={agentDefs.error()}>
+                      <small>Couldn't load agents: {agentDefs.error()}</small>
+                    </Show>
+                  </div>
+                </Show>
               }
             >
               <div class="task-assign-row">

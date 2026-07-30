@@ -875,6 +875,24 @@ pub async fn task_get_handler(
     .await
 }
 
+/// A board's archived cards, newest filed first (the daemon sorts them).
+/// Board-else-workspace resolution mirrors `board_handler`, minus its
+/// `repository.reconcile` — that is the board fetch's job, not the archive
+/// view's.
+pub async fn archived_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let board = q.board.clone().unwrap_or_else(|| q.workspace.clone());
+    proxy(
+        &state,
+        "task.list",
+        json!({"board": board, "archived": true}),
+    )
+    .await
+}
+
 pub async fn mailboxes_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -921,6 +939,12 @@ post_proxy!(
 );
 post_proxy!(task_delete_handler, "task.delete", &["id", "recurse"]);
 post_proxy!(task_move_handler, "task.move", &["id", "to"]);
+post_proxy!(
+    task_archive_column_handler,
+    "task.archive_column",
+    &["column", "board"]
+);
+post_proxy!(task_unarchive_handler, "task.unarchive", &["id"]);
 post_proxy!(task_unassign_handler, "task.unassign", &["id"]);
 post_proxy!(tag_update_handler, "tag.update", &["id", "name", "color"]);
 post_proxy!(tag_delete_handler, "tag.delete", &["id"]);
