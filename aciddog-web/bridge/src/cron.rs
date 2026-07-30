@@ -589,9 +589,7 @@ pub async fn def_save_handler(
             workspace_store::upsert_cron(ws, def, prev_name.as_deref())
         })
         .await?;
-    state
-        .sessions
-        .publish_workspace_defs(&req.workspace_id, &stored, "crons_changed");
+    crate::routes::apply_save_effects::<CronDef>(&state, &req.workspace_id, &stored);
     Ok(Json(json!({ "crons": stored.crons })))
 }
 
@@ -621,9 +619,7 @@ pub async fn def_delete_handler(
             workspace_store::delete_cron(ws, &name)
         })
         .await?;
-    state
-        .sessions
-        .publish_workspace_defs(&req.workspace_id, &stored, "crons_changed");
+    crate::routes::apply_save_effects::<CronDef>(&state, &req.workspace_id, &stored);
     Ok(Json(json!({ "crons": stored.crons })))
 }
 

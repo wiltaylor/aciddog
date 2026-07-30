@@ -76,10 +76,18 @@ pub(super) async fn memory_vault_create(
                 crate::memory::create_workspace(&state.cfg, workspace, &root, &req.name).await;
             if value.is_ok() {
                 let name = req.name.clone();
-                super::save_defs(&state, workspace, "save workspace vault", move |ws| {
-                    crate::workspace_store::add_vault(ws, &name)
-                })
-                .await?;
+                let (stored, ()) =
+                    super::save_defs(&state, workspace, "save workspace vault", move |ws| {
+                        crate::workspace_store::add_vault(ws, &name)
+                    })
+                    .await?;
+                // **This notify is new** (#39). Vault delete had one and vault
+                // create did not, with nothing in either handler saying which
+                // was right; `VaultDef::EFFECTS` now says, and both handlers
+                // just do what it says.
+                super::apply_save_effects::<crate::workspace_store::VaultDef>(
+                    &state, workspace, &stored,
+                );
             }
             value
         }
@@ -101,7 +109,9 @@ pub(super) async fn memory_vault_delete(
                 let selector = format!("global/{}", req.name);
                 for workspace in state.sessions.snapshot().workspaces {
                     // The cascade edits *agent* blocks, in every workspace —
-                    // there is no global `VaultDef` in any file.
+                    // there is no global `VaultDef` in any file — so the
+                    // effects it needs are the agent kind's, not the vault
+                    // kind's.
                     let selector = selector.clone();
                     match super::save_defs(&state, &workspace.id, "remove vault grants", move |ws| {
                         crate::workspace_store::remove_vault_grants(ws, &selector);
@@ -109,11 +119,9 @@ pub(super) async fn memory_vault_delete(
                     })
                     .await
                     {
-                        Ok((stored, ())) => state.sessions.publish_workspace_defs(
-                            &workspace.id,
-                            &stored,
-                            "agents_changed",
-                        ),
+                        Ok((stored, ())) => super::apply_save_effects::<
+                            crate::workspace_store::AgentDef,
+                        >(&state, &workspace.id, &stored),
                         Err(error) => {
                             tracing::warn!(workspace = %workspace.id, error = ?error,
                                 "remove vault grants after global vault delete failed; workspace.wcl keeps a dangling grant");
@@ -130,24 +138,27 @@ pub(super) async fn memory_vault_delete(
                 .ok_or_else(|| ApiError::bad_request("workspace_id is required"))?;
             let value = crate::memory::remove_workspace(&state.cfg, workspace, &req.name).await;
             if value.is_ok() {
-                // `delete_vault` cascades into the agent blocks too, so the
-                // agent list is republished as well as the vault removed.
+                // `delete_vault` cascades into the agent blocks too, so both
+                // kinds' effects apply — vault's notify, agent's snapshot
+                // republish. Neither handler chooses; the kinds do.
                 let name = req.name.clone();
                 let (stored, ()) =
                     super::save_defs(&state, workspace, "save workspace vault", move |ws| {
                         crate::workspace_store::delete_vault(ws, &name)
                     })
                     .await?;
-                state
-                    .sessions
-                    .publish_workspace_defs(workspace, &stored, "agents_changed");
+                super::apply_save_effects::<crate::workspace_store::VaultDef>(
+                    &state, workspace, &stored,
+                );
+                super::apply_save_effects::<crate::workspace_store::AgentDef>(
+                    &state, workspace, &stored,
+                );
             }
             value
         }
         _ => return Err(ApiError::bad_request("scope must be global or workspace")),
     }
     .map_err(|e| ApiError::internal(format!("delete vault: {e:#}")))?;
-    state.agent_supervisor_notify.notify_one();
     Ok(Json(value))
 }
 

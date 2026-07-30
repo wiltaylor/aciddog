@@ -1610,6 +1610,85 @@ pub(crate) mod blockkind {
         }
     }
 
+    /// What saving a definition of a kind has to **wake up**, declared by the
+    /// kind rather than by whichever save handler was copied (#39).
+    ///
+    /// There are exactly two consumers of a `workspace.wcl` definition inside
+    /// the bridge, and a kind is read by neither, one or both:
+    ///
+    /// - **The state snapshot.** `Workspace` caches `repos`, `packages`,
+    ///   `tests`, `crons` and `leaders` so the UI renders them off
+    ///   `GET /api/state` with no extra fetch. A kind with a list there must
+    ///   republish it or the browser shows the pre-save workspace until
+    ///   something else happens to emit `state_changed`.
+    /// - **The agent supervisor.** `routes::reconcile_agents` re-reads
+    ///   `workspace.wcl` **live off disk** every pass —
+    ///   `memory::reconcile_workspace` over the `vault` blocks, then
+    ///   `agent_defs` and `script_defs` for the mailbox reconcile and the
+    ///   pinned spawns. Its loop wakes on a 5-second timer *or* on
+    ///   `agent_supervisor_notify`, so a kind it reads wants the notify;
+    ///   without one the save takes effect up to five seconds later, which for
+    ///   `pinned = true` is five seconds of a definition that exists and is
+    ///   not running.
+    ///
+    /// The two are independent, and the copied handlers had drifted apart
+    /// along exactly that axis: `script` notified and did not refresh (right —
+    /// it has no snapshot list), `cron`/`test` refreshed and did not notify
+    /// (right — the supervisor never reads them), `agent` did both (right),
+    /// and **vault delete notified while vault create did not** (wrong, and
+    /// nothing in either handler said which was the mistake). With the answer
+    /// on the kind there is one place to read it and one place to change it.
+    pub(crate) struct Effects {
+        /// The `state_changed` reason to republish the snapshot under, or
+        /// `None` for a kind the snapshot does not carry.
+        ///
+        /// The reason is per kind rather than a single `"defs_changed"`
+        /// because it is what a bridge log and an SSE-watching client see;
+        /// clients switch on the topic, not on this string, so it costs
+        /// nothing and says which save fired.
+        pub(crate) snapshot: Option<&'static str>,
+        /// `reconcile_agents` reads this kind's blocks off disk.
+        pub(crate) supervisor: bool,
+    }
+
+    impl Effects {
+        /// Neither consumer reads this kind. Only `webhook`: deliveries
+        /// resolve `webhook "<name>"` per request from the URL path, so the
+        /// file *is* the live view and there is nothing cached to invalidate.
+        pub(crate) const fn none() -> Self {
+            Self {
+                snapshot: None,
+                supervisor: false,
+            }
+        }
+
+        /// The kind rides on the state snapshot under `reason`.
+        pub(crate) const fn snapshot(reason: &'static str) -> Self {
+            Self {
+                snapshot: Some(reason),
+                supervisor: false,
+            }
+        }
+
+        /// The supervisor reads the kind's blocks live off disk.
+        pub(crate) const fn supervisor() -> Self {
+            Self {
+                snapshot: None,
+                supervisor: true,
+            }
+        }
+
+        /// Both — `agent` is the only kind that is genuinely both, being the
+        /// supervisor's main subject *and* the source of the sidebar's
+        /// `leaders`.
+        pub(crate) const fn both(reason: &'static str) -> Self {
+            Self {
+                snapshot: Some(reason),
+                supervisor: true,
+            }
+        }
+    }
+
     /// One kind of `workspace.wcl` block, as a parameter.
     ///
     /// Implementors own only what genuinely differs per kind — the field
@@ -1636,6 +1715,11 @@ pub(crate) mod blockkind {
         /// package declarations. "This kind has a body" is a property of the
         /// kind; "this instance's body is empty" is not the same claim.
         const BODYLESS: bool = false;
+        /// What a save of this kind must wake — see [`Effects`]. There is
+        /// **no default**: a ninth kind has to answer the question, because a
+        /// silent `Effects::none()` is the one wrong answer that looks like
+        /// working code (the save lands on disk and nothing sees it).
+        const EFFECTS: Effects;
 
         /// The block's label. Every kind is keyed by one kebab-case slug.
         fn name(&self) -> &str;
@@ -1775,6 +1859,12 @@ pub(crate) mod blockkind {
     /// `read_scripts` checks in.
     impl BlockKind for ScriptDef {
         const KIND: &'static str = "script";
+        /// Supervisor only. A `script` block has no list on the state
+        /// snapshot — the Agents panel fetches `/api/workspace/agents`, which
+        /// reads the file — but `reconcile_agents` reads it every pass, via
+        /// `script_defs` into `mailbox_space`: toggling `mailbox` on or off
+        /// is what registers or retires the script's task-daemon mailbox.
+        const EFFECTS: Effects = Effects::supervisor();
 
         fn name(&self) -> &str {
             &self.name
@@ -1808,6 +1898,10 @@ pub(crate) mod blockkind {
     /// beyond `repo`'s slug rule.
     impl BlockKind for TestDef {
         const KIND: &'static str = "test";
+        /// Snapshot only. `Workspace.tests` is what the Tests sidebar renders
+        /// from; the supervisor has never read a `test` block, and the test
+        /// runner reads definitions per run, on demand.
+        const EFFECTS: Effects = Effects::snapshot("tests_changed");
 
         fn name(&self) -> &str {
             &self.name
@@ -1880,6 +1974,11 @@ pub(crate) mod blockkind {
     /// fails closed on exactly the capability that was mistyped.
     impl BlockKind for AgentDef {
         const KIND: &'static str = "agent";
+        /// Both, and the only kind that is. The supervisor's whole subject is
+        /// the agent definitions — pinned spawns, mailbox reconcile, chat and
+        /// mail-worker instances — and `leader = true` is also what puts a
+        /// definition in the workspace sidebar, off `Workspace.leaders`.
+        const EFFECTS: Effects = Effects::both("agents_changed");
         const ARTICLE: &'static str = "an";
 
         fn name(&self) -> &str {
@@ -2050,6 +2149,12 @@ pub(crate) mod blockkind {
     /// re-reads every `workspace.wcl` once a minute, never re-warns per tick.
     impl BlockKind for CronDef {
         const KIND: &'static str = "cron";
+        /// Snapshot only. The scheduler is **not** the agent supervisor: it
+        /// ticks on the wall-clock minute and re-reads every `workspace.wcl`
+        /// itself (`cron::spawn_scheduler`), so a notify would wake a loop
+        /// that does not read cron jobs while doing nothing for the one that
+        /// does. `Workspace.crons` backs the settings section.
+        const EFFECTS: Effects = Effects::snapshot("crons_changed");
         const NOUN: &'static str = "cron job";
 
         fn name(&self) -> &str {
@@ -2171,6 +2276,12 @@ pub(crate) mod blockkind {
     /// and is why no `prev_name`-taking entry point exists.
     impl BlockKind for RepoDef {
         const KIND: &'static str = "repo";
+        /// Snapshot only. `Workspace.repos` backs the sidebar's repo list and
+        /// `Sessions::workspace_git_env`, which builds a spawn's git
+        /// credential env from the cached blocks rather than the file — so a
+        /// stale snapshot here is a session spawned without its credentials,
+        /// not just a stale list.
+        const EFFECTS: Effects = Effects::snapshot("repos_changed");
 
         fn name(&self) -> &str {
             &self.name
@@ -2213,6 +2324,10 @@ pub(crate) mod blockkind {
     /// still reads, exactly as it always has.
     impl BlockKind for PackageDecl {
         const KIND: &'static str = "package";
+        /// Snapshot only. `Workspace.packages` is desired state for the
+        /// package sync and what the Packages panel lists; the sync itself is
+        /// invoked directly by the handler, never by the supervisor.
+        const EFFECTS: Effects = Effects::snapshot("packages_changed");
 
         fn name(&self) -> &str {
             &self.name
@@ -2288,6 +2403,12 @@ pub(crate) mod blockkind {
     /// a `webhook` block. See [`super::upsert_webhook`].
     impl BlockKind for WebhookDef {
         const KIND: &'static str = "webhook";
+        /// Neither — see [`Effects::none`]. Nothing caches a webhook block:
+        /// `POST /api/webhook/<workspace>/<name>` resolves it from the file
+        /// per delivery. This is also the kind with no CRUD route yet (#32),
+        /// so the const is currently the *statement* of that fact rather than
+        /// something a handler consults.
+        const EFFECTS: Effects = Effects::none();
 
         fn name(&self) -> &str {
             &self.name
@@ -2338,6 +2459,15 @@ pub(crate) mod blockkind {
     /// different things spelled the same way (#30).
     impl BlockKind for VaultDef {
         const KIND: &'static str = "vault";
+        /// Supervisor only, and this is the one the copied handlers got
+        /// wrong: `memory_vault_delete` notified and `memory_vault_create`
+        /// did not, with nothing anywhere saying which was right.
+        /// `reconcile_agents` opens by reading `stored.vaults` and calling
+        /// `memory::reconcile_workspace`, which creates every declared vault
+        /// the daemon is missing — so a `vault` block *is* read live off disk
+        /// and the create was the half that was wrong. No snapshot list: the
+        /// vault panels fetch `/api/memory/vaults` from the daemon.
+        const EFFECTS: Effects = Effects::supervisor();
         const BODYLESS: bool = true;
 
         fn name(&self) -> &str {
@@ -2588,6 +2718,62 @@ mod tests {
         assert_eq!(after.repos.len(), 1);
         assert_eq!(after.packages.len(), 1);
         assert_eq!(after.name, "Round 39");
+    }
+
+    /// **What a save of each kind wakes, exhaustively** (#39).
+    ///
+    /// The table is the answer this ticket was asked for, and it is here — not
+    /// spread over six handlers — precisely because the handlers had drifted:
+    /// `script` notified and did not refresh, `cron`/`test` refreshed and did
+    /// not notify, and vault *delete* notified while vault *create* did not.
+    /// Each row is checkable against one fact:
+    ///
+    /// - `snapshot` iff `sessions::Workspace` caches a list for the kind.
+    ///   `publish_workspace_defs` sets `repos`, `packages`, `tests`, `crons`
+    ///   and `leaders`, and nothing else on the snapshot comes from
+    ///   `workspace.wcl`.
+    /// - `supervisor` iff `routes::reconcile_agents` reads the kind's blocks
+    ///   off disk. It reads exactly three: `stored.vaults` (for
+    ///   `memory::reconcile_workspace`), `agent_defs` and `script_defs`.
+    ///
+    /// Changing a kind's answer reddens this test, which is the point — the
+    /// conclusion should not be re-derivable by editing one handler.
+    #[test]
+    fn every_kind_declares_what_a_save_of_it_wakes() {
+        use blockkind::BlockKind;
+        fn row<K: BlockKind>() -> (&'static str, Option<&'static str>, bool) {
+            (K::KIND, K::EFFECTS.snapshot, K::EFFECTS.supervisor)
+        }
+        assert_eq!(
+            [
+                row::<AgentDef>(),
+                row::<ScriptDef>(),
+                row::<TestDef>(),
+                row::<CronDef>(),
+                row::<RepoDef>(),
+                row::<PackageDecl>(),
+                row::<VaultDef>(),
+                row::<WebhookDef>(),
+            ],
+            [
+                // Both: the supervisor's whole subject, and `leaders`.
+                ("agent", Some("agents_changed"), true),
+                // Supervisor only: mailbox reconcile reads it; the snapshot
+                // carries no script list.
+                ("script", None, true),
+                // Snapshot only: nothing re-reads test or cron blocks on the
+                // supervisor's pass (the cron scheduler is its own loop).
+                ("test", Some("tests_changed"), false),
+                ("cron", Some("crons_changed"), false),
+                ("repo", Some("repos_changed"), false),
+                ("package", Some("packages_changed"), false),
+                // Supervisor only: `memory::reconcile_workspace` creates every
+                // declared vault the daemon is missing.
+                ("vault", None, true),
+                // Neither: deliveries resolve the block per request.
+                ("webhook", None, false),
+            ]
+        );
     }
 
     #[test]

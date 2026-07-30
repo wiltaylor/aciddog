@@ -741,13 +741,11 @@ pub(super) async fn agent_def_save(
         Revocations::for_save(previous.as_ref(), &saved, renamed),
     )
     .await;
-    // Notify last: it wakes the supervisor, which may spawn a pinned instance
-    // of the definition just saved — and a revocation running after that would
-    // take the fresh instance's token away with the stale ones.
-    state
-        .sessions
-        .publish_workspace_defs(&workspace_id, &stored, "agents_changed");
-    state.agent_supervisor_notify.notify_one();
+    // Effects last, and that ordering is this handler's one deviation from
+    // `save_defs`'s: the notify wakes the supervisor, which may spawn a pinned
+    // instance of the definition just saved — and a revocation running after
+    // that would take the fresh instance's token away with the stale ones.
+    super::apply_save_effects::<crate::workspace_store::AgentDef>(&state, &workspace_id, &stored);
     Ok(Json(json!({"defs": stored.agents})))
 }
 
@@ -1381,10 +1379,7 @@ pub(super) async fn agent_def_delete(
     )
     .await;
     // Revoke before notify — see `agent_def_save`.
-    state
-        .sessions
-        .publish_workspace_defs(&workspace_id, &stored, "agents_changed");
-    state.agent_supervisor_notify.notify_one();
+    super::apply_save_effects::<crate::workspace_store::AgentDef>(&state, &workspace_id, &stored);
     Ok(Json(json!({"defs": stored.agents})))
 }
 
@@ -1436,7 +1431,11 @@ pub(super) async fn script_def_save(
         crate::workspace_store::upsert_script(ws, def, prev_name.as_deref())
     })
     .await?;
-    state.agent_supervisor_notify.notify_one();
+    super::apply_save_effects::<crate::workspace_store::ScriptDef>(
+        &state,
+        &req.workspace_id,
+        &stored,
+    );
     Ok(Json(json!({"scripts": stored.scripts})))
 }
 
@@ -1456,7 +1455,11 @@ pub(super) async fn script_def_delete(
         crate::workspace_store::delete_script(ws, &name)
     })
     .await?;
-    state.agent_supervisor_notify.notify_one();
+    super::apply_save_effects::<crate::workspace_store::ScriptDef>(
+        &state,
+        &req.workspace_id,
+        &stored,
+    );
     Ok(Json(json!({"scripts": stored.scripts})))
 }
 

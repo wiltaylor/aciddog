@@ -764,9 +764,7 @@ pub async fn def_save_handler(
             crate::workspace_store::upsert_test(ws, def, prev_name.as_deref())
         })
         .await?;
-    state
-        .sessions
-        .publish_workspace_defs(&req.workspace_id, &stored, "tests_changed");
+    crate::routes::apply_save_effects::<TestDef>(&state, &req.workspace_id, &stored);
     Ok(Json(json!({ "tests": stored.tests })))
 }
 
@@ -792,9 +790,7 @@ pub async fn def_delete_handler(
             crate::workspace_store::delete_test(ws, &name)
         })
         .await?;
-    state
-        .sessions
-        .publish_workspace_defs(&req.workspace_id, &stored, "tests_changed");
+    crate::routes::apply_save_effects::<TestDef>(&state, &req.workspace_id, &stored);
     Ok(Json(json!({ "tests": stored.tests })))
 }
 

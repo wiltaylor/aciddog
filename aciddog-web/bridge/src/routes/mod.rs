@@ -42,7 +42,9 @@ pub struct AppState {
     pub sessions: Arc<Sessions>,
     pub pkg_lock: pkg::PkgLock,
     pub subman_lock: subman::SubmanLock,
-    /// Per-repo git mutation locks + the workspace.wcl rewrite lock.
+    /// Per-repo git mutation locks. The workspace.wcl rewrite lock that used
+    /// to live beside them is `workspace_store::mutate`'s now (#39), per root
+    /// and held by every writer rather than by three handlers.
     pub git_locks: crate::gitrepo::GitLocks,
     /// Whether the aciddog-task daemon connection is currently up.
     pub taskd_available: tokio::sync::watch::Receiver<bool>,
@@ -71,22 +73,25 @@ pub struct AppState {
 /// Six modules held a copy of it — `routes::agents` twice over, `cron`,
 /// `testrunner`, `gitrepo` and `pkg_sync` — and each copy was: resolve the
 /// workspace root, `spawn_blocking` the store call, map the join failure to a
-/// 500 and the store failure to a 400, then re-read the whole file to answer
-/// with the resulting list.
+/// 500 and the store failure to a 400, re-read the file for the response, then
+/// choose (or forget) a snapshot refresh and a supervisor notify. The copying
+/// is what let the last of those drift; see [`apply_save_effects`].
 ///
 /// `edit` runs on the blocking pool with the workspace already parsed and the
 /// file locked, so a save costs **one** parse: the returned
-/// [`crate::workspace_store::StoredWorkspace`] is what the handler answers with
-/// and what `Sessions::publish_workspace_defs` puts on the snapshot.
+/// [`crate::workspace_store::StoredWorkspace`] is what the handler answers
+/// with and what
+/// [`apply_save_effects`] publishes.
 ///
 /// `what` is the operator-facing verb phrase both error arms are prefixed with
 /// — "save cron", "delete repo" — kept as a parameter because it is the one
-/// thing in here that is genuinely the handler's.
+/// thing in here that is genuinely the *handler's* and not the kind's.
 ///
-/// **What a save has to wake is deliberately still the handler's choice
-/// here**, and it should not be: `script` notifies the supervisor and does not
-/// refresh the snapshot, `cron` and `test` refresh and do not notify, and
-/// nothing says which is right for a kind. That is the next commit.
+/// **The effects are deliberately not applied here.** They are a separate
+/// call because one handler needs work between the write and them:
+/// `agent_def_save` revokes the capabilities the save narrowed *before*
+/// notifying, or the supervisor can spawn a pinned instance whose brand-new
+/// token the revocation then takes away.
 pub(crate) async fn save_defs<T>(
     state: &AppState,
     workspace_id: &str,
@@ -107,6 +112,29 @@ where
         .await
         .map_err(|e| ApiError::internal(format!("{what}: {e}")))?
         .map_err(|e| ApiError::bad_request(format!("{what}: {e:#}")))
+}
+
+/// Wake whatever the saved kind is read by — and nothing else, and never by
+/// the handler's choice.
+///
+/// The kind answers both halves through `BlockKind::EFFECTS`; the handler
+/// supplies only which kind it saved, as a turbofish. Read [`Effects`] for
+/// what the two consumers are and which kinds each has.
+///
+/// [`Effects`]: crate::workspace_store::blockkind::Effects
+pub(crate) fn apply_save_effects<K: crate::workspace_store::blockkind::BlockKind>(
+    state: &AppState,
+    workspace_id: &str,
+    stored: &crate::workspace_store::StoredWorkspace,
+) {
+    if let Some(reason) = K::EFFECTS.snapshot {
+        state
+            .sessions
+            .publish_workspace_defs(workspace_id, stored, reason);
+    }
+    if K::EFFECTS.supervisor {
+        state.agent_supervisor_notify.notify_one();
+    }
 }
 
 #[derive(Default)]
@@ -889,15 +917,29 @@ pub(crate) mod testkit {
 
 /// The definition-save shape, through the real router (#39).
 ///
-/// These are cost assertions, not store assertions: their subject is what a
-/// *handler* does around the one store call, which is where three of a save's
-/// four parses lived and what `workspace_store`'s own suite cannot see.
+/// These are cost and effect assertions, not store assertions: their subject
+/// is what a *handler* does around the one store call, which is exactly where
+/// the six copies drifted and exactly what `workspace_store`'s own suite
+/// cannot see.
 #[cfg(test)]
 mod tests {
     use axum::http::StatusCode;
     use serde_json::json;
 
     use super::testkit::{harness, Harness};
+
+    /// Did the supervisor get woken? `Notify::notify_one` stores a permit when
+    /// nobody is waiting, and a `notified()` created afterwards consumes it —
+    /// so a short timeout is a truthful "was one stored", and the positive
+    /// case costs no wall-clock time.
+    async fn notified(h: &Harness) -> bool {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            h.state.agent_supervisor_notify.notified(),
+        )
+        .await
+        .is_ok()
+    }
 
     fn root(h: &Harness) -> std::path::PathBuf {
         h.state.sessions.workspace_root(&h.workspaces[0]).unwrap()
@@ -958,9 +1000,65 @@ mod tests {
         }
     }
 
-    /// The snapshot republish still happens, and still off the one parse —
-    /// `publish_workspace_defs` takes the workspace the save wrote instead of
-    /// re-reading the file for it.
+    /// **The kind decides the notify, not the handler** (#39).
+    ///
+    /// The drift this pins was real and invisible: `script` notified and did
+    /// not refresh, `cron` and `test` refreshed and did not notify, and
+    /// nothing in any of the three said which was correct for its kind. Each
+    /// row below is now `BlockKind::EFFECTS`, so changing a kind's answer
+    /// reddens this as well as the store's table.
+    #[tokio::test]
+    async fn the_kind_decides_whether_a_save_notifies_the_supervisor() {
+        let h = harness();
+        let workspace = h.workspaces[0].clone();
+        for (label, uri, body, expect_notify) in [
+            (
+                // Read live off disk by `reconcile_agents` (mailbox scripts).
+                "script",
+                "/api/workspace/script_def/save",
+                json!({"workspace_id": workspace, "name": "report",
+                       "command": "just report"}),
+                true,
+            ),
+            (
+                "agent",
+                "/api/workspace/agent_def/save",
+                json!({"workspace_id": workspace, "name": "bot", "harness": "claude"}),
+                true,
+            ),
+            (
+                // The scheduler re-reads on its own minute tick; the
+                // supervisor has never looked at a cron block.
+                "cron",
+                "/api/workspace/cron_def/save",
+                json!({"workspace_id": workspace, "name": "nightly",
+                       "schedule": "0 9 * * *", "script": "report"}),
+                false,
+            ),
+            (
+                "test",
+                "/api/workspace/test_def/save",
+                json!({"workspace_id": workspace, "name": "e2e", "command": "just e2e"}),
+                false,
+            ),
+        ] {
+            // Drain any permit an earlier row left, so each is judged on its
+            // own save.
+            let _ = notified(&h).await;
+            let (status, response) = h.user_post(uri, body).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {response}");
+            assert_eq!(
+                notified(&h).await,
+                expect_notify,
+                "{label} save: supervisor notify"
+            );
+        }
+    }
+
+    /// …and the snapshot half, the other axis of the same answer. A kind with
+    /// a list on `Workspace` republishes it; the browser reads that list off
+    /// `/api/state` and would otherwise show the pre-save workspace until
+    /// something unrelated emitted `state_changed`.
     #[tokio::test]
     async fn a_save_republishes_the_snapshot_lists_the_kind_carries() {
         let h = harness();

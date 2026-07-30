@@ -326,9 +326,7 @@ pub async fn package_add_handler(
             workspace_store::upsert_package(ws, decl)
         })
         .await?;
-    state
-        .sessions
-        .publish_workspace_defs(&req.workspace_id, &stored, "packages_changed");
+    crate::routes::apply_save_effects::<PackageDecl>(&state, &req.workspace_id, &stored);
     let output = converge(&state, &req.workspace_id, &root, &stored).await?;
     Ok(Json(json!({ "output": output })))
 }
@@ -354,9 +352,7 @@ pub async fn package_remove_handler(
             workspace_store::delete_package(ws, &name)
         })
         .await?;
-    state
-        .sessions
-        .publish_workspace_defs(&req.workspace_id, &stored, "packages_changed");
+    crate::routes::apply_save_effects::<PackageDecl>(&state, &req.workspace_id, &stored);
     let output = converge(&state, &req.workspace_id, &root, &stored).await?;
     Ok(Json(json!({ "output": output })))
 }

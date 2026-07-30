@@ -819,11 +819,11 @@ pub async fn add_handler(
         })
         .await?
     };
-    // The snapshot republish is deliberately deferred to the end of the
-    // handler: the block is written but the checkout does not exist yet, and a
-    // failed clone below rolls the block back. Publishing a repo the sidebar
-    // would offer and `workspace_git_env` would name, only to withdraw it a
-    // second later, is worse than publishing once, when it is real.
+    // The effects are deliberately deferred to the end of the handler rather
+    // than applied here: the block is written but the checkout does not exist
+    // yet, and a failed clone below rolls the block back. Publishing a repo the
+    // sidebar would offer and `workspace_git_env` would name, only to withdraw
+    // it a second later, is worse than publishing once, when it is real.
 
     let dir = root.join(&name);
     let _repo = state.git_locks.repo(&dir);
@@ -861,9 +861,7 @@ pub async fn add_handler(
     if let Err(e) = ensure_tree_excluded(&dir).await {
         tracing::warn!(repo = %name, "failed to write .tree exclude: {e:?}");
     }
-    state
-        .sessions
-        .publish_workspace_defs(&req.workspace_id, &stored, "repos_changed");
+    crate::routes::apply_save_effects::<RepoDef>(&state, &req.workspace_id, &stored);
     Ok(Json(json!({
         "repo": { "name": name, "url": url, "credential": credential, "cloned": true }
     })))
@@ -927,9 +925,7 @@ pub async fn remove_handler(
             .map_err(|e| ApiError::internal(format!("delete repo files: {e}")))?
             .map_err(|e| ApiError::internal(format!("delete repo files: {e}")))?;
     }
-    state
-        .sessions
-        .publish_workspace_defs(&req.workspace_id, &stored, "repos_changed");
+    crate::routes::apply_save_effects::<RepoDef>(&state, &req.workspace_id, &stored);
     let repositories: Vec<String> = stored.repos.iter().map(|r| r.name.clone()).collect();
     let _ = crate::taskman::call(
         &state.cfg.taskd_sock,
