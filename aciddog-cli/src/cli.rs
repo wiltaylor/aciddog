@@ -1171,6 +1171,7 @@ pub enum WorktreeCmd {
     /// Reap ticket worktrees whose ticket is gone, their branch merged and
     /// their tree clean; report the rest as board cards
     Sweep {
+        /// Repo whose .tree/ is reconciled against the live task list
         #[arg(long)]
         repo: String,
         #[command(flatten)]
