@@ -1005,9 +1005,11 @@ mod tests {
              {tail}\n",
             dump = dump.display(),
         );
-        std::fs::write(path, script).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Written from a child, not from this process: git execs this, and a
+        // write handle open here for microseconds is copied into every child
+        // another test thread spawns in that window, which is what makes the
+        // exec fail ETXTBSY (#22).
+        crate::config::testing::write_executable(path, &script);
         vec![("GIT_SSH_COMMAND".to_string(), path.display().to_string())]
     }
 

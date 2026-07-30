@@ -1998,7 +1998,6 @@ pub(crate) async fn resolve_ticket_dir(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
@@ -2596,12 +2595,13 @@ mod tests {
         // A stand-in for `ssh` that refuses the way a wrong key does. No
         // network: git never resolves the host, it only runs this.
         let ssh = temp.path().join("deny.sh");
-        std::fs::write(
+        // Written from a child (#22): git execs this, and a write handle open
+        // in this process is shared into every child another test thread
+        // spawns meanwhile, which is what makes the exec fail ETXTBSY.
+        crate::config::testing::write_executable(
             &ssh,
             "#!/bin/sh\necho 'git@github.com: Permission denied (publickey).' >&2\nexit 255\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let vars = vec![("GIT_SSH_COMMAND".to_string(), ssh.display().to_string())];
 
         let denied: GitError = Git::at(temp.path())
