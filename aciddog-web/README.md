@@ -443,9 +443,10 @@ just fmt          # prettier + rustfmt, in place
 CI (GitHub Actions) runs the same set on every push/PR.
 
 `check` starts with `just forge-check`, which fails when `../../forge` is not
-at the revision in `.forge-rev` — the same SHA CI builds against. That skew
-would otherwise surface as type errors in *this* repo's files with no hint that
-the real cause is another repo. To resolve it, either build against the pin:
+at the revision in `.forge-rev` — the same SHA CI builds against — or when that
+checkout is not guarded (below). That skew would otherwise surface as type
+errors in *this* repo's files with no hint that the real cause is another repo.
+To resolve it, either build against the pin:
 
 ```sh
 just forge-sync   # move ../../forge onto the pin (shared by every worktree),
@@ -478,6 +479,31 @@ silently floats on `forge@main` again. The audit fails the build when any step
 checking `wiltaylor/forge` out lacks `ref: ${{ needs.forge-rev.outputs.rev }}`
 or sits in a job without `needs: forge-rev`. It runs in CI too, so it lands
 before the merge rather than after.
+
+### Nothing may commit into `../../forge`
+
+That sibling checkout is **shared**: in the worktree pool every worktree builds
+against the same `.tree/forge`. A commit made in it moves the checkout off the
+pin, so `just check` goes red for everyone until someone syncs it back — which
+is exactly what happened on 2026-07-29 (t-0a78c9e3f24a), for a commit whose
+patch was already published.
+
+```sh
+just forge-guard-install     # install the guard (idempotent; `just forge-sync` does it too)
+just forge-guard-check       # fail if it is missing, modified or bypassed
+```
+
+It is a `reference-transaction` hook in that clone, and the rule is one line:
+the checkout may only point `HEAD` or a local branch at a commit a remote has
+served. `git commit` (including `--no-verify` and `--amend`), `cherry-pick`,
+`revert`, `merge` and `am` are refused; `fetch`, checking out a published commit,
+`stash` and ref deletion are not. To get a forge change into aciddog, commit it
+in **your own** forge clone, push it, then `just forge-bump <sha>` and
+`just forge-sync` here.
+
+It is a guardrail, not a lock — the hook is per-clone local state and can be
+removed — so `just forge-check` verifies it on every run and says how to repair
+it.
 
 ### The Rust toolchain pin (`.rust-rev`)
 

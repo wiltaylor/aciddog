@@ -12,7 +12,17 @@
 #   forge-rev.sh check             fail if the sibling checkout is not at the pin
 #   forge-rev.sh sync              move the sibling checkout onto the pin
 #   forge-rev.sh bump [rev]        repoint .forge-rev at a PUBLISHED forge commit
+#   forge-rev.sh guard install     install/repair the commit guard in the sibling
+#   forge-rev.sh guard check       fail if that guard is missing or modified
 #   forge-rev.sh audit-workflows   fail if any workflow checks forge out unpinned
+#
+# The guard is `forge-guard-hook.sh` next door, installed as the sibling's
+# `reference-transaction` hook: it refuses to let that shared checkout point
+# HEAD or a local branch at an unpublished commit. `check` verifies it, `sync`
+# installs it, and `sync` also records a durable voucher for every revision it
+# has proved published, which is what the hook matches against. Read the header
+# of that file for the reasoning and for what the guard deliberately does NOT
+# cover.
 #
 # Test hooks, unset in normal use: ACIDDOG_FORGE_REV_FILE overrides the
 # .forge-rev path, ACIDDOG_FORGE_DIR overrides the sibling checkout,
@@ -36,6 +46,19 @@ FORGE_REMOTE=${ACIDDOG_FORGE_REMOTE:-https://github.com/wiltaylor/forge.git}
 
 WORKFLOW_DIR=$repo_root/.github/workflows
 
+# The versioned guard and the hook slot it is installed into. Installed BY COPY
+# rather than by pointing `core.hooksPath` at `scripts/`: a hooksPath aimed at a
+# directory that has gone away makes git run NO hooks at all, silently, and
+# `.tree/<ticket>` worktrees are deleted the moment their ticket completes —
+# the guard would fail open with nothing to say so. A copy can go stale
+# instead, which `guard check` reports.
+GUARD_HOOK_SRC=$script_dir/forge-guard-hook.sh
+GUARD_HOOK_NAME=reference-transaction
+
+# Where a revision proved published is recorded, so the guard still admits it
+# after FETCH_HEAD has been overwritten. See `vouch_rev`.
+VOUCHED_REF=refs/forge-guard/pinned
+
 say() { printf 'forge-rev: %s\n' "$*"; }
 note() { printf '%s\n' "$*"; }
 die() {
@@ -55,6 +78,198 @@ require_forge_dir() {
 	forge_git rev-parse --git-dir >/dev/null 2>&1 || die \
 		"$FORGE_DIR is not a git checkout" \
 		"  The pinned revision can only be enforced against a real clone."
+}
+
+# --- the commit guard ------------------------------------------------------
+# Nothing but this hook stops an agent committing into the sibling checkout, and
+# doing so strands every worktree on the machine off the pin — that is how
+# 37229df happened (t-0a78c9e3f24a). The hook is per-clone, unversioned local
+# state, so it has to be installable in one command, idempotent, and CHECKED,
+# never assumed: a clone made tomorrow has none.
+
+# The hook's slot in the sibling's own git directory. `--git-common-dir` so a
+# forge checkout that is itself a git worktree gets the directory git actually
+# reads hooks from, not the per-worktree one it ignores.
+guard_hook_path() {
+	local dir
+	dir=$(forge_git rev-parse --path-format=absolute --git-common-dir 2>/dev/null ||
+		forge_git rev-parse --absolute-git-dir)
+	printf '%s/hooks/%s\n' "$dir" "$GUARD_HOOK_NAME"
+}
+
+# One word for what is wrong with the installed guard, so the caller owns the
+# words the user reads: ok | missing | stale | not-executable | hooks-path.
+guard_state() {
+	local hooks_path installed
+	# Checked first because it silently defeats everything below: with
+	# core.hooksPath set, `.git/hooks/` is not where git looks, and if the
+	# directory it points at is absent git runs no hooks AT ALL without a word.
+	hooks_path=$(forge_git config --get core.hooksPath 2>/dev/null || true)
+	if [ -n "$hooks_path" ]; then
+		printf 'hooks-path\n'
+		return 0
+	fi
+	installed=$(guard_hook_path)
+	if [ ! -f "$installed" ]; then
+		printf 'missing\n'
+	elif ! cmp -s "$GUARD_HOOK_SRC" "$installed"; then
+		printf 'stale\n'
+	elif [ ! -x "$installed" ]; then
+		printf 'not-executable\n'
+	else
+		printf 'ok\n'
+	fi
+}
+
+# The lines `check` prints about a guard that is not ok. Kept next to the states
+# it describes rather than inline, because `check` reports it alongside pin
+# drift and either can be the only problem.
+guard_problem_lines() {
+	local state=$1 installed
+	installed=$(guard_hook_path)
+	case $state in
+	hooks-path)
+		note "  the forge checkout sets core.hooksPath, so the guard would not run"
+		note "    $FORGE_DIR — core.hooksPath = $(forge_git config --get core.hooksPath)"
+		note "  git reads hooks from there and NOT from .git/hooks, and if that path"
+		note "  is missing it runs no hooks at all without saying so. Unset it"
+		note "  (git -C $FORGE_DIR config --unset core.hooksPath) and re-run"
+		note "  \`just forge-guard-install\`, or install the guard into that"
+		note "  directory by hand."
+		;;
+	missing)
+		note "  the commit guard is not installed in the forge checkout"
+		note "    expected: $installed"
+		note "  Without it nothing stops a commit landing in that shared checkout,"
+		note "  which knocks every aciddog worktree off the pin (t-0a78c9e3f24a)."
+		note "  Install it:  just forge-guard-install"
+		;;
+	stale)
+		note "  the installed commit guard does not match the versioned source"
+		note "    installed: $installed"
+		note "    source:    $GUARD_HOOK_SRC"
+		note "  A hand-edited or outdated copy is not the guard this tree ships, so"
+		note "  it is reported rather than trusted. Diff them if you meant it, then:"
+		note "    just forge-guard-install"
+		;;
+	not-executable)
+		note "  the installed commit guard is not executable, so git skips it"
+		note "    $installed"
+		note "  Repair it:  just forge-guard-install"
+		;;
+	esac
+}
+
+guard_install() {
+	require_forge_dir
+	[ -f "$GUARD_HOOK_SRC" ] || die \
+		"the versioned guard is missing at $GUARD_HOOK_SRC" \
+		"  That file IS the guard; without it there is nothing to install."
+
+	local state installed
+	state=$(guard_state)
+	installed=$(guard_hook_path)
+
+	if [ "$state" = hooks-path ]; then
+		die "cannot install the guard while core.hooksPath is set" \
+			"  $FORGE_DIR — core.hooksPath = $(forge_git config --get core.hooksPath)" \
+			"  git would read hooks from there, not from .git/hooks, so a copy" \
+			"  installed here would never run — and a hooksPath pointing at a" \
+			"  directory that no longer exists disables hooks entirely, in" \
+			"  silence. Refusing to install something that only looks installed." \
+			"" \
+			"  Unset it and re-run:" \
+			"    git -C $FORGE_DIR config --unset core.hooksPath"
+	fi
+	if [ "$state" = ok ]; then
+		say "guard already installed in $FORGE_DIR"
+		note "  $installed"
+		return 0
+	fi
+
+	mkdir -p -- "$(dirname -- "$installed")"
+	# Copied to a temporary name and moved into place so a concurrent git
+	# operation in this shared checkout never reads a half-written hook.
+	local staged=$installed.forge-guard.$$
+	cp -- "$GUARD_HOOK_SRC" "$staged"
+	chmod 0755 -- "$staged"
+	mv -- "$staged" "$installed"
+
+	case $state in
+	missing) say "guard installed in $FORGE_DIR" ;;
+	*) say "guard repaired in $FORGE_DIR (was: $state)" ;;
+	esac
+	note "  $installed"
+	note "  It refuses to point HEAD or a local branch in that checkout at a"
+	note "  commit no remote has served, so a stray commit cannot strand the"
+	note "  worktree pool off the .forge-rev pin. Fetch, checkout of a published"
+	note "  commit and ref deletion all still work."
+	note "  A guardrail, not a lock: the hook can be removed and"
+	note "  refs/forge-guard/* written by anyone who means to. \`just forge-check\`"
+	note "  is what notices."
+}
+
+cmd_guard() {
+	case ${1-} in
+	install) guard_install ;;
+	check)
+		require_forge_dir
+		local state
+		state=$(guard_state)
+		if [ "$state" = ok ]; then
+			say "ok — the commit guard is installed and current in $FORGE_DIR"
+			return 0
+		fi
+		printf 'forge-rev: the forge checkout is not guarded\n' >&2
+		guard_problem_lines "$state" >&2
+		exit 1
+		;;
+	*) usage ;;
+	esac
+}
+
+# Whether this checkout already carries durable evidence that $1 is published —
+# a remote-tracking ref or one of the guard's own vouchers. Deliberately the
+# same predicate the hook applies, minus the ephemeral FETCH_HEAD: a revision
+# this says yes to is one the hook admits, today and after the next fetch.
+rev_is_vouched() {
+	local rev=$1 sha
+	while IFS= read -r sha; do
+		[ "$sha" = "$rev" ] || continue
+		return 0
+	done < <(forge_git for-each-ref --format='%(objectname)' refs/remotes refs/forge-guard 2>/dev/null)
+	return 1
+}
+
+# The offline fallback: a commit reachable from a remote-tracking branch was
+# published, whatever its own SHA is named by. Safe on the shallow clones this
+# workspace actually has even though `branch --contains` is not, because a graft
+# boundary can only make ancestry answer NO for a commit that really is an
+# ancestor — never yes for one that is not. So it can cost a needless network
+# round trip, never a bogus voucher.
+rev_reachable_from_remote_branch() {
+	local rev=$1 ref
+	while IFS= read -r ref; do
+		[ -n "$ref" ] || continue
+		if forge_git merge-base --is-ancestor "$rev" "$ref" 2>/dev/null; then
+			return 0
+		fi
+	done < <(forge_git for-each-ref --format='%(refname)' refs/remotes 2>/dev/null)
+	return 1
+}
+
+# Record that $rev is published, durably. The guard needs evidence and the
+# obvious sources do not survive: `fetch_rev` proves publication by fetching the
+# pin BY OBJECT ID, which updates no remote-tracking ref and writes only
+# FETCH_HEAD — and the next fetch of anything overwrites that, while `fetch_rev`
+# skips re-fetching an object it already has. Both failure modes were measured
+# on this very design; a ref of our own is what fixes them.
+#
+# Nothing to record if the object is not here yet — the caller fetches first,
+# and vouching a missing object would just fail.
+vouch_rev() {
+	forge_git cat-file -e "$1^{commit}" 2>/dev/null || return 0
+	forge_git update-ref "$VOUCHED_REF" "$1"
 }
 
 # The pinned SHA, ignoring the file's comment header.
@@ -110,18 +325,46 @@ remote_has_rev() {
 # it. `origin` first because it is the cheap, usually-right answer; the
 # canonical remote after it, so a fork-based sibling can still reach a pin only
 # upstream carries.
+# Every path out of here that succeeds leaves a durable voucher behind, because
+# the guard will not let HEAD move onto a revision it cannot see is published.
 fetch_rev() {
 	local rev=$1
 	if forge_git cat-file -e "$rev^{commit}" 2>/dev/null; then
+		# Having the object is NOT proof it is published — a commit made in this
+		# checkout is here too, and that is precisely the case the guard exists
+		# to refuse. Cheap evidence first, then ancestry (offline), then the
+		# remote.
+		rev_is_vouched "$rev" && return 0
+		if rev_reachable_from_remote_branch "$rev"; then
+			vouch_rev "$rev"
+			return 0
+		fi
+		remote_has_rev "$rev" || die \
+			"$FORGE_DIR has $rev, but nothing here shows it was ever published" \
+			"  No remote-tracking ref names it, it is not reachable from one, and" \
+			"  $FORGE_REMOTE did not answer for it just now — so either you are" \
+			"  offline or the pin names a commit that only exists on this disk." \
+			"  Moving the shared checkout onto it would strand every worktree on" \
+			"  an unpublishable forge tree, so this stops here." \
+			"" \
+			"  If it really is published and you are simply offline:" \
+			"    git -C $FORGE_DIR update-ref $VOUCHED_REF $rev" \
+			"  If it is not, re-pin with: just forge-bump"
+		vouch_rev "$rev"
 		return 0
 	fi
 	say "fetching $rev from $(forge_git remote get-url origin 2>/dev/null || echo origin)"
-	forge_git fetch --quiet --depth=1 origin "$rev" >/dev/null 2>&1 && return 0
+	# A successful fetch IS the publication proof, so vouch on the way out.
+	if forge_git fetch --quiet --depth=1 origin "$rev" >/dev/null 2>&1; then
+		vouch_rev "$rev"
+		return 0
+	fi
 	say "origin cannot serve it — trying $FORGE_REMOTE"
 	forge_git fetch --quiet --depth=1 "$FORGE_REMOTE" "$rev" >/dev/null 2>&1 || die \
 		"$FORGE_DIR does not have $rev and the remote would not serve it" \
 		"  The pin names a commit that is not published to wiltaylor/forge." \
 		"  Push it, or re-pin with: just forge-bump"
+	vouch_rev "$rev"
 }
 
 # Resolve what the operator asked for to a full SHA: a literal SHA is taken
@@ -165,27 +408,118 @@ rebuild_hint() {
 
 cmd_read() { pinned_rev; }
 
+# What KIND of drift this is, not just that there is some. `forge-check`'s two
+# bare SHAs read as "you are behind, fast-forward" and that is often untrue: in
+# the incident behind the guard the checkout had DIVERGED onto an unpushed
+# commit, where fast-forwarding is not the fix and bumping the pin is not even
+# legal. The shape decides which move is available, so print the shape.
+drift_report() {
+	local rev=$1 head=$2 published=yes track branch dirty
+	rev_is_vouched "$head" || rev_reachable_from_remote_branch "$head" || published=no
+
+	note "  pinned  ($REV_FILE): $rev"
+	note "  checked out ($FORGE_DIR): $head"
+	local subject
+	subject=$(forge_git log -1 --format='%h %an, %ar — %s' "$head" 2>/dev/null || true)
+	[ -z "$subject" ] || note "    $subject"
+	note ""
+	if [ "$published" = yes ]; then
+		note "  SHAPE: the checkout is on a PUBLISHED commit, just not the pinned"
+		note "  one — the ordinary case. Either move is legal:"
+		note "    build against the pin:   just forge-sync"
+		note "    or move the pin forward: just forge-bump   (then commit .forge-rev)"
+	else
+		note "  SHAPE: nothing here shows that commit was ever published — no"
+		note "  remote-tracking ref names it and none can reach it. It looks like a"
+		note "  commit made INSIDE this shared checkout, which is exactly the"
+		note "  accident the guard (below) exists to stop, and it strands every"
+		note "  aciddog worktree on this machine, not just yours."
+		note "    \`just forge-bump\` CANNOT take it: the pin only accepts a commit"
+		note "    wiltaylor/forge can serve, or CI could not check it out."
+		note "    So the move is:  just forge-sync"
+		note "    The commit is not lost — it stays in $FORGE_DIR's reflog. If it is"
+		note "    work worth keeping, push it from your own forge clone first."
+	fi
+	# Local branches that carry unpushed commits, which is the state 37229df
+	# left behind on `main` in both clones and what turned one commit into a
+	# lasting mess. `%(upstream:track)` rather than `rev-list`: it is what git
+	# itself reports and it works on a shallow clone.
+	local ahead=0
+	while IFS=$'\t' read -r branch track; do
+		case $track in
+		*ahead*)
+			[ "$ahead" -ne 0 ] || note ""
+			ahead=$((ahead + 1))
+			note "  ALSO: local branch $branch is $track its upstream — unpushed commits"
+			;;
+		esac
+	done < <(forge_git for-each-ref --format='%(refname:short)%09%(upstream:track)' refs/heads 2>/dev/null)
+	[ "$ahead" -eq 0 ] || note "  Clean that up with: git -C $FORGE_DIR branch -f <branch> <its upstream>"
+
+	dirty=$(forge_git status --porcelain 2>/dev/null | head -5 || true)
+	if [ -n "$dirty" ]; then
+		note ""
+		note "  ALSO: the working tree there is dirty, so the checkout may refuse to"
+		note "  move at all:"
+		printf '%s\n' "$dirty" | sed 's/^/    /'
+	fi
+}
+
 cmd_check() {
-	local rev head
+	local rev head state problems=0
 	rev=$(pinned_rev)
 	require_forge_dir
 	head=$(forge_git rev-parse HEAD)
-	if [ "$head" = "$rev" ]; then
-		say "ok — $FORGE_DIR is at the pinned $rev"
+	state=$(guard_state)
+
+	[ "$head" = "$rev" ] || problems=$((problems + 1))
+	[ "$state" = ok ] || problems=$((problems + 1))
+
+	if [ "$problems" -eq 0 ]; then
+		say "ok — $FORGE_DIR is at the pinned $rev, and guarded"
 		return 0
 	fi
-	die "the forge checkout is not at the pinned revision" \
-		"  pinned  ($REV_FILE): $rev" \
-		"  checked out ($FORGE_DIR): $head" \
-		"" \
-		"  Build against the pin:      just forge-sync" \
-		"  Or move the pin forward:    just forge-bump   (then commit .forge-rev)"
+
+	# Both halves are reported in one run: they have the same cause often enough
+	# (an unguarded clone is how the drift got in) that fixing one and
+	# rediscovering the other is a wasted round trip.
+	{
+		if [ "$head" != "$rev" ]; then
+			printf 'forge-rev: the forge checkout is not at the pinned revision\n'
+			drift_report "$rev" "$head"
+		fi
+		if [ "$state" != ok ]; then
+			[ "$head" = "$rev" ] || printf '\n'
+			printf 'forge-rev: the forge checkout is not guarded\n'
+			guard_problem_lines "$state"
+		fi
+	} >&2
+	exit 1
 }
 
 cmd_sync() {
 	local rev head
 	rev=$(pinned_rev)
 	require_forge_dir
+	# Sync is the one command that already reaches into this checkout to change
+	# it, and it is what every "forge is off the pin" message sends people to —
+	# so it is where the guard heals itself into a clone that has none. It runs
+	# before the early return below on purpose: a checkout already at the pin
+	# still needs guarding, and that is the state a fresh clone is in.
+	local guard
+	guard=$(guard_state)
+	case $guard in
+	ok) ;;
+	hooks-path)
+		# Loud, but not fatal: moving the checkout onto the pin is still the
+		# thing the caller asked for, and `check` is where an unguarded clone
+		# gets stopped. Dying here would also take `aciddog update` with it —
+		# selfupdate/binaries.rs runs `just forge-sync` mid hot-swap.
+		say "WARNING: the commit guard cannot be installed here"
+		guard_problem_lines "$guard"
+		;;
+	*) guard_install ;;
+	esac
 	head=$(forge_git rev-parse HEAD)
 	if [ "$head" = "$rev" ]; then
 		say "$FORGE_DIR is already at the pinned $rev"
@@ -227,6 +561,10 @@ cmd_bump() {
 		say "already pinned at $rev"
 		return 0
 	fi
+	# `remote_has_rev` just proved this one published, so bank it while the proof
+	# is fresh: the documented next step is `just forge-sync`, and the voucher is
+	# what lets the guard admit the pin when the object is already local.
+	vouch_rev "$rev"
 	write_rev_file "$rev"
 	say "pinned forge at $rev"
 	[ -z "$old" ] || note "  was $old"
@@ -496,17 +834,19 @@ cmd_audit_workflows() {
 
 usage() {
 	cat >&2 <<'EOF'
-usage: forge-rev.sh <read|check|sync|bump [rev]|audit-workflows [dir]>
+usage: forge-rev.sh <read|check|sync|bump [rev]|guard <install|check>|audit-workflows [dir]>
 
   read                    print the SHA pinned in .forge-rev
-  check                   fail if the sibling forge checkout is not at the pin
-  sync                    move the sibling forge checkout onto the pin
+  check                   fail if the sibling forge checkout is off the pin or unguarded
+  sync                    move the sibling forge checkout onto the pin (installs the guard)
   bump [rev]              repoint .forge-rev at a published forge commit (default: main)
+  guard install           install or repair the commit guard in the sibling checkout
+  guard check             fail if that guard is missing, modified or bypassed
   audit-workflows [dir]   fail if any workflow checks forge out without the pin
                           (default: .github/workflows)
 
 Normally reached as `just forge-check` / `just forge-sync` / `just forge-bump` /
-`just forge-pin-audit`.
+`just forge-guard-install` / `just forge-guard-check` / `just forge-pin-audit`.
 EOF
 	exit 2
 }
@@ -518,6 +858,10 @@ sync) cmd_sync ;;
 bump)
 	shift
 	cmd_bump "$@"
+	;;
+guard)
+	shift
+	cmd_guard "$@"
 	;;
 audit-workflows)
 	shift

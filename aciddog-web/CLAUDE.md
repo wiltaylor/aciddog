@@ -723,15 +723,20 @@ single source of truth: the CI and Docker workflows check `wiltaylor/forge` out
 at exactly that SHA instead of floating on its `main`, and because the file is
 versioned, an old aciddog commit still names the forge tree that built it.
 
-- `just forge-check` — fails if the sibling checkout is off the pin. It is the
-  **first** step of `just check`, so the skew shows up here with the fix in the
-  message rather than as `tsc` errors in an aciddog file (which is how
-  t-8ed44f614cbb wasted a long triage).
+- `just forge-check` — fails if the sibling checkout is off the pin **or
+  unguarded** (see below). It is the **first** step of `just check`, so the skew
+  shows up here with the fix in the message rather than as `tsc` errors in an
+  aciddog file (which is how t-8ed44f614cbb wasted a long triage). It reports
+  the *shape* of the drift, not two bare SHAs: whether the checked-out commit
+  was ever published (an unpushed commit made *in* the shared checkout, where
+  `forge-bump` is not a legal move) or is simply not the pinned one, plus any
+  local branch ahead of its upstream and any dirt in the working tree.
 - `just forge-sync` — moves the sibling onto the pin, fetching it first (both
   real checkouts are shallow). **In the worktree pool every worktree shares one
   `.tree/forge`**, so this moves forge for everything running against it. forge
   gitignores `dist/`, so rebuild after: `pnpm install --filter "./packages/**"
-  && pnpm --filter "./packages/**" run build` in forge.
+  && pnpm --filter "./packages/**" run build` in forge. It also installs the
+  guard if the checkout has none, which is how a fresh clone gets one.
 - `just forge-bump [rev]` — repoint the pin (default `main`) and commit
   `.forge-rev`. It **refuses a commit that is not reachable from a branch on
   `wiltaylor/forge`**, which is what stops the "green locally, red on main"
@@ -747,9 +752,50 @@ versioned, an old aciddog commit still names the forge tree that built it.
   lands beside a branch that pinned the rest — which is exactly how five jobs
   once came out unpinned after a clean rebase (t-06828b0bd0b8).
 
+### The commit guard on the shared checkout
+
+`.forge-rev` says which forge tree to build; nothing used to stop an agent
+**committing into the checkout itself**. On 2026-07-29 one did — the commit
+(37229df) was a patch already published as 9f6bf79, so it added *nothing* — and
+because one checkout is shared by every worktree, `just check` went red for
+every agent on the machine and three tickets in a row burned time on it
+(t-0a78c9e3f24a).
+
+- `just forge-guard-install` — copies `scripts/forge-guard-hook.sh` into the
+  sibling's `.git/hooks/reference-transaction`. Idempotent, per clone, and there
+  are **two live clones** (`../forge` for the main tree, `.tree/forge` for the
+  pool) which drift independently. `just forge-sync` installs it too.
+- The invariant: that checkout may only point `HEAD` or a local branch at a
+  commit **a remote has served us**. So `git commit` (`--no-verify` and
+  `--amend` included), `cherry-pick`, `revert`, `merge` and `am` are all
+  refused, while `fetch`, checking out a published commit, `stash` and ref
+  *deletion* still work — the last of those is how a stale local branch gets
+  cleaned up with the guard live.
+- It is a `reference-transaction` hook, not `pre-commit`, because `pre-commit`
+  is leaky by design: `--no-verify` skips it and the sequencer (`cherry-pick`,
+  `revert`) never invokes it. Ref transactions have no such bypass.
+- `forge-rev.sh` records every revision it proves published as
+  `refs/forge-guard/pinned`, and the hook accepts that namespace. Without it the
+  guard would refuse `forge-sync` itself: the pin is fetched **by object id**,
+  which updates no remote-tracking ref and only writes the ephemeral
+  `FETCH_HEAD`.
+- `just forge-guard-check` (and `just forge-check`) fails when the hook is
+  missing, is not the versioned copy, is not executable, or when
+  `core.hooksPath` is set in that clone — a hooksPath aimed at a directory that
+  no longer exists makes git run **no hooks at all, silently**, which is also
+  why the guard is installed by copy rather than by pointing hooksPath at
+  `scripts/`.
+- **What it is not: a lock.** `refs/forge-guard/*` is writable and the hook can
+  be deleted; `.git/hooks` is unversioned per-clone state, so a clone made
+  tomorrow has none and drift still propagates between clones by fetch. It stops
+  the accident, and `forge-check` — versioned, and in every `just check` — is
+  what notices when it is gone.
+
 Never write a forge SHA anywhere else — the pin is only useful while it is the
-only copy. Implementation: `scripts/forge-rev.sh`, tested by
-`scripts/forge-rev.test.sh` (`just forge-rev-test`, no network). The audit is
+only copy. Implementation: `scripts/forge-rev.sh` and
+`scripts/forge-guard-hook.sh`, tested by `scripts/forge-rev.test.sh`
+(`just forge-rev-test`, no network — it drives real `git commit` /
+`cherry-pick` / `am` against throwaway clones). The audit is
 `bash`+`awk` because it has to run on a bare runner, so it refuses to report a
 workflow clean once it stops recognising its shape rather than passing it by
 default.

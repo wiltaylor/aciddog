@@ -39,6 +39,12 @@ main:
 # workflow checks forge out without taking its ref from the pin. Git cannot see
 # that class of mistake — a new job with an unpinned checkout rebases cleanly
 # past a branch that pinned everything else.
+#
+# `forge-guard-install` covers the other end: ONE forge checkout is shared by
+# every worktree on the machine, so a single commit made in it strands the whole
+# pool off the pin. The guard is a `reference-transaction` hook that refuses to
+# point that checkout at an unpublished commit; `forge-sync` installs it and
+# `forge-check` verifies it.
 
 forge_rev_sh := justfile_directory() / "scripts/forge-rev.sh"
 forge_rev_test_sh := justfile_directory() / "scripts/forge-rev.test.sh"
@@ -62,6 +68,16 @@ forge-sync:
 [group('forge')]
 forge-bump rev='main':
 	@{{ forge_rev_sh }} bump {{ rev }}
+
+# Install (or repair) the guard that keeps commits out of the shared forge checkout
+[group('forge')]
+forge-guard-install:
+	@{{ forge_rev_sh }} guard install
+
+# Fail if the shared forge checkout's commit guard is missing or modified
+[group('forge')]
+forge-guard-check:
+	@{{ forge_rev_sh }} guard check
 
 # Fail if any workflow checks forge out without the .forge-rev pin
 [group('forge')]
