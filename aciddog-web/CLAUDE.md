@@ -992,6 +992,27 @@ green, which is why it is a gate and not a code review item:
 Tested by `scripts/favicon-check.test.sh` (`just aciddog-web
 web-favicon-check-test`, throwaway fixtures, no network).
 
+### The `web` stage allowlist has to cover what `tsc` reads, not just what ships
+
+Failure mode 3 above is the *bundling* limb of that allowlist. There is a
+second, load-bearing limb: `pnpm build` is `tsc --noEmit && vite build`, and
+`tsconfig.json` is `allowJs` + `include: ["src"]`, so `tsc`'s root set is every
+file under `src/` — **tests included** — and it follows their relative imports
+*out* of `src/`. So the allowlist must copy everything `tsc` can reach from
+`src/`, not only what the SPA bundles. `COPY aciddog-web/scripts ./scripts` is
+there for exactly that reason: `src/css-cascade.test.tsx` imports
+`../scripts/loaded-sheets.mjs`, and without the copy the image build dies on
+TS2307 (plus a knock-on TS7006) having bundled nothing.
+
+**Nothing catches this before merge.** Every local gate and PR CI run against
+the whole tree, so they cannot see the gap; `.github/workflows/ci.yml`'s `web`
+job also runs typecheck and build as two separate steps and never invokes
+`pnpm run build`. The image build is the only place that conflates the two, and
+the only one that does so against a partial tree — and `docker-image.yml` runs
+only on push to `main`. Discovery is therefore always post-merge, with `latest`
+already unpublishable (this is `t-6436e27f00fc`). When a test file grows an
+import that leaves `src/`, add the `COPY` in the same commit.
+
 ## Extending the API surface
 
 Add a `Sessions` method (`bridge/src/sessions/mod.rs`) publishing

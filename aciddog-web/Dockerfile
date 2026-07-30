@@ -32,6 +32,12 @@ COPY aciddog-web/src ./src
 # answers /favicon.svg with index.html, so the request 200s and the tab stays
 # blank.
 COPY aciddog-web/public ./public
+# scripts/ ships nothing, but `pnpm build` runs `tsc --noEmit` first, and
+# tsconfig.json is allowJs + include:["src"] — so tsc follows
+# src/css-cascade.test.tsx's `../scripts/loaded-sheets.mjs` import straight out
+# of src/. Without this the image build fails TS2307 while every local gate and
+# PR CI, which have the whole tree, stay green.
+COPY aciddog-web/scripts ./scripts
 RUN pnpm build               # -> dist/ (embedded into the bridge below)
 
 # ---- build the Rust bridge (forge-server app) ----
