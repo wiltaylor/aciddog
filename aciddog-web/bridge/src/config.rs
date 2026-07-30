@@ -557,7 +557,6 @@ pub(crate) mod testing {
         /// hazard [`Siblings::install`] exists to close, so the two steps do
         /// not come apart.
         fn write_stub(&self, name: &str, answers: &[Answer]) -> FakeBin {
-            use std::os::unix::fs::PermissionsExt;
             let path = self.dir.join(name);
             let calls = self.dir.join(format!("{name}.calls"));
             let stdin = self.dir.join(format!("{name}.stdin"));
@@ -586,8 +585,7 @@ pub(crate) mod testing {
             script.push_str(&format!(
                 "  *)\n    echo \"{name}: unscripted call: $*\" >&2\n    exit 127;;\nesac\n"
             ));
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable(&path, &script);
             FakeBin { path, calls, stdin }
         }
 
@@ -660,6 +658,57 @@ pub(crate) mod testing {
     /// the quote and turn the rest of the fixture into script.
     fn sh_quote(value: &str) -> String {
         format!("'{}'", value.replace('\'', r"'\''"))
+    }
+
+    /// Write `script` to `path` and make it executable — **from a child
+    /// process, deliberately**. The obvious `fs::write` + `set_permissions`
+    /// version looks correct and is not, so use this for anything that will be
+    /// exec'd.
+    ///
+    /// On Linux `execve` refuses a file that is open for writing *anywhere on
+    /// the machine* (`ETXTBSY`, "Text file busy"), and a write handle in this
+    /// process leaks into every child another thread forks while it is open:
+    /// `fork`/`posix_spawn` copy the fd table but **share the file
+    /// description**, so our own `close` does not drop the kernel's write
+    /// count — the forked child holds it until its `exec` clears the
+    /// `O_CLOEXEC` fd. A test binary that spawns children out of ~500 tests
+    /// therefore has a window it cannot close from the writing side at all.
+    ///
+    /// That is the `Text file busy` flake #19's `fake_runner` showed, and
+    /// `Siblings::write_stub` had it too: 150 runs of the suite on this tree
+    /// failed 5 times — twice in `routes::agents`, three times in
+    /// `pkgdraft::publish`, where an unrunnable stub surfaces as an empty
+    /// `calls()` list rather than as an obvious exec failure. So the two are
+    /// one bug and this is one fix.
+    ///
+    /// Measured directly, four threads writing-then-exec'ing against six
+    /// spawning `/bin/true`: in-process, **3892 ETXTBSY in 46557 execs**;
+    /// adding `flush()` + `sync_all()` + an explicit `drop()` before the chmod
+    /// changed nothing (**4055 in 43351**) — the handle was already closed, so
+    /// "close it harder" cannot be the fix, and neither the flush nor the
+    /// close was ever the missing step. Writing from a child: **0 in 21143**.
+    /// The only write handle now lives in a process this one never forks from,
+    /// so there is nothing for a concurrent spawn to inherit. A sleep or a
+    /// retry would only narrow the window.
+    ///
+    /// The script travels in argv rather than on stdin so the call stays one
+    /// blocking step, and through `printf '%s'` rather than `echo` so no byte
+    /// of it is interpreted on the way.
+    ///
+    /// **Not every fixture is through here yet.** `selfupdate::binaries`,
+    /// `pkg` and `routes::mod` still write their own stubs in-process and are
+    /// exposed to exactly the same race; they were left alone only because
+    /// concurrent work owns those files.
+    pub(crate) fn write_executable(path: &Path, script: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#)
+            .arg("sh")
+            .arg(script)
+            .arg(path)
+            .status()
+            .unwrap_or_else(|e| panic!("write fake binary {}: {e}", path.display()));
+        assert!(status.success(), "write fake binary {}", path.display());
     }
 
     /// `Config::for_tests` rooted in a fresh tempdir, with the directories a

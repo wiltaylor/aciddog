@@ -3364,11 +3364,14 @@ mod tests {
     /// `Config::for_tests` points at a nonexistent absolute path for exactly
     /// that reason (t-baa63c101d9f), and this is `routes/policy.rs`'s
     /// `recording_run_bin` seam with a scriptable body instead of a fixed one.
+    ///
+    /// The write goes through `config::testing::write_executable` rather than
+    /// `fs::write`, and its header is the whole reason: a fake binary written
+    /// in-process cannot be exec'd reliably from a test binary that also
+    /// spawns children, and these three tests are where that showed.
     fn fake_runner(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join("aciddog-run");
-        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::config::testing::write_executable(&bin, &format!("#!/bin/sh\n{body}\n"));
         bin
     }
 
