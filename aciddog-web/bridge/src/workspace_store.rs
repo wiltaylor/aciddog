@@ -450,10 +450,11 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
     if id != dir || !valid_slug(&id) {
         bail!("workspace.id must match its directory slug")
     }
-    // Migrated kinds (#30, #31) take one line each through the block-kind
-    // seam; `read` itself stays hand-written until the last kind crosses,
-    // because it builds all eight lists in one expression and there is no
-    // dispatch point until then (#16).
+    // Every kind but `script` now takes one line through the block-kind seam
+    // (#30, #31, #32 — `script`'s impl exists and only its call sites are
+    // still hand-written). `read` itself stays hand-written: it builds all
+    // eight lists in one expression, so there is no dispatch point until #36
+    // takes the last leg (#16).
     Ok(StoredWorkspace {
         id,
         name,
@@ -461,10 +462,10 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
         agents: blockkind::read_blocks(&doc, &config),
         scripts: read_scripts(&doc, &config),
         tests: blockkind::read_blocks(&doc, &config),
-        vaults: read_vaults(&doc, &config),
+        vaults: blockkind::read_blocks(&doc, &config),
         repos: blockkind::read_blocks(&doc, &config),
         packages: blockkind::read_blocks(&doc, &config),
-        webhooks: read_webhooks(&doc, &config),
+        webhooks: blockkind::read_blocks(&doc, &config),
         crons: blockkind::read_blocks(&doc, &config),
     })
 }
@@ -799,6 +800,12 @@ fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
     agents
 }
 
+/// Parse the top-level `vault "<name>" { … }` blocks. The body is empty by
+/// construction, so this is the whole reader: a label, a slug check and a
+/// duplicate check.
+///
+/// Superseded by `impl BlockKind for VaultDef` (#32); see [`read_tests`].
+#[allow(dead_code)]
 fn read_vaults(doc: &Document, config: &Path) -> Vec<VaultDef> {
     let mut vaults = Vec::new();
     for block in doc.blocks().filter(|b| b.kind() == "vault") {
@@ -947,6 +954,9 @@ pub(crate) fn valid_filter(s: &str) -> bool {
 
 /// Parse the top-level `webhook "<name>" { … }` blocks. Same leniency
 /// contract as `read_repos`: an invalid block warns and is skipped.
+///
+/// Superseded by `impl BlockKind for WebhookDef` (#32); see [`read_tests`].
+#[allow(dead_code)]
 fn read_webhooks(doc: &Document, config: &Path) -> Vec<WebhookDef> {
     let mut webhooks: Vec<WebhookDef> = Vec::new();
     for block in doc.blocks().filter(|b| b.kind() == "webhook") {
@@ -1190,9 +1200,7 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
     );
     blockkind::write_blocks(&ws.repos, &mut content);
     blockkind::write_blocks(&ws.packages, &mut content);
-    for vault in &ws.vaults {
-        content.push_str(&format!("\nvault \"{}\" {{}}\n", vault.name));
-    }
+    blockkind::write_blocks(&ws.vaults, &mut content);
     blockkind::write_blocks(&ws.agents, &mut content);
     for script in &ws.scripts {
         content.push_str(&format!(
@@ -1209,31 +1217,7 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         content.push_str("}\n");
     }
     blockkind::write_blocks(&ws.tests, &mut content);
-    for hook in &ws.webhooks {
-        content.push_str(&format!(
-            "\nwebhook \"{}\" {{\n  to = {}\n  secret_file = {}\n",
-            hook.name,
-            quote(&hook.to),
-            quote(&hook.secret_file)
-        ));
-        if let Some(event) = &hook.event {
-            content.push_str(&format!("  event = {}\n", quote(event)));
-        }
-        if !hook.filters.is_empty() {
-            content.push_str(&format!(
-                "  filters = [{}]\n",
-                hook.filters
-                    .iter()
-                    .map(|f| quote(f))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        if !hook.enabled {
-            content.push_str("  enabled = false\n");
-        }
-        content.push_str("}\n");
-    }
+    blockkind::write_blocks(&ws.webhooks, &mut content);
     blockkind::write_blocks(&ws.crons, &mut content);
     let path = ws.root.join("workspace.wcl");
     let tmp = ws.root.join(".workspace.wcl.tmp");
@@ -1459,6 +1443,55 @@ fn write_crons(crons: &[CronDef], content: &mut String) {
     }
 }
 
+/// The hand-written `vault` stanza. Superseded by
+/// `impl BlockKind for VaultDef` (#32); see [`write_agents`].
+///
+/// It is **one line** — `vault "x" {}`, not `vault "x" {\n}` — and that is the
+/// only thing about this kind's writer there was ever anything to get wrong.
+/// The generic frame emits an opening brace, a body and a closing brace on
+/// three lines, which is right for every kind that has fields and wrong for
+/// the one that has none, so [`blockkind::BlockKind::BODYLESS`] exists to say
+/// so. Extracting the stanza the monolithic [`write`] used to hold inline is
+/// what lets the test compare *bytes* rather than a literal typed into it,
+/// which would have agreed with the drift just as happily.
+#[allow(dead_code)]
+fn write_vaults(vaults: &[VaultDef], content: &mut String) {
+    for vault in vaults {
+        content.push_str(&format!("\nvault \"{}\" {{}}\n", vault.name));
+    }
+}
+
+/// The hand-written `webhook` stanza. Superseded by
+/// `impl BlockKind for WebhookDef` (#32); see [`write_agents`].
+#[allow(dead_code)]
+fn write_webhooks(webhooks: &[WebhookDef], content: &mut String) {
+    for hook in webhooks {
+        content.push_str(&format!(
+            "\nwebhook \"{}\" {{\n  to = {}\n  secret_file = {}\n",
+            hook.name,
+            quote(&hook.to),
+            quote(&hook.secret_file)
+        ));
+        if let Some(event) = &hook.event {
+            content.push_str(&format!("  event = {}\n", quote(event)));
+        }
+        if !hook.filters.is_empty() {
+            content.push_str(&format!(
+                "  filters = [{}]\n",
+                hook.filters
+                    .iter()
+                    .map(|f| quote(f))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !hook.enabled {
+            content.push_str("  enabled = false\n");
+        }
+        content.push_str("}\n");
+    }
+}
+
 /// Rewrite only the identity, preserving the agent, repo and package
 /// definitions on disk (the in-memory `Workspace` doesn't carry the agents).
 pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
@@ -1481,6 +1514,31 @@ pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
     write(&ws)
 }
 
+/// The vault's upsert — create-only, and deliberately so.
+///
+/// #32 replaced the bespoke push with [`blockkind::upsert_block`], so the list
+/// operation is the seam's like every other kind's. The two guards around it
+/// are what is left of the bespoke trio, and each is here rather than in the
+/// trait for its own reason:
+///
+/// - The **slug check** is a precondition of [`blockkind::write_blocks`],
+///   which emits the label with no escaping because `read_blocks` only ever
+///   admits a slug. No other kind's upsert re-checks it (their routes do), so
+///   this one is drift in the *harmless* direction; #36 is free to hoist it to
+///   the route beside the identical check `memory_vault_create` already runs.
+/// - The **duplicate refusal** is why this is `add` and not `upsert`. Replace
+///   would be indistinguishable from create — a [`VaultDef`] is nothing but
+///   its name — so the only observable difference is whether a second create
+///   is refused, and the caller's next hop (`vault.create` on the memory
+///   daemon) refuses it too. Silently succeeding here would have the store
+///   disagree with the daemon about whether anything happened.
+///
+/// **There is no `prev_name`-taking sibling**, for [`upsert_repo`]'s reason
+/// almost exactly: a vault's name is a key *outside* this file — the
+/// `workspace/<name>` selector in every agent's grants (see
+/// [`revoke_vault_grants`]) and the daemon's sqlite path
+/// `.aciddog/vaults/<name>.sqlite3`. Renaming the declaration alone would
+/// strand the store and silently revoke every grant naming it.
 pub fn add_vault(root: &Path, name: &str) -> Result<()> {
     if !valid_slug(name) {
         bail!("vault name must be a kebab-case slug");
@@ -1489,32 +1547,71 @@ pub fn add_vault(root: &Path, name: &str) -> Result<()> {
     if ws.vaults.iter().any(|v| v.name == name) {
         bail!("vault already exists");
     }
-    ws.vaults.push(VaultDef {
-        name: name.to_string(),
-    });
+    blockkind::upsert_block(
+        &mut ws.vaults,
+        VaultDef {
+            name: name.to_string(),
+        },
+        None,
+    )?;
     write(&ws)
 }
 
+/// Delete a vault declaration **and revoke the grants that named it**.
+///
+/// The cascade is the last cross-kind rule in this file, and #32 kept it
+/// hand-written rather than growing a trait hook — the same call #31 made for
+/// `upsert_package`'s [`validate_package_into`], now with a population of one.
+/// Three reasons, in order of weight:
+///
+/// 1. **A hook would have to hand every kind the whole [`StoredWorkspace`].**
+///    The generic mutators take `&mut Vec<K>`, and *not* depending on the
+///    store is the property that makes a kind testable against a bare vector —
+///    which is what every equivalence test in this file is built on. One
+///    kind's delete is a bad price for eight kinds' independence.
+/// 2. **It is not a property of a vault block.** A `vault "x" {}` nobody
+///    grants reads fine, and so does an agent grant naming a vault that was
+///    never declared — `read` accepts both and always has. The rule belongs to
+///    the *delete operation on a workspace*, one level up, which is exactly
+///    where it now sits.
+/// 3. **The trait already has a vault reader that is not this one.**
+///    `AgentDef::parse_body` parses the `vault` **child** blocks — the grants
+///    an agent holds — while this is the top-level [`VaultDef`]. A hook named
+///    for vaults hanging off the block-kind trait would sit one identifier
+///    away from that, and #30 flagged the confusion before it happened.
+///
+/// The error text is now the seam's uniform `no vault named "x"` rather than
+/// `vault not found`; it reaches an operator as an `ApiError::internal`
+/// string.
 pub fn delete_vault(root: &Path, name: &str) -> Result<()> {
     let mut ws = read(root)?;
-    let before = ws.vaults.len();
-    ws.vaults.retain(|v| v.name != name);
-    if before == ws.vaults.len() {
-        bail!("vault not found");
-    }
-    let selector = format!("workspace/{name}");
-    for agent in &mut ws.agents {
-        agent.vaults.retain(|g| g.vault != selector);
-    }
+    blockkind::delete_block(&mut ws.vaults, name)?;
+    revoke_vault_grants(&mut ws.agents, &format!("workspace/{name}"));
     write(&ws)
 }
 
+/// Revoke the grants naming a vault that is gone — the cascade on its own,
+/// with no vault to delete. It is what a **global** vault's deletion runs, in
+/// every workspace (`routes::vaults::memory_vault_delete`), and there is no
+/// `global` [`VaultDef`] anywhere in a `workspace.wcl` for it to remove.
+///
+/// That is the sharpest argument for keeping revocation outside the trait:
+/// this call has no block, no kind and no list of its own to operate on.
 pub fn remove_vault_grants(root: &Path, selector: &str) -> Result<()> {
     let mut ws = read(root)?;
-    for agent in &mut ws.agents {
+    revoke_vault_grants(&mut ws.agents, selector);
+    write(&ws)
+}
+
+/// Drop every `vault "<selector>" {}` grant from every agent definition.
+///
+/// Takes the agent list rather than the workspace for the same reason the
+/// generic mutators take `&mut Vec<K>`: it makes the cascade — the part with
+/// the actual behaviour — testable without a workspace on disk.
+fn revoke_vault_grants(agents: &mut [AgentDef], selector: &str) {
+    for agent in agents {
         agent.vaults.retain(|grant| grant.vault != selector);
     }
-    write(&ws)
 }
 
 fn valid_vault_selector(value: &str) -> bool {
@@ -1689,6 +1786,39 @@ pub fn delete_package(root: &Path, name: &str) -> Result<()> {
     write(&ws)
 }
 
+/// Insert or replace a webhook definition, renaming the entry called
+/// `prev_name` when one is given.
+///
+/// **The kind had no mutation path at all before #32** — the bridge read
+/// `webhook` blocks and never wrote one, so the only way to declare a hook was
+/// to hand-edit `workspace.wcl` (and then have the next unrelated save
+/// regenerate the file around it). Nothing keyed on the name lives outside
+/// this file: the delivery route resolves `webhook "<name>"` per request from
+/// the path (`POST /api/webhook/<workspace>/<name>`), and `to` and
+/// `secret_file` are fields of the block, so both travel with a rename by
+/// construction — the same structural argument that made `repo`'s `credential`
+/// safe in #31, and the reason this kind gets the `prev_name` entry point that
+/// `repo` deliberately does not. The URL an existing sender posts to does move
+/// with the rename, which is a property of the declaration, not a hazard the
+/// store can absorb.
+///
+/// No route calls this yet: #32 was scoped to this file, so wiring it is #36's
+/// (the kind still has no CRUD handler at all).
+#[allow(dead_code)]
+pub fn upsert_webhook(root: &Path, def: WebhookDef, prev_name: Option<&str>) -> Result<()> {
+    let mut ws = read(root)?;
+    blockkind::upsert_block(&mut ws.webhooks, def, prev_name)?;
+    write(&ws)
+}
+
+/// Remove a webhook definition. See [`upsert_webhook`] — no caller yet.
+#[allow(dead_code)]
+pub fn delete_webhook(root: &Path, name: &str) -> Result<()> {
+    let mut ws = read(root)?;
+    blockkind::delete_block(&mut ws.webhooks, name)?;
+    write(&ws)
+}
+
 /// A WCL double-quoted string literal (escapes: `\\ \" \n \t \r`).
 fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -1793,29 +1923,31 @@ pub(crate) fn slugify(name: &str) -> String {
 /// handler. Copies drift, and these already had: `repo` and `package`
 /// upserts never grew rename support (closed by #31 — the list operation is
 /// the seam's now, though see [`upsert_repo`] for why only one of the two
-/// got a store-level entry point), `vault` has a bespoke
-/// add/delete/remove-grants trio instead of upsert/delete, and `webhook` has
-/// neither. What repeats across all eight is not the field lists — those
-/// genuinely differ — but the *frame*: pull the label, slug-check it, reject
-/// a duplicate, then per field decide a default on read and an omission on
-/// write.
+/// got a store-level entry point), `vault` had a bespoke
+/// add/delete/remove-grants trio instead of upsert/delete, and `webhook` had
+/// neither, being read-only in the bridge (both closed by #32). What repeats
+/// across all eight is not the field lists — those genuinely differ — but the
+/// *frame*: pull the label, slug-check it, reject a duplicate, then per field
+/// decide a default on read and an omission on write.
 ///
-/// This module makes the kind a parameter of that frame. `agent`, `test` and
-/// `cron` (issue #30) plus `repo` and `package` (issue #31) now go through it
-/// end to end — read, write, upsert and delete — while `script` implements
-/// [`BlockKind`] without its call sites having moved yet, and `vault` and
-/// `webhook` are hand-written throughout (#32). **Both forms coexist on
+/// This module makes the kind a parameter of that frame. **All eight kinds
+/// now implement [`BlockKind`], and seven of them reach it from their call
+/// sites** — `agent`, `test` and `cron` (issue #30), `repo` and `package`
+/// (#31), `vault` and `webhook` (#32). `script` is the exception: its impl
+/// has existed since #16 and only tests exercise it, because its three call
+/// sites still open-code the list operations. **Both forms coexist on
 /// purpose**: every hand-written reader and writer a migrated kind used to
 /// reach is still in this file, kept as the equivalence witness its tests
-/// compare against byte for byte, and #36 is what deletes them once the last
-/// kind has crossed.
+/// compare against byte for byte, and #36 is what deletes them now that the
+/// last kind has crossed.
 ///
 /// Deliberately **not** in the trait: which `Vec` of [`StoredWorkspace`] a
 /// kind lives in. The generic mutators take `&mut Vec<K>`, so the trait has
 /// no dependency on `StoredWorkspace` at all — a kind is testable against a
-/// bare vector, and that independence is also the reason `upsert_package`'s
-/// cross-kind `into` check stays a hand-written wrapper rather than becoming
-/// a validate hook (#16, #31).
+/// bare vector, and that independence is why both cross-kind rules stayed
+/// hand-written wrappers rather than becoming validate hooks:
+/// `upsert_package`'s `into` check (#16, #31) and [`delete_vault`]'s grant
+/// cascade (#32), which is the last one there is.
 ///
 /// `#[allow(dead_code)]` is expand-phase scaffolding, not an oversight: parts
 /// of the vocabulary now belong to nobody (`Rename::KeyedOnly` was repo's and
@@ -1828,7 +1960,7 @@ pub(crate) mod blockkind {
     use super::{
         as_string, as_u64, prompt_literal, quote, valid_env_pair, valid_slug, valid_vault_selector,
         valid_version_tag, AgentDef, ApiGrant, ApiScope, CronDef, CronMail, CronTicket,
-        PackageDecl, RemoteGrant, RepoDef, ScriptDef, TestDef, VaultGrant,
+        PackageDecl, RemoteGrant, RepoDef, ScriptDef, TestDef, VaultDef, VaultGrant, WebhookDef,
         DEFAULT_SCRIPT_TIMEOUT_SECS, DEFAULT_TEST_TIMEOUT_SECS,
     };
     use crate::sessions::HARNESSES;
@@ -2314,6 +2446,15 @@ pub(crate) mod blockkind {
         /// The shape all eight kinds want, since #31. Nothing overrides it —
         /// see [`Rename`] for why the other arm is still there.
         const RENAME: Rename = Rename::ByPrevName;
+        /// A kind that declares **no fields at all**, whose stanza is
+        /// therefore one line: `vault "x" {}`. `vault` is the only one, and
+        /// #32 gave it a const rather than letting [`write_blocks`] collapse
+        /// any body that happens to come out empty — `package "defaults" {}`
+        /// does exactly that and is written over three lines, so an
+        /// instance-level rule would silently rewrite every operator's
+        /// package declarations. "This kind has a body" is a property of the
+        /// kind; "this instance's body is empty" is not the same claim.
+        const BODYLESS: bool = false;
 
         /// The block's label. Every kind is keyed by one kebab-case slug.
         fn name(&self) -> &str;
@@ -2375,6 +2516,10 @@ pub(crate) mod blockkind {
     /// because `read_blocks` only ever admits a slug.
     pub(crate) fn write_blocks<K: BlockKind>(items: &[K], out: &mut String) {
         for item in items {
+            if K::BODYLESS {
+                out.push_str(&format!("\n{} \"{}\" {{}}\n", K::KIND, item.name()));
+                continue;
+            }
             out.push_str(&format!("\n{} \"{}\" {{\n", K::KIND, item.name()));
             item.write_body(out);
             out.push_str("}\n");
@@ -2930,6 +3075,96 @@ pub(crate) mod blockkind {
             PACKAGE_WORKTREES.write(self.worktrees, out);
             PACKAGE_GIT_EXCLUDE.write(self.git_exclude, out);
         }
+    }
+
+    // `to` is `Absent::Empty` and `secret_file` is `Absent::Blank` because
+    // `read_webhooks` genuinely disagrees about the two. The asymmetry is
+    // load-bearing for one of them and only cosmetic for the other, and it is
+    // worth knowing which is which: `secret_file = "   "` read as *said*
+    // becomes a path the delivery route opens, so `Blank` is what makes an
+    // unauthenticable hook skipped rather than live. `to = "   "` is skipped
+    // either way — as an invalid mailbox under `Empty`, as a missing one under
+    // `Blank` — so there the choice only decides which reason the operator is
+    // told, and `Empty` is the hand-written reader's.
+    const WEBHOOK_TO: OptTextField = OptTextField::new("to");
+    const WEBHOOK_SECRET_FILE: OptTextField = OptTextField::blank_absent("secret_file");
+    const WEBHOOK_EVENT: OptTextField = OptTextField::new("event");
+    const WEBHOOK_FILTERS: ListField = ListField::validated(
+        "filters",
+        super::valid_filter,
+        "filters must be \"dotted.path=value\"",
+    );
+    const WEBHOOK_ENABLED: BoolField = BoolField::new("enabled", true);
+
+    /// An inbound webhook — an ordinary kind on a field list, and the whole of
+    /// the migration's easy half (#32).
+    ///
+    /// What made it drift was not its shape but its *absence of one*: it had
+    /// no upsert and no delete, because nothing in the bridge had ever written
+    /// a `webhook` block. See [`super::upsert_webhook`].
+    impl BlockKind for WebhookDef {
+        const KIND: &'static str = "webhook";
+
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn parse_body(block: &Block<'_>, name: String, _config: &Path) -> Result<Self, String> {
+            // `read_webhooks`' check order, which decides which reason a block
+            // failing two of them is reported with.
+            let to = WEBHOOK_TO
+                .read(block)
+                .ok_or("missing to (a mailbox: \"user\" or a definition name)")?;
+            if to != "user" && !valid_slug(&to) {
+                return Err("to must be \"user\" or a kebab-case definition name".into());
+            }
+            let secret_file = WEBHOOK_SECRET_FILE
+                .read(block)
+                .ok_or("missing secret_file")?;
+            Ok(WebhookDef {
+                name,
+                to,
+                secret_file,
+                event: WEBHOOK_EVENT.read(block),
+                filters: WEBHOOK_FILTERS.read(block)?,
+                enabled: WEBHOOK_ENABLED.read(block),
+            })
+        }
+
+        fn write_body(&self, out: &mut String) {
+            WEBHOOK_TO.write(Some(&self.to), out);
+            WEBHOOK_SECRET_FILE.write(Some(&self.secret_file), out);
+            WEBHOOK_EVENT.write(self.event.as_deref(), out);
+            WEBHOOK_FILTERS.write(&self.filters, out);
+            WEBHOOK_ENABLED.write(self.enabled, out);
+        }
+    }
+
+    /// A workspace memory vault. The kind with **no body at all** — its whole
+    /// declaration is its name — so `parse_body` cannot fail and `write_body`
+    /// emits nothing. See [`BlockKind::BODYLESS`] for the one line of writer
+    /// behaviour that follows from that.
+    ///
+    /// Read and write are therefore trivial, and were never where this kind's
+    /// drift lived: its `add`/`delete`/`remove-grants` trio was, and the
+    /// cascade in [`super::delete_vault`] is the part that stayed outside the
+    /// trait. Note also what this is **not** — `AgentDef::parse_body` reads
+    /// `vault` *child* blocks, the grants an agent holds, and those are
+    /// [`VaultGrant`]s with a scoped selector and an access mode. Two
+    /// different things spelled the same way (#30).
+    impl BlockKind for VaultDef {
+        const KIND: &'static str = "vault";
+        const BODYLESS: bool = true;
+
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn parse_body(_block: &Block<'_>, name: String, _config: &Path) -> Result<Self, String> {
+            Ok(VaultDef { name })
+        }
+
+        fn write_body(&self, _out: &mut String) {}
     }
 }
 
@@ -4292,6 +4527,427 @@ package "dangling-into" { into = "no-such-repo" }
         // Renaming something that is gone refuses rather than creating it.
         assert!(rename_package(&ws.root, "rust-dev", renamed).is_err());
         assert_eq!(read(&ws.root).unwrap().packages.len(), 1);
+    }
+
+    /* --- #32: vault and webhook -------------------------------------------
+     *
+     * The last migration batch, and the same three-legged proof #30 and #31
+     * used: the rejections as well as the accepted values, the emitted bytes
+     * against the *extracted* hand-written writer (neither of these two ever
+     * had one — both stanzas lived inline in `write`, and a literal typed into
+     * a test would have agreed with a formatting drift just as happily), and a
+     * real write→read round trip.
+     */
+
+    /// Every `webhook` shape `read_webhooks` distinguishes. The discriminating
+    /// pair is `blank-to` versus `blank-secret`: both are whitespace-only,
+    /// both are skipped, and only `secret_file` treats blank as *unsaid* —
+    /// which is why the two fields carry different `Absent` rules.
+    const WEBHOOK_FIXTURE: &str = r#"
+webhook "full" { to = "ci-fixer" secret_file = "/s" event = "workflow_run" filters = ["action=completed", "run.conclusion=failure"] enabled = false }
+webhook "minimal" { to = "user" secret_file = "/etc/hook.secret" }
+webhook "minimal" { to = "user" secret_file = "/dup" }
+webhook "Bad Name" { to = "user" secret_file = "/s" }
+webhook "no-to" { secret_file = "/s" }
+webhook "empty-to" { to = "" secret_file = "/s" }
+webhook "blank-to" { to = "   " secret_file = "/s" }
+webhook "bad-to" { to = "Not A Slug" secret_file = "/s" }
+webhook "typed-to" { to = 42 secret_file = "/s" }
+webhook "no-secret" { to = "user" }
+webhook "empty-secret" { to = "user" secret_file = "" }
+webhook "blank-secret" { to = "user" secret_file = "   " }
+webhook "bad-filter" { to = "user" secret_file = "/s" filters = ["no-equals"] }
+webhook "empty-segment-filter" { to = "user" secret_file = "/s" filters = ["a..b=1"] }
+webhook "empty-value-filter" { to = "user" secret_file = "/s" filters = ["a.b="] }
+webhook "empty-filters" { to = "user" secret_file = "/s" filters = [] }
+webhook "typed-filters" { to = "user" secret_file = "/s" filters = "not-a-list" }
+webhook "empty-event" { to = "user" secret_file = "/s" event = "" }
+webhook "lenient-enabled" { to = "user" secret_file = "/s" enabled = "no" }
+webhook "explicit-true" { to = "user" secret_file = "/s" enabled = true }
+"#;
+
+    #[test]
+    fn webhook_blocks_read_and_write_identically_through_the_trait() {
+        use blockkind::{read_blocks, write_blocks};
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Hooks").unwrap();
+        let path = ws.root.join("workspace.wcl");
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(WEBHOOK_FIXTURE);
+        std::fs::write(&path, source).unwrap();
+
+        let doc = Document::from_file(&path).unwrap();
+        let hand_written = read_webhooks(&doc, &path);
+        let via_trait: Vec<WebhookDef> = read_blocks(&doc, &path);
+        assert_eq!(via_trait, hand_written);
+        // Non-vacuous: eleven blocks rejected, nine kept.
+        assert_eq!(
+            via_trait
+                .iter()
+                .map(|hook| hook.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "full",
+                "minimal",
+                "empty-value-filter",
+                "empty-filters",
+                "typed-filters",
+                "empty-event",
+                "lenient-enabled",
+                "explicit-true",
+            ]
+        );
+        // A filter's *value* may be empty (it matches an empty payload
+        // field); a path segment may not.
+        assert_eq!(via_trait[2].filters, ["a.b="]);
+        // A `filters` that is not a list at all reads as no filters rather
+        // than rejecting the hook — the hand-written reader's leniency, kept.
+        assert!(via_trait[4].filters.is_empty());
+        assert_eq!(via_trait[5].event, None);
+        // `enabled` is lenient on read and default-true: a non-boolean and an
+        // explicit `true` are indistinguishable from silence.
+        assert!(via_trait[6].enabled && via_trait[7].enabled);
+        assert!(!via_trait[0].enabled);
+
+        let mut rendered = String::new();
+        write_blocks(&via_trait, &mut rendered);
+        let mut hand_rendered = String::new();
+        write_webhooks(&via_trait, &mut hand_rendered);
+        assert_eq!(rendered, hand_rendered);
+        // The pairing on write: only the one `false` hook says anything, and
+        // an absent `event` or empty `filters` list emits no line at all.
+        assert_eq!(rendered.matches("enabled =").count(), 1);
+        assert!(rendered.contains("  enabled = false\n"));
+        assert_eq!(rendered.matches("event =").count(), 1);
+        assert_eq!(rendered.matches("filters =").count(), 2);
+
+        let mut ws = read(&ws.root).unwrap();
+        ws.webhooks = via_trait.clone();
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().webhooks, via_trait);
+    }
+
+    /// Every `vault` shape `read_vaults` distinguishes — which is only three,
+    /// because the body is empty by construction. `with-body` is the one that
+    /// pins the leniency: fields inside a vault block are ignored, never a
+    /// reason to skip it.
+    ///
+    /// The `agent` block is the trap #30 warned #32 about. Its `vault` child
+    /// blocks are [`VaultGrant`]s — a *scoped selector* and an access mode —
+    /// and are a different thing from the top-level [`VaultDef`] that happens
+    /// to share the keyword. `read_blocks` walks top-level blocks only, so a
+    /// grant must never surface as a declaration.
+    const VAULT_FIXTURE: &str = r#"
+vault "project-memory" {}
+vault "with-body" { access = "read" ignored = 42 }
+vault "project-memory" {}
+vault "Bad Name" {}
+agent "grantee" {
+  harness = "claude"
+  vault "workspace/project-memory" { access = "write" }
+  vault "global/shared" { access = "read" }
+}
+"#;
+
+    #[test]
+    fn vault_blocks_read_and_write_identically_through_the_trait() {
+        use blockkind::{read_blocks, write_blocks};
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Vaults").unwrap();
+        let path = ws.root.join("workspace.wcl");
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(VAULT_FIXTURE);
+        std::fs::write(&path, source).unwrap();
+
+        let doc = Document::from_file(&path).unwrap();
+        let hand_written = read_vaults(&doc, &path);
+        let via_trait: Vec<VaultDef> = read_blocks(&doc, &path);
+        assert_eq!(via_trait, hand_written);
+        // Non-vacuous: two blocks rejected, two kept — and neither of the
+        // agent's two grants is among them.
+        assert_eq!(
+            via_trait
+                .iter()
+                .map(|vault| vault.name.as_str())
+                .collect::<Vec<_>>(),
+            ["project-memory", "with-body"]
+        );
+        let agents: Vec<AgentDef> = read_blocks(&doc, &path);
+        assert_eq!(
+            agents[0]
+                .vaults
+                .iter()
+                .map(|grant| grant.vault.as_str())
+                .collect::<Vec<_>>(),
+            ["workspace/project-memory", "global/shared"]
+        );
+
+        // The whole of this kind's writer is its frame, and the frame is
+        // where it differs: `vault "x" {}` on one line, not an empty body
+        // between two braces. Compared on bytes because a round trip cannot
+        // see the difference — both forms parse to the same list.
+        let mut rendered = String::new();
+        write_blocks(&via_trait, &mut rendered);
+        let mut hand_rendered = String::new();
+        write_vaults(&via_trait, &mut hand_rendered);
+        assert_eq!(rendered, hand_rendered);
+        assert_eq!(
+            rendered,
+            "\nvault \"project-memory\" {}\n\nvault \"with-body\" {}\n"
+        );
+        // And the body really is empty, rather than the frame hiding a field.
+        let mut body = String::new();
+        blockkind::BlockKind::write_body(&via_trait[0], &mut body);
+        assert!(body.is_empty());
+
+        let mut ws = read(&ws.root).unwrap();
+        ws.vaults = via_trait.clone();
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().vaults, via_trait);
+    }
+
+    #[test]
+    fn vault_and_webhook_stanzas_keep_their_place_in_the_file() {
+        // `write` regenerates the whole file on every save, so a reordering
+        // would rewrite every operator's workspace.wcl while round-tripping
+        // perfectly — which is why this is asserted on bytes. Vaults sit
+        // between the packages and the agents; webhooks between the tests and
+        // the crons.
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = create(temp.path(), "All").unwrap();
+        ws.packages = vec![PackageDecl {
+            name: "rust-dev".into(),
+            repo: None,
+            version: None,
+            into: None,
+            worktrees: true,
+            git_exclude: true,
+        }];
+        ws.vaults = vec![VaultDef {
+            name: "project-memory".into(),
+        }];
+        ws.agents = vec![AgentDef {
+            name: "grantee".into(),
+            harness: "claude".into(),
+            model: None,
+            prompt: None,
+            system_prompt: None,
+            system_prompt_mode: None,
+            subscription: None,
+            vaults: vec![VaultGrant {
+                vault: "workspace/project-memory".into(),
+                access: "write".into(),
+            }],
+            disabled_tools: Vec::new(),
+            remotes: Vec::new(),
+            api: None,
+            pinned: false,
+            task_worktree: true,
+            mailbox: true,
+            leader: false,
+        }];
+        ws.tests = vec![TestDef {
+            name: "e2e".into(),
+            command: "just e2e".into(),
+            repo: None,
+            dir: None,
+            timeout_secs: DEFAULT_TEST_TIMEOUT_SECS,
+            env: Vec::new(),
+        }];
+        ws.webhooks = vec![WebhookDef {
+            name: "gh-actions".into(),
+            to: "user".into(),
+            secret_file: "/etc/hook.secret".into(),
+            event: None,
+            filters: Vec::new(),
+            enabled: true,
+        }];
+        ws.crons = vec![CronDef {
+            name: "ping".into(),
+            schedule: None,
+            every: Some("15m".into()),
+            script: None,
+            mail: Some(CronMail {
+                to: "user".into(),
+                body: "hi".into(),
+            }),
+            ticket: None,
+            enabled: true,
+        }];
+        write(&ws).unwrap();
+
+        let mut expected = format!(
+            "workspace {{\n  version = 1\n  id = \"{}\"\n  name = {}\n}}\n",
+            ws.id,
+            quote(&ws.name)
+        );
+        write_packages(&ws.packages, &mut expected);
+        write_vaults(&ws.vaults, &mut expected);
+        write_agents(&ws.agents, &mut expected);
+        write_tests(&ws.tests, &mut expected);
+        write_webhooks(&ws.webhooks, &mut expected);
+        write_crons(&ws.crons, &mut expected);
+        let path = ws.root.join("workspace.wcl");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+
+        // And the identity rewrite — the one save that touches no definition
+        // — leaves both new lists exactly as they were.
+        write_identity(&ws.root, &ws.id, "Renamed").unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.name, "Renamed");
+        assert_eq!(loaded.vaults, ws.vaults);
+        assert_eq!(loaded.webhooks, ws.webhooks);
+        assert_eq!(loaded.agents, ws.agents);
+    }
+
+    #[test]
+    fn webhook_upsert_and_delete_arrived_with_the_seam() {
+        // The drift #32 closes: this kind had no mutation path at all, so a
+        // hook could only be declared by hand-editing workspace.wcl. It gets
+        // the ordinary `ByPrevName` shape — nothing outside this file is keyed
+        // on the name, and `to`/`secret_file` are fields of the block, so both
+        // travel with a rename.
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Hooks").unwrap();
+        let def = WebhookDef {
+            name: "gh-actions".into(),
+            to: "ci-fixer".into(),
+            secret_file: "/etc/hook.secret".into(),
+            event: Some("workflow_run".into()),
+            filters: vec!["action=completed".into()],
+            enabled: false,
+        };
+        upsert_webhook(&ws.root, def.clone(), None).unwrap();
+        assert_eq!(read(&ws.root).unwrap().webhooks, vec![def.clone()]);
+
+        // A second create appends rather than replacing.
+        let other = WebhookDef {
+            name: "generic".into(),
+            to: "user".into(),
+            ..def.clone()
+        };
+        upsert_webhook(&ws.root, other.clone(), None).unwrap();
+        assert_eq!(read(&ws.root).unwrap().webhooks.len(), 2);
+
+        // A rename replaces in place, carrying every field with it.
+        let renamed = WebhookDef {
+            name: "gh-ci".into(),
+            ..def
+        };
+        upsert_webhook(&ws.root, renamed.clone(), Some("gh-actions")).unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.webhooks, vec![renamed.clone(), other]);
+        assert_eq!(loaded.webhooks[0].secret_file, "/etc/hook.secret");
+        assert_eq!(loaded.webhooks[0].filters, ["action=completed"]);
+        assert!(!loaded.webhooks[0].enabled);
+
+        // A clash refuses, and so does a `prev_name` naming nothing.
+        let clash = WebhookDef {
+            name: "generic".into(),
+            ..renamed
+        };
+        assert!(upsert_webhook(&ws.root, clash.clone(), Some("gh-ci")).is_err());
+        assert!(upsert_webhook(&ws.root, clash, Some("vanished")).is_err());
+        assert_eq!(read(&ws.root).unwrap().webhooks.len(), 2);
+
+        delete_webhook(&ws.root, "gh-ci").unwrap();
+        assert_eq!(read(&ws.root).unwrap().webhooks.len(), 1);
+        // Deleting something that is not there is an error for every kind.
+        assert!(delete_webhook(&ws.root, "gh-ci").is_err());
+    }
+
+    #[test]
+    fn deleting_a_vault_revokes_the_grants_that_named_it() {
+        // The cascade #32 kept outside the trait. `delete_block` sees only
+        // `&mut Vec<VaultDef>`, so this half is a wrapper around it — and the
+        // wrapper is where the behaviour that matters lives.
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Vaults").unwrap();
+        add_vault(&ws.root, "project-memory").unwrap();
+        add_vault(&ws.root, "notes").unwrap();
+        // Create-only, and slug-checked: the label is written unescaped.
+        assert!(add_vault(&ws.root, "project-memory").is_err());
+        assert!(add_vault(&ws.root, "Not A Slug").is_err());
+        assert_eq!(read(&ws.root).unwrap().vaults.len(), 2);
+
+        let agent = AgentDef {
+            name: "grantee".into(),
+            harness: "claude".into(),
+            model: None,
+            prompt: None,
+            system_prompt: None,
+            system_prompt_mode: None,
+            subscription: None,
+            vaults: vec![
+                VaultGrant {
+                    vault: "workspace/project-memory".into(),
+                    access: "write".into(),
+                },
+                VaultGrant {
+                    vault: "workspace/notes".into(),
+                    access: "read".into(),
+                },
+                VaultGrant {
+                    vault: "global/shared".into(),
+                    access: "read".into(),
+                },
+            ],
+            disabled_tools: Vec::new(),
+            remotes: Vec::new(),
+            api: None,
+            pinned: false,
+            task_worktree: true,
+            mailbox: true,
+            leader: false,
+        };
+        upsert_agent(&ws.root, agent.clone(), None).unwrap();
+
+        // The selector is scoped: deleting the *workspace* vault must not
+        // touch a same-named global one, and must not touch a sibling.
+        delete_vault(&ws.root, "project-memory").unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(
+            loaded
+                .vaults
+                .iter()
+                .map(|vault| vault.name.as_str())
+                .collect::<Vec<_>>(),
+            ["notes"]
+        );
+        assert_eq!(
+            loaded.agents[0]
+                .vaults
+                .iter()
+                .map(|grant| grant.vault.as_str())
+                .collect::<Vec<_>>(),
+            ["workspace/notes", "global/shared"]
+        );
+
+        // Deleting one that is gone refuses — and refuses *before* the
+        // cascade, so a stale caller cannot strip grants as a side effect.
+        assert!(delete_vault(&ws.root, "project-memory").is_err());
+        assert_eq!(read(&ws.root).unwrap().agents[0].vaults.len(), 2);
+
+        // Revocation on its own: what a *global* vault's deletion runs, in
+        // every workspace. There is no block to remove — the workspace.wcl
+        // never declared `global/shared` — which is the sharpest reason this
+        // is not a trait hook.
+        remove_vault_grants(&ws.root, "global/shared").unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(
+            loaded.agents[0]
+                .vaults
+                .iter()
+                .map(|grant| grant.vault.as_str())
+                .collect::<Vec<_>>(),
+            ["workspace/notes"]
+        );
+        assert_eq!(loaded.vaults.len(), 1);
+        // A selector nothing holds is a no-op, not an error.
+        remove_vault_grants(&ws.root, "workspace/no-such-vault").unwrap();
+        assert_eq!(read(&ws.root).unwrap().agents[0].vaults.len(), 1);
     }
 
     /// A kind whose upsert is keyed on the name alone — the shape `repo` and
