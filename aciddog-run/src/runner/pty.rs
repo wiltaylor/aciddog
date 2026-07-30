@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
-use aciddog_common::gitconfig;
+use aciddog_common::gitconfig::{self, CommandEnv};
 use anyhow::{Context, Result};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
@@ -53,11 +54,13 @@ pub fn spawn(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    repair_git_config(&mut cmd, bin, envs);
+    // Last, after every pair is on the builder — the guard decides over the
+    // effective set, so anything applied after it would slip past. `seal`
+    // consumes the builder to make that a type error rather than a comment.
+    let sealed = gitconfig::seal(HarnessCommand(cmd), &format!("harness {bin}"), envs);
 
-    let child = pair
-        .slave
-        .spawn_command(cmd)
+    let child = sealed
+        .spawn_with(|cmd| pair.slave.spawn_command(cmd.0))
         .with_context(|| format!("failed to spawn {bin}"))?;
     drop(pair.slave);
 
@@ -78,37 +81,77 @@ pub fn spawn(
     })
 }
 
-/// Make the child's `GIT_CONFIG_*` set one git will accept, or take it away
-/// entirely — never leave a `GIT_CONFIG_COUNT` that names a pair that is not
-/// there, which costs the harness *every* git command it would run.
+/// This crate's `portable-pty` builder spoken in the guard's vocabulary, so that
+/// the `GIT_CONFIG_*` rule can live in `aciddog_common::gitconfig` alone — it
+/// used to be hand-copied here, and a copy of a rule is a copy that can drift
+/// away from the one the bridge enforces one hop upstream (t-51e53d5a3f64).
 ///
-/// `iter_full_env_as_str` is the effective child env (`CommandBuilder` seeds
-/// itself from `environ` and `as_command` clears and re-applies the lot), so
-/// what the guard sees is exactly what git will read — inherited pairs
-/// included. The rule itself lives in `aciddog_common::gitconfig`; only these
-/// six lines are per-crate, because the bridge's own PTY spawner is on a
-/// different `portable-pty` major and its `CommandBuilder` is a different type.
-fn repair_git_config(cmd: &mut CommandBuilder, bin: &str, envs: &[(String, String)]) {
-    let child = format!("harness {bin}");
-    gitconfig::log_injection(&child, envs);
-    let effective = gitconfig::protocol_vars(cmd.iter_full_env_as_str());
-    let Some(repair) = gitconfig::inspect(&effective) else {
-        return;
-    };
-    repair.log(&child);
-    for (k, v) in &repair.set {
-        cmd.env(k, v);
+/// A newtype rather than a bare `impl CommandEnv for CommandBuilder`, for the
+/// same reason the copy existed at all: this crate is on `portable-pty` 0.9
+/// while the bridge's PTY sessions are on 0.8, so there are two unrelated
+/// `CommandBuilder` types and aciddog-common may depend on neither. Both the
+/// trait and the type are therefore foreign here and the orphan rule forbids
+/// the direct impl; the wrapper is the whole of what a per-crate share of the
+/// guard now costs.
+struct HarnessCommand(CommandBuilder);
+
+impl CommandEnv for HarnessCommand {
+    /// `iter_full_env_as_str` *is* the effective child env — `CommandBuilder`
+    /// seeds itself from `environ` and `as_command` clears and re-applies the
+    /// lot — so no overlay onto `std::env::vars` is needed here, unlike a tokio
+    /// `Command`, which carries only its deltas.
+    fn effective_git_config(&self) -> BTreeMap<String, String> {
+        gitconfig::protocol_vars(self.0.iter_full_env_as_str())
     }
-    for k in &repair.remove {
-        cmd.env_remove(k);
+
+    fn set_env(&mut self, key: &str, value: &str) {
+        self.0.env(key, value);
+    }
+
+    fn remove_env(&mut self, key: &str) {
+        self.0.env_remove(key);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
+
+    /// [`CommandEnv`]'s contract is the *effective* set — what the child will
+    /// actually read, inherited entries included — and honouring it is this
+    /// crate's whole share of the guard. Reporting the pairs the caller applied
+    /// instead would prove nothing: that vector is atomic by construction, and
+    /// it was an **inherited** fragment that took git away from a session
+    /// entirely (t-51e53d5a3f64).
+    ///
+    /// `CommandBuilder` seeds itself from `environ`, so a fresh builder must
+    /// report this process's own set verbatim, and `set_env`/`remove_env` must
+    /// land on top of it — a removal reaching only the applied entry would
+    /// leave the inherited one for git to choke on.
+    #[test]
+    fn the_command_env_impl_reports_what_the_child_would_read() {
+        let ambient = gitconfig::protocol_vars(std::env::vars());
+        assert_eq!(
+            HarnessCommand(CommandBuilder::new("/bin/true")).effective_git_config(),
+            ambient,
+            "a fresh builder already carries the environment it will hand on"
+        );
+
+        let mut cmd = HarnessCommand(CommandBuilder::new("/bin/true"));
+        cmd.set_env(gitconfig::COUNT, "7");
+        assert_eq!(
+            cmd.effective_git_config()
+                .get(gitconfig::COUNT)
+                .map(String::as_str),
+            Some("7"),
+            "an applied pair overrides the inherited one"
+        );
+        cmd.remove_env(gitconfig::COUNT);
+        assert!(
+            !cmd.effective_git_config().contains_key(gitconfig::COUNT),
+            "a removal has to take the inherited entry with it, not only the applied one"
+        );
+    }
 
     /// A truncated set in the harness's own ancestry is what the reported
     /// session had: `GIT_CONFIG_COUNT` naming pairs that are not there, which
