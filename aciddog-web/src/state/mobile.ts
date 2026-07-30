@@ -1,14 +1,38 @@
-// Reactive viewport-width check for the mobile layout (hamburger drawer +
-// single-pane view). Backed by matchMedia so it updates on rotate/resize.
+// Reactive viewport-width checks for the two responsive tiers. Backed by
+// matchMedia so they update on rotate/resize.
+//
+// THEY ARE NOT THE SAME QUERY AND MUST NOT BE COLLAPSED BACK INTO ONE:
+//
+//   compact (<=1024px) = THE SIDEBAR IS A DRAWER. It matches forge's own
+//     console.css:811, which takes .fsidebar out of the .app-shell grid at
+//     that width whether aciddog agrees or not, so this is the width at which
+//     a hamburger and a backdrop have to exist (t-c5a6a6a215f9).
+//   mobile (<=768px) = PHONE. One pane at a time, a pane-tab row, no split
+//     dragging, and the topbar's buttons move into the drawer footer. Raising
+//     this to 1024 would take side-by-side terminals off a 1024px laptop,
+//     which is the product's whole point.
+//
+// So a 900px viewport is compact but NOT mobile.
 import { createSignal, onCleanup } from 'solid-js';
 
 export const MOBILE_QUERY = '(max-width: 768px)';
+export const COMPACT_QUERY = '(max-width: 1024px)';
 
-export function useIsMobile(): () => boolean {
-  const mq = window.matchMedia(MOBILE_QUERY);
+function useMediaQuery(query: string): () => boolean {
+  const mq = window.matchMedia(query);
   const [matches, setMatches] = createSignal(mq.matches);
   const onChange = () => setMatches(mq.matches);
   mq.addEventListener('change', onChange);
   onCleanup(() => mq.removeEventListener('change', onChange));
   return matches;
+}
+
+/** Phone layout: single-pane view + the topbar's actions in the drawer. */
+export function useIsMobile(): () => boolean {
+  return useMediaQuery(MOBILE_QUERY);
+}
+
+/** Drawer layout: the sidebar is off-canvas and needs the hamburger. */
+export function useIsCompact(): () => boolean {
+  return useMediaQuery(COMPACT_QUERY);
 }

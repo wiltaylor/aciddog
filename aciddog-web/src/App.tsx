@@ -24,7 +24,7 @@ import {
   workspaceAgents,
 } from './api/client';
 import { createSessionStore, paneById, tabPanes } from './state/session';
-import { useIsMobile } from './state/mobile';
+import { useIsCompact, useIsMobile } from './state/mobile';
 import Login from './components/Login';
 import Dashboard from './components/Dashboard';
 import Sidebar from './components/Sidebar';
@@ -83,6 +83,8 @@ function Shell() {
   const session = createSessionStore();
   const state = session.state;
   const isMobile = useIsMobile();
+  // Wider than isMobile: the sidebar is already a drawer at <=1024px.
+  const isCompact = useIsCompact();
   const [drawerOpen, setDrawerOpen] = createSignal(false);
   // Full-screen Settings (container-global; replaces the workspace view).
   const [settingsOpen, setSettingsOpen] = createSignal(false);
@@ -401,7 +403,9 @@ function Shell() {
           setAppView('dashboard');
         }}
       />
-      <Show when={isMobile() && drawerOpen()}>
+      {/* isCompact, not isMobile: the drawer opens from 1024px down, and
+          without a backdrop a tap outside it would not close it. */}
+      <Show when={isCompact() && drawerOpen()}>
         <div class="app-backdrop" onClick={() => setDrawerOpen(false)} />
       </Show>
 

@@ -4,8 +4,8 @@
  *
  *   1. COVERAGE IS THE FIXTURE LIST AND NOTHING ELSE. This is the headline
  *      limitation, and it is the one to read before quoting this suite. It
- *      witnesses the 13 elements in FIXTURES below. custom.css holds ~53
- *      override-shaped rules and the forge sheets another ~36; all but the 8
+ *      witnesses the 17 elements in FIXTURES below. custom.css holds ~53
+ *      override-shaped rules and the forge sheets another ~36; all but the 9
  *      named in TARGET_OVERRIDES are uncovered. A green run means "the
  *      witnessed elements still cascade as recorded" — it does NOT mean "CSS
  *      regressions are caught". scripts/css-orphan-check.mjs is blind to lost
@@ -23,6 +23,13 @@
  *      `flex: 0 0 auto` at parse time, so the witness names `flex-grow` /
  *      `flex-shrink` / `flex-basis`, never `flex`. That is also the correct
  *      cascade unit — the cascade resolves per longhand, not per shorthand.
+ *   5. A DECLARATION happy-dom's VALUE PARSER REJECTS IS DROPPED SILENTLY, and
+ *      the rule then looks like it lost. `width: min(80vw, 280px)` is the live
+ *      example: custom.css's drawer width never reaches the CSSOM, so the
+ *      sidebar witness records forge's `var(--sidebar-w)` won by a selector
+ *      whose text is identical (`.fsidebar @media (max-width: 1024px)`).
+ *      A real browser gives 280px there. Read a surprising `by` as a possible
+ *      parser hole before reading it as a lost override.
  *
  * WHY THIS SHAPE
  *
@@ -295,9 +302,9 @@ function winner(candidates: Rule[], property: string): Rule {
 /**
  * Every property some matching rule declares, with the value and selector that
  * won it. Media conditions are evaluated against the CURRENT viewport, so the
- * same element yields a different witness at 1400px and at 500px — which is
- * the point: 5 of the 8 targeted overrides live in `@media (max-width: 768px)`
- * and a desktop-only witness would cover exactly none of them.
+ * same element yields a different witness at each width — which is the point:
+ * 6 of the 9 targeted overrides live inside a `@media` block (5 at 768px, one
+ * at 1024px) and a desktop-only witness would cover exactly none of them.
  */
 function decidedProperties(
   element: Element,
@@ -364,6 +371,15 @@ interface Fixture {
 }
 
 const DESKTOP = 1400;
+/**
+ * Inside the compact band: below `COMPACT_QUERY` (1024px, `useIsCompact`) and
+ * above `MOBILE_QUERY` (768px). That band is where t-c5a6a6a215f9 lived — the
+ * sidebar was already off-canvas by forge's own 1024px rule while every
+ * aciddog rule that opens it, and the hamburger that summons it, still waited
+ * for 768. Witnessing only DESKTOP and MOBILE puts one width on each side of a
+ * 256px hole and sees none of it.
+ */
+const COMPACT = 900;
 /** Below the repo's 768px breakpoint (`useIsMobile`, src/state/mobile.ts). */
 const MOBILE = 500;
 
@@ -446,6 +462,50 @@ const FIXTURES: Fixture[] = [
     },
   },
   {
+    // The two-tier drawer (t-c5a6a6a215f9). Hand-authored: forge ships no
+    // app-shell component, and App.tsx writes all three classes literally.
+    //
+    // What the snapshot has to show is a VALUE FLIP ACROSS WIDTHS, not a
+    // selector: `.ftopbar-hamburger`'s base rule and the rule that reveals it
+    // share the same selector text, so both record as the bare
+    // `.ftopbar-hamburger` and TARGET_OVERRIDES membership would prove nothing
+    // about it. `display` is `none` at 1400 and `inline-flex` at 900 and 500,
+    // and `transform` on the open sidebar is `translateX(0)` won by
+    // `.fsidebar.is-open @media (max-width: 1024px)` at both of those widths.
+    // Collapsing the drawer rules back to 768px puts the 900px witness back on
+    // forge's `translateX(-100%)` with a `display: none` hamburger, which is
+    // exactly the defect.
+    //
+    // The sidebar carries `is-open` because the closed state is the one that
+    // is identical either side of the bug: only the open one distinguishes
+    // "the drawer opens here" from "the drawer is off-canvas for ever".
+    //
+    // Its `width` is the header's limitation 5 in the flesh: happy-dom drops
+    // `min(80vw, 280px)`, so the snapshot records forge's 240px
+    // `var(--sidebar-w)` under a selector spelt exactly like aciddog's. The
+    // drawer really is 280px wide in a browser.
+    name: 'app shell drawer',
+    widths: [DESKTOP, COMPACT, MOBILE],
+    mount: () => (
+      <div class="app-shell">
+        <header class="ftopbar app-topbar">
+          <button class="ftopbar-icon-btn ftopbar-hamburger" title="Menu">
+            menu
+          </button>
+        </header>
+        <nav class="fsidebar is-open">
+          <div class="fsidebar-footer">actions</div>
+        </nav>
+      </div>
+    ),
+    witnesses: {
+      shell: 'div.app-shell',
+      hamburger: 'button.ftopbar-hamburger',
+      'sidebar, open': 'nav.fsidebar',
+      'drawer footer': 'div.fsidebar-footer',
+    },
+  },
+  {
     name: 'agent chat',
     widths: [DESKTOP, MOBILE],
     mount: () => (
@@ -479,12 +539,21 @@ const FIXTURES: Fixture[] = [
  * That population is not arbitrary: BOTH regressions on record live in it
  * (`.remote-machine-row .fbadge`, this ticket, and `.notif-bell
  * .ftopbar-icon-btn`, t-c03e7c14cf25 — the one that went eight days
- * unnoticed).
+ * unnoticed). `.fsidebar.is-open` is the third: forge's own sheet declares
+ * `transform: translateX(-100%)` on `.fsidebar` at <=1024px, so deleting
+ * aciddog's rule leaves the drawer defined, off-canvas and unopenable
+ * (t-c5a6a6a215f9).
  *
  * Asserted separately from the snapshot on purpose. A snapshot only fails
  * until somebody runs `-u`; this fails until the rule comes back.
+ *
+ * It is NOT a general guard, and `.ftopbar-hamburger` is the counter-example:
+ * its base rule and its reveal rule share the same selector text, so both
+ * record as `.ftopbar-hamburger` and membership here would hold even with the
+ * reveal gone. Only the value flip across widths in the snapshot pins that.
  */
 const TARGET_OVERRIDES = [
+  '.fsidebar.is-open',
   '.notif-bell .ftopbar-icon-btn',
   '.notif-bell .ftopbar-icon-btn.is-active',
   '.remote-machine-row .fbadge',

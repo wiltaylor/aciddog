@@ -796,11 +796,25 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
 - Icons: `lucide-solid` (16px, 1.5px stroke, `currentColor`).
 - Solid rules: never destructure props; `class`/`classList`; `<Show>`/`<For>`;
   inputs fire `onInput`. Dark by default; honor `prefers-color-scheme`.
-- **Responsive:** below 768px a hamburger drawer replaces the `.fsidebar`
-  and `PaneGrid` shows one pane at a time, chosen by a secondary `PaneTabs`
-  row (`displayPaneId` in `state/session.ts`; hidden panes stay mounted so
-  terminal WSs stay attached). Gate on `useIsMobile()` (`src/state/mobile.ts`);
-  mobile CSS lives in `custom.css` under `@media (max-width: 768px)`.
+- **Responsive — two tiers, not one** (`src/state/mobile.ts`, whose header is
+  the long version). **Compact, `useIsCompact()` / `@media (max-width: 1024px)`:
+  a hamburger drawer replaces the `.fsidebar`, over an `.app-backdrop` that is
+  what dismisses it on a tap outside.** That width is not aciddog's choice —
+  forge's `console.css:811` takes `.fsidebar` out of the `.app-shell` grid
+  there whether or not aciddog agrees, and it opens the drawer on
+  `.app-shell.is-sidebar-open`, a hook nothing in `src/` has ever set (aciddog
+  uses `.fsidebar.is-open`). While aciddog's drawer rules waited for 768px,
+  769–1024 had an off-canvas sidebar and a `display: none` hamburger and no way
+  to navigate at all (t-c5a6a6a215f9). **Phone, `useIsMobile()` /
+  `@media (max-width: 768px)`:** additionally `PaneGrid` shows one pane at a
+  time, chosen by a secondary `PaneTabs` row (`displayPaneId` in
+  `state/session.ts`; hidden panes stay mounted so terminal WSs stay attached),
+  dividers stop dragging, and the topbar sheds its buttons into
+  `.fsidebar-footer`. Do not raise `MOBILE_QUERY` to 1024 to close a drawer
+  bug — that takes side-by-side terminals off a 1024px laptop. Keep the drawer
+  rules in the 1024 block and the phone-only rules in the 768 one; a second
+  `(min-width: 769px)` copy of the drawer is the shape to avoid, because two
+  definitions drift.
 
 ## The forge revision pin (`.forge-rev`)
 
@@ -997,14 +1011,19 @@ every property some matching rule declares, resolved to its winning value and
 emitted by forge's `<Badge>` and never appears literally in `aciddog-web/src`,
 so no static scan of this repo can see `.remote-machine-row .fbadge` at all.
 
-- Fixtures are witnessed at **1400px and 500px**. 5 of the 8 covered overrides
-  live in `@media (max-width: 768px)`, and a desktop-only witness covers
-  exactly none of them.
+- Fixtures are witnessed at **1400px, 900px and 500px** — one width per
+  responsive tier. 6 of the 9 covered overrides live inside a `@media` block
+  (5 at 768px, one at 1024px), and a desktop-only witness covers exactly none
+  of them. The 900px witness exists because 1400/500 alone leave the whole
+  769–1024 compact band unobserved, which is where t-c5a6a6a215f9 lived; the
+  app-shell drawer fixture is the one that reads it, and its assertion is the
+  **value flip across widths** (`.ftopbar-hamburger` `none` → `inline-flex`),
+  not `TARGET_OVERRIDES` — that rule's base and reveal share one selector text.
 - `pnpm test -u` updates the snapshot. The guard against rubber-stamping a
   regression that way is `still lets every targeted override win something`,
   which asserts each selector in `TARGET_OVERRIDES` still wins **some**
   property somewhere. `-u` cannot silence it; only restoring the rule can.
-- **Coverage is the fixture list and nothing else** — 13 elements, 8 rules. Read
+- **Coverage is the fixture list and nothing else** — 17 elements, 9 rules. Read
   the file header before quoting a green run as "CSS regressions are caught":
   ~53 override-shaped rules in custom.css and ~36 in the forge sheets are
   witnessed by neither gate.

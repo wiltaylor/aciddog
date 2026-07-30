@@ -1496,12 +1496,28 @@ body.pane-dragging .pane-frame-head {
   z-index: 45;
 }
 
-/* ----- mobile / phone layout ------------------------------------------------
-   Below 768px the workspaces/agents sidebar collapses into a hamburger drawer
-   and panes are shown one at a time via a secondary pane-tab row. The Forge
-   base (console.css) is read-only, so the .app-shell grid is overridden here. */
+/* ----- compact + phone layout -----------------------------------------------
+   TWO tiers, not one (t-c5a6a6a215f9):
 
-/* Hidden on desktop; revealed inside the media query. */
+   - compact, <=1024px: the workspaces/agents sidebar is an off-canvas drawer
+     opened by the hamburger. Everything else keeps its desktop behaviour —
+     panes side by side, dividers draggable, topbar keeps its own buttons.
+   - phone, <=768px: additionally one pane at a time via a secondary pane-tab
+     row, and the topbar sheds its buttons into the drawer footer.
+
+   The compact tier exists because forge's console.css:811 already pulls
+   .fsidebar out of the .app-shell grid at max-width:1024px. That sheet is
+   read-only and it opens the drawer on .app-shell.is-sidebar-open, a hook
+   nothing in src/ has ever set — aciddog opens it with .fsidebar.is-open
+   (Sidebar.tsx). While aciddog's drawer rules waited for 768px there was a
+   256px band with an off-canvas sidebar and a display:none hamburger. Keep
+   the drawer rules at 1024 and the phone-only rules at 768; do NOT reunite
+   them, and do NOT add a second (min-width: 769px) copy of the drawer. */
+
+/* Hidden above 1024px; revealed inside the compact block. Both of these share
+   their selector text with the rule that reveals them, so a cascade snapshot
+   cannot tell the two apart by selector — only by the value flipping across
+   widths (src/css-cascade.test.tsx). */
 .ftopbar-hamburger { display: none; }
 .app-backdrop { display: none; }
 
@@ -1548,7 +1564,9 @@ body.pane-dragging .pane-frame-head {
   gap: 8px;
 }
 
-@media (max-width: 768px) {
+/* Compact tier: the drawer, and the button that summons it. Matches forge's
+   own max-width:1024px, which is what takes .fsidebar out of the grid. */
+@media (max-width: 1024px) {
   .app-shell {
     grid-template-columns: 1fr;
     grid-template-areas:
@@ -1570,8 +1588,9 @@ body.pane-dragging .pane-frame-head {
     transition: transform 0.2s ease;
   }
   .fsidebar.is-open { transform: translateX(0); }
-  .fsidebar-footer { display: flex; }
 
+  /* Rendered on useIsCompact(), not useIsMobile() — a drawer with no backdrop
+     cannot be dismissed by tapping outside it (App.tsx). */
   .app-backdrop {
     display: block;
     position: fixed;
@@ -1585,6 +1604,15 @@ body.pane-dragging .pane-frame-head {
     align-items: center;
     justify-content: center;
   }
+}
+
+/* Phone tier: everything the compact tier deliberately leaves at desktop. */
+@media (max-width: 768px) {
+  /* The topbar drops its own buttons here, so the drawer grows a footer to
+     hold them (App.tsx + Sidebar.tsx, both gated on useIsMobile()). Above
+     768 the topbar still renders them and a footer would duplicate them. */
+  .fsidebar-footer { display: flex; }
+
   .ftopbar-crumbs { display: none; }
   .conn-label { display: none; }
   /* Tunnel link collapses to the tappable globe icon. */
