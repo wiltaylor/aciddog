@@ -1104,8 +1104,19 @@ impl Sessions {
         };
 
         let pty = if req.kind == PaneKind::Terminal {
+            // The workspace root is both where a pane falls back to and what
+            // the spawn is confined to (#25). A pane whose requested cwd has
+            // stopped being a directory lands in its own workspace rather than
+            // in the bridge's home, which is *above* that root and so would be
+            // refused — and `/` under supervisord is what the confinement
+            // exists to keep a session out of (t-5fc2a90076df).
+            let root = self.workspace_root(&pane.workspace_id);
             let cwd = PathBuf::from(pane.cwd.as_deref().unwrap());
-            let cwd = if cwd.is_dir() { cwd } else { self.home.clone() };
+            let cwd = if cwd.is_dir() {
+                cwd
+            } else {
+                root.clone().unwrap_or_else(|| self.home.clone())
+            };
             let (program, args) = match (&req.agent, &req.subman_login) {
                 (Some(_), _) if attached_agent.is_some() => (
                     self.aciddog_run_bin.as_str(),
@@ -1139,13 +1150,24 @@ impl Sessions {
             // terminal hits the same "could not read Username" wall an agent
             // does, and both come through here.
             let git_env = self.workspace_git_env(&pane.workspace_id);
+            // The five values `workspace_spawn::WorkspaceEnv::new` takes, all
+            // of them already the store's own knowledge (#25). Deliberately
+            // *not* `WorkspaceEnv::resolve`: that reads an `AppState` and
+            // awaits the workspace's desktop, and this store has neither — it
+            // has no `async fn` at all, which is what structurally guarantees
+            // its std mutexes are never held across an await. Nothing is lost:
+            // a pane's desktop is ensured by its own path (agent panes on
+            // open, shells from the container bashrc's `webui display`).
+            let path = crate::workspace_spawn::child_path(None);
             // Through the seam, never `PtySession::spawn` directly: what a
             // pane runs is a decision this function makes, and the fork is
             // the host's business (#17).
             match self.pty_host.spawn(PtySpawn {
                 pane_id: pane.id.clone(),
                 workspace_id: &pane.workspace_id,
+                workspace_root: root.as_deref().unwrap_or(&cwd),
                 display: self.display_number(&pane.workspace_id),
+                path: &path,
                 program,
                 args: &args,
                 cwd: &cwd,

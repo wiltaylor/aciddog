@@ -365,21 +365,12 @@ mod tests {
     #[tokio::test]
     async fn admit_hands_back_the_pty_when_authed_and_present() {
         let (exit_tx, _exit_rx) = tokio::sync::mpsc::unbounded_channel();
-        let pty = Arc::new(
-            PtySession::spawn(
-                "p-term-test".into(),
-                "ws-term-test",
-                None,
-                "/bin/sh",
-                &[],
-                std::path::Path::new("/"),
-                None,
-                &[],
-                1024,
-                exit_tx,
-            )
-            .expect("spawn sh"),
-        );
+        // An inert session (#17): `admit` only ever hands the handle back, so
+        // what this needs is a `PtySession`, not a child process. It used to
+        // fork a real shell, which is also how it acquired an opinion about
+        // `PtySession::spawn`'s argument list — one it lost when the pane
+        // spawn moved onto the workspace-spawn module (#25).
+        let pty = Arc::new(PtySession::inert("p-term-test".into(), 1024, None, exit_tx));
         // An unauthorized socket never reaches the pane even when it exists.
         assert!(admit(false, Some(pty.clone())).is_err());
         let admitted = admit(true, Some(pty.clone())).expect("admitted");

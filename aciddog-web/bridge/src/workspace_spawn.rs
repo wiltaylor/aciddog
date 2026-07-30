@@ -1,21 +1,27 @@
 //! One way to run something inside a workspace.
 //!
-//! Five sites start children into a workspace — the headless agent, mailbox
-//! scripts, column scripts, cron scripts and test runs — and each needs the
-//! same eight things: a working directory confined to the workspace root, the
+//! Six sites start children into a workspace — the headless agent, mailbox
+//! scripts, column scripts, cron scripts, test runs and a terminal or agent
+//! **pane** — and each needs the same eight things: a working directory
+//! confined to the workspace root, the
 //! workspace's X display (started if it is not up), the workspace's repo
 //! credential environment, the `~/.local/bin` PATH prepend, the `ACIDDOG_*`
 //! task variables, a timeout, and the git-config guard applied **last**.
 //! Before this module every site assembled that list by hand and no two got
 //! the same subset right: only the agent spawn confined its directory, only
-//! the agent spawn ensured the desktop, and the PATH prepend had two different
-//! answers. Worse, three of them had independently split a builder function
+//! the agent spawn ensured the desktop, and the PATH prepend had *four*
+//! different answers (now one: [`child_path`]). Worse, three of them had
+//! independently split a builder function
 //! out of their spawn purely so a test could read the env back without
 //! starting a process — each citing a different one of the others as
 //! precedent. That trick is stated once here instead: [`WorkspaceEnv::new`] is
-//! the constructor a test uses and [`WorkspaceEnv::resolve`] is the one that
-//! reads `AppState`, so every caller's env is assertable through the same
-//! seam.
+//! the constructor that takes resolved values and [`WorkspaceEnv::resolve`] is
+//! the one that reads `AppState`, so every caller's env is assertable through
+//! the same seam. `new` is not test-only: the session store is synchronous and
+//! holds no `AppState` — that is what structurally guarantees its std mutexes
+//! are never held across an await — so the pane spawn passes the same five
+//! values in by hand rather than resolving them (#25). The pane is also the
+//! one site with no timeout: it outlives the request that opened it.
 //!
 //! The shape is a two-step build rather than a one-shot `run(command)`:
 //!
@@ -32,7 +38,9 @@
 //! no async, and needs `gitcred::guard_pty_env` rather than
 //! `guard_command_env` — a different type and a different guard call for the
 //! same eight concerns. Implementing the trait for it is all that spawn needs
-//! from this module.
+//! from this module. That is no longer hypothetical: #25 moved the terminal
+//! and agent pane spawn (`sessions::pty`) onto it, which is the sixth site and
+//! the one the trait was shaped for.
 //!
 //! What this module deliberately does **not** own: the *mechanism* of the
 //! git-config guard (that is `aciddog_common::gitconfig`, and changing it is
@@ -127,6 +135,25 @@ impl ChildCommand for tokio::process::Command {
     }
 }
 
+/// The PTY form (#25). A pane's child is not waited on, gets a terminal
+/// rather than pipes, and reads its effective environment straight off the
+/// builder — `CommandBuilder` seeds itself from `environ` and `as_command`
+/// re-applies the lot, so `iter_full_env_as_str` **is** what the child will
+/// see and the guard needs no overlay.
+impl ChildCommand for portable_pty::CommandBuilder {
+    fn set_cwd(&mut self, dir: &Path) {
+        self.cwd(dir);
+    }
+
+    fn set_env(&mut self, key: &str, value: &OsStr) {
+        self.env(key, value);
+    }
+
+    fn guard_git_config(&mut self, child: &str, applied: &[(String, String)]) {
+        crate::gitcred::guard_pty_env(self, child, applied);
+    }
+}
+
 /// Everything about a workspace that a child running inside it needs, read off
 /// `AppState` exactly once.
 ///
@@ -192,8 +219,15 @@ impl WorkspaceEnv {
             // system PATH the bridge itself runs under supervisord, so every
             // workspace child gets the same prepend — which used to be two
             // different answers, the scripts' and the agent's.
-            crate::taskman::script_path(state),
+            child_path(Path::new(&state.cfg.aciddog_task_bin).parent()),
         ))
+    }
+
+    /// The workspace this environment belongs to. `sessions::pty` labels the
+    /// pane's child with it (`HERDR_WORKSPACE_ID` — legacy name, load-bearing:
+    /// the container bashrc and the `webui` CLI both key on it).
+    pub(crate) fn id(&self) -> &str {
+        &self.id
     }
 
     /// The canonical workspace root. Callers that derive paths from it (chat
@@ -331,6 +365,43 @@ impl std::fmt::Display for RunError {
     }
 }
 
+/// The `PATH` a workspace child runs under: `~/.local/bin` first (the npm and
+/// harness prefix on the persistent volume), then `extra_bin_dir`, then the
+/// bridge's own PATH, deduplicated in that order.
+///
+/// Free-standing and `AppState`-free because two callers cannot reach one:
+/// [`WorkspaceEnv::resolve`] passes the directory holding `aciddog-task`, which
+/// only a caller holding the config knows, and `sessions::pty` — the store, by
+/// construction synchronous and stateless about the bridge — passes `None`.
+/// The bridge itself runs under supervisord's minimal system PATH, so a child
+/// that inherits it silently cannot find `claude`, `just` or `aciddog-task`;
+/// the pane spawn was the fourth site to write this prepend out by hand, each
+/// with a slightly different answer (#25).
+///
+/// `taskman::script_path` is the same rule for the four spawn sites #23 and #24
+/// are still moving onto this module; it goes when they land.
+pub(crate) fn child_path(extra_bin_dir: Option<&Path>) -> String {
+    let mut dirs = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(format!("{home}/.local/bin"));
+    }
+    // A bare binary name has an empty parent, which would prepend the process's
+    // cwd — `/` under supervisord.
+    if let Some(dir) = extra_bin_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        dirs.push(dir.display().to_string());
+    }
+    let inherited = std::env::var("PATH").unwrap_or_default();
+    dirs.extend(
+        inherited
+            .split(':')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string),
+    );
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|dir| seen.insert(dir.clone()));
+    dirs.join(":")
+}
+
 /// A working directory, proven to be an existing directory inside
 /// `workspace_root`. Free-standing because the confinement question is asked
 /// of paths that resolvers produced long before any command exists.
@@ -377,6 +448,18 @@ mod tests {
             .as_std()
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect()
+    }
+
+    /// The PTY builder's answer to the same question. It carries the *whole*
+    /// child environment rather than an overlay, so this is a superset of the
+    /// tokio one — the assertions below name their keys for that reason.
+    fn pty_env_of(
+        command: &portable_pty::CommandBuilder,
+    ) -> std::collections::HashMap<String, String> {
+        command
+            .iter_full_env_as_str()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
     }
 
@@ -536,6 +619,124 @@ mod tests {
             None,
             "the child's set still needs repairing: {effective:?}"
         );
+    }
+
+    /// The same assertion as `a_child_carries_the_whole_workspace_environment`
+    /// against the other builder — the pane spawn's
+    /// `portable_pty::CommandBuilder`, which is a different type, a different
+    /// notion of "the child's environment" and a different guard call (#25).
+    /// One env-application rule for two builders is the whole reason
+    /// [`ChildCommand`] is a trait.
+    #[test]
+    fn a_pty_child_carries_the_same_workspace_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, checkout) = workspace(temp.path());
+        let mut child = env_for(&root)
+            .child(
+                portable_pty::CommandBuilder::new("/bin/true"),
+                &checkout,
+                Purpose::new("pane", Some("p3")),
+            )
+            .unwrap();
+        // The caller's own program-specific pairs go on afterwards, exactly as
+        // `sessions::pty` puts TERM and HERDR_WORKSPACE_ID on.
+        child.command().env("TERM", "xterm-256color");
+        let command = child.finish();
+
+        assert_eq!(
+            command.get_cwd().map(std::path::Path::new),
+            Some(checkout.as_path())
+        );
+        let env = pty_env_of(&command);
+        assert_eq!(
+            env.get("ACIDDOG_TASK_WORKSPACE").map(String::as_str),
+            Some("aciddog")
+        );
+        assert_eq!(env.get("DISPLAY").map(String::as_str), Some(":7"));
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/home/overseer/.local/bin:/usr/bin")
+        );
+        assert_eq!(
+            env.get("GIT_SSH_COMMAND").map(String::as_str),
+            Some("ssh -F /store/ws.config")
+        );
+        assert_eq!(env.get("TERM").map(String::as_str), Some("xterm-256color"));
+    }
+
+    /// The PTY builder's guard is a different function over a different notion
+    /// of the effective env (`iter_full_env_as_str` **is** it, where a tokio
+    /// `Command` carries only deltas), and it is reached the same way: through
+    /// sealing, which is the only way to get a command out (t-51e53d5a3f64).
+    #[test]
+    fn sealing_a_pty_child_repairs_a_truncated_git_config_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _) = workspace(temp.path());
+        let command = WorkspaceEnv::new(
+            "aciddog",
+            root.clone(),
+            None,
+            vec![(gitconfig::COUNT.to_string(), "20".to_string())],
+            "/usr/bin",
+        )
+        .child(
+            portable_pty::CommandBuilder::new("/bin/true"),
+            &root,
+            Purpose::new("pane", Some("p3")),
+        )
+        .unwrap()
+        .finish();
+
+        let effective = gitconfig::protocol_vars(
+            command
+                .iter_full_env_as_str()
+                .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        assert_ne!(
+            effective.get(gitconfig::COUNT).map(String::as_str),
+            Some("20"),
+            "the declared count survived: {effective:?}"
+        );
+        assert_eq!(
+            gitconfig::inspect(&effective),
+            None,
+            "the pane's set still needs repairing: {effective:?}"
+        );
+    }
+
+    /// The prepend the pane spawn was the fourth site to write by hand. The
+    /// bridge's own PATH under supervisord has neither the harness prefix nor
+    /// `aciddog-task` on it, and a directory already inherited must move to the
+    /// front rather than appear twice — a duplicate is how two of the four
+    /// hand-written answers differed.
+    /// PATH is read rather than set here: `std::env::set_var` is
+    /// process-global and this suite runs threaded, so the assertions are the
+    /// invariants over whatever this test itself inherited.
+    #[test]
+    fn the_child_path_leads_with_the_local_prefixes() {
+        let path = child_path(Some(Path::new("/opt/aciddog/bin")));
+        let dirs: Vec<&str> = path.split(':').collect();
+
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(dirs.first(), Some(&format!("{home}/.local/bin").as_str()));
+            assert_eq!(dirs.get(1), Some(&"/opt/aciddog/bin"));
+        }
+        // Nothing the bridge itself can reach is lost — the prepend adds, it
+        // does not replace.
+        let inherited = std::env::var("PATH").unwrap_or_default();
+        for dir in inherited.split(':').filter(|part| !part.is_empty()) {
+            assert!(dirs.contains(&dir), "{dir} fell off {path}");
+        }
+        // A duplicate is not harmless: it is how two of the four hand-written
+        // answers differed, and it makes the effective prefix unreadable.
+        let mut seen = std::collections::HashSet::new();
+        assert!(dirs.iter().all(|dir| seen.insert(*dir)), "{path}");
+        assert!(!dirs.contains(&""), "{path}");
+
+        // A bare binary name has an empty parent: prepending it would put the
+        // bridge's own cwd — `/` under supervisord — on every child's PATH.
+        let bare = child_path(Path::new("aciddog-task").parent());
+        assert!(!bare.split(':').any(str::is_empty), "{bare}");
     }
 
     /// The guard's log line is the only trace a spawn leaves in a warning

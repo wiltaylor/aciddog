@@ -20,6 +20,8 @@ use bytes::Bytes;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::workspace_spawn::{Purpose, WorkspaceEnv};
+
 pub const DEFAULT_COLS: u16 = 120;
 pub const DEFAULT_ROWS: u16 = 40;
 pub const MIN_COLS: u16 = 20;
@@ -38,7 +40,18 @@ const OUTPUT_CHANNEL_CAP: usize = 512;
 pub struct PtySpawn<'a> {
     pub pane_id: String,
     pub workspace_id: &'a str,
+    /// The workspace's root directory: what `cwd` is confined to, and the last
+    /// of the five values `workspace_spawn::WorkspaceEnv::new` takes (#25).
+    /// Flat here rather than a built `WorkspaceEnv` because this struct is
+    /// what the fake host records verbatim, and a recorded decision reads best
+    /// as the values the store chose.
+    pub workspace_root: &'a Path,
     pub display: Option<u32>,
+    /// The `PATH` the child runs under (`workspace_spawn::child_path`). The
+    /// store computes it because the store is what decides; nothing below the
+    /// seam may reach for `std::env` on its own, which is how the pane spawn
+    /// came to hold a fourth, divergent copy of the prepend.
+    pub path: &'a str,
     pub program: &'a str,
     pub args: &'a [String],
     pub cwd: &'a Path,
@@ -69,15 +82,25 @@ pub struct SystemPtyHost;
 
 impl PtyHost for SystemPtyHost {
     fn spawn(&self, req: PtySpawn<'_>) -> anyhow::Result<PtySession> {
+        // The store's five workspace values become the one thing that knows
+        // how to put them on a command (#25). Assembled here, in the adapter
+        // that builds a real child, rather than in the store: the store is
+        // synchronous and holds no `AppState`, and `WorkspaceEnv` is only ever
+        // needed where a command exists.
+        let env = WorkspaceEnv::new(
+            req.workspace_id,
+            req.workspace_root.to_path_buf(),
+            req.display,
+            req.extra_env.to_vec(),
+            req.path,
+        );
         PtySession::spawn(
             req.pane_id,
-            req.workspace_id,
-            req.display,
+            &env,
             req.program,
             req.args,
             req.cwd,
             req.chat_log_dir,
-            req.extra_env,
             req.scrollback,
             req.exit_tx,
         )
@@ -160,69 +183,59 @@ impl Ring {
 
 impl PtySession {
     /// Spawn `program args…` (a shell, or `aciddog-run run <harness>` for
-    /// agent panes) on a fresh PTY. The child inherits the bridge's env plus
-    /// TERM, HERDR_WORKSPACE_ID and DISPLAY (`:N`, the workspace's isolated X
-    /// display) — agent panes exec the harness directly, so DISPLAY must be
-    /// set here; for shells the container bashrc re-exports the same value
-    /// via `webui display` (which also ensures the desktop is up).
-    /// `extra_env` carries workspace-scoped pairs the caller built — today
-    /// the git credential env for the workspace's repos
-    /// (`Sessions::workspace_git_env`), so the session's own git commands
-    /// authenticate.
+    /// agent panes) on a fresh PTY, inside `env`'s workspace.
+    ///
+    /// `env` carries everything a child running in a workspace gets — the
+    /// confinement root, DISPLAY (`:N`, the workspace's isolated X display),
+    /// the `~/.local/bin` PATH prepend, the repo credential env and the
+    /// git-config guard — and applies it identically to the five other spawn
+    /// sites (#25). It used to be assembled here by hand, and this was the
+    /// fourth site to write the PATH prepend out for itself. DISPLAY genuinely
+    /// must be set: agent panes exec the harness directly, and only an
+    /// interactive shell re-exports it from the container bashrc's
+    /// `webui display`.
+    ///
+    /// What stays here is what is a *pane's* alone: its terminal type, the
+    /// legacy workspace variable the bashrc and the `webui` CLI key on, and an
+    /// agent pane's chat-log directory. They go on after the workspace
+    /// environment, which is the module's rule for a caller's own pairs
+    /// winning.
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn(
+    pub(crate) fn spawn(
         pane_id: String,
-        workspace_id: &str,
-        display: Option<u32>,
+        env: &WorkspaceEnv,
         program: &str,
         args: &[String],
         cwd: &Path,
         chat_log_dir: Option<&Path>,
-        extra_env: &[(String, String)],
         scrollback: usize,
         exit_tx: mpsc::UnboundedSender<String>,
     ) -> anyhow::Result<PtySession> {
+        let mut builder = CommandBuilder::new(program);
+        builder.args(args);
+        // A pane names itself in the guard's log lines: a repair with nothing
+        // naming the pane and the workspace is why t-51e53d5a3f64 went so long
+        // without a root cause.
+        let mut child = env
+            .child(builder, cwd, Purpose::new("pane", Some(&pane_id)))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let cmd = child.command();
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("HERDR_WORKSPACE_ID", env.id());
+        if let Some(dir) = chat_log_dir {
+            cmd.env("ACIDDOG_CHAT_LOG_DIR", dir);
+        }
+        // Sealing is what applies the git-config guard, over the effective
+        // child env and last of all — there is no other way to get the command
+        // out, so this spawn cannot run past the repair.
+        let cmd = child.finish();
+
         let pair = native_pty_system().openpty(PtySize {
             rows: DEFAULT_ROWS,
             cols: DEFAULT_COLS,
             pixel_width: 0,
             pixel_height: 0,
         })?;
-
-        let mut cmd = CommandBuilder::new(program);
-        cmd.args(args);
-        cmd.cwd(cwd);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("HERDR_WORKSPACE_ID", workspace_id);
-        if let Some(n) = display {
-            cmd.env("DISPLAY", format!(":{n}"));
-        }
-        if let Some(dir) = chat_log_dir {
-            cmd.env("ACIDDOG_CHAT_LOG_DIR", dir);
-        }
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        // The child reads (inherited ∪ applied), and a GIT_CONFIG_COUNT naming
-        // a pair that is not there costs it *every* git command — so the set is
-        // checked here, where it is finally known (t-51e53d5a3f64).
-        crate::gitcred::guard_pty_env(
-            &mut cmd,
-            &format!("pane {pane_id} (workspace {workspace_id})"),
-            extra_env,
-        );
-        // Harness CLIs install into ~/.local/bin (the persistent volume), but
-        // the bridge's own PATH under supervisord is the minimal system one.
-        // Interactive shells fix PATH up in their profile; agent panes exec
-        // the harness directly (aciddog-run → claude etc.), so fix it here.
-        if let Ok(home) = std::env::var("HOME") {
-            let local_bin = format!("{home}/.local/bin");
-            let path = std::env::var("PATH").unwrap_or_default();
-            if !path.split(':').any(|d| d == local_bin) {
-                cmd.env("PATH", format!("{local_bin}:{path}"));
-            }
-        }
-
         let mut child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave); // the parent must not hold the slave side
 
@@ -435,6 +448,22 @@ mod tests {
 
     use super::*;
 
+    /// The workspace these fixtures spawn into. Root `/` because that is where
+    /// they run — `WorkspaceEnv` confines the child's directory to the root,
+    /// so a fixture's cwd and its root have to be the same claim — and the
+    /// store's own PATH, which keeps everything this test binary can run
+    /// reachable (one fixture shells out to `git`) while still asserting the
+    /// prepend the store would really have made.
+    fn workspace(display: Option<u32>, git_env: &[(String, String)]) -> WorkspaceEnv {
+        WorkspaceEnv::new(
+            "ws-test",
+            Path::new("/").to_path_buf(),
+            display,
+            git_env.to_vec(),
+            crate::workspace_spawn::child_path(None),
+        )
+    }
+
     #[test]
     fn ring_trims_from_the_front() {
         let mut r = Ring::new(1024);
@@ -459,13 +488,11 @@ mod tests {
         let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
         let session = PtySession::spawn(
             "p-test".into(),
-            "ws-test",
-            None,
+            &workspace(None, &[]),
             "/bin/sh",
             &[],
             Path::new("/"),
             None,
-            &[],
             64 * 1024,
             exit_tx,
         )
@@ -517,8 +544,7 @@ mod tests {
         let git_env = [("GIT_CONFIG_COUNT".to_string(), "20".to_string())];
         let session = PtySession::spawn(
             "p-git".into(),
-            "ws-git",
-            None,
+            &workspace(None, &git_env),
             "/bin/sh",
             &[
                 "-c".to_string(),
@@ -528,7 +554,6 @@ mod tests {
             ],
             Path::new("/"),
             None,
-            &git_env,
             64 * 1024,
             exit_tx,
         )
@@ -561,18 +586,20 @@ mod tests {
         assert!(out.contains(".git"), "git failed in the pane: {out}");
     }
 
+    /// The far side of the PTY, which is the only place the *whole* claim can
+    /// be checked: DISPLAY (agent panes exec the harness directly, so nothing
+    /// else would set it), the workspace's two identity variables, and the
+    /// PATH prepend the pane no longer writes for itself (#25).
     #[tokio::test]
     async fn pty_exports_the_workspace_display() {
         let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
         let session = PtySession::spawn(
             "p-disp".into(),
-            "ws-disp",
-            Some(7),
+            &workspace(Some(7), &[]),
             "/bin/sh",
             &[],
             Path::new("/"),
             None,
-            &[],
             64 * 1024,
             exit_tx,
         )
@@ -580,7 +607,9 @@ mod tests {
 
         let (_snap, mut rx, _client) = session.attach();
         session
-            .write_input(b"printf 'disp=[%s]' \"$DISPLAY\"; exit\n")
+            .write_input(
+                b"printf 'disp=[%s] ws=[%s] task=[%s] bin=[%s]' \"$DISPLAY\" \"$HERDR_WORKSPACE_ID\" \"$ACIDDOG_TASK_WORKSPACE\" \"${PATH%%:*}\"; exit\n",
+            )
             .unwrap();
 
         let mut seen = Vec::new();
@@ -597,6 +626,15 @@ mod tests {
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
-        assert!(String::from_utf8_lossy(&seen).contains("disp=[:7]"));
+        let out = String::from_utf8_lossy(&seen);
+        assert!(out.contains("disp=[:7]"), "{out}");
+        // The legacy name is load-bearing (the container bashrc and the `webui`
+        // CLI both read it) and the module's own registration variable rides
+        // alongside it rather than replacing it.
+        assert!(out.contains("ws=[ws-test]"), "{out}");
+        assert!(out.contains("task=[ws-test]"), "{out}");
+        if let Ok(home) = std::env::var("HOME") {
+            assert!(out.contains(&format!("bin=[{home}/.local/bin]")), "{out}");
+        }
     }
 }
