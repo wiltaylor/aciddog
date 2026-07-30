@@ -38,6 +38,7 @@ mod taskman;
 mod term;
 mod testrunner;
 mod webhook;
+mod workspace_spawn;
 mod workspace_store;
 
 use std::sync::Arc;

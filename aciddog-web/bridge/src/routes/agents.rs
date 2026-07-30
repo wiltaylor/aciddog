@@ -1354,91 +1354,54 @@ fn registration_name(def_name: &str, ticket: Option<&str>, nonce: u32) -> String
     format!("{}{}", def_name[..keep].trim_end_matches('-'), suffix)
 }
 
-/// A spawn's cwd, proven to be an existing directory inside the workspace.
-///
-/// The bridge itself runs with cwd `/` under supervisord, so a spawn whose
-/// directory silently failed to resolve would inherit that: the harness comes
-/// up in `/`, stops on its first-run folder-trust gate, and the card it was
-/// spawned for is held by a session that never does a thing (t-5fc2a90076df).
-/// A resolver either produced a directory under the workspace or it did not —
-/// failing the spawn loudly beats landing in `/`.
-fn spawn_dir_in_workspace(workspace_root: &Path, cwd: &Path) -> Result<PathBuf, String> {
-    let root = std::fs::canonicalize(workspace_root).map_err(|e| {
-        format!(
-            "workspace root {} does not resolve: {e}",
-            workspace_root.display()
-        )
-    })?;
-    let dir = std::fs::canonicalize(cwd)
-        .map_err(|e| format!("{} does not resolve: {e}", cwd.display()))?;
-    if !dir.is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
-    }
-    if !dir.starts_with(&root) {
-        return Err(format!(
-            "{} is outside the workspace root {}",
-            dir.display(),
-            root.display()
-        ));
-    }
-    Ok(dir)
-}
-
-/// The resolved inputs to one headless agent spawn: everything
-/// `spawn_agent_definition` reads off `AppState` or mints asynchronously.
-/// Split out — the `testrunner::host_command` seam — so the built command,
-/// above all its `current_dir`, can be asserted without a live bridge.
+/// The resolved inputs to one headless agent spawn that are the *agent's*:
+/// everything `spawn_agent_definition` mints asynchronously or reads off the
+/// definition. The workspace's own half — the confined directory, the display,
+/// the repo credentials, the PATH prepend, the workspace registration and the
+/// git-config guard — is `workspace_spawn`'s, and used to make this struct
+/// fourteen fields wide.
 struct SpawnPlan<'a> {
     run_bin: &'a str,
     def: &'a crate::workspace_store::AgentDef,
-    /// Already through `spawn_dir_in_workspace`.
-    cwd: &'a Path,
-    workspace_id: &'a str,
-    workspace_root: &'a Path,
     registration_name: &'a str,
     purpose: &'a AgentSpawnPurpose<'a>,
-    /// The workspace's isolated X display, if it has one.
-    display: Option<u32>,
     /// (token, socket) per capability the definition was granted.
     memory: Option<(&'a str, &'a Path)>,
     remote: Option<(&'a str, &'a Path)>,
     /// (token, bridge url).
     api: Option<(&'a str, &'a str)>,
-    git_env: &'a [(String, String)],
     resume_session: Option<&'a str>,
     prompt: Option<&'a str>,
 }
 
-fn spawn_command(plan: &SpawnPlan<'_>) -> tokio::process::Command {
+/// Assemble the `aciddog-run run --detach` child. Returns the still-unsealed
+/// [`workspace_spawn::Child`] rather than a `Command`, so the git-config guard
+/// stays where the module puts it — on the way out — and a test asserting over
+/// the built command necessarily goes through the same seal a spawn does.
+fn spawn_command(
+    workspace: &crate::workspace_spawn::WorkspaceEnv,
+    cwd: &Path,
+    plan: &SpawnPlan<'_>,
+) -> Result<crate::workspace_spawn::Child<tokio::process::Command>, String> {
     let def = plan.def;
-    let mut cmd = tokio::process::Command::new(plan.run_bin);
+    let mut child = workspace.child(
+        tokio::process::Command::new(plan.run_bin),
+        cwd,
+        crate::workspace_spawn::Purpose::new("agent", Some(&def.name)),
+    )?;
+    let chat_logs = workspace.root().join(".aciddog/chat-logs");
+    let cmd = child.command();
     // Flags must precede the harness positional (trailing_var_arg).
     // --task-agent + the workspace env register the session with the task
     // daemon as (name, workspace), so it shows on the board and is assignable.
     cmd.arg("run")
         .args(["--detach", "--agent-name", &def.name])
         .args(["--task-agent", plan.registration_name])
-        .env("ACIDDOG_TASK_WORKSPACE", plan.workspace_id)
-        .env(
-            "ACIDDOG_CHAT_LOG_DIR",
-            plan.workspace_root.join(".aciddog/chat-logs"),
-        )
-        .current_dir(plan.cwd)
+        .env("ACIDDOG_CHAT_LOG_DIR", chat_logs)
         .stdin(std::process::Stdio::null());
-    // GUI apps the agent launches (headed browsers, xterm, …) must land on the
-    // workspace's isolated X display. None outside the container.
-    if let Some(n) = plan.display {
-        cmd.env("DISPLAY", format!(":{n}"));
-    }
     if let Some((token, socket)) = plan.memory {
         cmd.env("ACIDDOG_MEMORY_TOKEN", token)
             .env("ACIDDOG_MEMORY_SOCKET", socket);
-    }
-    // The workspace's repo credentials, so the agent's own `git fetch/pull/
-    // push` authenticate (the bridge's clone/fetch already do). Built from
-    // the cached repo blocks; a repo with no credential contributes nothing.
-    for (k, v) in plan.git_env {
-        cmd.env(k, v);
     }
     if let Some((token, socket)) = plan.remote {
         cmd.env("ACIDDOG_REMOTE_TOKEN", token)
@@ -1476,16 +1439,6 @@ fn spawn_command(plan: &SpawnPlan<'_>) -> tokio::process::Command {
         }
         AgentSpawnPurpose::Manual | AgentSpawnPurpose::Ticket(_) => {}
     }
-    // Harness CLIs install into ~/.local/bin (the persistent volume), but the
-    // bridge's own PATH under supervisord is the minimal system one. Pane
-    // spawns fix this up in pty.rs; the headless spawn needs the same.
-    if let Ok(home) = std::env::var("HOME") {
-        let local_bin = format!("{home}/.local/bin");
-        let path = std::env::var("PATH").unwrap_or_default();
-        if !path.split(':').any(|p| p == local_bin) {
-            cmd.env("PATH", format!("{local_bin}:{path}"));
-        }
-    }
     if let Some(model) = &def.model {
         cmd.args(["--model", model]);
     }
@@ -1510,17 +1463,34 @@ fn spawn_command(plan: &SpawnPlan<'_>) -> tokio::process::Command {
         ]);
     }
     cmd.arg(&def.harness);
-    // Last, over the effective env: the harness inherits the bridge's own
-    // GIT_CONFIG_* variables as well as the pairs above, and a count that
-    // outruns its pairs costs the agent every git command it would run
-    // (t-51e53d5a3f64). aciddog-run guards its own harness spawn too — this one
-    // catches the malformed set one hop earlier, where the workspace is known.
-    crate::gitcred::guard_command_env(
-        &mut cmd,
-        &format!("agent '{}' (workspace {})", def.name, plan.workspace_id),
-        plan.git_env,
-    );
-    cmd
+    Ok(child)
+}
+
+/// How long a detach may take to print its ready document. aciddog-run returns
+/// as soon as the session socket is bound, so this is a liveness bound rather
+/// than a budget for the agent's work.
+const DETACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Run the detach and read back the ready document. Split from
+/// `spawn_agent_definition` so that its every failure — the deadline, a child
+/// that would not start, a non-zero exit, unparseable output — funnels through
+/// one `Err`, and the capability revocation below it is written once instead
+/// of the four hand-copied blocks it used to be.
+async fn detach(
+    child: crate::workspace_spawn::Child<tokio::process::Command>,
+) -> Result<Value, ApiError> {
+    let output = child
+        .output(DETACH_TIMEOUT)
+        .await
+        .map_err(|error| ApiError::internal(format!("agent spawn {error}")))?;
+    if !output.status.success() {
+        return Err(ApiError::internal(format!(
+            "aciddog-run run --detach failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| ApiError::internal(format!("invalid detach output: {error}")))
 }
 
 pub(crate) async fn spawn_agent_definition(
@@ -1531,11 +1501,15 @@ pub(crate) async fn spawn_agent_definition(
     purpose: AgentSpawnPurpose<'_>,
 ) -> Result<Value, ApiError> {
     let ticket = purpose.ticket();
-    let workspace_root = state
-        .sessions
-        .workspace_root(workspace_id)
-        .ok_or_else(|| ApiError::not_found(format!("workspace '{workspace_id}'")))?;
-    let cwd = spawn_dir_in_workspace(&workspace_root, cwd).map_err(|reason| {
+    // Resolves the workspace and starts its desktop; from here the whole
+    // workspace half of the spawn is this value's to apply.
+    let workspace = crate::workspace_spawn::WorkspaceEnv::resolve(state, workspace_id).await?;
+    // Confined here as well as inside `spawn_command`, which cannot be
+    // skipped, because the capabilities below are live from the moment they
+    // are minted: a spawn that was never going to land must not mint any. The
+    // second check costs a `canonicalize` and buys the property that no future
+    // reordering of this function can reopen the hole.
+    let cwd = crate::workspace_spawn::confine(workspace.root(), cwd).map_err(|reason| {
         tracing::error!(
             workspace = %workspace_id, agent = %def.name, ticket = ticket.unwrap_or("-"),
             requested = %cwd.display(), "refusing agent spawn: {reason}"
@@ -1547,16 +1521,9 @@ pub(crate) async fn spawn_agent_definition(
         .unwrap_or_default()
         .as_nanos() as u32;
     let registration_name = registration_name(&def.name, ticket, nonce);
-    // Ensuring the display is idempotent, and separate from reading its
-    // number, which is what the command needs.
-    let display = state.sessions.display_number(workspace_id);
-    if display.is_some() {
-        crate::desktop::ensure_for_workspace(&state.desktops, &state.sessions, workspace_id).await;
-    }
     let memory_token = crate::memory::issue(&state.cfg, workspace_id, def)
         .await
         .map_err(|e| ApiError::internal(format!("issue memory capability: {e:#}")))?;
-    let git_env = state.sessions.workspace_git_env(workspace_id);
     let remote_token = crate::remote_control::issue(
         &state.cfg,
         workspace_id,
@@ -1601,64 +1568,38 @@ pub(crate) async fn spawn_agent_definition(
         AgentSpawnPurpose::Chat { .. } => Some(append_prompt(prompt.as_deref(), CHAT_PROMPT)),
         _ => prompt,
     };
-    let mut cmd = spawn_command(&SpawnPlan {
-        run_bin: &state.cfg.aciddog_run_bin,
-        def,
-        cwd: &cwd,
-        workspace_id,
-        workspace_root: &workspace_root,
-        registration_name: &registration_name,
-        purpose: &purpose,
-        display,
-        memory: memory_token
-            .as_deref()
-            .map(|token| (token, state.cfg.memory_sock.as_path())),
-        remote: remote_token
-            .as_deref()
-            .map(|token| (token, state.cfg.remote_sock.as_path())),
-        api: api_token
-            .as_deref()
-            .map(|token| (token, state.cfg.self_url.as_str())),
-        git_env: &git_env,
-        resume_session: resume.as_deref(),
-        prompt: prompt.as_deref(),
-    });
+    let child = spawn_command(
+        &workspace,
+        &cwd,
+        &SpawnPlan {
+            run_bin: &state.cfg.aciddog_run_bin,
+            def,
+            registration_name: &registration_name,
+            purpose: &purpose,
+            memory: memory_token
+                .as_deref()
+                .map(|token| (token, state.cfg.memory_sock.as_path())),
+            remote: remote_token
+                .as_deref()
+                .map(|token| (token, state.cfg.remote_sock.as_path())),
+            api: api_token
+                .as_deref()
+                .map(|token| (token, state.cfg.self_url.as_str())),
+            resume_session: resume.as_deref(),
+            prompt: prompt.as_deref(),
+        },
+    )
+    .map_err(|reason| ApiError::internal(format!("agent spawn directory: {reason}")))?;
+    // Read off the child rather than off the resolver's answer: what gets
+    // logged below is then the directory the process is actually given.
+    let landed = child.cwd().to_path_buf();
 
-    let output = match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await
-    {
-        Err(_) => {
-            if let Some(token) = &remote_token {
-                let _ = crate::remote_control::revoke(&state.cfg, token).await;
-            }
-            if let Some(token) = &api_token {
-                state.api_tokens.revoke(token);
-            }
-            return Err(ApiError::internal("agent spawn timed out"));
-        }
-        Ok(Err(error)) => {
-            if let Some(token) = &remote_token {
-                let _ = crate::remote_control::revoke(&state.cfg, token).await;
-            }
-            if let Some(token) = &api_token {
-                state.api_tokens.revoke(token);
-            }
-            return Err(ApiError::internal(format!("run aciddog-run: {error}")));
-        }
-        Ok(Ok(output)) => output,
-    };
-    if !output.status.success() {
-        if let Some(token) = &remote_token {
-            let _ = crate::remote_control::revoke(&state.cfg, token).await;
-        }
-        if let Some(token) = &api_token {
-            state.api_tokens.revoke(token);
-        }
-        return Err(ApiError::internal(format!(
-            "aciddog-run run --detach failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let ready: Value = match serde_json::from_slice(&output.stdout) {
+    // The one revocation path. A spawn that produced no session leaves nobody
+    // holding the remote-control and API tokens it minted, and neither carries
+    // a TTL to expire on its own — the API one is pruned by pid, and a spawn
+    // that never got a pid has none to prune against. The memory capability is
+    // deliberately not dropped here: it expires by itself.
+    let ready: Value = match detach(child).await {
         Ok(ready) => ready,
         Err(error) => {
             if let Some(token) = &remote_token {
@@ -1667,9 +1608,7 @@ pub(crate) async fn spawn_agent_definition(
             if let Some(token) = &api_token {
                 state.api_tokens.revoke(token);
             }
-            return Err(ApiError::internal(format!(
-                "invalid detach output: {error}"
-            )));
+            return Err(error);
         }
     };
     // Bind the capability to the process that got it: `reconcile_agents`
@@ -1682,7 +1621,7 @@ pub(crate) async fn spawn_agent_definition(
     // wrong directory used to be invisible until someone read /proc.
     tracing::info!(
         workspace = %workspace_id, agent = %def.name, ticket = ticket.unwrap_or("-"),
-        registration = %registration_name, cwd = %cwd.display(), pid = ready["pid"].as_u64(),
+        registration = %registration_name, cwd = %landed.display(), pid = ready["pid"].as_u64(),
         "spawned agent session"
     );
     Ok(ready)
@@ -2041,6 +1980,7 @@ mod tests {
     use aciddog_common::gitconfig;
 
     use super::*;
+    use crate::workspace_spawn::WorkspaceEnv;
     use crate::workspace_store::{AgentDef, ApiGrant, ApiScope, RemoteGrant, VaultGrant};
 
     fn vault(name: &str, access: &str) -> VaultGrant {
@@ -2364,34 +2304,50 @@ mod tests {
         (std::fs::canonicalize(root).unwrap(), worktree)
     }
 
+    /// The workspace half of a spawn, without a bridge: no display (dev
+    /// outside the container) and whatever repo credentials the case needs.
+    fn workspace_env(root: &Path, git_env: Vec<(String, String)>) -> WorkspaceEnv {
+        WorkspaceEnv::new(
+            "aciddog",
+            root.to_path_buf(),
+            None,
+            git_env,
+            "/home/overseer/.local/bin:/usr/bin",
+        )
+    }
+
     /// A ticket spawn must land in the ticket's worktree and nowhere else.
     /// `/` is what the bridge itself runs in under supervisord, so an
     /// unvalidated cwd used to be inherited straight into the harness, which
-    /// then stopped on its folder-trust gate for `/` (t-5fc2a90076df).
+    /// then stopped on its folder-trust gate for `/` (t-5fc2a90076df). The
+    /// rule now lives in `workspace_spawn`, where every workspace child gets
+    /// it; this pins that the agent spawn is one of them.
     #[test]
     fn spawn_dir_must_be_a_directory_inside_the_workspace() {
         let temp = tempfile::tempdir().unwrap();
         let (root, worktree) = workspace(temp.path());
 
         assert_eq!(
-            spawn_dir_in_workspace(&root, &worktree).unwrap(),
+            crate::workspace_spawn::confine(&root, &worktree).unwrap(),
             std::fs::canonicalize(&worktree).unwrap()
         );
         // The workspace root itself (a card with no repository) and the repo's
         // main checkout (task_worktree = false) are both in.
-        assert!(spawn_dir_in_workspace(&root, &root).is_ok());
-        assert!(spawn_dir_in_workspace(&root, &root.join("aciddog")).is_ok());
+        assert!(crate::workspace_spawn::confine(&root, &root).is_ok());
+        assert!(crate::workspace_spawn::confine(&root, &root.join("aciddog")).is_ok());
 
         // The bridge's own cwd, an unresolvable path, a sibling that merely
         // shares the root's prefix, and a file are all refused.
-        assert!(spawn_dir_in_workspace(&root, Path::new("/")).is_err());
-        assert!(spawn_dir_in_workspace(&root, &root.join("aciddog/.tree/t-gone")).is_err());
+        assert!(crate::workspace_spawn::confine(&root, Path::new("/")).is_err());
+        assert!(
+            crate::workspace_spawn::confine(&root, &root.join("aciddog/.tree/t-gone")).is_err()
+        );
         let sibling = temp.path().join("workspaces/aciddog-copy");
         std::fs::create_dir_all(&sibling).unwrap();
-        assert!(spawn_dir_in_workspace(&root, &sibling).is_err());
+        assert!(crate::workspace_spawn::confine(&root, &sibling).is_err());
         let file = root.join("workspace.wcl");
         std::fs::write(&file, "").unwrap();
-        assert!(spawn_dir_in_workspace(&root, &file).is_err());
+        assert!(crate::workspace_spawn::confine(&root, &file).is_err());
     }
 
     /// Pins the ticket spawn's command line: the worktree as cwd, the
@@ -2404,22 +2360,24 @@ mod tests {
         let def = agent_def("worker");
         let ticket = "t-5fc2a90076df";
         let name = registration_name(&def.name, Some(ticket), 0xdead_beef);
-        let cmd = spawn_command(&SpawnPlan {
-            run_bin: "/nonexistent/aciddog-run",
-            def: &def,
-            cwd: &worktree,
-            workspace_id: "aciddog",
-            workspace_root: &root,
-            registration_name: &name,
-            purpose: &AgentSpawnPurpose::Ticket(ticket),
-            display: None,
-            memory: None,
-            remote: None,
-            api: None,
-            git_env: &[],
-            resume_session: None,
-            prompt: None,
-        });
+        let workspace = workspace_env(&root, Vec::new());
+        let cmd = spawn_command(
+            &workspace,
+            &worktree,
+            &SpawnPlan {
+                run_bin: "/nonexistent/aciddog-run",
+                def: &def,
+                registration_name: &name,
+                purpose: &AgentSpawnPurpose::Ticket(ticket),
+                memory: None,
+                remote: None,
+                api: None,
+                resume_session: None,
+                prompt: None,
+            },
+        )
+        .unwrap()
+        .finish();
         let cmd = cmd.as_std();
         assert_eq!(cmd.get_current_dir(), Some(worktree.as_path()));
         let args: Vec<String> = cmd
@@ -2450,25 +2408,81 @@ mod tests {
 
         // Only a ticket spawn carries a ticket: a manual one registers as the
         // definition itself and claims no card.
-        let manual = spawn_command(&SpawnPlan {
-            run_bin: "/nonexistent/aciddog-run",
-            def: &def,
-            cwd: &root,
-            workspace_id: "aciddog",
-            workspace_root: &root,
-            registration_name: &registration_name(&def.name, None, 0),
-            purpose: &AgentSpawnPurpose::Manual,
-            display: None,
-            memory: None,
-            remote: None,
-            api: None,
-            git_env: &[],
-            resume_session: None,
-            prompt: None,
-        });
+        let manual = spawn_command(
+            &workspace,
+            &root,
+            &SpawnPlan {
+                run_bin: "/nonexistent/aciddog-run",
+                def: &def,
+                registration_name: &registration_name(&def.name, None, 0),
+                purpose: &AgentSpawnPurpose::Manual,
+                memory: None,
+                remote: None,
+                api: None,
+                resume_session: None,
+                prompt: None,
+            },
+        )
+        .unwrap()
+        .finish();
         let manual = manual.as_std();
         assert_eq!(manual.get_current_dir(), Some(root.as_path()));
         assert!(!manual.get_envs().any(|(k, _)| k == "ACIDDOG_TASK_TASK"));
+    }
+
+    /// The concerns the agent spawn no longer assembles for itself: the
+    /// workspace's PATH prepend and its repo credentials now arrive because
+    /// the spawn goes through the module, not because this builder remembers
+    /// them. Pinned here because "the module applies it" is invisible from
+    /// `spawn_command`'s body, which is precisely the point.
+    #[test]
+    fn the_agent_spawn_inherits_the_workspaces_own_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _) = workspace(temp.path());
+        let def = agent_def("worker");
+        let workspace = workspace_env(
+            &root,
+            vec![("GIT_SSH_COMMAND".into(), "ssh -F /store/ws.config".into())],
+        );
+        let cmd = spawn_command(
+            &workspace,
+            &root,
+            &SpawnPlan {
+                run_bin: "/nonexistent/aciddog-run",
+                def: &def,
+                registration_name: &registration_name(&def.name, None, 0),
+                purpose: &AgentSpawnPurpose::Manual,
+                memory: None,
+                remote: None,
+                api: None,
+                resume_session: None,
+                prompt: None,
+            },
+        )
+        .unwrap()
+        .finish();
+        let env: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some("/home/overseer/.local/bin:/usr/bin")
+        );
+        assert_eq!(
+            env.get("GIT_SSH_COMMAND").map(String::as_str),
+            Some("ssh -F /store/ws.config")
+        );
+        assert_eq!(
+            env.get("ACIDDOG_TASK_WORKSPACE").map(String::as_str),
+            Some("aciddog")
+        );
+        // Still the agent's own: the harness writes its transcripts there.
+        assert_eq!(
+            env.get("ACIDDOG_CHAT_LOG_DIR").map(String::as_str),
+            Some(root.join(".aciddog/chat-logs").to_str().unwrap())
+        );
     }
 
     /// The reported session could run no git command at all — not `status`,
@@ -2483,23 +2497,27 @@ mod tests {
         let (root, _) = workspace(temp.path());
         let def = agent_def("worker");
         // Over-count with no pairs of its own: fatal to git as it stands.
-        let git_env = [("GIT_CONFIG_COUNT".to_string(), "20".to_string())];
-        let cmd = spawn_command(&SpawnPlan {
-            run_bin: "/nonexistent/aciddog-run",
-            def: &def,
-            cwd: &root,
-            workspace_id: "aciddog",
-            workspace_root: &root,
-            registration_name: &registration_name(&def.name, None, 0),
-            purpose: &AgentSpawnPurpose::Manual,
-            display: None,
-            memory: None,
-            remote: None,
-            api: None,
-            git_env: &git_env,
-            resume_session: None,
-            prompt: None,
-        });
+        let env = workspace_env(
+            &root,
+            vec![("GIT_CONFIG_COUNT".to_string(), "20".to_string())],
+        );
+        let cmd = spawn_command(
+            &env,
+            &root,
+            &SpawnPlan {
+                run_bin: "/nonexistent/aciddog-run",
+                def: &def,
+                registration_name: &registration_name(&def.name, None, 0),
+                purpose: &AgentSpawnPurpose::Manual,
+                memory: None,
+                remote: None,
+                api: None,
+                resume_session: None,
+                prompt: None,
+            },
+        )
+        .unwrap()
+        .finish();
         let effective = crate::gitcred::effective_git_config(&cmd);
         assert_ne!(
             effective.get(gitconfig::COUNT).map(String::as_str),
@@ -2523,24 +2541,26 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (root, _) = workspace(temp.path());
         let def = agent_def("worker");
-        let cmd = spawn_command(&SpawnPlan {
-            run_bin: "/nonexistent/aciddog-run",
-            def: &def,
-            cwd: &root,
-            workspace_id: "aciddog",
-            workspace_root: &root,
-            registration_name: &registration_name(&def.name, None, 0),
-            purpose: &AgentSpawnPurpose::MailWorker {
-                agent_id: "a-4593a4d222d6",
+        let env = workspace_env(&root, Vec::new());
+        let cmd = spawn_command(
+            &env,
+            &root,
+            &SpawnPlan {
+                run_bin: "/nonexistent/aciddog-run",
+                def: &def,
+                registration_name: &registration_name(&def.name, None, 0),
+                purpose: &AgentSpawnPurpose::MailWorker {
+                    agent_id: "a-4593a4d222d6",
+                },
+                memory: None,
+                remote: None,
+                api: None,
+                resume_session: None,
+                prompt: None,
             },
-            display: None,
-            memory: None,
-            remote: None,
-            api: None,
-            git_env: &[],
-            resume_session: None,
-            prompt: None,
-        });
+        )
+        .unwrap()
+        .finish();
         let cmd = cmd.as_std();
         let args: Vec<String> = cmd
             .get_args()
