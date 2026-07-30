@@ -1062,10 +1062,13 @@ green build after a red streak is slower, and a red commit has no published
 image to bisect against. None of the three is to be solved with a partial or
 cache-only publish path.
 
-Note what the gate does **not** claim. `just check` is stronger than `ci.yml` —
-`web-css-check`, `web-favicon-check` and `docker/selfupdate-helper.test.sh` are
-not all enumerated there — so "CI green" is a real gate, not the same thing as
-"the local gate passed". Closing that asymmetry is a separate ticket.
+Note what the gate does **not** claim. "CI green" is a real gate, but it is
+still not the same thing as "the local gate passed": the root `just check` also
+runs `forge-pin-audit`, `rust-pin-audit`, `rust-check` and every crate's own
+chain, which `ci.yml` splits across separate jobs. The specific gap this
+paragraph used to name — `web-css-check` and `web-favicon-check` not enumerated
+in `ci.yml` at all — was closed by t-c60f75315cdb, which is the separate ticket
+it pointed at; the next section records exactly what is left.
 
 Implementation: `scripts/publish-gate.sh`, tested by
 `scripts/publish-gate.test.sh` (`just publish-gate-test`, no network — synthetic
@@ -1074,14 +1077,45 @@ vacuously). Third of the same `bash`+`awk` scanner shape as the two pin audits,
 for the same reason: it has to run on a bare runner, and it refuses to report a
 workflow clean once it stops recognising its shape.
 
+## What CI runs of this subproject's `check` chain
+
+Since t-c60f75315cdb, every recipe in `aciddog-web/justfile`'s `check` chain has
+a counterpart in `.github/workflows/ci.yml` except **`forge-check`**, whose CI
+equivalent is the pinned forge checkout plus `forge-rev.sh audit-workflows` in
+the `forge-rev` job. The five that had none — `web-css-check`,
+`web-css-check-test`, `web-favicon-check`, `web-favicon-check-test` (in the
+`web` job, in local order after `Install`) and `bridge-dist-test` (in the
+`bridge` job) — are now steps there, invoked directly rather than through
+`just`, which is what the repo already did for `selfupdate-helper.test.sh` and
+`forge-rev.test.sh`.
+
+Two things this does **not** license saying:
+
+- **"CI green now equals the local gate" is still false.** The root
+  `just check` also runs `forge-pin-audit`, `rust-pin-audit`, `rust-check` and
+  ten other crates' gates, which CI splits across separate jobs; and the
+  asymmetry runs the other way too — CI's `Build` (`vite build`) has no
+  counterpart in this subproject's chain, so a green local run does not prove
+  the bundle builds.
+- **Nothing enforces the correspondence going forward.** Both sides are
+  hand-written, git sees no conflict when a recipe lands beside a branch that
+  did not add a CI step, and that is exactly how these five accumulated
+  (`bridge-dist-test` joined the chain in 997a935 and CI never noticed). A
+  checker for it is carded as **t-71128bff6f2b**, sequenced after
+  t-35aafb2f7366's ci.yml restructure so one script owns the property. Until it
+  exists, adding a recipe to `check` means adding the CI step in the same
+  commit.
+
 ## The CSS orphan check (`scripts/css-orphan-check.mjs`)
 
 `just aciddog-web web-css-check` fails if a class the markup emits is defined
 by **no** stylesheet `src/index.tsx` imports. `tsc` and `vitest` are blind to
 this — the class is still emitted, it is just unstyled — which is how ecc6575
 deleted three CSS blocks and shipped green, one of them undetected for eight
-days. It runs in the local `check` chain after `web-lint`, because the whole
-failure mode is "passed every local gate".
+days. It runs in the `check` chain after `web-lint` — and, since
+t-c60f75315cdb, in ci.yml's `web` job in that same position, because the whole
+failure mode is "passed every gate" and a gate only a local run reaches is one
+a PR never runs.
 
 - Emitters: `aciddog-web/src` only, deliberately **not** the `@forge/*` sources
   — forge is a pinned sibling, so a `forge-bump` must not be able to turn this
@@ -1100,7 +1134,11 @@ failure mode is "passed every local gate".
   `src/css-cascade.test.tsx` covers that shape for a fixture list — below.
 
 Tested by `scripts/css-orphan-check.test.sh` (`just aciddog-web
-web-css-check-test`, throwaway fixtures, no network).
+web-css-check-test`, throwaway fixtures, no network) — also a CI step, because
+a gate whose own test never runs in CI can be refactored into a silent no-op
+that CI calls green. That is what `expect_config_error` pins: exit **2** is
+"could not run" and is distinct from exit 1, so the check in CI cannot degrade
+into "passed because node_modules was not there".
 
 The sheet list both gates read is `scripts/loaded-sheets.mjs`, derived from
 `src/index.tsx`. **Never hardcode a second copy** — a sheet one gate reads and
@@ -1108,9 +1146,9 @@ the other does not is a rule the second gate silently believes does not exist.
 
 ## The cascade witness (`src/css-cascade.test.tsx`)
 
-A plain vitest suite (so it runs in CI, which enumerates pnpm scripts rather
-than `just` recipes) that catches the regression the orphan check cannot: a
-deleted **override** of a class that keeps its base definition.
+A plain vitest suite — it rides `pnpm test`, so it needs no gate of its own on
+either side — that catches the regression the orphan check cannot: a deleted
+**override** of a class that keeps its base definition.
 
 It renders **real forge components** into happy-dom against the real loaded
 sheets, then snapshots the **decided set** for a curated list of elements —
@@ -1169,7 +1207,8 @@ Chrome that isn't installed). Deliberately not a build step — nothing in
 `pnpm build` depends on a rasteriser.
 
 `just aciddog-web web-favicon-check` guards three failure modes that all ship
-green, which is why it is a gate and not a code review item:
+green, which is why it is a gate — in the local `check` chain and, since
+t-c60f75315cdb, in ci.yml's `web` job — and not a code review item:
 
 1. **A missing icon does not 404.** forge-server's SPA fallback answers any
    unknown non-`/api` path with `index.html`, so a deleted `favicon.svg` is
@@ -1185,7 +1224,8 @@ green, which is why it is a gate and not a code review item:
    ships no icons and failure mode 1 takes over inside the container.
 
 Tested by `scripts/favicon-check.test.sh` (`just aciddog-web
-web-favicon-check-test`, throwaway fixtures, no network).
+web-favicon-check-test`, throwaway fixtures, no network), which is a CI step
+beside the check for the same reason the CSS self-test is.
 
 ### The `web` stage allowlist has to cover what `tsc` reads, not just what ships
 
@@ -1239,6 +1279,11 @@ closed it.
 - Tested by `scripts/bridge-dist.test.sh` (`just aciddog-web bridge-dist-test`):
   throwaway fixtures over the **real** justfile with stub `cargo`/`pnpm` on
   PATH, so no build runs and a case can assert that cargo was never reached.
+  It runs in ci.yml's `bridge` job beside `selfupdate-helper.test.sh`, which is
+  why that job installs `just` at a pinned version: its subject is recipe
+  *text*, so it copies the real justfile and needs a `just` new enough for
+  `source_directory()` and `[group]` — `ubuntu-latest` ships none at all, and
+  Ubuntu 24.04's apt `just` (1.16) would fail for the wrong reason.
 
 The frontend half of the same "a fresh worktree cannot run the gate" family —
 `web-typecheck` and the other pnpm-backed recipes, which need `pnpm install` —

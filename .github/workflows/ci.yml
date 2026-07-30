@@ -118,7 +118,7 @@ jobs:
         run: scripts/rust-rev.sh check-workflows
 
   web:
-    name: Frontend (tsc, eslint, prettier, vitest, build)
+    name: Frontend (tsc, eslint, prettier, vitest, css, favicon, build)
     runs-on: ubuntu-latest
     needs: forge-rev
     steps:
@@ -163,6 +163,27 @@ jobs:
       - name: Lint
         working-directory: aciddog/aciddog-web
         run: pnpm run lint
+      # The gates tsc/eslint/vitest are structurally blind to, and the tests
+      # that keep each honest. They ran only in `just aciddog-web check` until
+      # t-c60f75315cdb: a class the markup emits that no loaded sheet defines is
+      # still emitted, just unstyled (ecc6575 shipped three such deletions
+      # green), and a missing favicon is answered 200 text/html by the SPA
+      # fallback rather than 404. Ordered as the local recipe orders them.
+      # `css-orphan-check.mjs` resolves the @forge/* link: deps and devicon
+      # through node_modules, so it has to follow `Install` — it exits 2
+      # ("cannot run") rather than passing vacuously if it does not.
+      - name: CSS orphan check
+        working-directory: aciddog/aciddog-web
+        run: node scripts/css-orphan-check.mjs
+      - name: CSS orphan check self-test
+        working-directory: aciddog/aciddog-web
+        run: ./scripts/css-orphan-check.test.sh
+      - name: Favicon check
+        working-directory: aciddog/aciddog-web
+        run: ./scripts/favicon-check.sh
+      - name: Favicon check self-test
+        working-directory: aciddog/aciddog-web
+        run: ./scripts/favicon-check.test.sh
       - name: Format check
         working-directory: aciddog/aciddog-web
         run: pnpm run format:check
@@ -174,7 +195,7 @@ jobs:
         run: pnpm exec vite build
 
   bridge:
-    name: Bridge (fmt, clippy, cargo test)
+    name: Bridge (fmt, clippy, cargo test, shell self-tests)
     runs-on: ubuntu-latest
     needs: [forge-rev, rust-rev]
     defaults:
@@ -208,6 +229,17 @@ jobs:
       # nothing else can rescue — it runs while the bridge is down. Stubs
       # stand in for supervisorctl and curl, so this needs no container.
       - run: ../docker/selfupdate-helper.test.sh
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: 1.57.0
+      # The dist stub and the `bridge-build` guard are recipe TEXT, so the test
+      # copies aciddog-web/justfile into a fixture and runs `just` over it —
+      # which the runner image does not ship at all. Pinned rather than
+      # floating, and not apt's: that copy uses `source_directory()`
+      # (just >= 1.23) and `[group]`/`[private]` (>= 1.27), so Ubuntu 24.04's
+      # `just` 1.16 would fail for the wrong reason. (The root justfile's `mod`
+      # needs >= 1.31, but nothing on this path parses the root justfile.)
+      - run: ../scripts/bridge-dist.test.sh
 
   aciddog-run:
     name: aciddog-run (fmt, clippy, cargo test)

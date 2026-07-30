@@ -100,8 +100,9 @@ web-lint:
 # Fail if any class the markup emits is defined by no stylesheet index.tsx
 # loads. tsc and vitest cannot see this — the class is still emitted, it is
 # just unstyled — which is how ecc6575 deleted three CSS blocks and shipped
-# green. Local, not CI-only: the whole failure mode is "passed every local
-# gate". See scripts/css-orphan-check.mjs for what it does NOT catch.
+# green. ci.yml's `web` job runs it in this position too (t-c60f75315cdb) — the
+# whole failure mode is "passed every gate", so it has to be on both sides.
+# See scripts/css-orphan-check.mjs for what it does NOT catch.
 [group('check')]
 web-css-check:
 	@node "{{ source_directory() }}/scripts/css-orphan-check.mjs"
