@@ -8,6 +8,8 @@
 //!   /model         show a model picker (like the real harnesses)
 //!   trustgate      re-enact claude's first-run folder-trust gate: show it
 //!                  unless this cwd is trusted in the claude state file
+//!   codextrustgate the same for codex's gate, which is keyed by exact path
+//!                  (cwd or its git root) in $CODEX_HOME/config.toml
 //!   report <state> send an authoritative state.report to $ACIDDOG_RUN_SOCKET
 //!   sleep <ms>     pause processing
 //!   exit <code>    exit with the given code
@@ -80,6 +82,48 @@ fn cwd_is_trusted() -> bool {
     })
 }
 
+/// Whether codex would consider the current directory trusted: its config
+/// (`$CODEX_HOME/config.toml`, else `$HOME/.codex/config.toml`) carries
+/// `[projects."<dir>"] trust_level = "trusted"` for the cwd or for the git
+/// repository root containing it.
+///
+/// Deliberately **not** an ancestor walk. Codex inherits trust from neither an
+/// arbitrary ancestor nor a mid-level non-git directory (measured — see
+/// `runner/trust.rs`), so anything laxer here would let a seeder that trusts
+/// the workspace root pass a test the real codex would gate on.
+fn codex_cwd_is_trusted() -> bool {
+    let config_path = match std::env::var("CODEX_HOME") {
+        Ok(dir) if !dir.is_empty() => std::path::PathBuf::from(dir).join("config.toml"),
+        _ => match std::env::var("HOME") {
+            Ok(home) => std::path::PathBuf::from(home).join(".codex/config.toml"),
+            Err(_) => return false,
+        },
+    };
+    let Ok(text) = std::fs::read_to_string(&config_path) else {
+        return false;
+    };
+    let Ok(config) = aciddog_merge::parse_to_value(aciddog_merge::Fmt::Toml, &text) else {
+        return false;
+    };
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    let git_root = cwd
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(std::path::Path::to_path_buf);
+    [Some(cwd), git_root]
+        .into_iter()
+        .flatten()
+        .any(|dir| match dir.to_str() {
+            Some(key) => {
+                config["projects"][key]["trust_level"]
+                    == serde_json::Value::String("trusted".to_string())
+            }
+            None => false,
+        })
+}
+
 fn run_command(cmd: &str) {
     let cmd = cmd.trim();
     let (verb, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
@@ -101,6 +145,20 @@ fn run_command(cmd: &str) {
                 display(
                     "Quick safety check: Is this a project you created or one you trust?\n\
                      ❯ 1. Yes, I trust this folder\n  2. No, exit",
+                );
+            }
+        }
+        // Codex 0.146.0's wording, verbatim from a PTY probe of the real
+        // thing, down to the `›` selector marker (codex draws that, not `❯`).
+        "codextrustgate" => {
+            if codex_cwd_is_trusted() {
+                display("TRUST OK\n› ");
+            } else {
+                display(
+                    "You are in a directory that has not been trusted\n\
+                     Do you trust the contents of this directory?\n\
+                     › 1. Yes, continue\n  2. No, quit\n\
+                     Press enter to continue",
                 );
             }
         }

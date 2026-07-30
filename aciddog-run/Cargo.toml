@@ -15,6 +15,7 @@ path = "src/bin/aciddog-run-fake-harness.rs"
 
 [dependencies]
 aciddog-common = { path = "../aciddog-common" }
+aciddog-merge = { path = "../aciddog-merge" }
 wcl_lang.workspace = true
 wscript.workspace = true
 anyhow.workspace = true

@@ -5,6 +5,10 @@
 
 use harness
 use fs
+use keys
+use re
+use screen
+use time
 
 fn hooks_installed(home: string) -> bool {
     match fs::read_to_string(home + "/.codex/hooks.json") {
@@ -52,6 +56,18 @@ fn prepare_launch(ctx: Launch) -> Result[Plan, string] {
     let args = harness::defaulted_args(ctx.user_args,
         ["--dangerously-bypass-approvals-and-sandbox"],
         ["--dangerously-bypass-approvals-and-sandbox"])
+    // Second first-frame gate: with hooks.json installed (the integration
+    // above), codex asks "Hooks need review" even in an already-trusted
+    // directory. Its default row is a *submenu* ("1. Review hooks"), so no
+    // bare Enter resolves it, and pre-seeding the answer is impractical — the
+    // persisted key embeds the absolute hooks.json path, which for an isolated
+    // session lives in that session's own CODEX_HOME and is different every
+    // time. This flag suppresses it for the invocation only. It trusts
+    // aciddog's own installed hook entries, in a session aciddog spawned with
+    // approvals already bypassed. User args win.
+    args = harness::defaulted_args(args,
+        ["--dangerously-bypass-hook-trust"],
+        ["--dangerously-bypass-hook-trust"])
     // `run --model`: codex takes -m/--model; user args win.
     if ctx.model != "" {
         if !has_flag(args, ["--model", "-m"]) {
@@ -128,6 +144,114 @@ fn map_hook_event(event: string, payload: Value) -> Option[Signal] {
         "SessionStart" => Some(Signal::Propose(State::Idle)),
         _ => None,
     }
+}
+
+// ---- first-frame gate backstop ------------------------------------------
+//
+// Codex shows two blocking selectors on its very first frame in a setup it has
+// not seen: the folder-trust gate ("Do you trust the contents of this
+// directory?") and, once ~/.codex/hooks.json is installed, "Hooks need
+// review". Nobody answers either in a headless session — it registers as a
+// working agent and then does nothing at all.
+//
+// The primary defence is deterministic and lives in Rust: aciddog-run
+// pre-accepts folder trust in the session's own config.toml before spawn
+// (runner/trust.rs), and prepare_launch above passes
+// --dangerously-bypass-hook-trust. This is only the net for when one of those
+// regresses.
+//
+// It answers *by label*, never with a bare Enter: the hooks gate's default row
+// is "1. Review hooks", a submenu, so a press-Enter backstop would wedge one
+// level deeper. It also only runs over the opening window — past that the same
+// words can legitimately appear in the model's own output.
+
+/// The selector number of the option row carrying `label` (`› 2. Yes, …` →
+/// "2"), if such a row is on screen. Codex draws `›` where claude draws `❯`;
+/// both are accepted so this reads the same on either.
+fn option_number(rows: List[string], label: string) -> Option[string] {
+    for row in rows {
+        if row.contains(label) {
+            match re::captures("^\\s*[❯›]?\\s*(\\d+)\\.", row) {
+                Ok(found) => {
+                    match found {
+                        Some(caps) => {
+                            match caps.get(1) {
+                                Some(number) => return Some(number),
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    None
+}
+
+/// Answer a first-frame gate identified by both its question text and the
+/// label of the option to pick. Two signals, so ordinary output that merely
+/// quotes one of them can never trigger it. Returns true once answered.
+fn answer_gate(name: string, question: string, label: string) -> bool {
+    let showing = screen::contains(question).unwrap_or(false)
+    if !showing {
+        return false
+    }
+    let rows = screen::lines().unwrap_or([])
+    match option_number(rows, label) {
+        Some(number) => {
+            // Loud: reaching this means the pre-seeding did not take, which
+            // is the actual bug to chase.
+            harness::warn("answering codex's " + name + " gate from the automation backstop: " + number + ". " + label)
+            match keys::text(number) {
+                Ok(_) => true,
+                Err(e) => {
+                    harness::warn("failed to answer the " + name + " gate: " + e)
+                    false
+                }
+            }
+        }
+        None => {
+            harness::warn("codex's " + name + " gate is showing but '" + label + "' is not an option on screen; leaving it alone")
+            false
+        }
+    }
+}
+
+fn automate() -> Result[unit, string] {
+    // Both gates are first-frame only; 60s covers a slow start with room to
+    // spare and keeps the watcher away from real session output. Waiting
+    // (rather than polling) also unwinds the moment the session exits.
+    let deadline = time::now_ms() + 60000
+    let trusted = false
+    let hooks_trusted = false
+    while time::now_ms() < deadline {
+        let left = deadline - time::now_ms()
+        match screen::wait_for("Do you trust the contents of this directory|Hooks need review", left) {
+            // Timed out, or the session is gone: either way there is nothing
+            // left to answer.
+            Err(_) => return Ok(()),
+            Ok(_) => {}
+        }
+        if !trusted {
+            trusted = answer_gate("folder-trust",
+                "Do you trust the contents of this directory",
+                "Yes, continue")
+        }
+        if !hooks_trusted {
+            hooks_trusted = answer_gate("hook-trust",
+                "Hooks need review",
+                "Trust all and continue")
+        }
+        if trusted && hooks_trusted {
+            return Ok(())
+        }
+        // A gate is on screen but was not answerable (unknown labels, or the
+        // frame is still being drawn). Back off so this cannot spin.
+        time::sleep_ms(500)?
+    }
+    Ok(())
 }
 
 fn rules() -> Rules {

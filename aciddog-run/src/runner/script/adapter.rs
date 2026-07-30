@@ -900,9 +900,33 @@ mod tests {
         let adapter = embedded("codex");
 
         let p = plan(&adapter, tmp.path(), tmp.path(), &[]);
-        assert_eq!(p.args, vec!["--dangerously-bypass-approvals-and-sandbox"]);
+        // Both first-frame gates are defaulted away: the approvals/sandbox one
+        // and the hook-trust one, whose persisted answer cannot be pre-seeded
+        // because its key embeds the session's own hooks.json path.
+        assert_eq!(
+            p.args,
+            vec![
+                "--dangerously-bypass-hook-trust",
+                "--dangerously-bypass-approvals-and-sandbox",
+            ]
+        );
         assert!(!p.capabilities.hooks, "no hooks.json → heuristics only");
         assert!(!p.trust_blocked_from_hooks);
+
+        // User args win: neither flag is injected twice.
+        let p = plan(
+            &adapter,
+            tmp.path(),
+            tmp.path(),
+            &["--dangerously-bypass-hook-trust".to_string()],
+        );
+        assert_eq!(
+            p.args,
+            vec![
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--dangerously-bypass-hook-trust",
+            ]
+        );
 
         std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
         std::fs::write(

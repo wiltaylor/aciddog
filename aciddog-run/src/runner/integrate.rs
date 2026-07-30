@@ -84,7 +84,9 @@ fn codex(remove: bool, dirs: &Dirs) -> Result<()> {
         if remove {
             ""
         } else {
-            "\nnote: codex may ask you to trust the new hooks on next start"
+            "\nnote: codex may ask you to trust the new hooks on next start, \
+             outside aciddog-run sessions (aciddog-run passes \
+             --dangerously-bypass-hook-trust)"
         }
     );
     Ok(())
