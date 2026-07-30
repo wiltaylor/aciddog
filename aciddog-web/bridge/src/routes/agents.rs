@@ -1,8 +1,9 @@
 //! Agent definitions, headless spawns, the pinned/mail supervisor loop, and
 //! script definitions.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -781,6 +782,148 @@ async fn prune_api_tokens(state: &AppState) {
     state.api_tokens.prune(&live, &workspaces);
 }
 
+/* --------------------- draining a mailbox: one machine -------------------- */
+
+/// Agent definitions and mailbox scripts share **one** name-keyed mailbox
+/// space, and this is the only place that says what happens when both claim a
+/// name: the agent definition owns it and the script is skipped, loudly.
+///
+/// Before #22 the rule was stated twice over — once as the filter that drops a
+/// colliding script, once as the name list handed to the daemon — and a rule
+/// written down twice is one that can come to disagree with itself. Deriving
+/// the survivors, the losers and the reconciled names together is the point.
+///
+/// The collision test is against **every** agent definition, not only the
+/// mailbox-enabled ones: a definition with `mailbox = false` has retired its
+/// mailbox rather than freed its name, and letting a script take the name back
+/// would resurrect that mailbox's history under a different owner.
+struct MailboxSpace<'a> {
+    /// Every mailbox the daemon should keep active for this workspace, agent
+    /// definitions first. Names missing from it are archived by the daemon.
+    names: Vec<String>,
+    /// The mailbox scripts that own the name they asked for.
+    scripts: Vec<&'a crate::workspace_store::ScriptDef>,
+    /// Script names an agent definition already owns; logged, never reconciled.
+    collisions: Vec<&'a str>,
+}
+
+fn mailbox_space<'a>(
+    defs: &[crate::workspace_store::AgentDef],
+    scripts: &'a [crate::workspace_store::ScriptDef],
+) -> MailboxSpace<'a> {
+    let mut space = MailboxSpace {
+        names: defs
+            .iter()
+            .filter(|def| def.mailbox)
+            .map(|def| def.name.clone())
+            .collect(),
+        scripts: Vec::new(),
+        collisions: Vec::new(),
+    };
+    for script in scripts.iter().filter(|script| script.mailbox) {
+        if defs.iter().any(|def| def.name == script.name) {
+            space.collisions.push(script.name.as_str());
+        } else {
+            space.names.push(script.name.clone());
+            space.scripts.push(script);
+        }
+    }
+    space
+}
+
+/// Whether a drain attempt actually emptied the mailbox — the one input the
+/// backoff takes, and the only thing the two branches genuinely answer
+/// differently.
+///
+/// A **mailbox script** runs to completion inside the tick, so its outcome is
+/// known: every message acked is [`Emptied`](MailDrain::Emptied) and the
+/// mailbox may be drained again at once. A **mail worker** is only *started*
+/// here — whether it ever reads the mail is unknown when the tick ends — so a
+/// spawn is always [`Pending`](MailDrain::Pending), successful or not. That
+/// asymmetry is why the backoff cannot be "reset on success": a definition
+/// whose harness dies on boot would then be respawned every supervisor tick,
+/// forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MailDrain {
+    Emptied,
+    Pending,
+}
+
+/// The mailbox drain/backoff state machine (#22).
+///
+/// Both branches of the drain — spawn a mail worker for an agent definition,
+/// run the script for a script definition — used to carry their own copy of
+/// this, so a change to retry behaviour had to be made twice and could be made
+/// inconsistently. It takes a `HashMap` and an explicit clock rather than an
+/// `AppState` so the schedule can be driven straight from a test instead of
+/// only through a live reconcile.
+impl MailRetry {
+    /// The retry entry for a mailbox that is due to be drained **now**, or
+    /// `None` when this tick must leave it alone. Advances the entry as a side
+    /// effect, so calling it is the tick.
+    ///
+    /// `already_draining` is the agent branch's extra condition: a pinned or
+    /// ordinary definition-owned session runs the same idle mailbox driver
+    /// itself, and a worker must never race it. It is checked *before* the
+    /// entry is touched, which is load-bearing — advancing `last_unread` while
+    /// somebody else drains would read that drain's progress as this backoff's
+    /// progress and hand a failing worker a clean slate the moment the session
+    /// went away. A mailbox script has no such owner and passes `false`.
+    fn due<'a>(
+        retries: &'a mut HashMap<String, MailRetry>,
+        key: &str,
+        unread: u64,
+        already_draining: bool,
+        now: Instant,
+    ) -> Option<&'a mut MailRetry> {
+        if unread == 0 {
+            // An empty mailbox keeps no state at all: the next message starts
+            // from a clean backoff rather than inheriting the last burst's.
+            retries.remove(key);
+            return None;
+        }
+        if already_draining {
+            return None;
+        }
+        let retry = retries.entry(key.to_string()).or_insert(MailRetry {
+            last_unread: unread,
+            attempts: 0,
+            next_spawn: now,
+        });
+        // The unread count *falling* is the only evidence either branch has
+        // that the last attempt achieved anything — mail was read and acked —
+        // so it, and not a spawn that returned Ok, is what clears the backoff.
+        if unread < retry.last_unread {
+            retry.attempts = 0;
+            retry.next_spawn = now;
+        }
+        retry.last_unread = unread;
+        (now >= retry.next_spawn).then_some(retry)
+    }
+
+    /// Fold a drain attempt's outcome back in, returning how long the mailbox
+    /// is now left alone (zero when it may be drained again immediately).
+    fn settle(&mut self, drain: MailDrain, now: Instant) -> Duration {
+        let wait = match drain {
+            MailDrain::Emptied => {
+                self.attempts = 0;
+                Duration::ZERO
+            }
+            // Two seconds, doubling per attempt, flat from the eighth. The
+            // `min(300)` ceiling is what the shift is *allowed* to reach
+            // rather than a bound it hits — 1 << 8 is 256 — and it stays
+            // because it, not the shift, states how long a wedged mailbox may
+            // go unattended.
+            MailDrain::Pending => {
+                self.attempts = self.attempts.saturating_add(1);
+                Duration::from_secs((1u64 << self.attempts.min(8)).min(300))
+            }
+        };
+        self.next_spawn = now + wait;
+        wait
+    }
+}
+
 /// Maintain exactly one live instance for every pinned definition. This is
 /// deliberately level-triggered: startup, settings changes, crashes and
 /// explicit stops all converge on the same desired state without special
@@ -821,26 +964,16 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
         // Only mailbox-enabled definitions are reconciled into task-daemon
         // mailboxes; the daemon archives rows for names missing from the
         // list, so toggling a def's mailbox off retires it (history kept).
-        // Mailbox scripts share the same name-keyed mailbox space — an
-        // agent-def name wins a collision (the script is skipped, loudly).
-        let mut names = defs
-            .iter()
-            .filter(|def| def.mailbox)
-            .map(|def| def.name.clone())
-            .collect::<Vec<_>>();
-        let mailbox_scripts: Vec<_> = scripts
-            .iter()
-            .filter(|script| script.mailbox)
-            .filter(|script| {
-                let collides = defs.iter().any(|def| def.name == script.name);
-                if collides {
-                    tracing::warn!(workspace = %workspace.id, script = %script.name,
-                        "mailbox script shares a name with an agent definition; the agent owns the mailbox");
-                }
-                !collides
-            })
-            .collect();
-        names.extend(mailbox_scripts.iter().map(|script| script.name.clone()));
+        // Who owns a contested name is `mailbox_space`'s to say, and only its.
+        let MailboxSpace {
+            names,
+            scripts: mailbox_scripts,
+            collisions,
+        } = mailbox_space(&defs, &scripts);
+        for script in collisions {
+            tracing::warn!(workspace = %workspace.id, %script,
+                "mailbox script shares a name with an agent definition; the agent owns the mailbox");
+        }
         let mailboxes = match crate::taskman::call(
             &state.cfg.taskd_sock,
             "agent.definitions.reconcile",
@@ -959,38 +1092,24 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
             };
             let count = unread.get(agent_id).and_then(Value::as_u64).unwrap_or(0);
             let retry_key = format!("{}:{}", workspace.id, agent_id);
-            if count == 0 {
-                supervisor.mail_retries.remove(&retry_key);
-                continue;
-            }
             // Pinned and ordinary definition-owned sessions already run the
             // same idle mailbox driver; never race them with a worker. Chat
             // instances are exempt — they hold no mailbox identity, so they
             // neither drain this mailbox nor block a worker for it.
-            if def.pinned
+            let already_draining = def.pinned
                 || live.iter().any(|session| {
                     !session.chat && session.agent_name.as_deref() == Some(&def.name)
-                })
-            {
-                continue;
-            }
-            let now = std::time::Instant::now();
-            let retry = supervisor
-                .mail_retries
-                .entry(retry_key)
-                .or_insert(MailRetry {
-                    last_unread: count,
-                    attempts: 0,
-                    next_spawn: now,
                 });
-            if count < retry.last_unread {
-                retry.attempts = 0;
-                retry.next_spawn = now;
-            }
-            retry.last_unread = count;
-            if now < retry.next_spawn {
+            let now = Instant::now();
+            let Some(retry) = MailRetry::due(
+                &mut supervisor.mail_retries,
+                &retry_key,
+                count,
+                already_draining,
+                now,
+            ) else {
                 continue;
-            }
+            };
             let result = spawn_agent_definition(
                 state,
                 &workspace.id,
@@ -999,11 +1118,12 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
                 AgentSpawnPurpose::MailWorker { agent_id },
             )
             .await;
-            retry.attempts = retry.attempts.saturating_add(1);
-            let seconds = (1u64 << retry.attempts.min(8)).min(300);
-            retry.next_spawn = now + std::time::Duration::from_secs(seconds);
+            // `Pending` regardless of `result`: starting a worker is not
+            // draining a mailbox, so the backoff advances either way and only
+            // the unread count falling can clear it.
+            let wait = retry.settle(MailDrain::Pending, now);
             if let Err(error) = result {
-                tracing::warn!(workspace = %workspace.id, agent = %def.name, error = ?error, retry_seconds = seconds, "start mail worker");
+                tracing::warn!(workspace = %workspace.id, agent = %def.name, error = ?error, retry_seconds = wait.as_secs(), "start mail worker");
             }
         }
 
@@ -1044,36 +1164,25 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
             };
             let count = unread.get(agent_id).and_then(Value::as_u64).unwrap_or(0);
             let retry_key = format!("{}:{}", workspace.id, agent_id);
-            if count == 0 {
-                supervisor.mail_retries.remove(&retry_key);
+            let now = Instant::now();
+            // `false`: a mailbox script has no long-lived instance of its own
+            // that could already be draining this mailbox — the tick *is* the
+            // drain, and one workspace is reconciled at a time.
+            let Some(retry) =
+                MailRetry::due(&mut supervisor.mail_retries, &retry_key, count, false, now)
+            else {
                 continue;
-            }
-            let now = std::time::Instant::now();
-            let retry = supervisor
-                .mail_retries
-                .entry(retry_key)
-                .or_insert(MailRetry {
-                    last_unread: count,
-                    attempts: 0,
-                    next_spawn: now,
-                });
-            if count < retry.last_unread {
-                retry.attempts = 0;
-                retry.next_spawn = now;
-            }
-            retry.last_unread = count;
-            if now < retry.next_spawn {
-                continue;
-            }
+            };
             let drained = run_script_mailbox(state, &workspace.id, script, agent_id).await;
-            if drained {
-                retry.attempts = 0;
-                retry.next_spawn = now;
-            } else {
-                retry.attempts = retry.attempts.saturating_add(1);
-                let seconds = (1u64 << retry.attempts.min(8)).min(300);
-                retry.next_spawn = now + std::time::Duration::from_secs(seconds);
-            }
+            // Unlike a spawn, this ran to completion, so its outcome is known.
+            retry.settle(
+                if drained {
+                    MailDrain::Emptied
+                } else {
+                    MailDrain::Pending
+                },
+                now,
+            );
         }
     }
 }
@@ -3010,6 +3119,241 @@ mod tests {
             &[session("organizer", true)],
             "organizer"
         ));
+    }
+
+    /* ------------- draining a mailbox: one machine (#22) ----------------- */
+
+    const MAILBOX: &str = "aciddog:a-7f3c";
+
+    /// The schedule both branches carried a copy of before #22, written out as
+    /// a table rather than re-derived, and then checked a second time against
+    /// the expression the old code actually ran. Either check alone is weaker
+    /// than it looks: a table can be regenerated from a changed formula, and a
+    /// formula compared with itself proves nothing about the numbers.
+    #[test]
+    fn the_backoff_doubles_from_two_seconds_and_flattens_at_256() {
+        let mut retries = HashMap::new();
+        let mut clock = Instant::now();
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            // A constant unread count: nothing is being read, so nothing
+            // resets, and each tick is due exactly at the previous deadline.
+            let retry = MailRetry::due(&mut retries, MAILBOX, 3, false, clock)
+                .expect("a mailbox at its deadline is due");
+            let wait = retry.settle(MailDrain::Pending, clock);
+            seen.push(wait.as_secs());
+            clock += wait;
+        }
+        assert_eq!(
+            seen,
+            vec![2, 4, 8, 16, 32, 64, 128, 256, 256, 256, 256, 256]
+        );
+        for (index, seconds) in seen.iter().enumerate() {
+            // The pre-#22 expression, from both copies of it verbatim.
+            let attempts = index as u32 + 1;
+            assert_eq!(*seconds, (1u64 << attempts.min(8)).min(300));
+        }
+    }
+
+    /// A mailbox in backoff is left alone until its deadline, and is due the
+    /// instant it arrives — the comparison is `>=`, so a tick landing exactly
+    /// on the deadline drains rather than waiting a whole further round.
+    #[test]
+    fn a_backed_off_mailbox_is_left_alone_until_its_deadline() {
+        let mut retries = HashMap::new();
+        let start = Instant::now();
+        let retry = MailRetry::due(&mut retries, MAILBOX, 1, false, start)
+            .expect("a mailbox seen for the first time drains at once");
+        assert_eq!(
+            retry.settle(MailDrain::Pending, start),
+            Duration::from_secs(2)
+        );
+
+        assert!(MailRetry::due(
+            &mut retries,
+            MAILBOX,
+            1,
+            false,
+            start + Duration::from_secs(1)
+        )
+        .is_none());
+        assert!(MailRetry::due(
+            &mut retries,
+            MAILBOX,
+            1,
+            false,
+            start + Duration::from_secs(2)
+        )
+        .is_some());
+    }
+
+    /// The only progress signal either branch has. A spawn that returned `Ok`
+    /// says nothing — the worker may never read a thing — so what clears the
+    /// backoff is the unread count going down, wherever that came from.
+    #[test]
+    fn the_unread_count_falling_clears_the_backoff() {
+        let mut retries = HashMap::new();
+        let mut clock = Instant::now();
+        for _ in 0..4 {
+            let retry = MailRetry::due(&mut retries, MAILBOX, 9, false, clock).expect("due");
+            clock += retry.settle(MailDrain::Pending, clock);
+        }
+        // Four failures in, the mailbox is 16 s from its next attempt — but
+        // one message was read, so it is due now and starts again at two.
+        assert!(MailRetry::due(
+            &mut retries,
+            MAILBOX,
+            9,
+            false,
+            clock - Duration::from_secs(1)
+        )
+        .is_none());
+        let retry = MailRetry::due(
+            &mut retries,
+            MAILBOX,
+            8,
+            false,
+            clock - Duration::from_secs(1),
+        )
+        .expect("progress makes a backed-off mailbox due at once");
+        assert_eq!(
+            retry.settle(MailDrain::Pending, clock),
+            Duration::from_secs(2)
+        );
+    }
+
+    /// The script branch's own outcome. A script that acked every message has
+    /// emptied the mailbox, so the next tick may run it again immediately —
+    /// this is the one case a *successful* attempt resets the backoff, and it
+    /// is available only because the script ran to completion inside the tick.
+    #[test]
+    fn an_emptied_mailbox_may_be_drained_again_at_once() {
+        let mut retries = HashMap::new();
+        let start = Instant::now();
+        let retry = MailRetry::due(&mut retries, MAILBOX, 5, false, start).expect("due");
+        retry.settle(MailDrain::Pending, start);
+
+        let later = start + Duration::from_secs(2);
+        let retry = MailRetry::due(&mut retries, MAILBOX, 5, false, later).expect("due");
+        assert_eq!(retry.settle(MailDrain::Emptied, later), Duration::ZERO);
+        // Same clock, same unread count: only the reset makes this due.
+        assert!(MailRetry::due(&mut retries, MAILBOX, 5, false, later).is_some());
+    }
+
+    /// An empty mailbox keeps no state, so a fresh burst of mail never
+    /// inherits the backoff a previous one earned.
+    #[test]
+    fn an_empty_mailbox_forgets_its_backoff() {
+        let mut retries = HashMap::new();
+        let mut clock = Instant::now();
+        for _ in 0..8 {
+            let retry = MailRetry::due(&mut retries, MAILBOX, 2, false, clock).expect("due");
+            clock += retry.settle(MailDrain::Pending, clock);
+        }
+        assert!(MailRetry::due(&mut retries, MAILBOX, 0, false, clock).is_none());
+        assert!(retries.is_empty(), "an empty mailbox left state behind");
+
+        let retry = MailRetry::due(&mut retries, MAILBOX, 1, false, clock)
+            .expect("new mail after a quiet mailbox drains at once");
+        assert_eq!(
+            retry.settle(MailDrain::Pending, clock),
+            Duration::from_secs(2)
+        );
+    }
+
+    /// The agent branch's extra condition, and why it is checked before the
+    /// entry rather than after: a definition-owned session drains its own
+    /// mailbox, and letting that drain's progress advance `last_unread` here
+    /// would clear a failing worker's backoff the moment the session went
+    /// away. So a suppressed tick advances nothing at all — and a mailbox no
+    /// worker has ever been spawned for gets no entry in the first place.
+    #[test]
+    fn a_mailbox_someone_else_drains_advances_nothing() {
+        let mut retries = HashMap::new();
+        let start = Instant::now();
+        assert!(MailRetry::due(&mut retries, MAILBOX, 4, true, start).is_none());
+        assert!(retries.is_empty());
+
+        // An entry that already exists is frozen, not advanced: the worker's
+        // 2 s backoff is still owed after the live session's own reads.
+        let retry = MailRetry::due(&mut retries, MAILBOX, 4, false, start).expect("due");
+        retry.settle(MailDrain::Pending, start);
+        assert!(MailRetry::due(&mut retries, MAILBOX, 1, true, start).is_none());
+        assert!(MailRetry::due(&mut retries, MAILBOX, 4, false, start).is_none());
+        assert!(MailRetry::due(
+            &mut retries,
+            MAILBOX,
+            4,
+            false,
+            start + Duration::from_secs(2)
+        )
+        .is_some());
+    }
+
+    /// Zero unread still forgets the mailbox even while somebody else drains
+    /// it: the order is what the pre-#22 code did, and it is what keeps a
+    /// definition's entry from outliving the burst that created it.
+    #[test]
+    fn an_empty_mailbox_is_forgotten_before_the_ownership_check() {
+        let mut retries = HashMap::new();
+        let start = Instant::now();
+        let retry = MailRetry::due(&mut retries, MAILBOX, 4, false, start).expect("due");
+        retry.settle(MailDrain::Pending, start);
+        assert!(MailRetry::due(&mut retries, MAILBOX, 0, true, start).is_none());
+        assert!(retries.is_empty());
+    }
+
+    /// The collision rule, stated once and read here once. A script may not
+    /// take a name any agent definition claims — including a definition whose
+    /// own mailbox is switched off, which has retired its mailbox rather than
+    /// freed its name.
+    #[test]
+    fn an_agent_definition_owns_a_contested_mailbox_name() {
+        let defs = vec![
+            AgentDef {
+                mailbox: true,
+                ..agent_def("reviewer")
+            },
+            AgentDef {
+                mailbox: false,
+                ..agent_def("retired")
+            },
+        ];
+        let scripts = vec![
+            script_def("reviewer", "true"),
+            script_def("retired", "true"),
+            script_def("nightly", "true"),
+        ];
+        let space = mailbox_space(&defs, &scripts);
+
+        assert_eq!(space.collisions, vec!["reviewer", "retired"]);
+        assert_eq!(
+            space
+                .scripts
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["nightly"]
+        );
+        // What the daemon is told: the agent definitions that still want a
+        // mailbox, then the scripts that won their name. A colliding script
+        // never reaches the list, so it cannot resurrect a retired mailbox.
+        assert_eq!(space.names, vec!["reviewer", "nightly"]);
+    }
+
+    /// A script that never asked for a mailbox is not a collision and is not
+    /// a mailbox — it is simply absent from all three lists.
+    #[test]
+    fn a_script_without_a_mailbox_is_not_in_the_mailbox_space() {
+        let defs = vec![agent_def("reviewer")];
+        let scripts = vec![crate::workspace_store::ScriptDef {
+            mailbox: false,
+            ..script_def("reviewer", "true")
+        }];
+        let space = mailbox_space(&defs, &scripts);
+        assert!(space.collisions.is_empty());
+        assert!(space.scripts.is_empty());
+        assert_eq!(space.names, vec!["reviewer"]);
     }
 
     /* ------------------- the agent-runner calls (#19) -------------------- */
