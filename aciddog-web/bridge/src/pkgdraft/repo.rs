@@ -1,8 +1,5 @@
-//! Draft repo management: hermetic git runner, checkout status,
+//! Draft repo management: the draft path's credential, checkout status,
 //! ensure/refresh, reset, and the repo listing handler.
-
-use std::path::Path;
-use std::time::Duration;
 
 use axum::extract::State;
 use axum::Json;
@@ -11,73 +8,73 @@ use serde_json::{json, Value};
 
 use crate::auth::AuthUser;
 use crate::error::ApiError;
+use crate::git::{Cred, Failure, Git, Op};
 use crate::pkg::{self, PkgError};
 use crate::routes::AppState;
 
 use super::{draft_dir, DraftStatus, FAST_TIMEOUT};
 
-/* ------------------------------ git runner ------------------------------- */
+/* ------------------------------- credential ------------------------------ */
 
-/// Hermetic git invocation with explicit env pairs (the pkgcred per-URL
-/// credential helpers). Mirrors gitrepo::git_repo's baseline.
-pub(super) async fn draft_git(
-    cwd: Option<&Path>,
-    args: &[&str],
-    env: &[(String, String)],
-    timeout: Duration,
-) -> Result<std::process::Output, PkgError> {
-    let mut cmd = tokio::process::Command::new("git");
-    if let Some(dir) = cwd {
-        cmd.arg("-C").arg(dir);
-    }
-    cmd.args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_ASKPASS")
-        .env_remove("SSH_ASKPASS")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    // Two reasons, not one. This is git itself, so an inherited malformed set
-    // takes every draft clone/fetch/push away; and `env` is an
-    // independently-built `GIT_CONFIG_*` set (pkgcred's per-URL helpers)
-    // landing on whatever the bridge already carries, which is the collision
-    // the guard also reports (t-51e53d5a3f64).
-    crate::gitcred::guard_command_env(
-        &mut cmd,
-        &format!("draft git {}", args.first().copied().unwrap_or("")),
-        env,
-    );
-    match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(out) => out.map_err(|e| PkgError::CliFailed {
-            bin: GIT.into(),
-            status: None,
-            stderr: e.to_string(),
-        }),
-        Err(_) => Err(PkgError::Timeout(format!(
-            "git {} timed out after {}s",
-            args.first().unwrap_or(&""),
-            timeout.as_secs()
-        ))),
-    }
-}
-
-/// The child this module runs. It is a literal in the `Command::new` above,
-/// so unlike the shared runner's callers there is nothing to thread through —
-/// but the failures still have to say it, because a refused draft `git push`
-/// reaching the browser as an aciddog-pkg failure is the exact misdirection
-/// #18 exists to end.
+/// The child every draft git operation is. It is `crate::git`'s own
+/// `Command::new` now, so there is nothing to thread through — but the
+/// failures still have to say it, because a refused draft `git push` reaching
+/// the browser as an aciddog-pkg failure is the exact misdirection #18 exists
+/// to end.
 const GIT: &str = "git";
 
-/// The draft-git counterpart of `pkg::text_result`, and it defers to
-/// `pkg::cli_failure` for the failure so the sanitizing and the shape stay in
-/// one place.
-pub(super) fn git_text(out: std::process::Output) -> Result<String, PkgError> {
-    if !out.status.success() {
-        return Err(pkg::cli_failure(pkg::CliRun::new(GIT, out)));
+/// The credential every network-touching draft git takes: the pkgcred per-URL
+/// helpers, delivered as child-process env.
+///
+/// This is a **different mechanism** from the workspace repo credentials
+/// `gitrepo` hands the same module. Those are one credential for one repo,
+/// delivered as `GIT_ASKPASS` or `GIT_SSH_COMMAND`; these are
+/// `credential.<url>.helper` entries riding in a `GIT_CONFIG_*` set — one per
+/// *assigned package repo*, all of them present on every invocation, so the
+/// same env authenticates a clone of any configured repo.
+///
+/// Which is why this path deliberately keeps [`crate::git::Helpers`]
+/// `Configured`. [`Cred::without_helpers`] is reachable from here now — before
+/// #27 the runner took a bare `&[(String, String)]`, so the flag had nowhere
+/// to live at all — but switching it on would be *wrong* here rather than
+/// merely unnecessary: `-c credential.helper=` empties the helper list, and on
+/// this path the assigned credential **is** a helper.
+/// `gitcred::git_config_env` already writes an empty `credential.<url>.helper`
+/// ahead of each entry, which shadows an ambient helper for exactly the URL
+/// that has a credential and leaves every other URL alone.
+pub(super) fn draft_cred(env: &[(String, String)]) -> Cred<'_> {
+    Cred::env(env)
+}
+
+/// git's failures, in the draft path's currency.
+///
+/// This impl lives here rather than beside `PkgError` because `pkgdraft` is
+/// the only PkgError-shaped caller of the git module; `gitrepo` has the
+/// mirror-image impl onto `GitError`.
+///
+/// The message is passed through **whole**, doubled `git` prefix and all:
+/// `crate::git` is now the one place that formats a git failure, and re-cutting
+/// its text here would be a second copy of exactly the thing #27 deleted.
+impl From<Failure> for PkgError {
+    fn from(e: Failure) -> Self {
+        match e {
+            // The classification this path never had (#27). An auth-shaped
+            // refusal carries git's credential hint, and `InvalidInput` is
+            // what `error.rs` renders as a 400 — a refused draft push is the
+            // operator's token to fix, not an outage.
+            Failure::Access(m) => PkgError::InvalidInput(m),
+            // A git that ran and refused, and a git that could not be started:
+            // different events, same answer to "whose failure is this" — the
+            // child's, and it has to be named (#18). Neither carries an exit
+            // code out of the git module, so both take `status: None`.
+            Failure::Refused(m) | Failure::Spawn(m) => PkgError::CliFailed {
+                bin: GIT.into(),
+                status: None,
+                stderr: m,
+            },
+            Failure::Timeout(m) => PkgError::Timeout(m),
+        }
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /* ------------------------------- core ops -------------------------------- */
@@ -126,55 +123,30 @@ pub(super) async fn status(
         return st;
     }
     st.cloned = true;
-    if let Ok(out) = draft_git(Some(&dir), &["status", "--porcelain"], &[], FAST_TIMEOUT).await {
-        st.dirty = !out.stdout.is_empty();
+    // Every read here is local, so it takes the ambient credential and the
+    // module's fast leash. A read that fails leaves its field at the default
+    // rather than failing the call: this feeds a *listing* handler, and one
+    // wedged checkout must not blank the other repos' rows.
+    let git = Git::at(&dir);
+    if let Ok(done) = git.run(Op::Status).await {
+        st.dirty = !done.out.is_empty();
     }
     if let Some(expected) = expected_url {
-        if let Ok(out) = draft_git(
-            Some(&dir),
-            &["remote", "get-url", "origin"],
-            &[],
-            FAST_TIMEOUT,
-        )
-        .await
-        {
-            let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            st.url_mismatch = out.status.success() && actual != expected;
+        if let Ok(done) = git.run(Op::RemoteUrl).await {
+            st.url_mismatch = done.out != expected;
         }
     }
-    if let Ok(out) = draft_git(
-        Some(&dir),
-        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
-        &[],
-        FAST_TIMEOUT,
-    )
-    .await
-    {
-        if out.status.success() {
-            let sym = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            st.branch = sym.strip_prefix("origin/").map(str::to_owned);
-        }
+    if let Ok(done) = git.run(Op::OriginHead).await {
+        st.branch = done.out.strip_prefix("origin/").map(str::to_owned);
     }
     if let Some(branch) = st.branch.clone() {
-        if let Ok(out) = draft_git(
-            Some(&dir),
-            &[
-                "rev-list",
-                "--left-right",
-                "--count",
-                &format!("HEAD...origin/{branch}"),
-            ],
-            &[],
-            FAST_TIMEOUT,
-        )
-        .await
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let mut parts = text.split_whitespace();
-                st.ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                st.behind = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            }
+        // HEAD first, so the pair reads ahead-then-behind — the opposite
+        // order to gitrepo's `origin/…...HEAD`. See `Op::CountAheadBehind`.
+        let range = format!("HEAD...origin/{branch}");
+        if let Ok(done) = git.run(Op::CountAheadBehind(&range)).await {
+            let mut parts = done.out.split_whitespace();
+            st.ahead = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            st.behind = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         }
     }
     st
@@ -189,48 +161,38 @@ pub(super) async fn ensure_and_refresh(
     let url = repo_url(state, repo).await?;
     let dir = draft_dir(&state.cfg, repo);
     let env = pkg::repo_cred_env(&state.cfg);
+    let cred = draft_cred(&env);
     let slow = pkg::slow(&state.cfg);
 
     if !dir.join(".git").exists() {
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| PkgError::Internal(format!("create {}: {e}", parent.display())))?;
-        }
-        let out = draft_git(
-            None,
-            &["clone", "--", &url, &dir.display().to_string()],
-            &env,
-            slow,
-        )
-        .await?;
-        git_text(out)?;
+        let parent = dir.parent().ok_or_else(|| {
+            PkgError::Internal(format!("draft path has no parent: {}", dir.display()))
+        })?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| PkgError::Internal(format!("create {}: {e}", parent.display())))?;
+        // The clone's handle is the *parent*: the checkout it names does not
+        // exist yet, so `-C` cannot point at it.
+        Git::at(parent)
+            .cred(cred)
+            .timeout(slow)
+            .run(Op::Clone {
+                url: &url,
+                into: &dir.display().to_string(),
+            })
+            .await?;
     }
-    let _ = draft_git(
-        Some(&dir),
-        &["remote", "set-head", "origin", "--auto"],
-        &env,
-        FAST_TIMEOUT,
-    )
-    .await;
-    let out = draft_git(
-        Some(&dir),
-        &["fetch", "--tags", "--force", "origin"],
-        &env,
-        slow,
-    )
-    .await?;
-    git_text(out)?;
+    let git = Git::at(&dir).cred(cred);
+    // Best-effort: a remote that will not report its HEAD still leaves a
+    // usable checkout, it just has no default branch to compare against.
+    let _ = git.run(Op::SetOriginHead).await;
+    git.timeout(slow).run(Op::FetchTags).await?;
 
     let st = status(&state.cfg, repo, Some(&url)).await;
     if st.cloned && !st.dirty && st.ahead == 0 && !st.url_mismatch {
         if let Some(branch) = &st.branch {
-            let _ = draft_git(
-                Some(&dir),
-                &["merge", "--ff-only", &format!("origin/{branch}")],
-                &[],
-                FAST_TIMEOUT,
-            )
-            .await;
+            // Local, so ambient: the objects are already fetched.
+            let target = format!("origin/{branch}");
+            let _ = Git::at(&dir).run(Op::FastForward(&target)).await;
         }
     }
     Ok(status(&state.cfg, repo, Some(&url)).await)
@@ -251,26 +213,19 @@ pub(super) async fn reset(state: &AppState, repo: &str) -> Result<DraftStatus, P
         return ensure_and_refresh(state, repo).await;
     }
     let env = pkg::repo_cred_env(&state.cfg);
-    let out = draft_git(
-        Some(&dir),
-        &["fetch", "--tags", "--force", "origin"],
-        &env,
-        pkg::slow(&state.cfg),
-    )
-    .await?;
-    git_text(out)?;
-    if let Some(branch) = &st.branch {
-        let out = draft_git(
-            Some(&dir),
-            &["reset", "--hard", &format!("origin/{branch}")],
-            &[],
-            FAST_TIMEOUT,
-        )
+    Git::at(&dir)
+        .cred(draft_cred(&env))
+        .timeout(pkg::slow(&state.cfg))
+        .run(Op::FetchTags)
         .await?;
-        git_text(out)?;
+    // The two discards are local and take the ambient credential. Both, in
+    // this order: the hard reset drops tracked work, and the clean drops the
+    // untracked scaffolding a half-authored package leaves behind.
+    if let Some(branch) = &st.branch {
+        let target = format!("origin/{branch}");
+        Git::at(&dir).run(Op::ResetHard(&target)).await?;
     }
-    let out = draft_git(Some(&dir), &["clean", "-fd"], &[], FAST_TIMEOUT).await?;
-    git_text(out)?;
+    Git::at(&dir).run(Op::CleanUntracked).await?;
     Ok(status(&state.cfg, repo, Some(&url)).await)
 }
 
@@ -344,46 +299,151 @@ pub async fn reset_handler(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use aciddog_common::gitconfig;
+    use axum::response::IntoResponse;
 
     use super::*;
 
-    /// Draft git is the bridge running git itself, *and* the one place a
+    /// A repo with one commit on `main` and an `origin` that only the spy
+    /// below can reach. Raw git, because this is fixture setup rather than a
+    /// bridge operation — and a fake git is explicitly not what this suite
+    /// tests against.
+    fn fixture_repo(dir: &Path, origin: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("repo.wcl"), "repo \"t\" {}\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        run(&["remote", "add", "origin", origin]);
+    }
+
+    /// An `ssh` that refuses the way a real one refuses an unauthorised key,
+    /// installed through the credential's own `GIT_SSH_COMMAND`. It is how
+    /// this suite gets a *refused push* out of a real git with no network,
+    /// no server and no fake git.
+    fn refusing_ssh(path: &Path) -> Vec<(String, String)> {
+        std::fs::write(
+            path,
+            "#!/bin/sh\necho 'git@nowhere.invalid: Permission denied (publickey).' >&2\nexit 255\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        vec![("GIT_SSH_COMMAND".to_string(), path.display().to_string())]
+    }
+
+    /// The draft path is the bridge running git itself, *and* the one place a
     /// second, independently-built `GIT_CONFIG_*` set (pkgcred's per-URL
     /// helpers) is applied over whatever the bridge inherited — so it is both
-    /// halves of t-51e53d5a3f64 in one function. A count that outruns its
+    /// halves of t-51e53d5a3f64 in one credential. A count that outruns its
     /// pairs must never reach the child: it would cost every draft clone,
     /// fetch and push, with an error naming a config key rather than the
     /// credential machinery.
+    ///
+    /// The guard now lives in `crate::git::build` and is asserted there too;
+    /// this keeps the *draft path's own* credential under the same guarantee,
+    /// because that is what #27 moved and what t-51e53d5a3f64 was about.
     #[tokio::test]
-    async fn draft_git_repairs_a_truncated_git_config_set() {
+    async fn the_draft_credential_repairs_a_truncated_git_config_set() {
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().to_path_buf();
+        let dir = temp.path().join("r");
+        fixture_repo(&dir, "https://nowhere.invalid/r.git");
         // Over-declared count with no pairs behind it: fatal to git as it
         // stands, whatever else the environment holds.
         let env = [(gitconfig::COUNT.to_string(), "20".to_string())];
 
-        let out = draft_git(
-            Some(&dir),
-            &["init", "-q", "-b", "main"],
-            &env,
-            FAST_TIMEOUT,
-        )
-        .await
-        .expect("git ran");
-        assert!(
-            out.status.success(),
-            "git refused the repaired set: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let out = draft_git(Some(&dir), &["rev-parse", "--git-dir"], &env, FAST_TIMEOUT)
+        let done = Git::at(&dir)
+            .cred(draft_cred(&env))
+            .run(Op::Status)
             .await
-            .expect("git ran");
-        assert!(
-            out.status.success(),
-            "git refused the repaired set: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(String::from_utf8_lossy(&out.stdout).contains(".git"));
+            .expect("git refused the repaired set");
+        assert!(done.out.is_empty(), "fixture tree is clean: {}", done.out);
+        let done = Git::at(&dir)
+            .cred(draft_cred(&env))
+            .run(Op::RemoteUrl)
+            .await
+            .expect("git refused the repaired set");
+        assert_eq!(done.out, "https://nowhere.invalid/r.git");
+    }
+
+    /// The classification #27 came for. The draft path runs the same commands
+    /// against the same private repos with the same credentials as the
+    /// canonical one, and until it went through `crate::git` a refused push
+    /// surfaced as an opaque `pkg_cli_failed` 500 — a server fault, for a
+    /// token the operator has to widen.
+    #[tokio::test]
+    async fn a_refused_draft_push_is_an_access_failure_with_a_hint() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("r");
+        fixture_repo(&dir, "ssh://git@nowhere.invalid/r.git");
+        let env = refusing_ssh(&temp.path().join("ssh.sh"));
+
+        let failure = Git::at(&dir)
+            .cred(draft_cred(&env))
+            .run(Op::Push {
+                refspec: "HEAD",
+                set_upstream: false,
+                follow_tags: true,
+            })
+            .await
+            .expect_err("the spy refuses every connection");
+
+        match PkgError::from(failure) {
+            PkgError::InvalidInput(m) => {
+                assert!(m.contains("refused access"), "{m}");
+                // The hint is the useful half: the commonest cause is a token
+                // that can read packages but not write source.
+                assert!(m.contains("read:packages-only"), "{m}");
+            }
+            other => panic!("expected an access failure, got {other:?}"),
+        }
+    }
+
+    /// …and it has to *reach the browser* as a 400. `InvalidInput` is the
+    /// only PkgError variant `error.rs` renders that way, so the mapping and
+    /// the status are asserted together — a later variant swap would keep the
+    /// hint and silently restore the 500.
+    #[test]
+    fn the_access_failure_is_a_400_and_a_refusal_still_names_git() {
+        let denied: PkgError = Failure::Access("git push was refused access: nope".into()).into();
+        let status = ApiError::from(denied).into_response().status();
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+
+        // Everything else stays a named child failure (#18): a draft git that
+        // refused must not read as an aciddog-pkg failure.
+        match PkgError::from(Failure::Refused("git push failed: corrupt".into())) {
+            PkgError::CliFailed { bin, stderr, .. } => {
+                assert_eq!(bin, "git");
+                assert!(stderr.contains("corrupt"), "{stderr}");
+            }
+            other => panic!("expected CliFailed, got {other:?}"),
+        }
+        assert!(matches!(
+            PkgError::from(Failure::Timeout("git fetch timed out".into())),
+            PkgError::Timeout(_)
+        ));
+        assert!(matches!(
+            PkgError::from(Failure::Spawn("no such file".into())),
+            PkgError::CliFailed { .. }
+        ));
     }
 }

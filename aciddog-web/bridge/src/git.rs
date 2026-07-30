@@ -158,10 +158,18 @@ pub enum Op<'a> {
     Status,
     /// Every checkout of this repo, porcelain.
     Worktrees,
-    /// `<behind> <ahead>` for a `a...b` range.
+    /// `<left> <right>` for an `a...b` range — commits in `a` and not `b`,
+    /// then the reverse. Which of those is "ahead" is the *caller's* choice
+    /// of range: `gitrepo` writes `origin/…...HEAD` and reads behind-then-
+    /// ahead, `pkgdraft` writes `HEAD...origin/…` and reads ahead-then-behind.
     CountAheadBehind(&'a str),
     /// Fetch `origin`. `prune` drops remote-tracking refs the remote deleted.
     Fetch { prune: bool },
+    /// Fetch `origin` **with tags**, overwriting tags whose target moved. The
+    /// package drafts need it and the plain fetch will not do: `aciddog-pkg
+    /// package publish` writes version tags, so a draft holding a stale tag
+    /// of the same name re-publishes a version that already exists.
+    FetchTags,
     /// Fast-forward the checkout onto `target`, never merging. The main
     /// checkout is the agents' shared base and must not grow merge commits
     /// from a button in the UI.
@@ -181,6 +189,45 @@ pub enum Op<'a> {
     IsAncestor { branch: &'a str, onto: &'a str },
     /// One line per commit in a range.
     Log(&'a str),
+    /// The URL `origin` currently points at. Local read: the package drafts
+    /// compare it with the repo the catalog says they are authoring, because
+    /// a checkout whose remote was repointed must be re-cloned rather than
+    /// pushed to.
+    RemoteUrl,
+    /// Discard every local commit and every tracked change, moving the branch
+    /// onto `target`. Kept apart from [`Op::FastForward`] precisely because
+    /// this one *loses work* — the two must not be reachable by flipping a
+    /// flag on one operation.
+    ResetHard(&'a str),
+    /// Delete untracked files and directories. The other half of a discard: a
+    /// hard reset leaves untracked scaffolding standing, and a draft that is
+    /// "reset" while still holding half a package is not reset.
+    CleanUntracked,
+    /// Point `HEAD` at `refs/heads/<branch>` without touching the working
+    /// tree — how a freshly cloned *empty* repo is given its branch name
+    /// before there is a commit to put on it.
+    SetHeadBranch(&'a str),
+    /// Stage one path.
+    Stage(&'a str),
+    /// Commit the index as the bridge's own identity.
+    ///
+    /// The identity is baked in rather than passed: these commits are made by
+    /// the server on nobody's behalf (initialising an empty package repo), and
+    /// the machine's ambient `user.email` is either absent — which fails the
+    /// commit — or belongs to whoever last configured the container. It rides
+    /// as `-c`, which is legal here because an operation's argv is placed
+    /// *ahead* of the subcommand, in the same window as [`Cred`]'s
+    /// helper-disable.
+    Commit(&'a str),
+    /// Push `refspec` to `origin`. `set_upstream` records the remote branch as
+    /// this branch's upstream (the first push into a repo the bridge just
+    /// initialised); `follow_tags` also pushes the annotated tags reachable
+    /// from it, which is how a package publish's version tag leaves the draft.
+    Push {
+        refspec: &'a str,
+        set_upstream: bool,
+        follow_tags: bool,
+    },
 }
 
 impl Op<'_> {
@@ -214,6 +261,7 @@ impl Op<'_> {
                 args.push(s("origin"));
                 args
             }
+            Op::FetchTags => vec![s("fetch"), s("--tags"), s("--force"), s("origin")],
             Op::FastForward(target) => vec![s("merge"), s("--ff-only"), s(target)],
             // `--` before the path in both shapes: a worktree name is a slug
             // from a URL or a task id, and a leading dash must land as a path
@@ -244,6 +292,39 @@ impl Op<'_> {
                 vec![s("merge-base"), s("--is-ancestor"), s(branch), s(onto)]
             }
             Op::Log(range) => vec![s("log"), s("--oneline"), s(range)],
+            Op::RemoteUrl => vec![s("remote"), s("get-url"), s("origin")],
+            Op::ResetHard(target) => vec![s("reset"), s("--hard"), s(target)],
+            Op::CleanUntracked => vec![s("clean"), s("-fd")],
+            Op::SetHeadBranch(branch) => {
+                vec![s("symbolic-ref"), s("HEAD"), format!("refs/heads/{branch}")]
+            }
+            // `--` before the path, as everywhere else here: the caller's
+            // path is data, and a leading dash must land as a path.
+            Op::Stage(path) => vec![s("add"), s("--"), s(path)],
+            Op::Commit(message) => vec![
+                s("-c"),
+                s("user.name=Aciddog"),
+                s("-c"),
+                s("user.email=aciddog@localhost"),
+                s("commit"),
+                s("-m"),
+                s(message),
+            ],
+            Op::Push {
+                refspec,
+                set_upstream,
+                follow_tags,
+            } => {
+                let mut args = vec![s("push")];
+                if *set_upstream {
+                    args.push(s("-u"));
+                }
+                if *follow_tags {
+                    args.push(s("--follow-tags"));
+                }
+                args.extend([s("origin"), s(refspec)]);
+                args
+            }
         }
     }
 
@@ -260,7 +341,7 @@ impl Op<'_> {
             Op::Status => "status",
             Op::Worktrees => "worktree list",
             Op::CountAheadBehind(_) => "rev-list",
-            Op::Fetch { .. } => "fetch",
+            Op::Fetch { .. } | Op::FetchTags => "fetch",
             Op::FastForward(_) => "merge",
             Op::AddWorktree { .. } => "worktree add",
             Op::RemoveWorktree { .. } => "worktree remove",
@@ -268,6 +349,13 @@ impl Op<'_> {
             Op::DeleteBranch(_) => "branch -d",
             Op::IsAncestor { .. } => "merge-base",
             Op::Log(_) => "log",
+            Op::RemoteUrl => "remote get-url",
+            Op::ResetHard(_) => "reset --hard",
+            Op::CleanUntracked => "clean",
+            Op::SetHeadBranch(_) => "symbolic-ref",
+            Op::Stage(_) => "add",
+            Op::Commit(_) => "commit",
+            Op::Push { .. } => "push",
         }
     }
 }
@@ -480,6 +568,7 @@ mod tests {
             Op::CountAheadBehind("origin/main...HEAD"),
             Op::Fetch { prune: true },
             Op::Fetch { prune: false },
+            Op::FetchTags,
             Op::FastForward("@{upstream}"),
             Op::AddWorktree {
                 rel: ".tree/x",
@@ -507,6 +596,22 @@ mod tests {
                 onto: "refs/heads/main",
             },
             Op::Log("main..x"),
+            Op::RemoteUrl,
+            Op::ResetHard("origin/main"),
+            Op::CleanUntracked,
+            Op::SetHeadBranch("main"),
+            Op::Stage("repo.wcl"),
+            Op::Commit("init"),
+            Op::Push {
+                refspec: "HEAD:main",
+                set_upstream: true,
+                follow_tags: false,
+            },
+            Op::Push {
+                refspec: "HEAD",
+                set_upstream: false,
+                follow_tags: true,
+            },
         ];
         for op in &ops {
             match op {
@@ -521,13 +626,21 @@ mod tests {
                 | Op::Worktrees
                 | Op::CountAheadBehind(_)
                 | Op::Fetch { .. }
+                | Op::FetchTags
                 | Op::FastForward(_)
                 | Op::AddWorktree { .. }
                 | Op::RemoveWorktree { .. }
                 | Op::PruneWorktrees
                 | Op::DeleteBranch(_)
                 | Op::IsAncestor { .. }
-                | Op::Log(_) => {}
+                | Op::Log(_)
+                | Op::RemoteUrl
+                | Op::ResetHard(_)
+                | Op::CleanUntracked
+                | Op::SetHeadBranch(_)
+                | Op::Stage(_)
+                | Op::Commit(_)
+                | Op::Push { .. } => {}
             }
         }
         ops
@@ -629,6 +742,30 @@ mod tests {
         // A credential that does not ask for it leaves helpers alone: an ssh
         // key authenticates through GIT_SSH_COMMAND, which no helper shadows.
         assert!(!argv(&build(dir, &Op::Status, Cred::env(&vars))).contains(&"-c".to_string()));
+
+        // An *operation* may carry `-c` of its own, and it lands in the same
+        // pre-subcommand window — which is the whole reason the commit
+        // identity can live in `Op::Commit` rather than in a caller's argv.
+        assert_eq!(
+            argv(&build(
+                dir,
+                &Op::Commit("m"),
+                Cred::env(&vars).without_helpers()
+            )),
+            [
+                "-C",
+                "/w/repo",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "user.name=Aciddog",
+                "-c",
+                "user.email=aciddog@localhost",
+                "commit",
+                "-m",
+                "m"
+            ]
+        );
     }
 
     /* ----- behavioural: a real git in a temp directory ----- */

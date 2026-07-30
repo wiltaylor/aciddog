@@ -13,7 +13,12 @@
 //! Git credentials come from the per-repo pkgcred assignments
 //! (`pkgcred::env_for_all` — per-URL helpers via GIT_CONFIG_* env), the same
 //! path every aciddog-pkg child uses; git ≥ 2.31 reads them for the bridge's
-//! own git invocations too.
+//! own git invocations too. They reach git as a `crate::git::Cred` built by
+//! `repo::draft_cred`: this module names git *operations* and runs none of
+//! its own, so the baseline, the timeout and the auth-failure classification
+//! are the same ones the workspace repos get (#27). It used to keep a copy of
+//! that baseline whose own comment conceded it "mirrors" the canonical one —
+//! and a mirror cannot be classified, cannot disable helpers, and drifts.
 //!
 //! Locking: per-draft mutations serialize on `state.git_locks.repo(draft)`;
 //! CLI steps additionally take `pkg_lock` (always draft-lock first), and

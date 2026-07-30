@@ -399,20 +399,16 @@ pub(crate) async fn run_pkg_env(
 /// call site has to restate the name, and none can pair the wrong name with
 /// an output either: `json_result`/`text_result`/`cli_failure` read it off
 /// the value they are already given (#18).
+///
+/// Every value of this type now comes from `run_bin_env`. The hand-rolled
+/// constructor that stood here existed for exactly one caller — `pkgdraft`'s
+/// own `draft_git`, which spawned git itself — and #27 moved that path onto
+/// `crate::git`, which classifies its own failures and never produces a
+/// `CliRun`. A constructor with no caller is an invitation to build one
+/// beside the runner again.
 pub(crate) struct CliRun {
     pub(crate) bin: String,
     pub(crate) output: std::process::Output,
-}
-
-impl CliRun {
-    /// For the one child the shared runner does not spawn: `pkgdraft`'s
-    /// `draft_git`, whose binary is a literal in its own `Command::new`.
-    pub(crate) fn new(bin: impl Into<String>, output: std::process::Output) -> Self {
-        Self {
-            bin: bin.into(),
-            output,
-        }
-    }
 }
 
 /// Run an arbitrary pre-resolved binary with the same hermetic setup as the

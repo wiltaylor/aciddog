@@ -10,11 +10,12 @@ use serde_json::{json, Value};
 
 use crate::auth::AuthUser;
 use crate::error::ApiError;
+use crate::git::{Git, Op};
 use crate::pkg::{self, PkgError};
 use crate::routes::AppState;
 
 use super::items::wcl_string;
-use super::repo::{draft_git, ensure_and_refresh, git_text, repo_url, status};
+use super::repo::{draft_cred, ensure_and_refresh, repo_url, status};
 use super::{draft_dir, err_text, FAST_TIMEOUT};
 
 fn candidate_credential_env(
@@ -215,33 +216,35 @@ async fn prepare_and_register_repo(
             "a local authoring checkout already exists for '{name}'"
         )));
     }
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| PkgError::Internal(format!("create {}: {e}", parent.display())))?;
-    }
+    let parent = dir.parent().ok_or_else(|| {
+        PkgError::Internal(format!("draft path has no parent: {}", dir.display()))
+    })?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| PkgError::Internal(format!("create {}: {e}", parent.display())))?;
     let env = candidate_credential_env(state, &url, credential)?;
-    let clone = draft_git(
-        None,
-        &["clone", "--", &url, &dir.display().to_string()],
-        &env,
-        pkg::slow(&state.cfg),
-    )
-    .await?;
-    if let Err(e) = git_text(clone) {
+    let cred = draft_cred(&env);
+    // The clone's handle is the parent — the checkout does not exist yet.
+    if let Err(e) = Git::at(parent)
+        .cred(cred)
+        .timeout(pkg::slow(&state.cfg))
+        .run(Op::Clone {
+            url: &url,
+            into: &dir.display().to_string(),
+        })
+        .await
+    {
         let _ = std::fs::remove_dir_all(&dir);
-        return Err(e);
+        return Err(e.into());
     }
 
+    let git = Git::at(&dir);
     let mut initialized = false;
     if !dir.join("repo.wcl").is_file() {
-        let head = draft_git(
-            Some(&dir),
-            &["rev-parse", "--verify", "HEAD"],
-            &[],
-            FAST_TIMEOUT,
-        )
-        .await?;
-        if head.status.success() {
+        // A question, not a failure: a HEAD that resolves means the clone
+        // brought commits, and a non-empty repo with no repo.wcl is somebody
+        // else's repository. `probe` is what keeps that "no" out of the
+        // classified path.
+        if git.probe(Op::RefExists("HEAD")).await? {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(PkgError::InvalidInput(
                 "the repository is not empty and does not contain a valid repo.wcl; it was not modified"
@@ -258,42 +261,24 @@ async fn prepare_and_register_repo(
             format!("repo {} {{{description_line}\n}}\n", wcl_string(name)),
         )
         .map_err(|e| PkgError::Internal(format!("write repo.wcl: {e}")))?;
-        let sym = draft_git(
-            Some(&dir),
-            &["symbolic-ref", "HEAD", "refs/heads/main"],
-            &[],
-            FAST_TIMEOUT,
-        )
-        .await?;
-        git_text(sym)?;
-        git_text(draft_git(Some(&dir), &["add", "repo.wcl"], &[], FAST_TIMEOUT).await?)?;
-        git_text(
-            draft_git(
-                Some(&dir),
-                &[
-                    "-c",
-                    "user.name=Aciddog",
-                    "-c",
-                    "user.email=aciddog@localhost",
-                    "commit",
-                    "-m",
-                    "Initialize Aciddog package repository",
-                ],
-                &[],
-                FAST_TIMEOUT,
-            )
-            .await?,
-        )?;
-        let push = draft_git(
-            Some(&dir),
-            &["push", "-u", "origin", "HEAD:main"],
-            &env,
-            pkg::slow(&state.cfg),
-        )
-        .await?;
-        if let Err(e) = git_text(push) {
+        // An empty clone has no branch yet; name it before the first commit
+        // so the push below has `main` to set upstream on.
+        git.run(Op::SetHeadBranch("main")).await?;
+        git.run(Op::Stage("repo.wcl")).await?;
+        git.run(Op::Commit("Initialize Aciddog package repository"))
+            .await?;
+        if let Err(e) = Git::at(&dir)
+            .cred(cred)
+            .timeout(pkg::slow(&state.cfg))
+            .run(Op::Push {
+                refspec: "HEAD:main",
+                set_upstream: true,
+                follow_tags: false,
+            })
+            .await
+        {
             let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
+            return Err(e.into());
         }
         initialized = true;
     }
@@ -514,14 +499,19 @@ pub async fn push_handler(
         let out = pkg::run_pkg_env(&state.cfg, &args, None, slow, &env).await?;
         pkg::json_result(out)?
     } else {
-        let out = draft_git(
-            Some(&dir),
-            &["push", "--follow-tags", "origin", "HEAD"],
-            &env,
-            slow,
-        )
-        .await?;
-        git_text(out)?;
+        // `--follow-tags`: the version tag an earlier `package publish` wrote
+        // is still local, and re-pushing the commits without it leaves the
+        // repo tagless at that revision.
+        Git::at(&dir)
+            .cred(draft_cred(&env))
+            .timeout(slow)
+            .run(Op::Push {
+                refspec: "HEAD",
+                set_upstream: false,
+                follow_tags: true,
+            })
+            .await
+            .map_err(PkgError::from)?;
         json!({ "repo": req.repo, "branch": st.branch, "sha": null, "tag": null,
                 "packages": [], "repo_manifest_changed": false,
                 "note": "re-pushed pending commits" })
