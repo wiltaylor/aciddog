@@ -3143,7 +3143,8 @@ mod tests {
             cfg.home.clone(),
             cfg.fs_root.clone(),
             cfg.aciddog_run_bin.clone(),
-            "aciddog-subman".into(),
+            // Never a bare name — PATH resolves it to the real binary.
+            "/nonexistent/aciddog-subman".into(),
             cfg.gitcred_dir.clone(),
             bus.clone(),
             cfg.workspaces_dir.clone(),
