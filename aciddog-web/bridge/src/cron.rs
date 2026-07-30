@@ -1096,14 +1096,17 @@ mod tests {
             "job",
             &script,
         ));
-        assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("2"));
         assert_eq!(
-            env.get("ACIDDOG_WS_GIT_USER_0").map(String::as_str),
+            env.get("GIT_CONFIG_COUNT").and_then(Option::as_deref),
+            Some("2")
+        );
+        assert_eq!(
+            env.get("ACIDDOG_WS_GIT_USER_0").and_then(Option::as_deref),
             Some("x-token")
         );
         // The cron job's own pairs are still there alongside them.
         assert_eq!(
-            env.get("ACIDDOG_CRON_NAME").map(String::as_str),
+            env.get("ACIDDOG_CRON_NAME").and_then(Option::as_deref),
             Some("job")
         );
 
@@ -1123,13 +1126,20 @@ mod tests {
         assert!(!plain.keys().any(|k| k.starts_with("ACIDDOG_WS_GIT")));
     }
 
-    /// The pairs a command sets explicitly — NOT the ambient environment its
-    /// child would also inherit.
-    fn command_env(command: &tokio::process::Command) -> HashMap<String, String> {
+    /// Every key the command touches explicitly — NOT the ambient environment
+    /// its child would also inherit. A key it *removes* maps to `None` rather
+    /// than being dropped: `env_remove` strips an inherited variable from the
+    /// child, so "untouched" has to exclude it too.
+    fn command_env(command: &tokio::process::Command) -> HashMap<String, Option<String>> {
         command
             .as_std()
             .get_envs()
-            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_str()?.to_string(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                ))
+            })
             .collect()
     }
 
