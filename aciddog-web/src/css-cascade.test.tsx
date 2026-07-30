@@ -446,6 +446,41 @@ const FIXTURES: Fixture[] = [
     },
   },
   {
+    // The breadcrumb trail, witnessed ACROSS its breakpoint rather than at the
+    // two standard widths: the assertion is the value FLIP between 1025 and
+    // 1024, where forge's `.ftopbar-crumbs { display: flex }` stops winning and
+    // aciddog's compact-tier `.app-crumbs { display: none }` takes over. 1024 is
+    // the compact boundary forge sets for the sidebar (console.css:811) and the
+    // width where this rule used to disagree with it by one pixel
+    // (t-e4951133548b) — nothing else in the suite observes it, so a witness at
+    // 1400/500 would have been green either way.
+    //
+    // `by` is meaningful here because the two rules name DIFFERENT classes
+    // (forge's `.ftopbar-crumbs`, aciddog's `.app-crumbs`), unlike the
+    // `.ftopbar-hamburger` case where a base rule and a media rule share one
+    // selector text and `by` cannot tell them apart. Mounted inside the real
+    // header because `.ftopbar-crumbs` is a child rule.
+    name: 'topbar breadcrumb trail',
+    widths: [1025, 1024],
+    mount: () => (
+      <header class="ftopbar app-topbar">
+        <div class="ftopbar-crumbs app-crumbs">
+          <span>aciddog</span>
+          <span class="sep">/</span>
+          <span class="crumb-name">a-workspace-with-a-long-name</span>
+          <span class="sep">/</span>
+          <span class="crumb-name" data-witness="tail">
+            a-tab-with-a-long-name
+          </span>
+        </div>
+      </header>
+    ),
+    witnesses: {
+      'crumb trail': 'div.app-crumbs',
+      'crumb name': '[data-witness="tail"]',
+    },
+  },
+  {
     // The drawer the dropdown has to paint over. Hand-authored rather than
     // mounted from TaskDetail.tsx, which needs the taskman store and the API
     // client; the cascade depends only on the class, and this is aciddog's own

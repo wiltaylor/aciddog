@@ -2126,6 +2126,112 @@ exports[`the loaded cascade is what it was > witnesses task properties panel at 
 }
 `;
 
+exports[`the loaded cascade is what it was > witnesses topbar breadcrumb trail at 1024px 1`] = `
+{
+  "crumb name": {
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "max-width": {
+      "by": ".crumb-name",
+      "value": "180px",
+    },
+    "overflow": {
+      "by": ".crumb-name",
+      "value": "hidden",
+    },
+    "text-overflow": {
+      "by": ".crumb-name",
+      "value": "ellipsis",
+    },
+    "white-space": {
+      "by": ".crumb-name",
+      "value": "nowrap",
+    },
+  },
+  "crumb trail": {
+    "align-items": {
+      "by": ".ftopbar-crumbs",
+      "value": "center",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".ftopbar-crumbs",
+      "value": "var(--fg-1)",
+    },
+    "display": {
+      "by": ".app-crumbs @media (max-width: 1024px)",
+      "value": "none",
+    },
+    "font-size": {
+      "by": ".ftopbar-crumbs",
+      "value": "13px",
+    },
+    "gap": {
+      "by": ".ftopbar-crumbs",
+      "value": "6px",
+    },
+  },
+}
+`;
+
+exports[`the loaded cascade is what it was > witnesses topbar breadcrumb trail at 1025px 1`] = `
+{
+  "crumb name": {
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "max-width": {
+      "by": ".crumb-name",
+      "value": "180px",
+    },
+    "overflow": {
+      "by": ".crumb-name",
+      "value": "hidden",
+    },
+    "text-overflow": {
+      "by": ".crumb-name",
+      "value": "ellipsis",
+    },
+    "white-space": {
+      "by": ".crumb-name",
+      "value": "nowrap",
+    },
+  },
+  "crumb trail": {
+    "align-items": {
+      "by": ".ftopbar-crumbs",
+      "value": "center",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".ftopbar-crumbs",
+      "value": "var(--fg-1)",
+    },
+    "display": {
+      "by": ".ftopbar-crumbs",
+      "value": "flex",
+    },
+    "font-size": {
+      "by": ".ftopbar-crumbs",
+      "value": "13px",
+    },
+    "gap": {
+      "by": ".ftopbar-crumbs",
+      "value": "6px",
+    },
+  },
+}
+`;
+
 exports[`the loaded cascade is what it was > witnesses topbar notification bell at 500px 1`] = `
 {
   "bell button": {
