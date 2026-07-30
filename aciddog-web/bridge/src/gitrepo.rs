@@ -3246,6 +3246,18 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "TEMPORARY verification harness - drives the real taskd socket"]
+    async fn live_dry_run_against_the_real_workspace() {
+        let sock = PathBuf::from("/tmp/aciddog-task-1000/daemon.sock");
+        let repo = PathBuf::from("/home/overseer/workspaces/aciddog/aciddog");
+        let board = TaskdBoard { sock: &sock, board: "aciddog", repo: "aciddog" };
+        let report = sweep_repo(&board, "aciddog", &repo, &[], true).await.unwrap();
+        println!("LIVE REPORT: {report:#?}");
+        assert!(report.reaped.is_empty(), "live dry run wanted to reap");
+        assert!(report.unsafe_.is_empty(), "live dry run found unsafe orphans");
+    }
+
+    #[tokio::test]
     async fn clone_from_local_origin_and_detect_default() {
         let temp = tempfile::tempdir().unwrap();
         let origin = temp.path().join("origin");
