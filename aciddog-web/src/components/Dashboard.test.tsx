@@ -1,7 +1,12 @@
 import { render } from 'solid-js/web';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { OverviewAgent, OverviewBoard, SubmanUsageReport } from '../api/types';
+import type {
+  OverviewAgent,
+  OverviewBoard,
+  OverviewResources,
+  SubmanUsageReport,
+} from '../api/types';
 import type { OverviewState } from '../state/overview';
 
 // The dashboard reads two module singletons. Stub them so the test renders a
@@ -14,6 +19,7 @@ const { state, start, stop, usage } = vi.hoisted(() => ({
     workspaces: [],
     agents: [],
     tasks: { available: true, boards: [] },
+    resources: { cpu: null, memory: null, disks: [], unavailable: [] },
   } as OverviewState,
   start: vi.fn(),
   stop: vi.fn(),
@@ -60,6 +66,10 @@ const board = (overrides: Partial<OverviewBoard> = {}): OverviewBoard => ({
   ...overrides,
 });
 
+// Every metric unavailable with no reason: the shape an old bridge (or a
+// snapshot that has not landed) produces.
+const noResources: OverviewResources = { cpu: null, memory: null, disks: [], unavailable: [] };
+
 function mount(snapshot: Partial<OverviewState> = {}) {
   Object.assign(state, {
     loaded: true,
@@ -67,6 +77,7 @@ function mount(snapshot: Partial<OverviewState> = {}) {
     workspaces: [{ id: 'ws-1', name: 'One' }],
     agents: [],
     tasks: { available: true, boards: [] },
+    resources: noResources,
     ...snapshot,
   });
   const host = document.createElement('div');
@@ -203,6 +214,156 @@ describe('Dashboard tasks card', () => {
     expect(card.textContent).not.toContain('blocked ·');
     // Never an error banner for a missing daemon.
     expect(card.querySelector('.dashboard-card-error')).toBeNull();
+  });
+});
+
+describe('Dashboard resources card', () => {
+  const full: OverviewResources = {
+    cpu: { used_pct: 23.4, cores: 32, scope: 'host' },
+    memory: {
+      // This machine: MemTotal - MemAvailable over MemTotal.
+      used_bytes: (195_421_624 - 173_412_420) * 1024,
+      total_bytes: 195_421_624 * 1024,
+      used_pct: 11.3,
+      scope: 'host',
+    },
+    disks: [
+      {
+        label: '/home/overseer',
+        mount: '/home/overseer',
+        fstype: 'btrfs',
+        used_bytes: 399_371_072 * 4096,
+        total_bytes: 975_676_877 * 4096,
+        used_pct: 40.9,
+      },
+    ],
+    unavailable: [],
+  };
+
+  const barRows = (host: HTMLElement) => [
+    ...cardByTitle(host, 'Resources').querySelectorAll<HTMLElement>('.dashboard-resource'),
+  ];
+
+  it('draws one bar per metric, with the absolute figures under each', () => {
+    const { host } = mount({ resources: full });
+    const rows = barRows(host);
+    // CPU, memory, one filesystem.
+    expect(rows.map((r) => r.dataset.resource)).toEqual(['cpu', 'memory', 'disk:/home/overseer']);
+    // A percentage alone does not say how much room is left in bytes.
+    expect(rows[0].textContent).toContain('32 cores · host');
+    expect(rows[1].textContent).toContain('21 GiB of 186.4 GiB · host');
+    expect(rows[2].textContent).toContain('1.5 TiB of 3.6 TiB · btrfs');
+    expect(rows[2].textContent).toContain('41 %');
+    // Nothing was unavailable, so there is no hint line.
+    expect(cardByTitle(host, 'Resources').querySelectorAll('p.dashboard-muted')).toHaveLength(0);
+  });
+
+  it('badges the basis on the card when both metrics agree', () => {
+    // The host and cgroup views of one machine differ by ~3x, so a percentage
+    // with no stated basis reads plausible and wrong.
+    const { host } = mount({ resources: full });
+    expect(cardByTitle(host, 'Resources').querySelector('.fbadge')?.textContent).toBe('host');
+  });
+
+  it('labels a cgroup-limited reading as the container limit', () => {
+    const { host } = mount({
+      resources: {
+        ...full,
+        cpu: { used_pct: 50, cores: 1.5, scope: 'container' },
+        memory: {
+          used_bytes: 2 * 1024 ** 3,
+          total_bytes: 8 * 1024 ** 3,
+          used_pct: 25,
+          scope: 'container',
+        },
+      },
+    });
+    const rows = barRows(host);
+    // A fractional quota (`cpu.max = 150000 100000`) stays fractional.
+    expect(rows[0].textContent).toContain('1.5 cores · container limit');
+    expect(rows[1].textContent).toContain('2 GiB of 8 GiB · container limit');
+    expect(cardByTitle(host, 'Resources').querySelector('.fbadge')?.textContent).toBe(
+      'container limit',
+    );
+  });
+
+  it('drops the card badge when the two metrics disagree about their basis', () => {
+    // `cpu.max` set and `memory.max` unset is a real configuration; one badge
+    // would then lie about one of the two.
+    const { host } = mount({
+      resources: { ...full, cpu: { used_pct: 50, cores: 1.5, scope: 'container' } },
+    });
+    expect(cardByTitle(host, 'Resources').querySelector('.fbadge')).toBeNull();
+    // The per-bar details still say it, one metric at a time.
+    expect(barRows(host)[0].textContent).toContain('container limit');
+    expect(barRows(host)[1].textContent).toContain('host');
+  });
+
+  it('renders one bar per filesystem, not one per mount', () => {
+    // The bridge collapses `/`, `/home/overseer` and `/var/lib/docker` — one
+    // filesystem here — into a single row before it reaches the card. Three
+    // bars would triple-count the same 1.5 TiB.
+    const { host } = mount({ resources: full });
+    expect(barRows(host).filter((r) => r.dataset.resource?.startsWith('disk:'))).toHaveLength(1);
+  });
+
+  it('tones a nearly-full filesystem as danger', () => {
+    const { host } = mount({
+      resources: { ...full, disks: [{ ...full.disks[0], used_pct: 95 }] },
+    });
+    expect(
+      cardByTitle(host, 'Resources').querySelectorAll('.fprogress-fill.tone-danger'),
+    ).toHaveLength(1);
+  });
+
+  // The contract this card is held to: an unreadable /proc costs one gauge,
+  // never the route and never the cards beside it.
+  it('replaces each unavailable metric with the bridge reason and keeps the rest', () => {
+    const { host } = mount({
+      resources: {
+        ...full,
+        cpu: null,
+        disks: [],
+        unavailable: [
+          'CPU: no sample to compare against yet',
+          'Disk: /proc/self/mountinfo is unreadable',
+        ],
+      },
+    });
+    const card = cardByTitle(host, 'Resources');
+    // Memory read cleanly, so its bar is the only one left.
+    expect(barRows(host).map((r) => r.dataset.resource)).toEqual(['memory']);
+    const hints = [...card.querySelectorAll('p.dashboard-muted')].map((p) => p.textContent);
+    expect(hints).toEqual([
+      'CPU: no sample to compare against yet',
+      'Disk: /proc/self/mountinfo is unreadable',
+    ]);
+    // A missing reading is not an error, and never a page banner.
+    expect(card.querySelector('.dashboard-card-error')).toBeNull();
+    expect(host.querySelector('.main-error')).toBeNull();
+  });
+
+  it('falls back to a generic line per metric when the bridge sends no reasons', () => {
+    // An old bridge with no resources block at all, and a snapshot that has not
+    // landed yet, both look like this.
+    const { host } = mount({ resources: noResources });
+    const card = cardByTitle(host, 'Resources');
+    expect(barRows(host)).toHaveLength(0);
+    expect([...card.querySelectorAll('p.dashboard-muted')].map((p) => p.textContent)).toEqual([
+      'CPU: unavailable',
+      'Memory: unavailable',
+      'Disk: unavailable',
+    ]);
+    expect(card.querySelector('.dashboard-card-error')).toBeNull();
+  });
+
+  it('keeps its gauges when taskd is down', () => {
+    // The whole point of the 200-with-{available:false} contract: killing the
+    // daemon must not take the resource bars with it.
+    const { host } = mount({ resources: full, tasks: { available: false, boards: [] } });
+    expect(cardByTitle(host, 'Tasks').textContent).toContain('aciddog-task daemon is not running');
+    expect(barRows(host)).toHaveLength(3);
+    expect(barRows(host)[0].textContent).toContain('23 %');
   });
 });
 

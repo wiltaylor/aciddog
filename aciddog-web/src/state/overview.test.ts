@@ -1,9 +1,21 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { OverviewAgent, OverviewBoard, OverviewSnapshot } from '../api/types';
+import type {
+  OverviewAgent,
+  OverviewBoard,
+  OverviewResources,
+  OverviewSnapshot,
+} from '../api/types';
 import {
   agentStateCounts,
   createOverviewStore,
+  formatBytes,
+  formatCores,
+  resourceBars,
+  resourceHints,
+  resourceScopeBadge,
+  resourceTone,
+  scopeLabel,
   taskBucketTotals,
   totalActiveTasks,
   totalAgents,
@@ -39,6 +51,13 @@ const board = (overrides: Partial<OverviewBoard> = {}): OverviewBoard => ({
   ...overrides,
 });
 
+const noResources: OverviewResources = { cpu: null, memory: null, disks: [], unavailable: [] };
+
+const resources = (overrides: Partial<OverviewResources> = {}): OverviewResources => ({
+  ...noResources,
+  ...overrides,
+});
+
 const snapshot = (overrides: Partial<OverviewState> = {}): OverviewState => ({
   loaded: true,
   error: null,
@@ -48,6 +67,7 @@ const snapshot = (overrides: Partial<OverviewState> = {}): OverviewState => ({
   ],
   agents: [],
   tasks: { available: true, boards: [] },
+  resources: noResources,
   ...overrides,
 });
 
@@ -203,12 +223,287 @@ describe('card headline totals', () => {
   });
 });
 
+// --- machine resources -------------------------------------------------------
+
+describe('formatBytes', () => {
+  it('uses binary units, because every figure behind the card is a power of two', () => {
+    // Labelling these "GB" would misstate the numbers by 7 %: the disk figures
+    // come from statvfs and the memory ones from /proc/meminfo, whose "kB" is
+    // really a KiB.
+    expect(formatBytes(0)).toBe('0 B');
+    expect(formatBytes(512)).toBe('512 B');
+    expect(formatBytes(1536)).toBe('1.5 KiB');
+    // This machine's MemTotal, 195421624 kB.
+    expect(formatBytes(195_421_624 * 1024)).toBe('186.4 GiB');
+    // …and its filesystem, statvfs blocks=975676877 frsize=4096.
+    expect(formatBytes(975_676_877 * 4096)).toBe('3.6 TiB');
+  });
+
+  it('drops a trailing .0 so a label does not gain a digit as the value moves', () => {
+    expect(formatBytes(1024)).toBe('1 KiB');
+    expect(formatBytes(110 * 1024 ** 3)).toBe('110 GiB');
+    expect(formatBytes(1024 ** 4)).toBe('1 TiB');
+  });
+
+  it('renders a dash rather than a nonsense size', () => {
+    expect(formatBytes(-1)).toBe('—');
+    expect(formatBytes(Number.NaN)).toBe('—');
+  });
+});
+
+describe('formatCores', () => {
+  it('keeps a fractional cgroup quota fractional', () => {
+    // `cpu.max = 150000 100000` is a legal 1.5-CPU quota, so this cannot just
+    // be an integer with an `s`.
+    expect(formatCores(1.5)).toBe('1.5 cores');
+    expect(formatCores(32)).toBe('32 cores');
+    expect(formatCores(1)).toBe('1 core');
+  });
+
+  it('is a dash when there is no usable core count', () => {
+    expect(formatCores(0)).toBe('—');
+    expect(formatCores(Number.NaN)).toBe('—');
+  });
+});
+
+describe('resourceTone', () => {
+  it('matches the subscription usage thresholds', () => {
+    // A full disk and a spent quota read the same way on the same screen.
+    expect(resourceTone(0)).toBe('accent');
+    expect(resourceTone(69.9)).toBe('accent');
+    expect(resourceTone(70)).toBe('warning');
+    expect(resourceTone(89.9)).toBe('warning');
+    expect(resourceTone(90)).toBe('danger');
+  });
+});
+
+describe('scopeLabel', () => {
+  // The whole point of publishing the scope: the two bases differ by ~3x on a
+  // machine with no cgroup limits, so the card has to say which one it used.
+  it('names the basis the percentage was measured against', () => {
+    expect(scopeLabel('host')).toBe('host');
+    expect(scopeLabel('container')).toBe('container limit');
+  });
+});
+
+describe('resourceBars', () => {
+  const cpu = { used_pct: 42.4, cores: 32, scope: 'host' as const };
+  const memory = {
+    // This machine: MemTotal - MemAvailable over MemTotal, the host's own view.
+    used_bytes: 22_009_204 * 1024,
+    total_bytes: 195_421_624 * 1024,
+    used_pct: 11.3,
+    scope: 'host' as const,
+  };
+  const disk = (label: string, used_pct: number, mount = label) => ({
+    label,
+    mount,
+    fstype: 'btrfs',
+    used_bytes: 399_371_072 * 4096,
+    total_bytes: 975_676_877 * 4096,
+    used_pct,
+  });
+
+  it('orders CPU, memory then one bar per filesystem, each stating its basis', () => {
+    const bars = resourceBars(
+      snapshot({ resources: resources({ cpu, memory, disks: [disk('/home/overseer', 40.9)] }) }),
+    );
+    expect(bars).toEqual([
+      { key: 'cpu', label: 'CPU', detail: '32 cores · host', pct: 42.4, tone: 'accent' },
+      {
+        key: 'memory',
+        label: 'Memory',
+        detail: '21 GiB of 186.4 GiB · host',
+        pct: 11.3,
+        tone: 'accent',
+      },
+      {
+        key: 'disk:/home/overseer',
+        label: '/home/overseer',
+        detail: '1.5 TiB of 3.6 TiB · btrfs',
+        pct: 40.9,
+        tone: 'accent',
+      },
+    ]);
+  });
+
+  it('says "container limit" when the figures came from a cgroup', () => {
+    const bars = resourceBars(
+      snapshot({
+        resources: resources({
+          cpu: { used_pct: 95, cores: 1.5, scope: 'container' },
+          memory: {
+            used_bytes: 2 * 1024 ** 3,
+            total_bytes: 8 * 1024 ** 3,
+            used_pct: 25,
+            scope: 'container',
+          },
+        }),
+      }),
+    );
+    expect(bars.map((b) => b.detail)).toEqual([
+      '1.5 cores · container limit',
+      '2 GiB of 8 GiB · container limit',
+    ]);
+    expect(bars[0].tone).toBe('danger');
+  });
+
+  // A bar at 0 % would claim the machine is idle, and there is a real
+  // difference between "idle" and "no predecessor sample to take a delta
+  // against".
+  it('omits a metric the bridge could not measure rather than drawing it at 0 %', () => {
+    expect(resourceBars(snapshot())).toEqual([]);
+    const bars = resourceBars(snapshot({ resources: resources({ memory }) }));
+    expect(bars.map((b) => b.key)).toEqual(['memory']);
+  });
+
+  it('keys disk bars by mount, so a relabelled row does not remount every bar', () => {
+    // Label and mount are separate on the wire: the label is a choice among the
+    // mounts that collapsed into the row, the mount is the fact.
+    const bars = resourceBars(
+      snapshot({ resources: resources({ disks: [disk('/home/overseer', 41, '/')] }) }),
+    );
+    expect(bars[0]).toMatchObject({ key: 'disk:/', label: '/home/overseer' });
+  });
+
+  it('tones a nearly full filesystem as danger, and keeps every row distinct', () => {
+    const bars = resourceBars(
+      snapshot({
+        resources: resources({ disks: [disk('/', 5), disk('/mnt/full', 96)] }),
+      }),
+    );
+    expect(bars.map((b) => b.tone)).toEqual(['accent', 'danger']);
+    expect(new Set(bars.map((b) => b.key)).size).toBe(2);
+  });
+
+  it('clamps a percentage outside 0-100 whatever the bridge sent', () => {
+    const bars = resourceBars(
+      snapshot({
+        resources: resources({
+          cpu: { ...cpu, used_pct: 140 },
+          memory: { ...memory, used_pct: -3 },
+          disks: [disk('/', Number.NaN)],
+        }),
+      }),
+    );
+    expect(bars.map((b) => b.pct)).toEqual([100, 0, 0]);
+  });
+});
+
+describe('resourceScopeBadge', () => {
+  const host = { used_pct: 10, cores: 32, scope: 'host' as const };
+  const mem = (scope: 'host' | 'container') => ({
+    used_bytes: 1,
+    total_bytes: 2,
+    used_pct: 50,
+    scope,
+  });
+
+  it('badges the shared basis when CPU and memory agree', () => {
+    expect(
+      resourceScopeBadge(snapshot({ resources: resources({ cpu: host, memory: mem('host') }) })),
+    ).toBe('host');
+  });
+
+  // One metric limited and the other not is a real configuration (`cpu.max`
+  // set, `memory.max` unset). A single badge would then lie about one of them,
+  // so only the per-bar details may speak.
+  it('has no badge when the two metrics disagree about their basis', () => {
+    expect(
+      resourceScopeBadge(
+        snapshot({
+          resources: resources({
+            cpu: { ...host, scope: 'container' },
+            memory: mem('host'),
+          }),
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it('follows whichever metric is present on its own', () => {
+    expect(resourceScopeBadge(snapshot({ resources: resources({ cpu: host }) }))).toBe('host');
+    expect(
+      resourceScopeBadge(snapshot({ resources: resources({ memory: mem('container') }) })),
+    ).toBe('container limit');
+    expect(resourceScopeBadge(snapshot())).toBeNull();
+  });
+});
+
+describe('resourceHints', () => {
+  it('uses the bridge reasons verbatim, one per metric it could not read', () => {
+    const hints = resourceHints(
+      snapshot({
+        resources: resources({
+          unavailable: [
+            'CPU: no sample to compare against yet',
+            'Disk: /proc/self/mountinfo is unreadable',
+          ],
+        }),
+      }),
+    );
+    expect(hints).toEqual([
+      'CPU: no sample to compare against yet',
+      'Disk: /proc/self/mountinfo is unreadable',
+    ]);
+  });
+
+  // A bridge too old to send the block at all, and a snapshot that has not
+  // landed yet, both report no reasons — but the card still owes the user a
+  // line saying why there are no bars.
+  it('falls back to a generic line per absent metric when no reason was sent', () => {
+    expect(resourceHints(snapshot())).toEqual([
+      'CPU: unavailable',
+      'Memory: unavailable',
+      'Disk: unavailable',
+    ]);
+  });
+
+  it('is empty when every metric reported a number', () => {
+    expect(
+      resourceHints(
+        snapshot({
+          resources: resources({
+            cpu: { used_pct: 1, cores: 32, scope: 'host' },
+            memory: { used_bytes: 1, total_bytes: 2, used_pct: 50, scope: 'host' },
+            disks: [
+              {
+                label: '/',
+                mount: '/',
+                fstype: 'ext4',
+                used_bytes: 1,
+                total_bytes: 2,
+                used_pct: 50,
+              },
+            ],
+          }),
+        }),
+      ),
+    ).toEqual([]);
+  });
+});
+
 // --- the store ---------------------------------------------------------------
 
 const body: OverviewSnapshot = {
   workspaces: [{ id: 'ws-1', name: 'One' }],
   agents: [agent()],
   tasks: { available: true, boards: [board({ active: 1 })] },
+  resources: {
+    cpu: { used_pct: 12.5, cores: 32, scope: 'host' },
+    memory: { used_bytes: 1024 ** 3, total_bytes: 8 * 1024 ** 3, used_pct: 12.5, scope: 'host' },
+    disks: [
+      {
+        label: '/home/overseer',
+        mount: '/home/overseer',
+        fstype: 'btrfs',
+        used_bytes: 1024 ** 3,
+        total_bytes: 4 * 1024 ** 3,
+        used_pct: 25,
+      },
+    ],
+    unavailable: [],
+  },
 };
 
 const stubOverview = (payload: unknown = body, status = 200) => {
@@ -288,6 +583,49 @@ describe('createOverviewStore', () => {
     stubOverview();
     await store.refresh();
     expect(store.state.error).toBeNull();
+  });
+
+  it('loads the resources block and keeps its derivations working', async () => {
+    stubOverview();
+    const store = createOverviewStore();
+    await store.refresh();
+    expect(resourceBars(store.state).map((b) => [b.key, b.detail, b.pct])).toEqual([
+      ['cpu', '32 cores · host', 12.5],
+      ['memory', '1 GiB of 8 GiB · host', 12.5],
+      ['disk:/home/overseer', '1 GiB of 4 GiB · btrfs', 25],
+    ]);
+    expect(resourceHints(store.state)).toEqual([]);
+  });
+
+  it('treats a payload with no resources block as unavailable, not an error', async () => {
+    // An older bridge, or one whose /proc reads all failed. Spelled out rather
+    // than destructured: an unused rest sibling is a lint error here.
+    stubOverview({ workspaces: body.workspaces, agents: body.agents, tasks: body.tasks });
+    const store = createOverviewStore();
+    await store.refresh();
+    expect(store.state.resources).toEqual({
+      cpu: null,
+      memory: null,
+      disks: [],
+      unavailable: [],
+    });
+    expect(store.state.error).toBeNull();
+    expect(store.state.loaded).toBe(true);
+  });
+
+  it('keeps the resource cards working when taskd is down', async () => {
+    // The whole point of the 200-with-{available:false} contract: killing the
+    // daemon must not take the resource gauges with it.
+    stubOverview({ ...body, tasks: { available: false, boards: [] } });
+    const store = createOverviewStore();
+    await store.refresh();
+    expect(store.state.tasks.available).toBe(false);
+    expect(resourceBars(store.state).map((b) => b.key)).toEqual([
+      'cpu',
+      'memory',
+      'disk:/home/overseer',
+    ]);
+    expect(resourceHints(store.state)).toEqual([]);
   });
 
   it('renders the taskd-down shape without an error', async () => {

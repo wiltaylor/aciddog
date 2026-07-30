@@ -5556,6 +5556,20 @@ body.pane-dragging .pane-frame-head {
   width: 100%;
   cursor: pointer;
 }
+/* Machine CPU/memory/disk bars. Not `.dashboard-usage`: those are a click
+   target into Settings and these are read-only, so they must not take its
+   pointer cursor. */
+.dashboard-resources {
+  display: grid;
+  gap: 10px;
+}
+/* Bar plus the absolute figures behind it: a percentage alone does not say how
+   much room is left, and the basis ("host" / "container limit") has to be
+   readable next to the number it qualifies. */
+.dashboard-resource {
+  display: grid;
+  gap: 2px;
+}
 
 /* ----- memory vault graph viewer --------------------------------------- */
 /* A full-screen `.view-layer` sibling of <Settings> inside `.app-main`. It

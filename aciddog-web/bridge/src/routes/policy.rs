@@ -852,6 +852,7 @@ mod tests {
             crons: crate::cron::CronRuntime::default(),
             api_tokens: crate::apigrant::ApiTokens::ephemeral(),
             updates: crate::selfupdate::UpdateRuns::new(cfg.clone(), bus.clone()),
+            cpu_sampler: crate::overview::CpuTracker::default(),
         };
         Harness {
             router: super::super::router(state.clone()),

@@ -592,10 +592,52 @@ export interface OverviewTasks {
   boards: OverviewBoard[];
 }
 
+// Which basis a resource percentage is measured against. It is on the wire
+// because the two answers differ by ~3x on a machine with no cgroup limits, so
+// the card has to say which question it is answering (bridge overview/resources.rs).
+export type ResourceScope = 'host' | 'container';
+
+export interface ResourceCpuUsage {
+  used_pct: number;
+  // Whole CPUs the percentage is measured against — the host's core count or
+  // the cgroup quota, which can be fractional (`cpu.max = 150000 100000`).
+  cores: number;
+  scope: ResourceScope;
+}
+
+export interface ResourceMemUsage {
+  used_bytes: number;
+  total_bytes: number;
+  used_pct: number;
+  scope: ResourceScope;
+}
+
+export interface ResourceDiskUsage {
+  // The mount this filesystem is named after on the card; every other mount of
+  // the same filesystem has already been collapsed into this row.
+  label: string;
+  mount: string;
+  fstype: string;
+  used_bytes: number;
+  total_bytes: number;
+  used_pct: number;
+}
+
+// Machine CPU/memory/disk. Always present, but each metric is independently
+// absent (`null` / empty) with its reason in `unavailable` — an unreadable
+// /proc must not blank the Agents and Tasks cards or fail the route.
+export interface OverviewResources {
+  cpu: ResourceCpuUsage | null;
+  memory: ResourceMemUsage | null;
+  disks: ResourceDiskUsage[];
+  unavailable: string[];
+}
+
 export interface OverviewSnapshot {
   workspaces: OverviewWorkspace[];
   agents: OverviewAgent[];
   tasks: OverviewTasks;
+  resources: OverviewResources;
 }
 
 // --- aciddog-task (per-workspace boards) --------------------------------------

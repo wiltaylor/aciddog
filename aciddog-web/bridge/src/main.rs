@@ -148,6 +148,7 @@ async fn main() -> Result<()> {
         crons: cron::CronRuntime::default(),
         api_tokens: apigrant::ApiTokens::load(cfg.api_tokens_file.clone()),
         updates: selfupdate::UpdateRuns::new(cfg.clone(), bus.clone()),
+        cpu_sampler: overview::CpuTracker::default(),
     };
 
     // Self-update: finish a run the previous bridge handed off before it

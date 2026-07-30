@@ -11,13 +11,19 @@
 //! - **tasks**: per-board active/done counts plus the four-bucket breakdown,
 //!   computed here so the frontend stays dumb. The daemon has no status enum —
 //!   the column a card sits in IS its status, and the rightmost column (highest
-//!   `order`) is the done column.
+//!   `order`) is the done column;
+//! - **resources**: CPU, memory and per-filesystem disk usage of the machine
+//!   this runs on ([`resources`]). Extending this route rather than adding one
+//!   is deliberate: `routes/policy.rs` has no `/api/overview` entry, so the
+//!   fail-closed table already treats it as installation-wide, and a new route
+//!   would force a fresh classification decision for the same data.
 //!
 //! The task reads are four separate RPCs, so they are not one atomic snapshot:
 //! a card moved mid-request can be mis-bucketed by one. That is acceptable for
 //! a dashboard — no locking. A missing task daemon is not an error here either:
 //! the dashboard must render when taskd is down, so it degrades to
-//! `{"available": false, "boards": []}` with HTTP 200.
+//! `{"available": false, "boards": []}` with HTTP 200. The resources block is
+//! held to the same contract, per metric.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,6 +36,10 @@ use serde_json::json;
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::routes::AppState;
+
+mod resources;
+
+pub use resources::{CpuTracker, OverviewResources};
 
 #[derive(Debug, Serialize)]
 pub struct OverviewWorkspace {
@@ -81,6 +91,9 @@ pub struct Overview {
     pub workspaces: Vec<OverviewWorkspace>,
     pub agents: Vec<OverviewAgent>,
     pub tasks: OverviewTasks,
+    /// Machine CPU/memory/disk. Always present; each metric is independently
+    /// absent with a reason.
+    pub resources: OverviewResources,
 }
 
 // --- daemon rows we actually read -------------------------------------------
@@ -293,6 +306,14 @@ pub async fn overview_handler(
             .collect(),
         agents,
         tasks: task_overview(&state).await,
+        // Note the absence of a `?`: unlike `runner_sessions_all` above, no
+        // resource read may fail the route. Each one degrades to "unavailable"
+        // on its own so an unreadable `/proc` cannot blank the cards next to it.
+        resources: resources::collect(
+            &resources::ResourceRoots::default(),
+            &state.cfg.workspaces_dir,
+            &state.cpu_sampler,
+        ),
     }))
 }
 

@@ -1,11 +1,14 @@
 import { createMemo, For, onCleanup, onMount, Show } from 'solid-js';
-import { Bot, Gauge, LayoutDashboard, SquareKanban } from 'lucide-solid';
+import { Activity, Bot, Gauge, LayoutDashboard, SquareKanban } from 'lucide-solid';
 import { Badge, Card, Empty, Grid, Progress, Stat } from '@forge/ui';
 
 import type { SubmanUsageWindow } from '../api/types';
 import {
   agentStateCounts,
   overviewStore,
+  resourceBars,
+  resourceHints,
+  resourceScopeBadge,
   taskBucketTotals,
   totalActiveTasks,
   totalAgents,
@@ -37,6 +40,8 @@ export default function Dashboard(props: {
 
   const agentRows = createMemo(() => workspaceAgentRows(state));
   const taskRows = createMemo(() => workspaceTaskRows(state));
+  const bars = createMemo(() => resourceBars(state));
+  const hints = createMemo(() => resourceHints(state));
 
   const usageTone = (w: SubmanUsageWindow) =>
     w.used_pct >= 90 ? 'danger' : w.used_pct >= 70 ? 'warning' : 'accent';
@@ -214,6 +219,50 @@ export default function Dashboard(props: {
                 </Show>
               </div>
             </Show>
+          </Card>
+
+          {/* --- machine resources ------------------------------------------ */}
+          {/* Instantaneous values only: there is no metrics store behind this,
+              so no history and no sparklines. Every bar states its basis
+              ("host" / "container limit") because the two differ by ~3x and an
+              unlabelled gauge reads plausible and wrong. */}
+          <Card
+            title={
+              <span class="dashboard-card-title">
+                <Activity size={15} strokeWidth={1.5} /> Resources
+              </span>
+            }
+            action={
+              <Show when={resourceScopeBadge(state)}>
+                {(scope) => <Badge tone="neutral">{scope()}</Badge>}
+              </Show>
+            }
+          >
+            {/* No `Stat` headline, unlike the Agents and Tasks cards beside
+                it: there is no single number for "resources", and the obvious
+                candidate (CPU) is already the first bar — printing it twice in
+                one card reads as a bug. This is the subscription usage card's
+                shape instead: bars only. */}
+            <Show when={state.error}>
+              <p class="dashboard-card-error">{state.error}</p>
+            </Show>
+            {/* One bar per filesystem, never per mount: `/`, `/home/overseer`
+                and `/var/lib/docker` are one filesystem here, and three bars
+                would triple-count the same 1.5 TiB. */}
+            <div class="dashboard-resources">
+              <For each={bars()}>
+                {(bar) => (
+                  <div class="dashboard-resource" data-resource={bar.key}>
+                    <Progress label={bar.label} value={bar.pct} tone={bar.tone} showValue />
+                    <span class="dashboard-muted">{bar.detail}</span>
+                  </div>
+                )}
+              </For>
+              {/* A metric with no number gets a line saying why, not a 0 % bar
+                  — and never a page banner: an unreadable /proc is one gauge
+                  missing, not a broken dashboard. */}
+              <For each={hints()}>{(hint) => <p class="dashboard-muted">{hint}</p>}</For>
+            </div>
           </Card>
 
           {/* --- subscription usage ----------------------------------------- */}

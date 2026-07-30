@@ -60,6 +60,10 @@ pub struct AppState {
     pub api_tokens: crate::apigrant::ApiTokens,
     /// Self-update runs: binary hot-swaps and container swaps.
     pub updates: crate::selfupdate::UpdateRuns,
+    /// The previous CPU counter reading, for the dashboard's Resources card.
+    /// A percentage is a delta, and one request cannot take two samples
+    /// without sleeping in the handler — so the predecessor lives here.
+    pub cpu_sampler: crate::overview::CpuTracker,
 }
 
 #[derive(Default)]

@@ -12,7 +12,13 @@
 import { createStore, reconcile } from 'solid-js/store';
 
 import { overview } from '../api/client';
-import type { OverviewAgent, OverviewBoard, OverviewSnapshot } from '../api/types';
+import type {
+  OverviewAgent,
+  OverviewBoard,
+  OverviewResources,
+  OverviewSnapshot,
+  ResourceScope,
+} from '../api/types';
 import { agentStateBadge, type AgentBadge } from './agentBadge';
 
 export interface OverviewState {
@@ -25,10 +31,26 @@ export interface OverviewState {
   workspaces: { id: string; name: string }[];
   agents: OverviewAgent[];
   tasks: { available: boolean; boards: OverviewBoard[] };
+  // CPU/memory/disk of the machine the bridge runs on. Each metric is
+  // independently absent — see resourceBars() below.
+  resources: OverviewResources;
 }
 
 const REFRESH_INTERVAL_MS = 30_000;
 const DEBOUNCE_MS = 500;
+
+// An old bridge, or a snapshot that has not landed yet: everything unavailable
+// with no reasons, which renders as the plain per-metric fallback text.
+//
+// A factory, not a constant: `reconcile` mutates the object already in the
+// store, so a shared literal would be overwritten by the first snapshot and
+// every later fallback would hand out that stale payload instead of blanks.
+const noResources = (): OverviewResources => ({
+  cpu: null,
+  memory: null,
+  disks: [],
+  unavailable: [],
+});
 
 // --- pure derivations (unit-tested; the components stay presentational) ------
 
@@ -126,6 +148,134 @@ export function workspaceTaskRows(state: OverviewState): TaskRow[] {
 const sum = (boards: OverviewBoard[], key: keyof OverviewBoard): number =>
   boards.reduce((total, b) => total + (b[key] as number), 0);
 
+// --- machine resources ------------------------------------------------------
+
+// Binary units, spelled out. The disk figures come from statvfs and the memory
+// ones from /proc/meminfo, both of which count in powers of two — labelling
+// them "GB" would misstate every number on the card by 7 %.
+const BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—';
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < BYTE_UNITS.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  // One decimal, with a trailing `.0` dropped: "3.6 TiB", "186.4 GiB", "512 MiB".
+  const rounded = Math.round(value * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)} ${BYTE_UNITS[unit]}`;
+}
+
+// A quota can be fractional (`cpu.max = 150000 100000` is 1.5 CPUs), so this
+// cannot just be an integer with an `s`.
+export function formatCores(cores: number): string {
+  if (!Number.isFinite(cores) || cores <= 0) return '—';
+  const rounded = Math.round(cores * 10) / 10;
+  const text = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+  return `${text} ${rounded === 1 ? 'core' : 'cores'}`;
+}
+
+// Which question the number answers. Published on every bar, not just the card
+// title: the host and cgroup views of one machine differ ~3x when there are no
+// limits, so a percentage with no stated basis reads plausible and wrong.
+export function scopeLabel(scope: ResourceScope): string {
+  return scope === 'container' ? 'container limit' : 'host';
+}
+
+export type ResourceTone = 'accent' | 'warning' | 'danger';
+
+// The same thresholds the subscription usage bars use, so a full disk and a
+// spent quota read the same way on the same screen.
+export function resourceTone(pct: number): ResourceTone {
+  return pct >= 90 ? 'danger' : pct >= 70 ? 'warning' : 'accent';
+}
+
+// The bridge already clamps, but this store is also fed by whatever a future or
+// older bridge sends, and a bar wider than its track is a rendering bug.
+const clampPct = (pct: number): number =>
+  Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0;
+
+export interface ResourceBar {
+  // Stable identity for a bar across refreshes, and the hook the Dashboard test
+  // uses to find one. Disk rows are keyed by *mount*, not label: the label is a
+  // choice among the mounts that collapsed into the row and can change when a
+  // different one wins, while the mount is the fact the figures came from.
+  key: string;
+  label: string;
+  // The absolute figures behind the percentage, plus the basis. Rendered as a
+  // muted line under the bar — a percentage alone does not say how much room is
+  // left in bytes.
+  detail: string;
+  pct: number;
+  tone: ResourceTone;
+}
+
+// One bar per metric that reported a number, CPU then memory then one row per
+// filesystem. A metric with no number is absent here and shows up in
+// resourceHints() instead — never as a 0 % bar, which would read as "idle".
+export function resourceBars(state: OverviewState): ResourceBar[] {
+  const { cpu, memory, disks } = state.resources;
+  const bars: ResourceBar[] = [];
+  if (cpu) {
+    const pct = clampPct(cpu.used_pct);
+    bars.push({
+      key: 'cpu',
+      label: 'CPU',
+      detail: `${formatCores(cpu.cores)} · ${scopeLabel(cpu.scope)}`,
+      pct,
+      tone: resourceTone(pct),
+    });
+  }
+  if (memory) {
+    const pct = clampPct(memory.used_pct);
+    bars.push({
+      key: 'memory',
+      label: 'Memory',
+      detail: `${formatBytes(memory.used_bytes)} of ${formatBytes(memory.total_bytes)} · ${scopeLabel(memory.scope)}`,
+      pct,
+      tone: resourceTone(pct),
+    });
+  }
+  for (const disk of disks) {
+    const pct = clampPct(disk.used_pct);
+    bars.push({
+      key: `disk:${disk.mount}`,
+      label: disk.label,
+      detail: `${formatBytes(disk.used_bytes)} of ${formatBytes(disk.total_bytes)} · ${disk.fstype}`,
+      pct,
+      tone: resourceTone(pct),
+    });
+  }
+  return bars;
+}
+
+// The card-title badge. Null when CPU and memory disagree about their basis
+// (one has a cgroup limit and the other does not) — then only the per-bar
+// detail lines can say it without lying about the other metric.
+export function resourceScopeBadge(state: OverviewState): string | null {
+  const { cpu, memory } = state.resources;
+  if (cpu && memory) return cpu.scope === memory.scope ? scopeLabel(cpu.scope) : null;
+  if (cpu) return scopeLabel(cpu.scope);
+  if (memory) return scopeLabel(memory.scope);
+  return null;
+}
+
+// One line per metric with no number. The bridge sends a reason for each one it
+// could not read, so those are used verbatim; the generic fallback covers a
+// snapshot that has not landed yet and a bridge too old to send the block at
+// all, neither of which reports reasons.
+export function resourceHints(state: OverviewState): string[] {
+  const { cpu, memory, disks, unavailable } = state.resources;
+  if (unavailable.length > 0) return [...unavailable];
+  const generic: string[] = [];
+  if (!cpu) generic.push('CPU: unavailable');
+  if (!memory) generic.push('Memory: unavailable');
+  if (disks.length === 0) generic.push('Disk: unavailable');
+  return generic;
+}
+
 // Card headlines.
 export const totalAgents = (state: OverviewState): number => state.agents.length;
 export const totalActiveTasks = (state: OverviewState): number => sum(state.tasks.boards, 'active');
@@ -151,6 +301,7 @@ export function createOverviewStore() {
     workspaces: [],
     agents: [],
     tasks: { available: false, boards: [] },
+    resources: noResources(),
   });
 
   let timer: number | undefined;
@@ -173,6 +324,9 @@ export function createOverviewStore() {
       setState('workspaces', reconcile(snap.workspaces ?? [], { key: 'id' }));
       setState('agents', reconcile(snap.agents ?? [], { key: 'pid' }));
       setState('tasks', reconcile(snap.tasks ?? { available: false, boards: [] }, { key: 'id' }));
+      // Reconciled whole: the block has no id, and its rows are keyed by mount
+      // rather than the `id` the other three use.
+      setState('resources', reconcile(snap.resources ?? noResources(), { key: 'mount' }));
       setState({ loaded: true, error: null });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
