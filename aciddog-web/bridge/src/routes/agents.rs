@@ -307,9 +307,15 @@ fn vaults_keep(
     new: &[crate::workspace_store::VaultGrant],
 ) -> bool {
     old.iter().all(|prev| {
+        // Destructured so that a field added to `VaultGrant` fails the build
+        // here rather than being quietly left out of the comparison. This
+        // predicate fails *open*: a field it does not look at reads as
+        // "unchanged", and the save then leaves a live instance holding access
+        // the definition no longer gives it.
+        let crate::workspace_store::VaultGrant { vault, access } = prev;
         new.iter().any(|next| {
-            next.vault == prev.vault
-                && (next.access == prev.access || (next.access == "write" && prev.access == "read"))
+            next.vault == *vault
+                && (next.access == *access || (next.access == "write" && access.as_str() == "read"))
         })
     })
 }
@@ -322,16 +328,25 @@ fn remotes_keep(
     new: &[crate::workspace_store::RemoteGrant],
 ) -> bool {
     old.iter().all(|prev| {
+        // Destructured for the same reason as `vaults_keep`: a grant field this
+        // predicate does not read counts as unchanged, which is the wrong way
+        // to be wrong.
+        let crate::workspace_store::RemoteGrant {
+            machine,
+            elevation,
+            interactive,
+            blocked_commands,
+        } = prev;
         new.iter().any(|next| {
-            next.machine == prev.machine
-                && (!prev.elevation || next.elevation)
-                && (!prev.interactive || next.interactive)
+            next.machine == *machine
+                && (!*elevation || next.elevation)
+                && (!*interactive || next.interactive)
                 // A blocked pattern that is new here is a *narrowing*, so the
                 // new list may only shrink.
                 && next
                     .blocked_commands
                     .iter()
-                    .all(|pattern| prev.blocked_commands.contains(pattern))
+                    .all(|pattern| blocked_commands.contains(pattern))
         })
     })
 }
@@ -343,11 +358,15 @@ fn api_keeps(
     old: Option<crate::workspace_store::ApiGrant>,
     new: Option<crate::workspace_store::ApiGrant>,
 ) -> bool {
-    use crate::workspace_store::ApiScope;
+    use crate::workspace_store::{ApiGrant, ApiScope};
     match (old, new) {
         (None, _) => true,
         (Some(_), None) => false,
-        (Some(prev), Some(next)) => next.scope == prev.scope || next.scope == ApiScope::Global,
+        // Destructured like the other two, so a second field on `ApiGrant`
+        // cannot slip past this comparison unnoticed.
+        (Some(ApiGrant { scope: prev }), Some(ApiGrant { scope: next })) => {
+            next == prev || next == ApiScope::Global
+        }
     }
 }
 
