@@ -460,29 +460,6 @@ async fn report_script_failure(
     }
 }
 
-pub(crate) fn script_path(state: &AppState) -> String {
-    let current = std::env::var("PATH").unwrap_or_default();
-    let mut prepend = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        prepend.push(format!("{home}/.local/bin"));
-    }
-    if let Some(parent) = Path::new(&state.cfg.aciddog_task_bin)
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        prepend.push(parent.display().to_string());
-    }
-    prepend.extend(
-        current
-            .split(':')
-            .filter(|part| !part.is_empty())
-            .map(str::to_string),
-    );
-    let mut seen = std::collections::HashSet::new();
-    prepend.retain(|part| seen.insert(part.clone()));
-    prepend.join(":")
-}
-
 /// Assemble the column script's child. Returns the still-unsealed
 /// [`workspace_spawn::Child`] rather than a `Command`, so the git-config guard
 /// stays where the module puts it — on the way out — and so this, the half of

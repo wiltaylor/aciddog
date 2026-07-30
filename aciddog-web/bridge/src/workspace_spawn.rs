@@ -223,9 +223,15 @@ impl WorkspaceEnv {
         ))
     }
 
-    /// The workspace this environment belongs to. `sessions::pty` labels the
-    /// pane's child with it (`HERDR_WORKSPACE_ID` — legacy name, load-bearing:
-    /// the container bashrc and the `webui` CLI both key on it).
+    /// The workspace this environment belongs to.
+    ///
+    /// Two kinds of caller want it, and both should read it back off the
+    /// resolved value rather than carry a second copy alongside it: those
+    /// labelling a child with a workspace variable of their own — the pane's
+    /// `HERDR_WORKSPACE_ID` (legacy name, load-bearing: the container bashrc
+    /// and the `webui` CLI both key on it) and the test runner's
+    /// `ACIDDOG_TEST_WORKSPACE` — and those naming the workspace in a message.
+    /// `ACIDDOG_TASK_WORKSPACE` is already set from it by `child`.
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
@@ -235,14 +241,6 @@ impl WorkspaceEnv {
     /// string, so that everything downstream agrees on one spelling.
     pub(crate) fn root(&self) -> &Path {
         &self.root
-    }
-
-    /// The workspace id. `ACIDDOG_TASK_WORKSPACE` is set from it here, but a
-    /// caller with a variable of its own naming the same workspace — the test
-    /// runner's `ACIDDOG_TEST_WORKSPACE` — should read it back off the
-    /// resolved value rather than carry a second copy alongside it.
-    pub(crate) fn id(&self) -> &str {
-        &self.id
     }
 
     /// Start a child in `cwd`, with the workspace's environment already on it.
@@ -378,8 +376,10 @@ impl std::fmt::Display for RunError {
 /// the pane spawn was the fourth site to write this prepend out by hand, each
 /// with a slightly different answer (#25).
 ///
-/// `taskman::script_path` is the same rule for the four spawn sites #23 and #24
-/// are still moving onto this module; it goes when they land.
+/// This is now the only PATH rule for workspace children. `taskman::script_path`
+/// was the same rule spelled a second time for the script sites; once #23, #24
+/// and #25 had moved all of its callers onto this module it had none left, and
+/// it was deleted at integration rather than left to rot.
 pub(crate) fn child_path(extra_bin_dir: Option<&Path>) -> String {
     let mut dirs = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
