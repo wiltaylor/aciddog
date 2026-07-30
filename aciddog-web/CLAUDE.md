@@ -936,10 +936,19 @@ so no static scan of this repo can see `.remote-machine-row .fbadge` at all.
   regression that way is `still lets every targeted override win something`,
   which asserts each selector in `TARGET_OVERRIDES` still wins **some**
   property somewhere. `-u` cannot silence it; only restoring the rule can.
-- **Coverage is the fixture list and nothing else** — 10 elements, 8 rules. Read
+- **Coverage is the fixture list and nothing else** — 13 elements, 8 rules. Read
   the file header before quoting a green run as "CSS regressions are caught":
   ~53 override-shaped rules in custom.css and ~36 in the forge sheets are
   witnessed by neither gate.
+- Three of those elements — the topbar header, `.notif-panel` and
+  `.task-detail` — pin the **z-index** trio the stacking-context fix for
+  t-3218e9738f8f turns on (45 / 70 / 40). They are witnesses, not
+  `TARGET_OVERRIDES` members (that list is forge-emitted classes only, and
+  `.app-topbar` is aciddog's own), so `-u` *can* rubber-stamp a change to them;
+  the ratchet that cannot be silenced is the orphan check, which fails if
+  `.app-topbar` stops being defined while App.tsx still emits it. And neither
+  gate models stacking contexts at all — happy-dom has no paint order, so a
+  green run records the numbers and proves nothing about what is on top.
 
 ## The favicon (`public/`, `scripts/favicon-check.sh`)
 
