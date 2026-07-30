@@ -1794,17 +1794,22 @@ fn orphan_card_params(board: &str, repo: &str, title: &str, description: &str) -
 
 /// Directories the sweep must not touch: every agent session's cwd in the
 /// workspace, plus this process's own.
-async fn busy_dirs(state: &AppState, workspace_id: &str) -> Vec<PathBuf> {
+///
+/// Fails closed, like every other check in the sweep: an enumeration that
+/// cannot run is *not* an empty list. This guard is the only thing between a
+/// running agent and its checkout, so refusing the sweep is the safe
+/// reading — the same one `worktree_delete_handler` takes when
+/// [`sessions_under`] fails.
+async fn busy_dirs(state: &AppState, workspace_id: &str) -> Result<Vec<PathBuf>, ApiError> {
     let mut dirs: Vec<PathBuf> = crate::routes::runner_sessions(state, workspace_id)
-        .await
-        .unwrap_or_default()
+        .await?
         .iter()
         .filter_map(|s| std::fs::canonicalize(&s.cwd).ok())
         .collect();
     if let Ok(cwd) = std::env::current_dir() {
         dirs.push(cwd);
     }
-    dirs
+    Ok(dirs)
 }
 
 /// Reconcile one repo's ticket worktrees against the live task list. The
@@ -1820,7 +1825,7 @@ pub(crate) async fn sweep_orphan_worktrees(
     find_repo(&root, repo)?;
     let dir = repo_dir(state, &root, repo)?;
     // Enumerating sessions shells out, so do it before taking the lock.
-    let busy = busy_dirs(state, workspace_id).await;
+    let busy = busy_dirs(state, workspace_id).await?;
     let board = TaskdBoard {
         sock: &state.cfg.taskd_sock,
         board: workspace_id,
@@ -3113,8 +3118,11 @@ mod tests {
     /// A real `AppState` around one workspace holding one repo with one
     /// clean, merged, unclaimed orphan — the worktree a working tick reaps.
     /// Everything about it is reapable, so the only reason it can survive a
-    /// tick is a guard.
-    async fn tick_harness() -> (
+    /// tick is a guard. `run_bin` overrides `cfg.aciddog_run_bin`, which is
+    /// how a test makes session enumeration fail.
+    async fn tick_harness(
+        run_bin: Option<&str>,
+    ) -> (
         AppState,
         PathBuf,
         tokio::sync::watch::Sender<bool>,
@@ -3122,7 +3130,11 @@ mod tests {
     ) {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
-        let cfg = Arc::new(crate::config::Config::for_tests(&root, None));
+        let mut cfg = crate::config::Config::for_tests(&root, None);
+        if let Some(bin) = run_bin {
+            cfg.aciddog_run_bin = bin.to_string();
+        }
+        let cfg = Arc::new(cfg);
         std::fs::create_dir_all(&cfg.workspaces_dir).unwrap();
         let bus = forge_server::EventBus::new();
         let (sessions, _exit) = crate::sessions::Sessions::new_with_workspace_base(
@@ -3177,7 +3189,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_background_tick_reaps_nothing_while_draining_or_daemon_down() {
-        let (state, repo, taskd_tx, _temp) = tick_harness().await;
+        let (state, repo, taskd_tx, _temp) = tick_harness(None).await;
 
         // Daemon down: every ticket would look gone.
         sweep_tick(&state).await;
@@ -3194,6 +3206,29 @@ mod tests {
         // enumeration fails — which is still "reap nothing", not
         // "reap everything".
         state.updates.set_draining(false);
+        sweep_tick(&state).await;
+        assert!(worktree_exists(&repo, ORPHAN));
+        assert!(branch_exists(&repo, ORPHAN).await);
+    }
+
+    /// The liveness guard is the only thing between a running agent and its
+    /// checkout, so an enumeration that cannot run must refuse the sweep — an
+    /// empty busy list would read as "nobody is working anywhere".
+    #[tokio::test]
+    async fn a_session_enumeration_failure_reaps_nothing() {
+        let (state, repo, taskd_tx, _temp) = tick_harness(Some("/nonexistent/aciddog-run")).await;
+        taskd_tx.send(true).unwrap();
+        let workspace_id = state.sessions.snapshot().workspaces[0].id.clone();
+
+        let error = sweep_orphan_worktrees(&state, &workspace_id, "r", false)
+            .await
+            .unwrap_err();
+
+        assert!(format!("{error:?}").contains("aciddog-run"), "{error:?}");
+        assert!(worktree_exists(&repo, ORPHAN));
+        assert!(branch_exists(&repo, ORPHAN).await);
+        // And the background loop swallows it as a warning rather than
+        // reaping blind.
         sweep_tick(&state).await;
         assert!(worktree_exists(&repo, ORPHAN));
         assert!(branch_exists(&repo, ORPHAN).await);

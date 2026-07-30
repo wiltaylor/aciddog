@@ -498,8 +498,10 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   a *separate clone of another repo* living inside `.tree/` and invisible to
   `git worktree list`, and hand-made worktrees take any kebab-case slug. A
   task list that cannot be fetched means **reap nothing**, never reap
-  everything; ticks are skipped while `updates.is_draining()` or the taskd
-  connection is down, and a no-op tick logs nothing.
+  everything — and so does a session list that cannot be fetched, since an
+  empty busy set reads as "nobody is working anywhere"; ticks are skipped
+  while `updates.is_draining()` or the taskd connection is down, and a no-op
+  tick logs nothing.
   `bridge/src/gitcred.rs` → `/api/gitcred/*`:
   named credentials (ssh_key | user_pass | github_token) stored subman-style
   (0700 dirs, 0600 `meta.json`+`secret`, flock); repos reference one by name
