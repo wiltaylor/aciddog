@@ -400,13 +400,10 @@ fn column_script_command(
         // The card the script must move, queue or block, and the daemon to
         // say so to — the whole contract a column script is written against.
         .env("ACIDDOG_TASK_TASK", task_id)
-        .env("ACIDDOG_TASK_SOCKET", taskd_sock)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        // A timed-out run drops the output future; without this the script
-        // would outlive the deadline it was given.
-        .kill_on_drop(true);
+        .env("ACIDDOG_TASK_SOCKET", taskd_sock);
+    // No stdio and no `kill_on_drop` here: `Child::output` owns both, along
+    // with the process group that makes a timeout — or the dispatch task being
+    // dropped — stop the whole tree the script started, not just the `sh` (#34).
     Ok(child)
 }
 

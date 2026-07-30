@@ -489,12 +489,10 @@ fn script_child(
         .arg("-c")
         .arg(&script.command)
         .env("ACIDDOG_TASK_SOCKET", sock)
-        .env("ACIDDOG_CRON_NAME", cron_name)
-        // `Child::output` pipes stdout/stderr and nulls stdin itself. This is
-        // the one stdio setting it does not make, and it is what makes the
-        // timeout — which works by dropping that future — actually kill the
-        // script rather than orphan it.
-        .kill_on_drop(true);
+        .env("ACIDDOG_CRON_NAME", cron_name);
+    // No stdio and no `kill_on_drop` here: `Child::output` owns both, along
+    // with the process group that makes the timeout kill the build this script
+    // shelled out to rather than just the `sh` (#34).
     Ok(child)
 }
 

@@ -446,20 +446,20 @@ impl TestRuns {
             Ok(cwd) => cwd,
             Err(message) => return RunOutcome::error(message),
         };
-        let command = match host_child(&workspace, def, &cwd, run_id) {
-            // Sealing applies the git-config guard, and is the only way to get
-            // a `Command` out — so the streamed execution below cannot skip it.
-            Ok(child) => child.finish(),
+        let child = match host_child(&workspace, def, &cwd, run_id) {
+            Ok(child) => child,
             Err(message) => return RunOutcome::error(message),
         };
 
-        let end = run_host_process(
-            command,
-            Duration::from_secs(def.timeout_secs),
-            cancel_rx,
-            |chunk| self.append_output(workspace_id, run_id, chunk),
-        )
-        .await;
+        // The streamed run method — sealing (and with it the git-config guard)
+        // happens inside it, so this path cannot skip the repair (#34). It is
+        // the same process group, group kill and drain window this module owned
+        // before the five spawn sites shared one implementation.
+        let end = child
+            .stream(Duration::from_secs(def.timeout_secs), cancel_rx, |chunk| {
+                self.append_output(workspace_id, run_id, chunk)
+            })
+            .await;
         match end {
             ExecEnd::Exit(code) => RunOutcome::exit(code),
             ExecEnd::Timeout => RunOutcome::timeout(def.timeout_secs),
@@ -510,110 +510,30 @@ fn host_child(
 
 /* ------------------------ execution machinery ---------------------------- */
 
-/// How a generic command execution ended.
-pub(crate) enum ExecEnd {
-    Exit(Option<i32>),
-    Timeout,
-    Cancelled,
-    Error(String),
-}
+/// The streamed run's outcome, which now lives with the execution model in
+/// `workspace_spawn` (#34) and is re-exported here so that
+/// `selfupdate::binaries` — the one caller outside a workspace — keeps
+/// importing the pair it always has.
+pub(crate) use crate::workspace_spawn::ExecEnd;
 
 /// Spawn `command` on the host (stdio piped, own process group) and stream
 /// its merged output to `on_output` until exit/timeout/cancel. Timeout and
 /// cancellation SIGKILL the whole process group.
+///
+/// This *was* the implementation, and it is now the name `selfupdate::binaries`
+/// calls `workspace_spawn::run_process` by. Kept rather than folded into its
+/// one remaining caller because that caller is outside #34's scope, and
+/// because the shape it names — a bare `Command`, no workspace — is genuinely
+/// the odd one out: an update run builds in a checkout, not in a workspace.
+/// Every workspace spawn reaches the same engine through
+/// `workspace_spawn::Child::stream`, which cannot skip the git-config guard.
 pub(crate) async fn run_host_process(
-    mut command: tokio::process::Command,
+    command: tokio::process::Command,
     timeout: Duration,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-    mut on_output: impl FnMut(&str),
+    on_output: impl FnMut(&str),
 ) -> ExecEnd {
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        // Own process group so cancellation kills the whole recipe tree,
-        // not just the `sh`.
-        .process_group(0);
-
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => return ExecEnd::Error(format!("could not start: {e}")),
-    };
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
-    if let Some(stdout) = child.stdout.take() {
-        tokio::spawn(pump(stdout, tx.clone()));
-    }
-    if let Some(stderr) = child.stderr.take() {
-        tokio::spawn(pump(stderr, tx.clone()));
-    }
-    drop(tx);
-
-    let deadline = tokio::time::Instant::now() + timeout;
-    // Once the child exits, grandchildren may still hold the pipes open;
-    // bound the drain instead of hanging until the timeout.
-    let mut drain_deadline: Option<tokio::time::Instant> = None;
-    let mut exit_code: Option<Option<i32>> = None;
-    let mut pending = String::new();
-    let mut flush = tokio::time::interval(Duration::from_millis(100));
-    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    let end = loop {
-        let effective_deadline = drain_deadline.unwrap_or(deadline);
-        tokio::select! {
-            chunk = rx.recv() => match chunk {
-                Some(data) => {
-                    pending.push_str(&String::from_utf8_lossy(&data));
-                    if pending.len() >= 4096 {
-                        on_output(&pending);
-                        pending.clear();
-                    }
-                }
-                None => {
-                    let code = match exit_code {
-                        Some(code) => code,
-                        None => match child.wait().await {
-                            Ok(status) => status.code(),
-                            Err(e) => break ExecEnd::Error(format!("wait failed: {e}")),
-                        },
-                    };
-                    break ExecEnd::Exit(code);
-                }
-            },
-            status = child.wait(), if exit_code.is_none() => {
-                match status {
-                    Ok(status) => {
-                        exit_code = Some(status.code());
-                        drain_deadline =
-                            Some(tokio::time::Instant::now() + Duration::from_secs(2));
-                    }
-                    Err(e) => break ExecEnd::Error(format!("wait failed: {e}")),
-                }
-            },
-            _ = flush.tick() => {
-                if !pending.is_empty() {
-                    on_output(&pending);
-                    pending.clear();
-                }
-            },
-            _ = tokio::time::sleep_until(effective_deadline) => {
-                if let Some(code) = exit_code {
-                    // Drain window elapsed — the child already exited.
-                    break ExecEnd::Exit(code);
-                }
-                kill_group(&mut child).await;
-                break ExecEnd::Timeout;
-            },
-            _ = cancel_rx.changed() => {
-                kill_group(&mut child).await;
-                break ExecEnd::Cancelled;
-            },
-        }
-    };
-    if !pending.is_empty() {
-        on_output(&pending);
-    }
-    end
+    crate::workspace_spawn::run_process(command, timeout, cancel_rx, on_output).await
 }
 
 /// Resolve a host run's working directory: the repo's main checkout (or the
@@ -653,36 +573,6 @@ pub(crate) async fn host_cwd(
         return Err("dir escapes the checkout".into());
     }
     Ok(canon)
-}
-
-async fn pump(
-    mut reader: impl tokio::io::AsyncRead + Unpin,
-    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
-) {
-    use tokio::io::AsyncReadExt;
-    let mut buf = [0u8; 4096];
-    loop {
-        match reader.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if tx.send(buf[..n].to_vec()).await.is_err() {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// SIGKILL the child's whole process group (it was spawned with
-/// `process_group(0)`), then reap it.
-async fn kill_group(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
-        unsafe {
-            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
-        }
-    }
-    let _ = child.kill().await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
 }
 
 struct RunOutcome {

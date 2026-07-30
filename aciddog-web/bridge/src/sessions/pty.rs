@@ -417,6 +417,24 @@ impl PtySession {
     }
 
     /// Terminate the child. The wait thread reaps it and reports the exit.
+    ///
+    /// **This already stops the whole tree, and #34 changed nothing here.**
+    /// The pane is the one workspace spawn that had a process group of its own
+    /// before that ticket, and it got one for an unrelated reason:
+    /// `portable_pty` calls `setsid` in the forked child so it can claim the
+    /// slave as a controlling terminal, which makes the child a session — and
+    /// so a process group — leader. `ChildKiller::kill` sends it SIGHUP, and
+    /// because it is the session's *controlling process*, the kernel then
+    /// hangs up its terminal's foreground process group, which is where a
+    /// child doing no job control (`sh -c`, `aciddog-run`) leaves everything it
+    /// forked. `killing_a_pane_hangs_up_its_whole_process_group` pins that.
+    ///
+    /// So there is deliberately no `killpg` here. Adding one was tried and
+    /// removed: it is unwitnessable — every case it would reach, the hangup
+    /// already reaches — and the cases neither reaches are the ones that left
+    /// the session on purpose (`setsid`), which no signal to this group can
+    /// find. An *interactive* shell's background jobs are in that second
+    /// category, since job control puts each one in a group of its own.
     pub fn kill(&self) {
         match &self.backend {
             Backend::Pty(real) => {
@@ -527,6 +545,46 @@ mod tests {
         let (snap, _rx, _c) = session.attach();
         assert!(String::from_utf8_lossy(&snap).contains("aciddog_marker"));
         session.detach(client);
+    }
+
+    /// Closing a pane stops what the pane started, not just its shell — #34's
+    /// acceptance criterion for the sixth spawn site, which nothing asserted.
+    /// The witness is a grandchild the child never waits for: `sh -c` does no
+    /// job control, so it stays in the pane's own process group, which is the
+    /// group the kernel hangs up when the session leader dies.
+    ///
+    /// This passes on both sides of #34 and is meant to: the property is
+    /// already true (see [`PtySession::kill`]) and the point of pinning it is
+    /// that it holds *for a reason no code in this file states* — the
+    /// controlling-terminal hangup. A change that stopped the pane child being
+    /// a session leader would take it away silently.
+    #[tokio::test]
+    async fn killing_a_pane_hangs_up_its_whole_process_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let pidfile = temp.path().join("grandchild.pid");
+        let script = format!(
+            "{}; wait",
+            crate::workspace_spawn::record_grandchild(&pidfile, "")
+        );
+        let (exit_tx, _exit_rx) = mpsc::unbounded_channel();
+        let session = PtySession::spawn(
+            "p-tree".into(),
+            &workspace(None, &[]),
+            "/bin/sh",
+            &["-c".to_string(), script],
+            Path::new("/"),
+            None,
+            64 * 1024,
+            exit_tx,
+        )
+        .expect("spawn sh");
+
+        let pid = crate::workspace_spawn::await_grandchild(&pidfile).await;
+        session.kill();
+        assert!(
+            crate::workspace_spawn::wait_until_gone(pid).await,
+            "grandchild {pid} outlived the pane that started it"
+        );
     }
 
     /// A pane whose effective env would carry a `GIT_CONFIG_COUNT` naming

@@ -1114,13 +1114,10 @@ fn mailbox_script_command(
         .env("ACIDDOG_TASK_SOCKET", taskd_sock)
         .env("ACIDDOG_MAIL_ID", id)
         .env("ACIDDOG_MAIL_FROM", message["from"].as_str().unwrap_or(""))
-        .env("ACIDDOG_MAIL_BODY", message["body"].as_str().unwrap_or(""))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        // A timed-out delivery drops the output future; without this the
-        // script would outlive the deadline it was given.
-        .kill_on_drop(true);
+        .env("ACIDDOG_MAIL_BODY", message["body"].as_str().unwrap_or(""));
+    // No stdio and no `kill_on_drop` here: `Child::output` owns both, along
+    // with the process group that makes a timed-out delivery stop whatever the
+    // script started rather than just the `sh` (#34).
     // Absent rather than empty when the mail names no card: `""` would read to
     // a script as a card whose id happens to be blank.
     if let Some(task) = message["task"].as_str() {
@@ -1497,14 +1494,20 @@ fn spawn_command(
     )?;
     let chat_logs = workspace.root().join(".aciddog/chat-logs");
     let cmd = child.command();
+    // No stdio here: `Child::output` nulls stdin and pipes the rest, and the
+    // detach reads none of them anyway — `aciddog-run` calls `setsid` and
+    // reopens its own, which is also what takes the running session out of the
+    // process group `Child::output` puts the detach in (#34). A detach that
+    // never reports ready is therefore group-killed without touching a session
+    // that did start.
+    //
     // Flags must precede the harness positional (trailing_var_arg).
     // --task-agent + the workspace env register the session with the task
     // daemon as (name, workspace), so it shows on the board and is assignable.
     cmd.arg("run")
         .args(["--detach", "--agent-name", &def.name])
         .args(["--task-agent", plan.registration_name])
-        .env("ACIDDOG_CHAT_LOG_DIR", chat_logs)
-        .stdin(std::process::Stdio::null());
+        .env("ACIDDOG_CHAT_LOG_DIR", chat_logs);
     if let Some((token, socket)) = plan.memory {
         cmd.env("ACIDDOG_MEMORY_TOKEN", token)
             .env("ACIDDOG_MEMORY_SOCKET", socket);

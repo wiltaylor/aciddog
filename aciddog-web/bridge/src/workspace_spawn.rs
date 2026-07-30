@@ -42,12 +42,41 @@
 //! and agent pane spawn (`sessions::pty`) onto it, which is the sixth site and
 //! the one the trait was shaped for.
 //!
+//! Sealing hands the PTY spawn a builder it runs itself; for everything the
+//! bridge waits on there are **two** run methods on
+//! [`Child<tokio::process::Command>`], and the difference between them is only
+//! the shape of the output (#34):
+//!
+//! - [`Child::output`] collects stdout and stderr and hands back an `Output`.
+//!   It is what the agent spawn, the two script sites and cron have always
+//!   used, where the child prints one document and exits.
+//! - [`Child::stream`] delivers output incrementally to a callback and takes a
+//!   cancel channel. Only the test runner wants it — a cron script has nobody
+//!   watching its build log a chunk at a time.
+//!
+//! What they *share* is the half a timeout is worthless without: **its own
+//! process group**, so one signal reaches the whole recipe tree instead of the
+//! `sh` that started it, and a [`GroupKill`] that fires on the deadline, on
+//! cancellation and from `Drop`. `kill_on_drop` alone reaches the immediate
+//! child and stops there, which is why a cron script that shelled out to a
+//! build used to leave the build running when it timed out, and why a column
+//! script could not be stopped at all. That behaviour existed once, in
+//! `testrunner::run_host_process`, for the test run alone; consolidating the
+//! five waited-on sites here is what let all of them have it. The sixth, the
+//! pane, already had it from the other direction — `portable_pty` makes its
+//! child a session leader, and the kernel hangs that session's foreground
+//! group up when it dies — so `sessions::pty::kill` deliberately gained no
+//! `killpg`; its header says why.
+//!
+//! The stdio settings go with the run methods rather than the callers, since a
+//! method that reads the pipes has to own them. Three of the four collected
+//! callers were setting the same three redirections plus `kill_on_drop` by
+//! hand and the fourth was setting only `stdin`, which is the same drift the
+//! PATH prepend had.
+//!
 //! What this module deliberately does **not** own: the *mechanism* of the
 //! git-config guard (that is `aciddog_common::gitconfig`, and changing it is
-//! its own work), and the streamed-output/process-group/cancellation execution
-//! model that `testrunner::run_host_process` already has. [`Child::output`] is
-//! the collected-output form the agent spawn has always used; giving every
-//! caller the streamed one is a later step.
+//! its own work).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -325,24 +354,152 @@ impl<C: ChildCommand> Child<C> {
 }
 
 impl Child<tokio::process::Command> {
-    /// Run to completion, collecting stdout and stderr, and kill the child if
-    /// `timeout` passes first. Dropping the `output()` future is what kills it,
-    /// which `tokio::process` handles for us.
+    /// Run to completion, collecting stdout and stderr, and kill the whole
+    /// process group if `timeout` passes first.
     ///
-    /// This is the collected-output form — the shape the agent spawn has
-    /// always used, where the child prints one JSON document and exits.
-    /// `testrunner::run_host_process` is the other form (streamed output, own
-    /// process group, drain-after-exit, cancellation); giving every caller
-    /// that is a later step, and when it lands it lands behind this same
-    /// interface rather than beside it.
+    /// This is the collected-output form — the shape the agent spawn, the
+    /// column and mailbox scripts and cron all use, where the child prints one
+    /// document and exits. [`Child::stream`] is the other one; they differ
+    /// only in how output is delivered.
+    ///
+    /// Stdio is set **here** rather than by each caller: three of them set the
+    /// same three redirections plus `kill_on_drop` by hand and the fourth set
+    /// only `stdin`, and the settings are not the caller's business anyway —
+    /// this method has to own the pipes it reads. A caller that redirected
+    /// stdout itself would get a `None` back from `Output` and no error, which
+    /// is why there is no way to opt out.
+    ///
+    /// Note what a *normal* exit does not do: nothing kills the group, so a
+    /// script that backgrounds a daemon with its output redirected
+    /// (`daemon >/dev/null 2>&1 &`, the idiom that lets the pipes close) still
+    /// leaves the daemon running. One that leaves the daemon holding stdout
+    /// keeps this call waiting until the deadline — as it always did — and now
+    /// the deadline takes the daemon with it.
     pub(crate) async fn output(self, timeout: Duration) -> Result<std::process::Output, RunError> {
         let mut command = self.finish();
-        match tokio::time::timeout(timeout, command.output()).await {
-            Ok(Ok(output)) => Ok(output),
-            Ok(Err(error)) => Err(RunError::Failed(format!("could not start: {error}"))),
-            Err(_) => Err(RunError::TimedOut(timeout)),
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let (mut child, mut group) = spawn_group(&mut command)?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        // All three concurrently: waiting on the child before draining the
+        // pipes deadlocks as soon as the child outgrows a pipe buffer.
+        let collect = async {
+            let (status, stdout, stderr) =
+                tokio::join!(child.wait(), read_pipe(stdout), read_pipe(stderr));
+            status.map(|status| std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
+        };
+        let result = tokio::select! {
+            collected = collect => {
+                collected.map_err(|error| RunError::Failed(format!("wait failed: {error}")))
+            }
+            // Kill from *this* arm, with the child still held and therefore
+            // still unreaped: the group id is the leader's pid, so signalling
+            // after the drop would race a recycled one.
+            _ = tokio::time::sleep(timeout) => {
+                group.kill();
+                Err(RunError::TimedOut(timeout))
+            }
+        };
+        if result.is_ok() {
+            // Reaped, and every pipe closed with it — there is nothing of this
+            // run left in the group, and the pgid is free to be recycled.
+            group.disarm();
+        }
+        result
+    }
+
+    /// Run to completion, streaming merged output to `on_output` and stopping
+    /// early when `cancel_rx` says so. The second run method, and the one the
+    /// test runner uses: same process group and same group kill as
+    /// [`Child::output`], different delivery.
+    pub(crate) async fn stream(
+        self,
+        timeout: Duration,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+        on_output: impl FnMut(&str),
+    ) -> ExecEnd {
+        run_process(self.finish(), timeout, cancel_rx, on_output).await
+    }
+}
+
+/// SIGKILL for a whole spawn, armed until the child has exited on its own.
+///
+/// `kill_on_drop` on the command reaches the immediate child and nothing else,
+/// and that is the difference between stopping a `just` recipe and stopping
+/// the shell that launched it. `killpg` needs no handle — only the group id,
+/// which is the leader's pid — so it works from `Drop`, and that is what makes
+/// *cancellation* terminate descendants: dropping the run's future is the only
+/// cancel mechanism [`Child::output`] has, and the sites that use it (a cron
+/// script, a column script) have no cancel channel to offer one (#34).
+struct GroupKill(Option<libc::pid_t>);
+
+impl GroupKill {
+    /// SIGKILL every member of the group, at most once.
+    fn kill(&mut self) {
+        if let Some(pgid) = self.0.take() {
+            // SAFETY: a signal send. A group that no longer exists is ESRCH,
+            // which is the ordinary case when the tree already died.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
         }
     }
+
+    /// The child exited on its own and has been reaped, so nothing this run
+    /// put in the group is left to kill — and the pgid, being the reaped
+    /// leader's pid, is free to be recycled. Signalling it from here on could
+    /// reach something else entirely.
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Spawn `command` into a process group of its own, and hand back that group's
+/// kill switch alongside the child. Every workspace spawn the bridge waits on
+/// goes through here, which is the point: the process group is not something a
+/// caller can forget, because a caller never gets to spawn.
+fn spawn_group(
+    command: &mut tokio::process::Command,
+) -> Result<(tokio::process::Child, GroupKill), RunError> {
+    command
+        // The immediate child dies with the future either way; `GroupKill`
+        // extends that to the rest of the tree.
+        .kill_on_drop(true)
+        // Its own group, so one `killpg` reaches every descendant that has not
+        // deliberately left it (a daemon that calls `setsid` has, which is the
+        // documented way to survive one).
+        .process_group(0);
+    let child = command
+        .spawn()
+        .map_err(|error| RunError::Failed(format!("could not start: {error}")))?;
+    // The group id is the leader's own pid, since `process_group(0)` asks for
+    // exactly that.
+    let group = GroupKill(child.id().map(|id| id as libc::pid_t));
+    Ok((child, group))
+}
+
+/// Drain one of the child's pipes to end-of-file. A read error is the same
+/// outcome as EOF here: whatever arrived before it is what the caller gets.
+async fn read_pipe(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut buf).await;
+    }
+    buf
 }
 
 /// Why a child produced no output at all. A child that ran and *failed* is a
@@ -361,6 +518,150 @@ impl std::fmt::Display for RunError {
             Self::Failed(message) => f.write_str(message),
         }
     }
+}
+
+/// How a streamed run ended. The streamed form's answer to [`RunError`]: it
+/// has a cancellation outcome, and an exit is not an error because the caller
+/// has already been handed everything the child printed.
+pub(crate) enum ExecEnd {
+    Exit(Option<i32>),
+    Timeout,
+    Cancelled,
+    Error(String),
+}
+
+/// Spawn `command` in a group of its own and stream its merged output to
+/// `on_output` until exit, timeout or cancellation; the last two SIGKILL the
+/// whole group.
+///
+/// Free-standing rather than only a method because `selfupdate::binaries` runs
+/// its build steps through it, and those are not workspace children at all —
+/// they run in a checkout with no workspace environment to apply. That is why
+/// it takes a `Command`: [`Child::stream`] is the workspace-shaped entry, this
+/// is the bare one, and `testrunner::run_host_process` is the name the
+/// self-update path already calls it by.
+pub(crate) async fn run_process(
+    mut command: tokio::process::Command,
+    timeout: Duration,
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    mut on_output: impl FnMut(&str),
+) -> ExecEnd {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let (mut child, mut group) = match spawn_group(&mut command) {
+        Ok(spawned) => spawned,
+        Err(error) => return ExecEnd::Error(error.to_string()),
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    if let Some(stdout) = child.stdout.take() {
+        tokio::spawn(pump(stdout, tx.clone()));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(pump(stderr, tx.clone()));
+    }
+    drop(tx);
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    // Once the child exits, grandchildren may still hold the pipes open;
+    // bound the drain instead of hanging until the timeout.
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+    let mut exit_code: Option<Option<i32>> = None;
+    let mut pending = String::new();
+    let mut flush = tokio::time::interval(Duration::from_millis(100));
+    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let end = loop {
+        let effective_deadline = drain_deadline.unwrap_or(deadline);
+        tokio::select! {
+            chunk = rx.recv() => match chunk {
+                Some(data) => {
+                    pending.push_str(&String::from_utf8_lossy(&data));
+                    if pending.len() >= 4096 {
+                        on_output(&pending);
+                        pending.clear();
+                    }
+                }
+                None => {
+                    let code = match exit_code {
+                        Some(code) => code,
+                        None => match child.wait().await {
+                            Ok(status) => status.code(),
+                            Err(e) => break ExecEnd::Error(format!("wait failed: {e}")),
+                        },
+                    };
+                    // Exited of its own accord with the pipes closed behind
+                    // it: nothing of this run is left in the group.
+                    group.disarm();
+                    break ExecEnd::Exit(code);
+                }
+            },
+            status = child.wait(), if exit_code.is_none() => {
+                match status {
+                    Ok(status) => {
+                        exit_code = Some(status.code());
+                        drain_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                    }
+                    Err(e) => break ExecEnd::Error(format!("wait failed: {e}")),
+                }
+            },
+            _ = flush.tick() => {
+                if !pending.is_empty() {
+                    on_output(&pending);
+                    pending.clear();
+                }
+            },
+            _ = tokio::time::sleep_until(effective_deadline) => {
+                if let Some(code) = exit_code {
+                    // Drain window elapsed — the child already exited. Whatever
+                    // still holds the pipes is a survivor the run did not ask
+                    // to stop, so the group is left alone, exactly as it is on
+                    // a clean exit.
+                    group.disarm();
+                    break ExecEnd::Exit(code);
+                }
+                kill_tree(&mut child, &mut group).await;
+                break ExecEnd::Timeout;
+            },
+            _ = cancel_rx.changed() => {
+                kill_tree(&mut child, &mut group).await;
+                break ExecEnd::Cancelled;
+            },
+        }
+    };
+    if !pending.is_empty() {
+        on_output(&pending);
+    }
+    end
+}
+
+async fn pump(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if tx.send(buf[..n].to_vec()).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// SIGKILL the child's whole process group, then reap the child itself so it
+/// does not linger as a zombie. The group goes first: the pgid is the child's
+/// pid, so reaping it before signalling would open a window on a recycled one.
+async fn kill_tree(child: &mut tokio::process::Child, group: &mut GroupKill) {
+    group.kill();
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
 }
 
 /// The `PATH` a workspace child runs under: `~/.local/bin` first (the npm and
@@ -400,6 +701,72 @@ pub(crate) fn child_path(extra_bin_dir: Option<&Path>) -> String {
     let mut seen = std::collections::HashSet::new();
     dirs.retain(|dir| seen.insert(dir.clone()));
     dirs.join(":")
+}
+
+/// Whether `pid` is still a live process. A zombie counts as **gone**: it has
+/// been killed, and whoever inherited it simply has not reaped it yet — the
+/// pids these tests ask about are grandchildren no process here has a handle
+/// to.
+///
+/// Test-only, and here rather than inside this module's `tests` because
+/// `sessions::pty` asks the same question of a pane's tree (#34): two spawn
+/// sites, one witness.
+#[cfg(test)]
+pub(crate) fn process_is_alive(pid: i32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // `pid (comm) state …`, and `comm` may contain spaces and brackets, so
+    // the state is the field after the *last* `)`.
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    !rest.trim_start().starts_with('Z')
+}
+
+/// Give SIGKILL, and the reparenting that follows it, a moment to land before
+/// believing a pid is still alive.
+#[cfg(test)]
+pub(crate) async fn wait_until_gone(pid: i32) -> bool {
+    for _ in 0..100 {
+        if !process_is_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// A shell fragment that starts a grandchild the shell does not wait for and
+/// records its pid at `pidfile`, written through a rename so a reader never
+/// sees a half-written one. Killing only the shell leaves that grandchild
+/// running with nothing holding a handle to it, which is the failure #34 is
+/// about: a stop that reaches the `sh` but not the work.
+#[cfg(test)]
+pub(crate) fn record_grandchild(pidfile: &Path, redirect: &str) -> String {
+    let path = pidfile.display();
+    format!("sleep 120 {redirect} & echo $! > {path}.tmp && mv {path}.tmp {path}")
+}
+
+/// Read the pid `record_grandchild` wrote, insisting the shell got that far —
+/// "the file is not there" must never read as "the grandchild is gone".
+#[cfg(test)]
+pub(crate) fn recorded_pid(pidfile: &Path) -> i32 {
+    let text = std::fs::read_to_string(pidfile)
+        .unwrap_or_else(|e| panic!("the shell never recorded a grandchild pid: {e}"));
+    text.trim().parse().expect("grandchild pid")
+}
+
+/// Block until `record_grandchild`'s rename has landed.
+#[cfg(test)]
+pub(crate) async fn await_grandchild(pidfile: &Path) -> i32 {
+    for _ in 0..200 {
+        if pidfile.exists() {
+            return recorded_pid(pidfile);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the shell never recorded a grandchild pid");
 }
 
 /// A working directory, proven to be an existing directory inside
@@ -764,6 +1131,141 @@ mod tests {
                 .describe("aciddog"),
             "column script 'deploy' (task t-5fc2a90076df, workspace aciddog)"
         );
+    }
+
+    /// A workspace whose `PATH` is the one this test binary itself can reach,
+    /// so the shells below find `sleep`. `env_for`'s fixed PATH is the right
+    /// fixture for asserting *what lands on the command*; it is the wrong one
+    /// for a test that actually forks.
+    fn runnable_env(root: &Path) -> WorkspaceEnv {
+        WorkspaceEnv::new(
+            "aciddog",
+            root.to_path_buf(),
+            None,
+            Vec::new(),
+            child_path(None),
+        )
+    }
+
+    /// A `/bin/sh -c` child in `root` running `script`, which is every one of
+    /// the four sites `Child::output` serves in miniature.
+    fn shell(root: &Path, script: String) -> Child<tokio::process::Command> {
+        let mut child = runnable_env(root)
+            .child(
+                tokio::process::Command::new("/bin/sh"),
+                root,
+                Purpose::new("cron job", None),
+            )
+            .unwrap();
+        child.command().arg("-c").arg(script);
+        child
+    }
+
+    /// The witness for #34 on the collected form: a deadline has to stop the
+    /// *work*, not just the shell that started it. Before this the child ran
+    /// in the bridge's own process group and only the immediate `sh` was
+    /// killed, so a cron script that shelled out to a build left the build
+    /// running for as long as it liked.
+    #[tokio::test]
+    async fn a_timeout_kills_the_whole_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _) = workspace(temp.path());
+        let pidfile = root.join("grandchild.pid");
+        // `wait` keeps the shell alive past the deadline, so the run really
+        // does time out rather than exiting first.
+        let script = format!("{}; wait", record_grandchild(&pidfile, ""));
+
+        let error = shell(&root, script).output(Duration::from_secs(2)).await;
+        assert!(matches!(error, Err(RunError::TimedOut(_))), "{error:?}");
+        let pid = recorded_pid(&pidfile);
+        assert!(
+            wait_until_gone(pid).await,
+            "grandchild {pid} outlived the deadline that killed its parent"
+        );
+    }
+
+    /// Cancellation, for the sites that have no cancel channel to be told
+    /// through. A cron script and a column script are awaited inside a task;
+    /// cancelling one is dropping that task's future, and `GroupKill`'s `Drop`
+    /// is what turns that into a stop for the whole tree rather than for the
+    /// `sh` alone — the acceptance criterion #34 states for exactly these two.
+    #[tokio::test]
+    async fn dropping_a_run_kills_the_whole_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _) = workspace(temp.path());
+        let pidfile = root.join("grandchild.pid");
+        let script = format!("{}; wait", record_grandchild(&pidfile, ""));
+        // A deadline far past the end of the test: the kill under witness is
+        // the cancellation, never a timeout that happened to arrive.
+        let run = tokio::spawn(shell(&root, script).output(Duration::from_secs(600)));
+
+        let pid = await_grandchild(&pidfile).await;
+        run.abort();
+        let _ = run.await;
+        assert!(
+            wait_until_gone(pid).await,
+            "grandchild {pid} outlived the cancellation of the run that started it"
+        );
+    }
+
+    /// The streamed form's cancel channel — the test run's existing behaviour,
+    /// now reached through the same engine as everything else.
+    #[tokio::test]
+    async fn cancelling_a_streamed_run_kills_the_whole_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _) = workspace(temp.path());
+        let pidfile = root.join("grandchild.pid");
+        // Printing keeps the streamed path honest: the run has to deliver
+        // output *and* still be interruptible.
+        let script = format!("echo started; {}; wait", record_grandchild(&pidfile, ""));
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let watched = pidfile.clone();
+        tokio::spawn(async move {
+            await_grandchild(&watched).await;
+            let _ = cancel_tx.send(true);
+        });
+
+        let mut seen = String::new();
+        let end = shell(&root, script)
+            .stream(Duration::from_secs(600), &mut cancel_rx, |chunk| {
+                seen.push_str(chunk)
+            })
+            .await;
+        assert!(matches!(end, ExecEnd::Cancelled));
+        assert!(seen.contains("started"), "{seen:?}");
+        let pid = recorded_pid(&pidfile);
+        assert!(
+            wait_until_gone(pid).await,
+            "grandchild {pid} outlived the cancellation of the run that started it"
+        );
+    }
+
+    /// The other half of the rule, and the reason `GroupKill` disarms: a run
+    /// that ends by the child exiting kills nothing. `>/dev/null 2>&1 &` is
+    /// the idiom that lets the pipes close so the shell's exit is observed at
+    /// all, and a script that uses it deliberately outlives its own run — a
+    /// process group is a way to stop work on demand, not a rule that a spawn
+    /// may leave nothing behind.
+    #[tokio::test]
+    async fn a_clean_exit_leaves_what_the_child_detached_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _) = workspace(temp.path());
+        let pidfile = root.join("grandchild.pid");
+        let script = record_grandchild(&pidfile, ">/dev/null 2>&1");
+
+        let output = shell(&root, script)
+            .output(Duration::from_secs(30))
+            .await
+            .expect("the shell exits as soon as its pipes are free");
+        assert!(output.status.success());
+        let pid = recorded_pid(&pidfile);
+        let alive = process_is_alive(pid);
+        // Tidy up before asserting: a failed assertion must not leave a
+        // 120-second `sleep` behind for the rest of the suite.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+        assert!(alive, "the backgrounded grandchild {pid} was killed anyway");
     }
 
     /// A child that ran and failed is a successful run with a non-zero status:
