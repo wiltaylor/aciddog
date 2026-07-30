@@ -19,6 +19,7 @@ mod files;
 mod git;
 mod gitcred;
 mod gitrepo;
+mod jsonrpc;
 mod memory;
 mod overview;
 mod pkg;

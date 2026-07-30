@@ -1,7 +1,9 @@
 //! Task manager routes backed by the `aciddog-task` daemon's unix socket
-//! (newline-delimited JSON-RPC 2.0). Requests use a short-lived connection
-//! per call; a long-lived subscriber task re-publishes daemon change events
-//! on the forge event bus as `task_changed` so the UI refetches live.
+//! (newline-delimited JSON-RPC 2.0, spoken by the shared `jsonrpc` client —
+//! this module was where that client grew up). Requests use a short-lived
+//! connection per call; a long-lived subscriber task re-publishes daemon
+//! change events on the forge event bus as `task_changed` so the UI refetches
+//! live.
 //! The daemon may simply not be running — that's a clean 503
 //! (`taskd_unavailable`) and the UI shows an offline hint.
 
@@ -43,66 +45,20 @@ pub fn socket_path() -> PathBuf {
     dir.join("daemon.sock")
 }
 
-#[derive(Debug)]
-pub enum TaskdError {
-    /// Daemon not running / socket refused.
-    Unavailable,
-    Timeout,
-    Protocol(String),
-    /// The daemon rejected the request (validation, transition rules, …).
-    Rpc {
-        code: i64,
-        message: String,
-    },
-}
+/// How a task daemon call failed. The four modes — not there / too slow /
+/// spoke badly / refused the call — are the shared ones (`jsonrpc::RpcError`),
+/// so this is an alias rather than a copy: `error.rs` maps the *same* type it
+/// always did, and the 503/504/502/400 split is unchanged by #15. #29 hands
+/// memory and remote control the same four, which is how those two stop
+/// collapsing everything into a 500.
+pub type TaskdError = crate::jsonrpc::RpcError;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// One RPC over a fresh connection (unix connect is microseconds; this keeps
-/// the request path free of shared mutable connection state).
+/// One RPC to the task daemon. The daemon takes no credential, so this is the
+/// bare endpoint; everything else (connect budget, call budget, NDJSON
+/// framing, id matching, notification skipping) lives in `jsonrpc` and is
+/// shared with the other socket siblings.
 pub async fn call(sock: &Path, method: &str, params: Value) -> Result<Value, TaskdError> {
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(sock))
-        .await
-        .map_err(|_| TaskdError::Unavailable)?
-        .map_err(|_| TaskdError::Unavailable)?;
-    let work = async {
-        let (read_half, mut write_half) = stream.into_split();
-        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        write_half
-            .write_all(format!("{request}\n").as_bytes())
-            .await
-            .map_err(|e| TaskdError::Protocol(e.to_string()))?;
-        let mut lines = BufReader::new(read_half).lines();
-        loop {
-            let line = lines
-                .next_line()
-                .await
-                .map_err(|e| TaskdError::Protocol(e.to_string()))?
-                .ok_or_else(|| TaskdError::Protocol("daemon closed the connection".into()))?;
-            let v: Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            if v.get("id").and_then(Value::as_u64) != Some(1) {
-                continue; // notification
-            }
-            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-                return Err(TaskdError::Rpc {
-                    code: err.get("code").and_then(Value::as_i64).unwrap_or(0),
-                    message: err
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown error")
-                        .to_string(),
-                });
-            }
-            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
-        }
-    };
-    tokio::time::timeout(CALL_TIMEOUT, work)
-        .await
-        .map_err(|_| TaskdError::Timeout)?
+    crate::jsonrpc::Rpc::at(sock).call(method, params).await
 }
 
 /// Column automation extracted from a daemon entry event.
@@ -158,7 +114,11 @@ pub async fn subscriber(
         };
         delay = Duration::from_millis(100);
         let (read_half, mut write_half) = stream.into_split();
-        let subscribe = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"subscribe\",\"params\":{}}\n";
+        // The one request this connection makes, framed by the shared client
+        // even though the rest of the connection is not a `call` (#15) — a
+        // hand-written line is exactly how remote control ended up omitting
+        // `"jsonrpc"` entirely.
+        let subscribe = crate::jsonrpc::request_line(1, "subscribe", json!({}), None);
         if write_half.write_all(subscribe.as_bytes()).await.is_err() {
             continue;
         }
