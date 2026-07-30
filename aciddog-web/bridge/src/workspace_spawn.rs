@@ -433,9 +433,10 @@ impl Child<tokio::process::Command> {
         cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
         on_output: impl FnMut(&str),
     ) -> ExecEnd {
-        self.finish()
-            .spawn_with(|command| run_process(command, timeout, cancel_rx, on_output))
-            .await
+        // No `spawn_with` here since #41: `run_process` takes the sealed
+        // command itself and opens it at its own spawn, so the builder is never
+        // in scope on this side of the call.
+        run_process(self.finish(), timeout, cancel_rx, on_output).await
     }
 }
 
@@ -547,28 +548,37 @@ pub(crate) enum ExecEnd {
 /// Free-standing rather than only a method because `selfupdate::binaries` runs
 /// its build steps through it, and those are not workspace children at all —
 /// they run in a checkout with no workspace environment to apply. That is why
-/// it takes a `Command`: [`Child::stream`] is the workspace-shaped entry, this
+/// it takes no workspace: [`Child::stream`] is the workspace-shaped entry, this
 /// is the bare one, and `testrunner::run_host_process` is the name the
 /// self-update path already calls it by.
 ///
-/// It takes a builder rather than a sealed command because **both** of its
-/// callers hand it one out of a `spawn_with` closure — [`Child::stream`] from
-/// [`Child::finish`], `selfupdate::binaries` from `selfupdate::shell` — so it
-/// is a spawn site in the seal's sense, not a place a guard could be skipped.
-/// Naming the sealed type here instead would be better still, and is #41's:
-/// it changes `testrunner::run_host_process`' signature, which is the one hop
-/// between this function and the self-update path.
+/// It takes a [`Sealed`](crate::gitcred::Sealed) rather than a builder, and
+/// that is the streamed path's whole share of #41's "a new spawn site cannot be
+/// written that spawns without sealing". Both callers *did* already seal —
+/// [`Child::stream`] via [`Child::finish`], `selfupdate::binaries` via
+/// `selfupdate::shell` — but with a bare `Command` in the signature that was a
+/// convention, and a third caller could have built one from scratch and been
+/// compiled. Now the only way to obtain the argument is to have gone through a
+/// seal, and the `spawn_with` that unwraps it is *here*, one line above the
+/// `spawn`, where nothing can be applied to the command in between.
 pub(crate) async fn run_process(
-    mut command: tokio::process::Command,
+    command: crate::gitcred::Sealed<tokio::process::Command>,
     timeout: Duration,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     mut on_output: impl FnMut(&str),
 ) -> ExecEnd {
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let (mut child, mut group) = match spawn_group(&mut command) {
+    // Inside the seal's spawn closure, which is where a guarded command is
+    // allowed to be a builder again — and the last of it, since it dies with
+    // the closure. Stdio is not environment, so nothing here can undo the
+    // guard.
+    let spawned = command.spawn_with(|mut command| {
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        spawn_group(&mut command)
+    });
+    let (mut child, mut group) = match spawned {
         Ok(spawned) => spawned,
         Err(error) => return ExecEnd::Error(error.to_string()),
     };

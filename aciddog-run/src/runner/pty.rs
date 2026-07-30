@@ -51,13 +51,22 @@ pub fn spawn(
     for key in super::env_keys::IDENTITY_KEYS {
         cmd.env_remove(key);
     }
+    let label = format!("harness {bin}");
     for (k, v) in envs {
         cmd.env(k, v);
     }
+    // One debug line naming the set this spawn injects, plus a warning when it
+    // lands on a longer inherited one, whose entries then stop being read.
+    //
+    // Here, where the pairs go on, rather than threaded to the guard as a
+    // second argument: the guard's subject is the *effective* set and never the
+    // applied vector, so carrying that vector as far as the seal made it a
+    // log-only parameter in every signature between the two (#40, #41).
+    gitconfig::log_injection(&label, envs);
     // Last, after every pair is on the builder — the guard decides over the
     // effective set, so anything applied after it would slip past. `seal`
     // consumes the builder to make that a type error rather than a comment.
-    let sealed = gitconfig::seal(HarnessCommand(cmd), &format!("harness {bin}"), envs);
+    let sealed = gitconfig::seal(HarnessCommand(cmd), &label);
 
     let child = sealed
         .spawn_with(|cmd| pair.slave.spawn_command(cmd.0))

@@ -523,12 +523,17 @@ pub(crate) use crate::workspace_spawn::ExecEnd;
 /// This *was* the implementation, and it is now the name `selfupdate::binaries`
 /// calls `workspace_spawn::run_process` by. Kept rather than folded into its
 /// one remaining caller because that caller is outside #34's scope, and
-/// because the shape it names — a bare `Command`, no workspace — is genuinely
-/// the odd one out: an update run builds in a checkout, not in a workspace.
-/// Every workspace spawn reaches the same engine through
-/// `workspace_spawn::Child::stream`, which cannot skip the git-config guard.
+/// because the shape it names — no workspace — is genuinely the odd one out:
+/// an update run builds in a checkout, not in a workspace. Every workspace
+/// spawn reaches the same engine through `workspace_spawn::Child::stream`,
+/// which cannot skip the git-config guard.
+///
+/// It takes a sealed command since #41, because a pass-through that widened the
+/// type back to a bare builder would be exactly the hole `run_process`' own
+/// signature closes: this is the one hop between that function and the
+/// self-update path, and it was the reason #40 left both of them bare.
 pub(crate) async fn run_host_process(
-    command: tokio::process::Command,
+    command: crate::gitcred::Sealed<tokio::process::Command>,
     timeout: Duration,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     on_output: impl FnMut(&str),

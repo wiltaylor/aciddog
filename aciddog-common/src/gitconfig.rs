@@ -44,15 +44,22 @@
 //! over the **effective** env at the last hop before spawn, never over the
 //! vector a builder returned in isolation.
 //!
-//! Two layers, and the second is the one to reach for. The primitives —
-//! [`inspect`], [`Repair`], [`protocol_vars`] — decide *what* a child's env
-//! needs and leave the applying to the caller, which is how the same six lines
-//! ended up hand-copied into three crates. [`seal`] and [`Sealed`] are those
-//! six lines written once, over the [`CommandEnv`] trait so that the tokio and
-//! the two portable-pty builders can all pass through them, and they make the
-//! ordering rule — guard *last* — a property of the type rather than a comment
-//! at the call site. The primitives stay public because the three existing
-//! entry points are still built on them.
+//! [`seal`] is the only way to apply that repair, and since #41 it is the only
+//! way there is. The rule used to exist as six lines — inspect, then loop over
+//! `set`, then loop over `remove` — hand-copied into three crates, each free to
+//! run them at the wrong moment; the copies are gone and what is left is one
+//! implementation over the [`CommandEnv`] trait, so the tokio builder and the
+//! two portable-pty builders (on majors that cannot agree) all pass through the
+//! same six lines. The ordering rule — guard *last*, after every environment
+//! pair — is a property of [`Sealed`] rather than a comment at the call site:
+//! `seal` consumes the command and hands back one with no `set_env` on it.
+//!
+//! What stays public is deliberately only the *read* half. [`inspect`],
+//! [`protocol_vars`] and [`Repair`]'s `declared`/`kept`/`keys` answer "would
+//! git refuse this environment, and over what?", which is what a test asserting
+//! a spawn site is safe needs and what a report needs. `Repair`'s `set` and
+//! `remove` — the ingredients of *applying* one — are private, so the fourth
+//! hand-rolled copy cannot be written (#41).
 
 use std::collections::BTreeMap;
 
@@ -107,18 +114,26 @@ where
 }
 
 /// What a spawner must do to a child's env to make its `GIT_CONFIG_*` set
-/// parseable. Produced by [`inspect`]; the caller applies `set` with its
-/// command type's `env` and `remove` with its `env_remove`.
+/// parseable. Produced by [`inspect`], applied by [`seal`] and by nothing else.
+///
+/// The two fields that say *what to write* are private, and that is the whole
+/// of #41's "the three copies of applying a repair are one": handing them out
+/// is handing out an invitation to run the six lines again, at whatever moment
+/// the new site picks — and picking the wrong moment (before a last `env` call)
+/// is the failure this guard exists for. The public fields are the ones that
+/// only *describe* the damage, for a log line or an assertion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repair {
     /// `GIT_CONFIG_COUNT` exactly as the child would have seen it.
     pub declared: String,
     /// Pairs actually present as a contiguous prefix — the repaired count.
     pub kept: usize,
-    /// Variables to set on the child.
-    pub set: Vec<(String, String)>,
-    /// Variables to remove from the child.
-    pub remove: Vec<String>,
+    /// Variables to set on the child. Applied by [`seal`]; see the type's note
+    /// on why no caller gets to apply them itself.
+    set: Vec<(String, String)>,
+    /// Variables to remove from the child. Private for the same reason as
+    /// [`Repair::set`].
+    remove: Vec<String>,
     /// Config key *names* of the kept prefix (`credential.<url>.helper`, …).
     /// Names only: a `GIT_CONFIG_VALUE_n` for a credential helper expands the
     /// secret vars, so no value ever reaches a log line.
@@ -199,7 +214,11 @@ pub fn inspect(effective: &BTreeMap<String, String>) -> Option<Repair> {
 }
 
 /// The count a pair vector declares, if it carries one.
-pub fn injected_count(applied: &[(String, String)]) -> Option<&str> {
+///
+/// Private since #41: [`log_injection`] and [`collision`] are the two questions
+/// anyone ever asked it, and both live here. A caller holding its own pair
+/// vector already knows what count it put in.
+fn injected_count(applied: &[(String, String)]) -> Option<&str> {
     applied
         .iter()
         .find(|(k, _)| k == COUNT)
@@ -208,7 +227,10 @@ pub fn injected_count(applied: &[(String, String)]) -> Option<&str> {
 
 /// The config key names a pair vector injects — the values of its
 /// `GIT_CONFIG_KEY_n` entries, which are key names and hold no secret.
-pub fn injected_keys(applied: &[(String, String)]) -> Vec<&str> {
+///
+/// Private since #41, with [`injected_count`]: its one purpose is the debug
+/// line [`log_injection`] writes.
+fn injected_keys(applied: &[(String, String)]) -> Vec<&str> {
     applied
         .iter()
         .filter(|(k, _)| k.starts_with(KEY_PREFIX))
@@ -311,11 +333,13 @@ pub trait CommandEnv {
 /// effective set and an over-declared `GIT_CONFIG_COUNT` makes git refuse
 /// every invocation before doing any work. A guard that runs before a final
 /// `env` call is worse than no guard at all: the fatal set survives and the
-/// site reads as protected. That rule is currently a comment at each of twelve
-/// call sites, and the comment has already been broken once in production.
+/// site reads as protected. That rule used to be a comment at each of twelve
+/// call sites, and the comment had already been broken once in production.
 /// Making the guard *consume* the command turns it into a type error — a
 /// spawner that takes `Sealed<C>` cannot be handed an unguarded command, and a
-/// guarded one has no `env` left to call:
+/// guarded one has no `env` left to call. Since #41 there is no un-sealed entry
+/// point left to reach for instead, and every spawner in the tree that waits on
+/// a child takes `Sealed<C>` in its signature:
 ///
 /// ```
 /// use std::collections::BTreeMap;
@@ -337,7 +361,7 @@ pub trait CommandEnv {
 ///
 /// let mut cmd = Cmd::default();
 /// cmd.set_env(gitconfig::COUNT, "2"); // a count with no pairs: fatal to git
-/// let sealed = gitconfig::seal(cmd, "example child", &[]);
+/// let sealed = gitconfig::seal(cmd, "example child");
 /// assert_eq!(sealed.repair().map(|r| r.kept), Some(0));
 /// ```
 ///
@@ -364,7 +388,7 @@ pub trait CommandEnv {
 ///     }
 /// }
 ///
-/// let mut sealed = gitconfig::seal(Cmd::default(), "example child", &[]);
+/// let mut sealed = gitconfig::seal(Cmd::default(), "example child");
 /// sealed.set_env(gitconfig::COUNT, "2"); // no such method on a sealed command
 /// ```
 #[derive(Debug)]
@@ -400,26 +424,29 @@ impl<C> Sealed<C> {
     }
 }
 
-/// Guard `cmd`'s `GIT_CONFIG_*` set and seal it: log what is being injected,
-/// inspect the **effective** set, clamp or wipe it if git would refuse it, and
-/// give back a command nothing further can be applied to.
+/// Guard `cmd`'s `GIT_CONFIG_*` set and seal it: inspect the **effective** set,
+/// clamp or wipe it if git would refuse it, and give back a command nothing
+/// further can be applied to.
 ///
-/// This is exactly what the three hand-written entry points do — the whole of
-/// the difference is that the ordering rule they document in a comment is here
-/// expressed by consuming the command. Call it after every pair is on the
+/// This is what the three hand-written entry points used to do — the whole of
+/// the difference is that the ordering rule they documented in a comment is
+/// here expressed by consuming the command, and since #41 they are gone and
+/// this is the only implementation left. Call it after every pair is on the
 /// builder, including a definition's own `env`, which can set these variables
 /// too.
 ///
 /// `child` names the target in the log lines (`"cron job (workspace ws-1)"`).
-/// `applied` is the pair vector this site injected; it feeds the debug line and
-/// the collision warning only, and never the repair decision, which is always
-/// taken over the effective env.
+///
+/// There is no `applied` parameter. Naming the pairs a site injects is the
+/// *injection*'s business and the guard's subject is the effective set, never
+/// the applied vector — so a site that injects one calls [`log_injection`]
+/// where it applies it, rather than threading a log-only argument through every
+/// signature between there and the spawn (#40, #41).
 ///
 /// Deliberately a free function rather than a provided method on [`CommandEnv`]:
 /// an implementer must not be able to override the guard, only to describe its
 /// own environment.
-pub fn seal<C: CommandEnv>(mut cmd: C, child: &str, applied: &[(String, String)]) -> Sealed<C> {
-    log_injection(child, applied);
+pub fn seal<C: CommandEnv>(mut cmd: C, child: &str) -> Sealed<C> {
     let repair = inspect(&cmd.effective_git_config());
     if let Some(repair) = &repair {
         repair.log(child);
@@ -493,7 +520,7 @@ mod tests {
     }
 
     fn sealed(pairs: &[(&str, &str)]) -> Sealed<FakeCommand> {
-        seal(FakeCommand::new(env(pairs)), "test child", &[])
+        seal(FakeCommand::new(env(pairs)), "test child")
     }
 
     #[test]
@@ -588,7 +615,7 @@ mod tests {
         // Well formed: passed through byte for byte.
         for n in [1, 2] {
             let before = map(&well_formed(n));
-            let s = seal(FakeCommand::new(before.clone()), "test child", &[]);
+            let s = seal(FakeCommand::new(before.clone()), "test child");
             assert!(s.repair().is_none(), "well-formed count of {n}");
             assert_eq!(s.command().env, before, "well-formed count of {n}");
         }
@@ -598,7 +625,7 @@ mod tests {
         let mut tail = map(&well_formed(1));
         tail.insert("GIT_CONFIG_KEY_1".into(), "stale".into());
         tail.insert("GIT_CONFIG_VALUE_1".into(), "stale".into());
-        let s = seal(FakeCommand::new(tail.clone()), "test child", &[]);
+        let s = seal(FakeCommand::new(tail.clone()), "test child");
         assert!(s.repair().is_none());
         assert_eq!(s.command().env, tail);
 

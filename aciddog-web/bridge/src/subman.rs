@@ -184,7 +184,8 @@ fn subman_bin(cfg: &crate::config::Config) -> Result<PathBuf, PkgError> {
 /// the shared runner. It used to be a near-verbatim fork of that runner whose
 /// two error arms were byte-identical expressions and whose only real
 /// difference was the stdin pipe — which `run_bin_env` now takes. The fork
-/// also never applied `gitcred::guard_command_env`, so a malformed inherited
+/// also never applied the git-config guard (`gitcred::seal` today, an un-sealed
+/// entry point #41 has since deleted at the time), so a malformed inherited
 /// `GIT_CONFIG_*` set reached every subman child; folding it in closes that
 /// (#18, and t-51e53d5a3f64 for what the guard is for).
 async fn run_subman(

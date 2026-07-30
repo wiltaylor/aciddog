@@ -602,12 +602,24 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   (`gitcred::effective_git_config`). `workspace_spawn::ChildCommand` takes
   `GuardEnv` as a supertrait and adds only a working directory, so the six
   workspace children describe their environment once for the module and the
-  guard both. `gitcred::guard_pty_env`/`guard_command_env` are the un-sealed
-  predecessors: unused, kept under `#[allow(dead_code)]` only until #41 deletes
-  them. Naming the pairs a site injected is now the *injection*'s business —
+  guard both. **#41 deleted the un-sealed entry points**
+  (`gitcred::guard_pty_env`/`guard_command_env`, which took a `&mut` builder and
+  left it mutable afterwards), so `gitcred::seal` is the only guard there is —
+  and `aciddog_common::gitconfig` now exposes only the *read* half: `inspect`,
+  `protocol_vars` and `Repair`'s `declared`/`kept`/`keys` answer "would git
+  refuse this env?", while `Repair`'s `set`/`remove` are private, so the six
+  lines that *apply* a repair cannot be hand-copied a fourth time. The two
+  streamed spawners — `workspace_spawn::run_process` and its self-update alias
+  `testrunner::run_host_process` — take
+  `gitcred::Sealed<tokio::process::Command>` in their signatures, which is what
+  makes "a new spawn site cannot be written that spawns without sealing" true of
+  the streamed path and not only the collected one: handing either a bare
+  builder is `E0308: expected Sealed<Command>, found Command`, and the
+  `spawn_with` that opens the seal lives one line above the `spawn` itself.
+  Naming the pairs a site injected is now the *injection*'s business —
   `gitconfig::log_injection` is called where the pairs go on
-  (`WorkspaceEnv::child`, `pkg::run_bin_env`) rather than dragged to the guard
-  as a log-only argument.
+  (`WorkspaceEnv::child`, `pkg::run_bin_env`, `aciddog-run`'s
+  `runner::pty::spawn`) rather than dragged to the guard as a log-only argument.
   **And so does every place the bridge runs git itself**, which is the half
   that inheritance hits hardest — and there are now **three** of them, not
   six. `bridge/src/git.rs` is the runner every bridge-run git goes through:

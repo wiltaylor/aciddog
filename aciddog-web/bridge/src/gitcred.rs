@@ -604,69 +604,13 @@ impl<C: GuardEnv> std::ops::Deref for Sealed<C> {
 /// `gitconfig::log_injection` where they apply it, and the guard — whose
 /// subject is the effective set and never the applied vector — no longer drags
 /// a log-only argument through every signature between the two (#40).
+///
+/// Since #41 this is the bridge's **only** guard entry point. Its two un-sealed
+/// predecessors — `guard_command_env` and `guard_pty_env`, which took a
+/// `&mut` builder and left it mutable afterwards — are deleted, so there is no
+/// longer a way to guard a command and then keep setting variables on it.
 pub fn seal<C: GuardEnv>(cmd: C, child: &str) -> Sealed<C> {
-    Sealed(gitconfig::seal(Adapt(cmd), child, &[]))
-}
-
-/// Last hop before a script/agent child spawns: log what is being injected and
-/// repair the effective `GIT_CONFIG_*` set if it is one git would refuse. Call
-/// it *after* every `env` pair is on the command — including a definition's own
-/// `env`, which can set these variables too.
-///
-/// `child` names the target in the log line (`"cron job (workspace ws-1)"`).
-/// `applied` is the pair vector this site injected, for the debug line only.
-///
-/// **Superseded by [`seal`] and unused since #40**, which moved every bridge
-/// spawner onto the sealed command; kept only because deleting the un-sealed
-/// entry points is #41, the contract half of the expand-contract, and a
-/// migration that also deleted them would be both halves at once.
-#[allow(dead_code)]
-pub fn guard_command_env(
-    cmd: &mut tokio::process::Command,
-    child: &str,
-    applied: &[(String, String)],
-) {
-    gitconfig::log_injection(child, applied);
-    let Some(repair) = gitconfig::inspect(&effective_git_config(cmd)) else {
-        return;
-    };
-    repair.log(child);
-    for (k, v) in &repair.set {
-        cmd.env(k, v);
-    }
-    for k in &repair.remove {
-        cmd.env_remove(k);
-    }
-}
-
-/// [`guard_command_env`] for the PTY spawner. `CommandBuilder` seeds itself
-/// from `environ` and `as_command` clears and re-applies the lot, so
-/// `iter_full_env_as_str` *is* the effective child env — no overlay needed.
-///
-/// aciddog-run's harness spawner carries its own copy of these few lines: it is
-/// on a different `portable-pty` major, so the `CommandBuilder` is a different
-/// type. The rule they share lives in `aciddog_common::gitconfig`.
-///
-/// **Superseded by [`seal`] and unused since #40** — see [`guard_command_env`];
-/// deleting it is #41.
-#[allow(dead_code)]
-pub fn guard_pty_env(
-    cmd: &mut portable_pty::CommandBuilder,
-    child: &str,
-    applied: &[(String, String)],
-) {
-    gitconfig::log_injection(child, applied);
-    let effective = gitconfig::protocol_vars(cmd.iter_full_env_as_str());
-    let Some(repair) = gitconfig::inspect(&effective) else {
-        return;
-    };
-    repair.log(child);
-    for (k, v) in &repair.set {
-        cmd.env(k, v);
-    }
-    for k in &repair.remove {
-        cmd.env_remove(k);
-    }
+    Sealed(gitconfig::seal(Adapt(cmd), child))
 }
 
 fn now_unix() -> u64 {

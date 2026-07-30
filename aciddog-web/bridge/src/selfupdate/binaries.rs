@@ -405,19 +405,17 @@ async fn run_step(
     // resolve immediately and would read as an instant cancellation.
     let (_cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
     // `shell` hands back a *sealed* command since #40 — the git-config guard
-    // has already decided over its effective set — and `spawn_with` is the one
-    // way back to a builder: it is handed straight to the runner and dies
-    // there, so no build step can add an environment pair past the guard.
-    let end = shell(cwd, command)
-        .spawn_with(|command| {
-            run_host_process(
-                command,
-                Duration::from_secs(timeout_secs),
-                &mut cancel_rx,
-                |chunk| runs.append_output(run_id, chunk),
-            )
-        })
-        .await;
+    // has already decided over its effective set — and since #41 the runner
+    // takes that sealed type rather than a builder, so this site never holds
+    // one at all: there is no point between the guard and the spawn where a
+    // build step could add an environment pair.
+    let end = run_host_process(
+        shell(cwd, command),
+        Duration::from_secs(timeout_secs),
+        &mut cancel_rx,
+        |chunk| runs.append_output(run_id, chunk),
+    )
+    .await;
     match end {
         ExecEnd::Exit(Some(0)) => Ok(()),
         ExecEnd::Exit(code) => Err(format!(
