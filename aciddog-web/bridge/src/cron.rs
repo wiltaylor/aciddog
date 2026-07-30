@@ -443,30 +443,18 @@ async fn run_script(
             "script '{script_name}' is not defined in workspace.wcl"
         ));
     };
-    let mut command = tokio::process::Command::new("/bin/sh");
-    command
-        .arg("-c")
-        .arg(&script.command)
-        .current_dir(root)
-        .env("ACIDDOG_TASK_WORKSPACE", workspace_id)
-        .env("ACIDDOG_TASK_SOCKET", sock)
-        .env("ACIDDOG_CRON_NAME", cron_name)
-        .env("PATH", path_env)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(n) = display {
-        command.env("DISPLAY", format!(":{n}"));
-    }
-    // cwd is the workspace root, but the checkouts are below it and env is
-    // inherited, so a script that does `cd <repo> && git push` is covered.
-    for (k, v) in git_env {
-        command.env(k, v);
-    }
-    let child = command
-        .spawn()
-        .map_err(|e| format!("script '{script_name}' could not start: {e}"))?;
+    let child = script_command(
+        sock,
+        path_env,
+        display,
+        git_env,
+        workspace_id,
+        root,
+        cron_name,
+        &script,
+    )
+    .spawn()
+    .map_err(|e| format!("script '{script_name}' could not start: {e}"))?;
     let output = tokio::time::timeout(
         Duration::from_secs(script.timeout_secs),
         child.wait_with_output(),
@@ -493,6 +481,47 @@ async fn run_script(
         None => "failed (terminated by signal)".to_string(),
     };
     Err(format!("script '{script_name}' {detail}"))
+}
+
+/// The child `run_script` spawns. Split out as a builder (the shape
+/// `testrunner::host_command` already has) so a test can assert over the env
+/// pairs it sets *without* spawning: the child inherits the test process's own
+/// environment, and every test running inside an agent session inherits that
+/// session's workspace git credentials — so "an empty pair list leaves the
+/// child's git env alone" is unobservable from inside the child.
+#[allow(clippy::too_many_arguments)]
+fn script_command(
+    sock: &Path,
+    path_env: String,
+    display: Option<u32>,
+    git_env: &[(String, String)],
+    workspace_id: &str,
+    root: &Path,
+    cron_name: &str,
+    script: &workspace_store::ScriptDef,
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(&script.command)
+        .current_dir(root)
+        .env("ACIDDOG_TASK_WORKSPACE", workspace_id)
+        .env("ACIDDOG_TASK_SOCKET", sock)
+        .env("ACIDDOG_CRON_NAME", cron_name)
+        .env("PATH", path_env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(n) = display {
+        command.env("DISPLAY", format!(":{n}"));
+    }
+    // cwd is the workspace root, but the checkouts are below it and env is
+    // inherited, so a script that does `cd <repo> && git push` is covered.
+    for (k, v) in git_env {
+        command.env(k, v);
+    }
+    command
 }
 
 /* -------------------------------- handlers -------------------------------- */
@@ -1014,23 +1043,27 @@ mod tests {
 
     /// The workspace's repo credential pairs reach the script's child, so a
     /// cron job that pushes authenticates instead of prompting for a username.
+    ///
+    /// The injecting half spawns a real child: explicit `.env()` pairs override
+    /// inherited ones, so it holds whatever the ambient environment carries.
+    /// The empty-pair-list half must NOT spawn — the child inherits this
+    /// process's env too, and every test running inside an agent session
+    /// inherits that session's own `GIT_CONFIG_*`/`ACIDDOG_WS_GIT_*` pairs, so
+    /// "the pairs were left alone" is unobservable from inside the child
+    /// (t-305eb9ef3cfb). It asserts over the built command instead.
     #[tokio::test]
     async fn script_action_injects_the_workspace_git_env() {
         let temp = tempfile::tempdir().unwrap();
         let ws = workspace_store::create(temp.path(), "Crons").unwrap();
-        workspace_store::upsert_script(
-            &ws.root,
-            workspace_store::ScriptDef {
-                name: "dump-git-env".into(),
-                command: "echo \"${GIT_CONFIG_COUNT-unset}:${ACIDDOG_WS_GIT_USER_0-unset}\" \
-                          > git-marker"
+        let script = workspace_store::ScriptDef {
+            name: "dump-git-env".into(),
+            command:
+                "echo \"${GIT_CONFIG_COUNT-unset}:${ACIDDOG_WS_GIT_USER_0-unset}\" > git-marker"
                     .into(),
-                timeout_secs: 5,
-                mailbox: false,
-            },
-            None,
-        )
-        .unwrap();
+            timeout_secs: 5,
+            mailbox: false,
+        };
+        workspace_store::upsert_script(&ws.root, script.clone(), None).unwrap();
         let sock = temp.path().join("taskd.sock");
         let path_env = std::env::var("PATH").unwrap_or_default();
         let git_env = [
@@ -1053,9 +1086,30 @@ mod tests {
         let marker = std::fs::read_to_string(ws.root.join("git-marker")).unwrap();
         assert_eq!(marker.trim(), "2:x-token");
 
+        let env = command_env(&script_command(
+            &sock,
+            path_env.clone(),
+            None,
+            &git_env,
+            "demo",
+            &ws.root,
+            "job",
+            &script,
+        ));
+        assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("2"));
+        assert_eq!(
+            env.get("ACIDDOG_WS_GIT_USER_0").map(String::as_str),
+            Some("x-token")
+        );
+        // The cron job's own pairs are still there alongside them.
+        assert_eq!(
+            env.get("ACIDDOG_CRON_NAME").map(String::as_str),
+            Some("job")
+        );
+
         // A workspace with no credentialed repos yields an empty vec, which
         // must leave the child's env untouched.
-        run_script(
+        let plain = command_env(&script_command(
             &sock,
             path_env,
             None,
@@ -1063,12 +1117,20 @@ mod tests {
             "demo",
             &ws.root,
             "job",
-            "dump-git-env",
-        )
-        .await
-        .unwrap();
-        let marker = std::fs::read_to_string(ws.root.join("git-marker")).unwrap();
-        assert_eq!(marker.trim(), "unset:unset");
+            &script,
+        ));
+        assert!(!plain.contains_key("GIT_CONFIG_COUNT"));
+        assert!(!plain.keys().any(|k| k.starts_with("ACIDDOG_WS_GIT")));
+    }
+
+    /// The pairs a command sets explicitly — NOT the ambient environment its
+    /// child would also inherit.
+    fn command_env(command: &tokio::process::Command) -> HashMap<String, String> {
+        command
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect()
     }
 
     #[tokio::test]
