@@ -450,10 +450,10 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
     if id != dir || !valid_slug(&id) {
         bail!("workspace.id must match its directory slug")
     }
-    // Migrated kinds (#30) take one line each through the block-kind seam;
-    // `read` itself stays hand-written until the last kind crosses, because
-    // it builds all eight lists in one expression and there is no dispatch
-    // point until then (#16).
+    // Migrated kinds (#30, #31) take one line each through the block-kind
+    // seam; `read` itself stays hand-written until the last kind crosses,
+    // because it builds all eight lists in one expression and there is no
+    // dispatch point until then (#16).
     Ok(StoredWorkspace {
         id,
         name,
@@ -462,8 +462,8 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
         scripts: read_scripts(&doc, &config),
         tests: blockkind::read_blocks(&doc, &config),
         vaults: read_vaults(&doc, &config),
-        repos: read_repos(&doc, &config),
-        packages: read_packages(&doc, &config),
+        repos: blockkind::read_blocks(&doc, &config),
+        packages: blockkind::read_blocks(&doc, &config),
         webhooks: read_webhooks(&doc, &config),
         crons: blockkind::read_blocks(&doc, &config),
     })
@@ -823,6 +823,9 @@ fn read_vaults(doc: &Document, config: &Path) -> Vec<VaultDef> {
 
 /// Parse the top-level `repo "<name>" { … }` blocks. Same leniency contract
 /// as `read_agents`: an invalid block warns and is skipped.
+///
+/// Superseded by `impl BlockKind for RepoDef` (#31); see [`read_tests`].
+#[allow(dead_code)]
 fn read_repos(doc: &Document, config: &Path) -> Vec<RepoDef> {
     let mut repos: Vec<RepoDef> = Vec::new();
     for block in doc.blocks().filter(|b| b.kind() == "repo") {
@@ -867,6 +870,9 @@ fn read_repos(doc: &Document, config: &Path) -> Vec<RepoDef> {
 /// contract as `read_repos`: an invalid block warns and is skipped, and a
 /// file with no package blocks parses to an empty list (full compat with
 /// existing workspaces).
+///
+/// Superseded by `impl BlockKind for PackageDecl` (#31); see [`read_tests`].
+#[allow(dead_code)]
 fn read_packages(doc: &Document, config: &Path) -> Vec<PackageDecl> {
     let mut packages: Vec<PackageDecl> = Vec::new();
     for block in doc.blocks().filter(|b| b.kind() == "package") {
@@ -1182,36 +1188,8 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         ws.id,
         quote(&ws.name)
     );
-    for repo in &ws.repos {
-        content.push_str(&format!(
-            "\nrepo \"{}\" {{\n  url = {}\n",
-            repo.name,
-            quote(&repo.url)
-        ));
-        if let Some(credential) = &repo.credential {
-            content.push_str(&format!("  credential = {}\n", quote(credential)));
-        }
-        content.push_str("}\n");
-    }
-    for pkg in &ws.packages {
-        content.push_str(&format!("\npackage \"{}\" {{\n", pkg.name));
-        if let Some(repo) = &pkg.repo {
-            content.push_str(&format!("  repo = {}\n", quote(repo)));
-        }
-        if let Some(version) = &pkg.version {
-            content.push_str(&format!("  version = {}\n", quote(version)));
-        }
-        if let Some(into) = &pkg.into {
-            content.push_str(&format!("  into = {}\n", quote(into)));
-        }
-        if !pkg.worktrees {
-            content.push_str("  worktrees = false\n");
-        }
-        if !pkg.git_exclude {
-            content.push_str("  git_exclude = false\n");
-        }
-        content.push_str("}\n");
-    }
+    blockkind::write_blocks(&ws.repos, &mut content);
+    blockkind::write_blocks(&ws.packages, &mut content);
     for vault in &ws.vaults {
         content.push_str(&format!("\nvault \"{}\" {{}}\n", vault.name));
     }
@@ -1350,6 +1328,54 @@ fn write_agents(agents: &[AgentDef], content: &mut String) {
                 "  api {{ scope = {} }}\n",
                 quote(grant.scope.as_str())
             ));
+        }
+        content.push_str("}\n");
+    }
+}
+
+/// The hand-written `repo` stanza. Superseded by `impl BlockKind for RepoDef`
+/// (#31); see [`write_agents`].
+#[allow(dead_code)]
+fn write_repos(repos: &[RepoDef], content: &mut String) {
+    for repo in repos {
+        content.push_str(&format!(
+            "\nrepo \"{}\" {{\n  url = {}\n",
+            repo.name,
+            quote(&repo.url)
+        ));
+        if let Some(credential) = &repo.credential {
+            content.push_str(&format!("  credential = {}\n", quote(credential)));
+        }
+        content.push_str("}\n");
+    }
+}
+
+/// The hand-written `package` stanza. Superseded by
+/// `impl BlockKind for PackageDecl` (#31); see [`write_agents`].
+///
+/// This is the stanza #16 held up as the example: `worktrees` and
+/// `git_exclude` are emitted **only when false**, and the matching
+/// default-true read lives ~280 lines away in `read_packages`. Keeping the
+/// pair as a witness is what proves `BoolField` reproduces both halves — the
+/// round-trip on its own would pass with both halves deleted.
+#[allow(dead_code)]
+fn write_packages(packages: &[PackageDecl], content: &mut String) {
+    for pkg in packages {
+        content.push_str(&format!("\npackage \"{}\" {{\n", pkg.name));
+        if let Some(repo) = &pkg.repo {
+            content.push_str(&format!("  repo = {}\n", quote(repo)));
+        }
+        if let Some(version) = &pkg.version {
+            content.push_str(&format!("  version = {}\n", quote(version)));
+        }
+        if let Some(into) = &pkg.into {
+            content.push_str(&format!("  into = {}\n", quote(into)));
+        }
+        if !pkg.worktrees {
+            content.push_str("  worktrees = false\n");
+        }
+        if !pkg.git_exclude {
+            content.push_str("  git_exclude = false\n");
         }
         content.push_str("}\n");
     }
@@ -1564,48 +1590,102 @@ pub fn delete_cron(root: &Path, name: &str) -> Result<()> {
 }
 
 /// Insert or replace a repo definition (keyed by name).
+///
+/// **There is deliberately no `prev_name`-taking sibling** (#31). `RepoDef`
+/// takes the seam's ordinary [`blockkind::Rename::ByPrevName`], so the *list*
+/// operation would handle a rename correctly — refusing a clash, refusing a
+/// `prev_name` that names nothing — but a correct list operation is not a
+/// correct rename, and for this one kind the difference is state corruption:
+///
+/// - The name **is a path**. The checkout lives at `<workspace root>/<name>`
+///   and its worktrees at `<name>/.tree/<wt>`, so renaming the declaration
+///   alone leaves the clone on disk under the old name, invisible to the
+///   workspace model and unreachable by every repo route — and unreapable by
+///   the orphan sweeper, which only ever looks *inside* a declared repo.
+/// - The name **is a cross-reference key**: `package.into`, `test.repo`, the
+///   daemon's per-task `repository`, and the spawn paths' `repo` parameter
+///   all name a repo by this string, and nothing in this file can rewrite
+///   the ones that live outside it.
+/// - Moving the checkout to match needs `git worktree repair` and the
+///   live-session guard `delete_repo`'s caller already has (a cwd-prefix
+///   check over running sessions) — both of which live in `gitrepo.rs`, not
+///   here. A store that renamed the declaration and left that to its caller
+///   would be handing out a footgun with the safe-looking name of an upsert.
+///
+/// The **credential assignment is the half that is already safe**, and is so
+/// for a structural reason worth recording: `credential` is a *field of this
+/// block*, so it travels with a rename by construction, and the generated
+/// per-workspace ssh_config (`gitcred::ensure_workspace_ssh_config`) is
+/// rebuilt from the current repo list on every spawn, so its
+/// `Host aciddog-<ws>-<repo>` aliases follow too. Nothing keyed on the old
+/// name survives anywhere in the credential path.
 pub fn upsert_repo(root: &Path, def: RepoDef) -> Result<()> {
     let mut ws = read(root)?;
-    match ws.repos.iter_mut().find(|r| r.name == def.name) {
-        Some(slot) => *slot = def,
-        None => ws.repos.push(def),
-    }
+    blockkind::upsert_block(&mut ws.repos, def, None)?;
     write(&ws)
 }
 
 pub fn delete_repo(root: &Path, name: &str) -> Result<()> {
     let mut ws = read(root)?;
-    let before = ws.repos.len();
-    ws.repos.retain(|r| r.name != name);
-    if ws.repos.len() == before {
-        bail!("no repo named \"{name}\"");
-    }
+    blockkind::delete_block(&mut ws.repos, name)?;
     write(&ws)
 }
 
-/// Insert or replace a package declaration (keyed by name). `into` must name
-/// a declared workspace repo.
-pub fn upsert_package(root: &Path, decl: PackageDecl) -> Result<()> {
-    let mut ws = read(root)?;
+/// `into` must name a declared workspace repo.
+///
+/// **This is the cross-kind check #16 recorded as having no home in the
+/// trait, and #31 kept it hand-written rather than adding a hook.** It reads
+/// `ws.repos` to judge a `ws.packages` entry, so any trait-shaped home for it
+/// would have to hand `parse_body` or the mutators the whole
+/// [`StoredWorkspace`] — and *not* depending on `StoredWorkspace` is the
+/// property that makes a kind testable against a bare `Vec`, which is what
+/// every equivalence test in this file is built on. Trading that for a hook
+/// with a population of two (this, and `delete_vault`'s cascade — #32) buys
+/// nothing: the rule is not a property of a package block at all. A package
+/// block naming a repo that does not exist is perfectly *readable*, and
+/// `read_packages` has always accepted one — only *writing* a new one is
+/// refused, because that is where the operator can still be told.
+fn validate_package_into(ws: &StoredWorkspace, decl: &PackageDecl) -> Result<()> {
     if let Some(into) = &decl.into {
         if !ws.repos.iter().any(|r| &r.name == into) {
             bail!("no repo named \"{into}\" in this workspace");
         }
     }
-    match ws.packages.iter_mut().find(|p| p.name == decl.name) {
-        Some(slot) => *slot = decl,
-        None => ws.packages.push(decl),
-    }
+    Ok(())
+}
+
+/// Insert or replace a package declaration (keyed by name).
+pub fn upsert_package(root: &Path, decl: PackageDecl) -> Result<()> {
+    let mut ws = read(root)?;
+    validate_package_into(&ws, &decl)?;
+    blockkind::upsert_block(&mut ws.packages, decl, None)?;
+    write(&ws)
+}
+
+/// Rename a package declaration: replace the entry called `prev_name`.
+///
+/// Unlike a repo (see [`upsert_repo`]) a package name keys nothing outside
+/// this file — it is one component of the `[repo/]name[@version]` spec
+/// `aciddog-pkg` consumes, and deployment is *declarative*, so the next
+/// `pkg_sync` converges the deploy root to the renamed list exactly as it
+/// does for the add and remove that this replaces. That is what makes the
+/// rename safe here and not there.
+///
+/// No route calls this yet: the two call sites the store has
+/// (`pkg_sync::sync_workspace`'s add/remove) are fixed-arity and belong to
+/// another file, which #31 was scoped out of. #36 folds this into
+/// [`upsert_package`]'s own signature when it is free to touch them.
+#[allow(dead_code)]
+pub fn rename_package(root: &Path, prev_name: &str, decl: PackageDecl) -> Result<()> {
+    let mut ws = read(root)?;
+    validate_package_into(&ws, &decl)?;
+    blockkind::upsert_block(&mut ws.packages, decl, Some(prev_name))?;
     write(&ws)
 }
 
 pub fn delete_package(root: &Path, name: &str) -> Result<()> {
     let mut ws = read(root)?;
-    let before = ws.packages.len();
-    ws.packages.retain(|p| p.name != name);
-    if ws.packages.len() == before {
-        bail!("no package named \"{name}\"");
-    }
+    blockkind::delete_block(&mut ws.packages, name)?;
     write(&ws)
 }
 
@@ -1710,8 +1790,10 @@ pub(crate) fn slugify(name: &str) -> String {
 /// repo, package, vault, webhook — and each kind is the same six pieces of
 /// code copied once per kind: a `read_*` loop, a stanza of the monolithic
 /// [`write`], an `upsert_*`, a `delete_*`, a snapshot refresh and a save
-/// handler. Copies drift, and these already have: `repo` and `package`
-/// upserts never grew rename support, `vault` has a bespoke
+/// handler. Copies drift, and these already had: `repo` and `package`
+/// upserts never grew rename support (closed by #31 — the list operation is
+/// the seam's now, though see [`upsert_repo`] for why only one of the two
+/// got a store-level entry point), `vault` has a bespoke
 /// add/delete/remove-grants trio instead of upsert/delete, and `webhook` has
 /// neither. What repeats across all eight is not the field lists — those
 /// genuinely differ — but the *frame*: pull the label, slug-check it, reject
@@ -1719,31 +1801,35 @@ pub(crate) fn slugify(name: &str) -> String {
 /// write.
 ///
 /// This module makes the kind a parameter of that frame. `agent`, `test` and
-/// `cron` now go through it end to end (issue #30) — read, write, upsert and
-/// delete — while `script` implements [`BlockKind`] without its call sites
-/// having moved yet, and the remaining four kinds are hand-written
-/// throughout. **Both forms coexist on purpose**: every hand-written reader
-/// and writer a migrated kind used to reach is still in this file, kept as
-/// the equivalence witness its tests compare against byte for byte, and #36
-/// is what deletes them once the last kind has crossed.
+/// `cron` (issue #30) plus `repo` and `package` (issue #31) now go through it
+/// end to end — read, write, upsert and delete — while `script` implements
+/// [`BlockKind`] without its call sites having moved yet, and `vault` and
+/// `webhook` are hand-written throughout (#32). **Both forms coexist on
+/// purpose**: every hand-written reader and writer a migrated kind used to
+/// reach is still in this file, kept as the equivalence witness its tests
+/// compare against byte for byte, and #36 is what deletes them once the last
+/// kind has crossed.
 ///
 /// Deliberately **not** in the trait: which `Vec` of [`StoredWorkspace`] a
 /// kind lives in. The generic mutators take `&mut Vec<K>`, so the trait has
 /// no dependency on `StoredWorkspace` at all — a kind is testable against a
-/// bare vector, which is what lets the test module witness the repo/package
-/// rename drift (below) without inventing a ninth field on the snapshot.
+/// bare vector, and that independence is also the reason `upsert_package`'s
+/// cross-kind `into` check stays a hand-written wrapper rather than becoming
+/// a validate hook (#16, #31).
 ///
 /// `#[allow(dead_code)]` is expand-phase scaffolding, not an oversight: parts
-/// of the vocabulary are declared for kinds that have not crossed yet
-/// (`Rename::KeyedOnly` is repo's and package's, in #31), so the warnings
-/// would say nothing except "the contract half of expand-contract has not
-/// happened yet". Delete the attribute with the last hand-written leg.
+/// of the vocabulary now belong to nobody (`Rename::KeyedOnly` was repo's and
+/// package's until #31 gave them the ordinary shape) or to kinds whose call
+/// sites have not moved yet, so the warnings would say nothing except "the
+/// contract half of expand-contract has not happened yet". Delete the
+/// attribute with the last hand-written leg.
 #[allow(dead_code)]
 pub(crate) mod blockkind {
     use super::{
         as_string, as_u64, prompt_literal, quote, valid_env_pair, valid_slug, valid_vault_selector,
-        AgentDef, ApiGrant, ApiScope, CronDef, CronMail, CronTicket, RemoteGrant, ScriptDef,
-        TestDef, VaultGrant, DEFAULT_SCRIPT_TIMEOUT_SECS, DEFAULT_TEST_TIMEOUT_SECS,
+        valid_version_tag, AgentDef, ApiGrant, ApiScope, CronDef, CronMail, CronTicket,
+        PackageDecl, RemoteGrant, RepoDef, ScriptDef, TestDef, VaultGrant,
+        DEFAULT_SCRIPT_TIMEOUT_SECS, DEFAULT_TEST_TIMEOUT_SECS,
     };
     use crate::sessions::HARNESSES;
     use anyhow::{bail, Result};
@@ -1753,10 +1839,13 @@ pub(crate) mod blockkind {
     /// A boolean field whose **read default and write omission are one
     /// declaration**.
     ///
-    /// That pairing is currently enforced by nothing. `package`'s
-    /// `worktrees`/`git_exclude` default to `true` in `read_packages` and are
-    /// emitted by `write` only when `false`, and the two halves sit ~280
-    /// lines apart agreeing by hand. Break either half and the file the
+    /// That pairing used to be enforced by nothing, and `package` was the
+    /// case #16 named: `worktrees`/`git_exclude` defaulted to `true` in
+    /// `read_packages` and were emitted by `write` only when `false`, with
+    /// the two halves ~280 lines apart agreeing by hand. #31 closed it —
+    /// those two are now one `BoolField` const each, and the hand-written
+    /// halves survive only as [`write_packages`]/[`read_packages`], which the
+    /// tests hold the seam against. Break either half and the file the
     /// operator wrote is silently rewritten rather than misread: drop the
     /// writer half and a `worktrees = false` comes back as `true` the next
     /// time an unrelated block is saved; drop the reader half and the same
@@ -2184,22 +2273,24 @@ pub(crate) mod blockkind {
 
     /// How a kind's upsert treats a rename.
     ///
-    /// The variants are a description of what is on disk today, not a
-    /// preference. `KeyedOnly` exists so `repo` and `package` can adopt the
-    /// trait *without pretending* they support something they do not — an
+    /// `KeyedOnly` existed so `repo` and `package` could adopt the trait
+    /// *without pretending* they support something they did not — an
     /// expand-phase trait that only modelled the rename-capable shape would
-    /// force those two kinds to either grow behaviour in a migration commit
-    /// or stay outside the seam forever.
+    /// have forced those two kinds to either grow behaviour in a migration
+    /// commit or stay outside the seam forever. #31 chose to grow the
+    /// behaviour, so **no kind uses `KeyedOnly` any more**. It is kept
+    /// anyway, and not just out of caution: the test double `KeyedDef`
+    /// exercises it, and it is the only executable statement of what the
+    /// drift actually *was* — that a `prev_name`-shaped call against those
+    /// two kinds used to append a second entry rather than rename the first.
     pub(crate) enum Rename {
         /// `upsert(root, def, prev_name)`: `prev_name` names the entry being
         /// replaced, so a rename is one call and a clash with an existing
-        /// name is an error. `agent`, `script`, `test` and `cron`.
+        /// name is an error. Every kind, since #31.
         ByPrevName,
         /// The label is the whole key: an upsert replaces the entry with the
         /// same name or appends, and there is no way to express "this used to
-        /// be called something else". `repo` and `package` as they stand —
-        /// renaming either from the UI is simply not possible, which is drift
-        /// rather than design and is its own ticket.
+        /// be called something else". No kind, since #31.
         KeyedOnly,
     }
 
@@ -2220,8 +2311,8 @@ pub(crate) mod blockkind {
         const NOUN: &'static str = Self::KIND;
         /// The indefinite article for `NOUN` — `agent` needs "an".
         const ARTICLE: &'static str = "a";
-        /// Defaults to the shape six of the eight kinds want; `repo` and
-        /// `package` override it. See [`Rename`].
+        /// The shape all eight kinds want, since #31. Nothing overrides it —
+        /// see [`Rename`] for why the other arm is still there.
         const RENAME: Rename = Rename::ByPrevName;
 
         /// The block's label. Every kind is keyed by one kebab-case slug.
@@ -2726,6 +2817,118 @@ pub(crate) mod blockkind {
                 });
             }
             CRON_ENABLED.write(self.enabled, out);
+        }
+    }
+
+    // `url` is an `OptTextField` plus an explicit "missing url" rather than a
+    // `TextField`, and the difference is one shape: `TextField` also rejects
+    // a whitespace-only value, and `read_repos` accepts one. #31 is a
+    // migration, not a policy change — and the stricter reading is not even
+    // obviously the better one here, because rejecting the block makes the
+    // repo vanish from the sidebar, while accepting it leaves a visible entry
+    // that fails loudly at clone time with the operator's own typo in the
+    // message.
+    const REPO_URL: OptTextField = OptTextField::new("url");
+    const REPO_CREDENTIAL: OptTextField = OptTextField::new("credential");
+
+    /// The smallest kind: a url and the *name* of a git credential (never
+    /// secret material — see [`RepoDef`]).
+    ///
+    /// It takes the default [`Rename::ByPrevName`] like every other kind
+    /// since #31, but note precisely what that buys and what it does not: it
+    /// makes the *list* operation correct under a rename, and it does not
+    /// make renaming a repo safe. The name is a filesystem path and a
+    /// cross-reference key; [`super::upsert_repo`] carries the full argument
+    /// and is why no `prev_name`-taking entry point exists.
+    impl BlockKind for RepoDef {
+        const KIND: &'static str = "repo";
+
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn parse_body(block: &Block<'_>, name: String, _config: &Path) -> Result<Self, String> {
+            Ok(RepoDef {
+                name,
+                url: REPO_URL.read(block).ok_or("missing url")?,
+                credential: REPO_CREDENTIAL.read(block),
+            })
+        }
+
+        fn write_body(&self, out: &mut String) {
+            REPO_URL.write(Some(&self.url), out);
+            REPO_CREDENTIAL.write(self.credential.as_deref(), out);
+        }
+    }
+
+    const PACKAGE_REPO: OptTextField = OptTextField::new("repo");
+    const PACKAGE_VERSION: OptTextField = OptTextField::new("version");
+    const PACKAGE_INTO: OptTextField = OptTextField::new("into");
+    // The pairing #16 held up as the example, and the reason the helper
+    // exists: **default true on read, emitted only when false on write**.
+    // Getting it wrong is silent in both directions — a dropped writer half
+    // turns an operator's `worktrees = false` back into `true` on the next
+    // unrelated save, which redeploys the package into every worktree of the
+    // target repo; a dropped reader half stops the line meaning anything.
+    const PACKAGE_WORKTREES: BoolField = BoolField::new("worktrees", true);
+    const PACKAGE_GIT_EXCLUDE: BoolField = BoolField::new("git_exclude", true);
+
+    /// Desired state for one deployed package. Three optional strings with a
+    /// validation rule each, and the two default-true flags above.
+    ///
+    /// `into` is checked for *shape* here and for *existence* nowhere in this
+    /// impl: whether it names a real workspace repo is a question about the
+    /// whole [`super::StoredWorkspace`], which the trait deliberately cannot
+    /// see. It lives in [`super::validate_package_into`], on the write path
+    /// only — a declaration pointing at a repo that has since been removed
+    /// still reads, exactly as it always has.
+    impl BlockKind for PackageDecl {
+        const KIND: &'static str = "package";
+
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn parse_body(block: &Block<'_>, name: String, _config: &Path) -> Result<Self, String> {
+            // `read_packages`'s check order, which decides which reason a
+            // block failing two of them is reported with.
+            let repo = PACKAGE_REPO.read(block);
+            if repo.as_deref().is_some_and(|repo| !valid_slug(repo)) {
+                return Err("repo must be a kebab-case slug".into());
+            }
+            let into = PACKAGE_INTO.read(block);
+            if into.as_deref().is_some_and(|into| !valid_slug(into)) {
+                return Err("into must name a workspace repo (kebab-case slug)".into());
+            }
+            let version = PACKAGE_VERSION.read(block);
+            if version
+                .as_deref()
+                .is_some_and(|version| !valid_version_tag(version))
+            {
+                return Err("invalid version tag".into());
+            }
+            Ok(PackageDecl {
+                name,
+                repo,
+                version,
+                into,
+                worktrees: PACKAGE_WORKTREES.read(block),
+                git_exclude: PACKAGE_GIT_EXCLUDE.read(block),
+            })
+        }
+
+        fn write_body(&self, out: &mut String) {
+            // Emission order is `write_packages`', which is *not* the order
+            // the fields are read and validated in — `into` is written last
+            // of the three and checked second of the three. Both orders are
+            // load-bearing for different reasons (bytes on disk; which reason
+            // an invalid block reports), so neither may be "tidied" into the
+            // other.
+            PACKAGE_REPO.write(self.repo.as_deref(), out);
+            PACKAGE_VERSION.write(self.version.as_deref(), out);
+            PACKAGE_INTO.write(self.into.as_deref(), out);
+            PACKAGE_WORKTREES.write(self.worktrees, out);
+            PACKAGE_GIT_EXCLUDE.write(self.git_exclude, out);
         }
     }
 }
@@ -3781,11 +3984,321 @@ cron "empty-ticket-title" { every = "15m" ticket { description = "x" } }
         assert_eq!(read(&ws.root).unwrap().crons, via_trait);
     }
 
+    // ── The second migration batch (issue #31) ──────────────────────────
+    //
+    // repo and package, the two kinds whose upserts never grew rename
+    // support. Same three-legged proof as #30: the rejections as well as the
+    // accepted values, the emitted bytes, and a real write→read round trip.
+    //
+    // The default-true pairing (`worktrees`/`git_exclude`) is the one #16
+    // named, and it is why the write leg is compared byte for byte against
+    // `write_packages` rather than merely round-tripped: a round-trip test
+    // that constructs the value it expects passes even with *both* halves of
+    // the pairing deleted.
+
+    /// Every `repo` shape `read_repos` distinguishes. `blank-url` is the
+    /// discriminating one: a whitespace-only url is **accepted**, which is
+    /// why `url` is declared as an `OptTextField` and not a `TextField`.
+    const REPO_FIXTURE: &str = r#"
+repo "full" { url = "https://example.com/a.git" credential = "gh-work" }
+repo "bare" { url = "git@github.com:you/notes.git" }
+repo "bare" { url = "https://example.com/dup.git" }
+repo "Bad Name" { url = "https://example.com/b.git" }
+repo "no-url" { credential = "x" }
+repo "empty-url" { url = "" }
+repo "blank-url" { url = "   " }
+repo "empty-credential" { url = "https://example.com/c.git" credential = "" }
+repo "typed-url" { url = 42 }
+"#;
+
+    #[test]
+    fn repo_blocks_read_and_write_identically_through_the_trait() {
+        use blockkind::{read_blocks, write_blocks};
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Repos").unwrap();
+        let path = ws.root.join("workspace.wcl");
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(REPO_FIXTURE);
+        std::fs::write(&path, source).unwrap();
+
+        let doc = Document::from_file(&path).unwrap();
+        let hand_written = read_repos(&doc, &path);
+        let via_trait: Vec<RepoDef> = read_blocks(&doc, &path);
+        assert_eq!(via_trait, hand_written);
+        // Non-vacuous: five blocks rejected, four kept.
+        assert_eq!(
+            via_trait
+                .iter()
+                .map(|repo| repo.name.as_str())
+                .collect::<Vec<_>>(),
+            ["full", "bare", "blank-url", "empty-credential"]
+        );
+        // An empty optional string is the same state as an absent one; a
+        // whitespace-only *required* one is not, and is kept verbatim.
+        assert_eq!(via_trait[3].credential, None);
+        assert_eq!(via_trait[1].credential, None);
+        assert_eq!(via_trait[2].url, "   ");
+
+        let mut rendered = String::new();
+        write_blocks(&via_trait, &mut rendered);
+        let mut hand_rendered = String::new();
+        write_repos(&via_trait, &mut hand_rendered);
+        assert_eq!(rendered, hand_rendered);
+
+        let mut ws = read(&ws.root).unwrap();
+        ws.repos = via_trait.clone();
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().repos, via_trait);
+    }
+
+    /// Every `package` shape `read_packages` distinguishes, including the
+    /// three the default-true flags turn on: a non-boolean value (lenient —
+    /// falls back to the default), an explicit `true` (must be re-emitted as
+    /// *silence*), and silence itself (must read back as `true`).
+    const PACKAGE_FIXTURE: &str = r#"
+package "full" { repo = "core" version = "1.2.3" into = "myrepo" worktrees = false git_exclude = false }
+package "defaults" {}
+package "defaults" { version = "9.9.9" }
+package "Bad Name" {}
+package "bad-repo" { repo = "Not A Slug" }
+package "bad-into" { into = "Not A Slug" }
+package "bad-version" { version = "-x" }
+package "path-version" { version = "1.2/3" }
+package "empty-strings" { repo = "" version = "" into = "" }
+package "lenient-flags" { worktrees = "no" git_exclude = 1 }
+package "explicit-true" { worktrees = true git_exclude = true }
+package "dangling-into" { into = "no-such-repo" }
+"#;
+
+    #[test]
+    fn package_blocks_read_and_write_identically_through_the_trait() {
+        use blockkind::{read_blocks, write_blocks};
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Pkgs").unwrap();
+        let path = ws.root.join("workspace.wcl");
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(PACKAGE_FIXTURE);
+        std::fs::write(&path, source).unwrap();
+
+        let doc = Document::from_file(&path).unwrap();
+        let hand_written = read_packages(&doc, &path);
+        let via_trait: Vec<PackageDecl> = read_blocks(&doc, &path);
+        assert_eq!(via_trait, hand_written);
+        // Non-vacuous: six blocks rejected, six kept.
+        assert_eq!(
+            via_trait
+                .iter()
+                .map(|pkg| pkg.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "full",
+                "defaults",
+                "empty-strings",
+                "lenient-flags",
+                "explicit-true",
+                "dangling-into"
+            ]
+        );
+        // The pairing, on read: absent, non-boolean and explicit-true all
+        // arrive as `true`; only a literal `false` is false.
+        assert!(!via_trait[0].worktrees && !via_trait[0].git_exclude);
+        assert!(via_trait[1].worktrees && via_trait[1].git_exclude);
+        assert!(via_trait[3].worktrees && via_trait[3].git_exclude);
+        assert!(via_trait[4].worktrees && via_trait[4].git_exclude);
+        assert_eq!(via_trait[2].repo, None);
+        assert_eq!(via_trait[2].version, None);
+        assert_eq!(via_trait[2].into, None);
+        // `into` is shape-checked on read and existence-checked only on the
+        // write path, so a declaration naming a repo that is not there still
+        // loads — the workspace must stay readable when a repo is removed.
+        assert_eq!(via_trait[5].into.as_deref(), Some("no-such-repo"));
+        assert_eq!(via_trait[0].spec(), "core/full@1.2.3");
+
+        let mut rendered = String::new();
+        write_blocks(&via_trait, &mut rendered);
+        let mut hand_rendered = String::new();
+        write_packages(&via_trait, &mut hand_rendered);
+        assert_eq!(rendered, hand_rendered);
+        // The pairing, on write: only the `false` block says anything at all.
+        assert_eq!(rendered.matches("worktrees =").count(), 1);
+        assert_eq!(rendered.matches("git_exclude =").count(), 1);
+        assert!(rendered.contains("  worktrees = false\n  git_exclude = false\n"));
+
+        let mut ws = read(&ws.root).unwrap();
+        ws.packages = via_trait.clone();
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().packages, via_trait);
+    }
+
+    #[test]
+    fn repo_and_package_stanzas_keep_their_place_in_the_file() {
+        use blockkind::read_blocks;
+
+        // Both kinds are written before every other kind, and repos before
+        // packages. `write` regenerates the whole file on every save, so a
+        // reordering would rewrite every operator's workspace.wcl while
+        // round-tripping perfectly — which is why this is asserted on bytes.
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Both").unwrap();
+        let path = ws.root.join("workspace.wcl");
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(REPO_FIXTURE);
+        source.push_str(PACKAGE_FIXTURE);
+        std::fs::write(&path, source).unwrap();
+
+        let doc = Document::from_file(&path).unwrap();
+        let repos: Vec<RepoDef> = read_blocks(&doc, &path);
+        let packages: Vec<PackageDecl> = read_blocks(&doc, &path);
+        let mut ws = read(&ws.root).unwrap();
+        assert_eq!(ws.repos, repos);
+        assert_eq!(ws.packages, packages);
+        write(&ws).unwrap();
+
+        let mut expected = format!(
+            "workspace {{\n  version = 1\n  id = \"{}\"\n  name = {}\n}}\n",
+            ws.id,
+            quote(&ws.name)
+        );
+        write_repos(&repos, &mut expected);
+        write_packages(&packages, &mut expected);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+
+        // And the identity rewrite — the one save that touches no definition
+        // — leaves both lists exactly as they were.
+        write_identity(&ws.root, &ws.id, "Renamed").unwrap();
+        ws = read(&ws.root).unwrap();
+        assert_eq!(ws.repos, repos);
+        assert_eq!(ws.packages, packages);
+    }
+
+    #[test]
+    fn repo_and_package_upserts_gained_rename_at_the_seam() {
+        use blockkind::upsert_block;
+
+        // The drift #31 closes. Before it, both kinds were `KeyedOnly`: a
+        // `prev_name` was either refused outright or — had the generic op
+        // ignored `RENAME` — would have appended a second entry, leaving the
+        // old declaration live. Now they behave like every other kind.
+        let mut repos = vec![
+            RepoDef {
+                name: "aciddog".into(),
+                url: "https://example.com/a.git".into(),
+                credential: Some("gh-work".into()),
+            },
+            RepoDef {
+                name: "notes".into(),
+                url: "https://example.com/n.git".into(),
+                credential: None,
+            },
+        ];
+        let renamed = RepoDef {
+            name: "aciddog-web".into(),
+            ..repos[0].clone()
+        };
+        upsert_block(&mut repos, renamed.clone(), Some("aciddog")).unwrap();
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0], renamed);
+        // The credential rides along, because it is a field of the block
+        // rather than an entry keyed on the repo's name.
+        assert_eq!(repos[0].credential.as_deref(), Some("gh-work"));
+        // A clash refuses, and so does a `prev_name` naming nothing — both
+        // of which the keyed-only upsert could not even express.
+        let clash = RepoDef {
+            name: "notes".into(),
+            ..renamed.clone()
+        };
+        assert!(upsert_block(&mut repos, clash.clone(), Some("aciddog-web")).is_err());
+        assert!(upsert_block(&mut repos, clash, Some("vanished")).is_err());
+        assert_eq!(repos.len(), 2);
+
+        let mut packages = vec![PackageDecl {
+            name: "rust-dev".into(),
+            repo: Some("core".into()),
+            version: Some("1.2.3".into()),
+            into: None,
+            worktrees: false,
+            git_exclude: true,
+        }];
+        let renamed = PackageDecl {
+            name: "python-dev".into(),
+            ..packages[0].clone()
+        };
+        upsert_block(&mut packages, renamed.clone(), Some("rust-dev")).unwrap();
+        assert_eq!(packages, vec![renamed.clone()]);
+        // A plain create still appends, and the flags are untouched by the
+        // rename path.
+        let other = PackageDecl {
+            name: "base-skills".into(),
+            ..renamed.clone()
+        };
+        upsert_block(&mut packages, other, None).unwrap();
+        assert_eq!(packages.len(), 2);
+        assert!(!packages[0].worktrees && packages[0].git_exclude);
+        let clash = PackageDecl {
+            name: "base-skills".into(),
+            ..renamed
+        };
+        assert!(upsert_block(&mut packages, clash.clone(), Some("python-dev")).is_err());
+        assert!(upsert_block(&mut packages, clash, Some("vanished")).is_err());
+        assert_eq!(packages.len(), 2);
+    }
+
+    #[test]
+    fn rename_package_keeps_the_cross_kind_into_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Pkgs").unwrap();
+        upsert_repo(
+            &ws.root,
+            RepoDef {
+                name: "myrepo".into(),
+                url: "https://example.com/a.git".into(),
+                credential: None,
+            },
+        )
+        .unwrap();
+        let decl = PackageDecl {
+            name: "rust-dev".into(),
+            repo: None,
+            version: None,
+            into: Some("myrepo".into()),
+            worktrees: false,
+            git_exclude: true,
+        };
+        upsert_package(&ws.root, decl.clone()).unwrap();
+
+        // The rename path runs the same validation as the upsert path — a
+        // wrapper that forgot it would let a rename smuggle in an `into` the
+        // plain upsert refuses.
+        let dangling = PackageDecl {
+            name: "python-dev".into(),
+            into: Some("no-such-repo".into()),
+            ..decl.clone()
+        };
+        assert!(rename_package(&ws.root, "rust-dev", dangling).is_err());
+        assert_eq!(read(&ws.root).unwrap().packages, vec![decl.clone()]);
+
+        let renamed = PackageDecl {
+            name: "python-dev".into(),
+            ..decl
+        };
+        rename_package(&ws.root, "rust-dev", renamed.clone()).unwrap();
+        let loaded = read(&ws.root).unwrap();
+        assert_eq!(loaded.packages, vec![renamed.clone()]);
+        // Through the file, not just the list: the default-true flag the
+        // declaration set to false is still false after a rename round trip.
+        assert!(!loaded.packages[0].worktrees);
+        // Renaming something that is gone refuses rather than creating it.
+        assert!(rename_package(&ws.root, "rust-dev", renamed).is_err());
+        assert_eq!(read(&ws.root).unwrap().packages.len(), 1);
+    }
+
     /// A kind whose upsert is keyed on the name alone — the shape `repo` and
-    /// `package` have today. It lives here rather than as a real impl because
-    /// this ticket migrates one kind; what it witnesses is that the trait can
-    /// express that drift uniformly, so the migration commits for those two
-    /// need not invent rename support they do not have.
+    /// `package` had until #31 gave them the ordinary one. It lives here
+    /// rather than as a real impl because no kind wants it any more; what it
+    /// witnesses is what that drift *was*, and that the seam can still say
+    /// so uniformly if a ninth kind ever needs to.
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct KeyedDef {
         name: String,
