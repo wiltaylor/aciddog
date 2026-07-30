@@ -4,6 +4,7 @@ import { Badge, Card, Empty, Grid, Progress, Stat } from '@forge/ui';
 
 import type { SubmanUsageWindow } from '../api/types';
 import {
+  agentHint,
   agentStateCounts,
   overviewStore,
   resourceBars,
@@ -76,55 +77,65 @@ export default function Dashboard(props: {
               </span>
             }
           >
-            <Stat label="running" value={state.loaded ? totalAgents(state) : '—'} />
+            {/* Not 0 when the runner could not be listed: the headline would
+                otherwise state "nothing is running" on no evidence. */}
+            <Stat
+              label="running"
+              value={state.loaded && state.agentsAvailable ? totalAgents(state) : '—'}
+            />
             <Show when={state.error}>
               <p class="dashboard-card-error">{state.error}</p>
             </Show>
-            <div class="dashboard-chips">
-              <For each={agentStateCounts(state.agents)}>
-                {(chip) => (
-                  <Badge tone={chip.tone} dot>
-                    {chip.label} · {chip.count}
-                  </Badge>
-                )}
-              </For>
-            </div>
-            <div class="dashboard-rows">
-              <Show
-                when={agentRows().length > 0}
-                fallback={<p class="dashboard-muted">No agent sessions are running.</p>}
-              >
-                <For each={agentRows()}>
-                  {(row) => (
-                    <div
-                      class="dashboard-row"
-                      classList={{ 'is-link': row.workspaceId !== null }}
-                      role={row.workspaceId ? 'button' : undefined}
-                      tabIndex={row.workspaceId ? 0 : undefined}
-                      onClick={() => row.workspaceId && props.onOpenAgents(row.workspaceId)}
-                      onKeyDown={(e) => {
-                        if (row.workspaceId && (e.key === 'Enter' || e.key === ' ')) {
-                          e.preventDefault();
-                          props.onOpenAgents(row.workspaceId);
-                        }
-                      }}
-                    >
-                      <span class="dashboard-row-name">{row.name}</span>
-                      <span class="dashboard-row-count col-mono">{row.count}</span>
-                      <span class="dashboard-chips">
-                        <For each={row.states}>
-                          {(s) => (
-                            <Badge tone={s.tone}>
-                              {s.label} · {s.count}
-                            </Badge>
-                          )}
-                        </For>
-                      </span>
-                    </div>
+            <Show
+              when={state.agentsAvailable || !state.loaded}
+              fallback={<p class="dashboard-muted">{agentHint(state)}</p>}
+            >
+              <div class="dashboard-chips">
+                <For each={agentStateCounts(state.agents)}>
+                  {(chip) => (
+                    <Badge tone={chip.tone} dot>
+                      {chip.label} · {chip.count}
+                    </Badge>
                   )}
                 </For>
-              </Show>
-            </div>
+              </div>
+              <div class="dashboard-rows">
+                <Show
+                  when={agentRows().length > 0}
+                  fallback={<p class="dashboard-muted">No agent sessions are running.</p>}
+                >
+                  <For each={agentRows()}>
+                    {(row) => (
+                      <div
+                        class="dashboard-row"
+                        classList={{ 'is-link': row.workspaceId !== null }}
+                        role={row.workspaceId ? 'button' : undefined}
+                        tabIndex={row.workspaceId ? 0 : undefined}
+                        onClick={() => row.workspaceId && props.onOpenAgents(row.workspaceId)}
+                        onKeyDown={(e) => {
+                          if (row.workspaceId && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault();
+                            props.onOpenAgents(row.workspaceId);
+                          }
+                        }}
+                      >
+                        <span class="dashboard-row-name">{row.name}</span>
+                        <span class="dashboard-row-count col-mono">{row.count}</span>
+                        <span class="dashboard-chips">
+                          <For each={row.states}>
+                            {(s) => (
+                              <Badge tone={s.tone}>
+                                {s.label} · {s.count}
+                              </Badge>
+                            )}
+                          </For>
+                        </span>
+                      </div>
+                    )}
+                  </For>
+                </Show>
+              </div>
+            </Show>
           </Card>
 
           {/* --- tasks ------------------------------------------------------ */}

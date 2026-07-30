@@ -23,7 +23,15 @@
 //! a dashboard — no locking. A missing task daemon is not an error here either:
 //! the dashboard must render when taskd is down, so it degrades to
 //! `{"available": false, "boards": []}` with HTTP 200. The resources block is
-//! held to the same contract, per metric.
+//! held to the same contract, per metric, and so is the agents block: a runner
+//! that is not installed or will not answer degrades to
+//! `{"available": false, "sessions": [], "unavailable": "<why>"}`, also 200.
+//!
+//! **Nothing on this route returns an error.** Every block is one source that
+//! can be down independently, and the point of a cross-workspace snapshot is
+//! that it renders when things are down — so a `?` here is a bug by
+//! construction: it hands one failed source the power to blank three healthy
+//! cards. Add a source, and it degrades with a reason like the three above.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -93,10 +101,33 @@ pub struct OverviewTasks {
     pub boards: Vec<OverviewBoard>,
 }
 
+/// Live `aciddog-run` sessions, or the unavailable shape when the runner could
+/// not be asked.
+///
+/// A block rather than the bare list it used to be, for the same reason
+/// [`OverviewTasks`] is one: an empty list is a real answer ("nothing is
+/// running") and a card that renders it as such when the truth is "we could not
+/// ask" is lying. Both halves of the module's existing vocabulary appear here —
+/// taskd's `available` flag, and the reason string the resources block carries
+/// per metric — because one source with one failure needs exactly one of each.
+#[derive(Debug, Default, Serialize)]
+pub struct OverviewAgents {
+    /// False when `aciddog-run` could not be listed: not installed, or it ran
+    /// and refused. Never "there are no sessions".
+    pub available: bool,
+    pub sessions: Vec<OverviewAgent>,
+    /// Why, when `available` is false — the runner's own diagnosis, which is
+    /// what makes the degraded card actionable (`aciddog-run` missing reads
+    /// very differently from a wedged registry). `None` while available.
+    pub unavailable: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Overview {
     pub workspaces: Vec<OverviewWorkspace>,
-    pub agents: Vec<OverviewAgent>,
+    /// Live sessions. Independently absent, with a reason — see
+    /// [`OverviewAgents`].
+    pub agents: OverviewAgents,
     pub tasks: OverviewTasks,
     /// Machine CPU/memory/disk. Always present; each metric is independently
     /// absent with a reason.
@@ -273,6 +304,54 @@ async fn task_overview(state: &AppState) -> OverviewTasks {
     }
 }
 
+/// Live sessions mapped to workspaces, or the unavailable shape when the
+/// runner could not be listed.
+///
+/// The `?` this replaced was the last one in the handler: `runner_sessions_all`
+/// was the one call here that could fail the *route*, so an aciddog-web with no
+/// `aciddog-run` answered 404 for the dashboard as a whole and a wedged one
+/// answered 504 — taking Tasks, Resources and the subscription cards down with
+/// the Agents card, which is exactly what every other read here is written to
+/// avoid. #19 fixed how those two are *classified*; nothing about a
+/// cross-workspace snapshot wants either of them to be terminal.
+///
+/// The error is kept as its message rather than its status: the card has no use
+/// for a status code, and `ApiError` is where the classification already lives.
+async fn agent_overview(state: &AppState, roots: &[(String, PathBuf)]) -> OverviewAgents {
+    let sessions = match crate::routes::runner_sessions_all(state).await {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            tracing::debug!(error = ?error, "overview: aciddog-run sessions failed");
+            return OverviewAgents {
+                unavailable: Some(error.message().to_string()),
+                ..OverviewAgents::default()
+            };
+        }
+    };
+    OverviewAgents {
+        available: true,
+        sessions: sessions
+            .into_iter()
+            .map(|s| {
+                let cwd = std::fs::canonicalize(&s.cwd).unwrap_or_else(|_| PathBuf::from(&s.cwd));
+                OverviewAgent {
+                    workspace_id: workspace_for_path(roots, &cwd).map(str::to_owned),
+                    pid: s.pid,
+                    harness: s.harness,
+                    agent_name: s.agent_name,
+                    state: s.state,
+                    pinned: s.pinned,
+                    mail_worker: s.mail_worker,
+                    chat: s.chat,
+                    cwd: s.cwd,
+                    subscription: s.subscription,
+                }
+            })
+            .collect(),
+        unavailable: None,
+    }
+}
+
 pub async fn overview_handler(
     _auth: AuthUser,
     State(state): State<AppState>,
@@ -288,25 +367,7 @@ pub async fn overview_handler(
             (w.id.clone(), root)
         })
         .collect();
-    let sessions = crate::routes::runner_sessions_all(&state).await?;
-    let agents = sessions
-        .into_iter()
-        .map(|s| {
-            let cwd = std::fs::canonicalize(&s.cwd).unwrap_or_else(|_| PathBuf::from(&s.cwd));
-            OverviewAgent {
-                workspace_id: workspace_for_path(&roots, &cwd).map(str::to_owned),
-                pid: s.pid,
-                harness: s.harness,
-                agent_name: s.agent_name,
-                state: s.state,
-                pinned: s.pinned,
-                mail_worker: s.mail_worker,
-                chat: s.chat,
-                cwd: s.cwd,
-                subscription: s.subscription,
-            }
-        })
-        .collect();
+    let agents = agent_overview(&state, &roots).await;
     // `statvfs` is the one read here that can block for a long time: it is a
     // synchronous syscall against whatever server backs the mount, so a wedged
     // NFS or fuse mount parks the thread rather than returning an error the
@@ -337,16 +398,22 @@ pub async fn overview_handler(
             .collect(),
         agents,
         tasks: task_overview(&state).await,
-        // Note the absence of a `?` above: unlike `runner_sessions_all`, no
-        // resource read may fail the route. Each one degrades to "unavailable"
-        // on its own so an unreadable `/proc` cannot blank the cards next to it.
+        // Note the absence of a `?` anywhere above: no read on this route may
+        // fail it. Each degrades to "unavailable" on its own, so an unreadable
+        // `/proc`, a stopped daemon or a missing runner cannot blank the cards
+        // next to it.
         resources,
     }))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::auth::Caller;
+    use crate::config::testing::{Answer, Daemon, Siblings};
+    use crate::config::Config;
 
     fn roots(pairs: &[(&str, &str)]) -> Vec<(String, PathBuf)> {
         pairs
@@ -535,5 +602,203 @@ mod tests {
         assert!(offline.boards.is_empty());
         let body = serde_json::to_value(&offline).unwrap();
         assert_eq!(body, json!({"available": false, "boards": []}));
+    }
+
+    /// The Agents block borrows both halves of the shape the module already
+    /// uses: taskd's `available` flag and the resources block's *reason*. The
+    /// reason is the half that cannot be dropped — "no sessions" and "we could
+    /// not ask" are different claims, and the card renders them differently.
+    #[test]
+    fn the_unavailable_agent_shape_is_available_false_with_a_reason() {
+        let offline = OverviewAgents::default();
+        assert!(!offline.available);
+        assert!(offline.sessions.is_empty());
+        let body = serde_json::to_value(&offline).unwrap();
+        assert_eq!(
+            body,
+            json!({"available": false, "sessions": [], "unavailable": null})
+        );
+    }
+
+    // --- the route, over a real (if fake-sibling) AppState ---------------------
+
+    /// An `AppState` with one workspace and nothing else installed.
+    /// `Config::for_tests` already points `aciddog_run_bin` at `/nonexistent`,
+    /// so "the runner is missing" is the *default* here rather than something a
+    /// test has to arrange — which is the case #19 classified as a 404 and the
+    /// one this route must survive.
+    fn state_for(cfg: Config) -> AppState {
+        let cfg = Arc::new(cfg);
+        std::fs::create_dir_all(&cfg.workspaces_dir).unwrap();
+        let bus = forge_server::EventBus::new();
+        let (sessions, _exit) = crate::sessions::Sessions::new_with_workspace_base(
+            cfg.shell.clone(),
+            cfg.scrollback_bytes,
+            cfg.home.clone(),
+            cfg.fs_root.clone(),
+            cfg.aciddog_run_bin.clone(),
+            // Never a bare name: PATH would resolve it to the real binary.
+            "/nonexistent/aciddog-subman".into(),
+            cfg.gitcred_dir.clone(),
+            bus.clone(),
+            cfg.workspaces_dir.clone(),
+            false,
+        );
+        sessions
+            .create_workspace(Some("alpha".into()), None)
+            .unwrap();
+        let (_taskd_tx, taskd_available) = tokio::sync::watch::channel(false);
+        AppState {
+            cfg: cfg.clone(),
+            desktops: crate::desktop::new_tracker(),
+            sessions,
+            pkg_lock: Arc::new(tokio::sync::Mutex::new(())),
+            subman_lock: Arc::new(tokio::sync::Mutex::new(())),
+            git_locks: crate::gitrepo::GitLocks::default(),
+            taskd_available,
+            agent_supervisor: Arc::new(tokio::sync::Mutex::new(Default::default())),
+            agent_supervisor_notify: Arc::new(tokio::sync::Notify::new()),
+            script_runs: Arc::new(tokio::sync::Mutex::new(Default::default())),
+            runner_config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            tests: crate::testrunner::TestRuns::new(cfg.clone(), bus.clone()),
+            crons: crate::cron::CronRuntime::default(),
+            api_tokens: crate::apigrant::ApiTokens::ephemeral(),
+            updates: crate::selfupdate::UpdateRuns::new(cfg.clone(), bus.clone()),
+            cpu_sampler: CpuTracker::default(),
+        }
+    }
+
+    /// A task daemon with one board holding one active and one done card, so
+    /// "the Tasks block is still populated" is a number and not just a flag.
+    fn fake_taskd(cfg: &Config, siblings: &Siblings) {
+        siblings.daemon(cfg, Daemon::Task, |request| {
+            let result = match request["method"].as_str().unwrap_or_default() {
+                "board.list" => {
+                    json!({"boards": [{"id": "b1", "workspace": "ws", "name": "Main"}]})
+                }
+                "column.list" => {
+                    json!({"columns": [{"id": "todo", "order": 0}, {"id": "done", "order": 1}]})
+                }
+                "task.list" => json!({"tasks": [
+                    {"board": "b1", "column": "todo"},
+                    {"board": "b1", "column": "done"},
+                ]}),
+                "agent.list" => json!({"agents": []}),
+                other => panic!("unscripted taskd call: {other}"),
+            };
+            vec![json!({"jsonrpc": "2.0", "id": request["id"], "result": result}).to_string()]
+        });
+    }
+
+    async fn get_overview(state: AppState) -> Overview {
+        let Json(body) = overview_handler(AuthUser(Caller::User), State(state))
+            .await
+            .expect("the dashboard route must answer, not fail");
+        body
+    }
+
+    /// The witness this whole change exists for: `runner_sessions_all` used to
+    /// be `?`d, so an aciddog-web installed without the runner answered 404 for
+    /// the *entire* dashboard — Tasks, Resources and the subscription cards
+    /// included — which is precisely the failure mode the taskd and resources
+    /// paths are built to avoid.
+    #[tokio::test]
+    async fn a_missing_runner_leaves_the_rest_of_the_overview_standing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let cfg = crate::config::testing::config(&root);
+        let siblings = Siblings::new(&cfg);
+        fake_taskd(&cfg, &siblings);
+        let body = get_overview(state_for(cfg)).await;
+
+        assert!(!body.agents.available);
+        assert!(body.agents.sessions.is_empty());
+        let reason = body.agents.unavailable.expect("a reason, not just a flag");
+        assert!(
+            reason.contains("aciddog-run"),
+            "the reason must name what is missing: {reason}"
+        );
+
+        // Everything the `?` used to take down with it.
+        assert_eq!(body.workspaces.len(), 1);
+        assert!(body.tasks.available);
+        assert_eq!(body.tasks.boards.len(), 1);
+        assert_eq!(
+            (body.tasks.boards[0].active, body.tasks.boards[0].done),
+            (1, 1)
+        );
+        // The resources block reports a number or says why it cannot — the one
+        // thing it may not do is go absent because a sibling block failed.
+        assert!(
+            body.resources.memory.is_some() || !body.resources.unavailable.is_empty(),
+            "the resources block reported neither a metric nor a reason"
+        );
+    }
+
+    /// A runner that ran and refused is the same class of event as one that is
+    /// not installed — #19 gave the two different HTTP statuses, and both of
+    /// those statuses used to be the whole route's.
+    #[tokio::test]
+    async fn a_runner_that_fails_is_a_reason_on_the_card_not_a_dead_route() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let mut cfg = crate::config::testing::config(&root);
+        let siblings = Siblings::new(&cfg);
+        siblings.install(
+            &mut cfg,
+            "aciddog-run",
+            &[Answer::fail("sessions --json", "registry is locked\n", 1)],
+        );
+        fake_taskd(&cfg, &siblings);
+        let body = get_overview(state_for(cfg)).await;
+
+        assert!(!body.agents.available);
+        let reason = body.agents.unavailable.expect("a reason, not just a flag");
+        assert!(
+            reason.contains("registry is locked"),
+            "the runner's own words: {reason}"
+        );
+        assert!(body.tasks.available);
+    }
+
+    /// The other side of the same flag, and the one that keeps `available`
+    /// honest: a runner that answers reports `true` with its sessions mapped —
+    /// while a taskd that is down degrades on its own, in the same response.
+    #[tokio::test]
+    async fn a_working_runner_reports_its_sessions_while_taskd_is_down() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let mut cfg = crate::config::testing::config(&root);
+        let siblings = Siblings::new(&cfg);
+        let workspaces_dir = cfg.workspaces_dir.clone();
+        let cwd = workspaces_dir.join("alpha");
+        let sessions = json!({"sessions": [{
+            "pid": 4242,
+            "harness": "claude",
+            "cwd": cwd,
+            "started_at": "2026-07-30T00:00:00Z",
+            "state": "working",
+            "attachments": null,
+        }]});
+        siblings.install(
+            &mut cfg,
+            "aciddog-run",
+            &[Answer::ok("sessions --json", sessions.to_string())],
+        );
+        // No fake_taskd: `cfg.taskd_sock` names a socket nothing is serving.
+        let state = state_for(cfg);
+        let workspace_id = state.sessions.snapshot().workspaces[0].id.clone();
+        let body = get_overview(state).await;
+
+        assert!(body.agents.available);
+        assert!(body.agents.unavailable.is_none());
+        assert_eq!(body.agents.sessions.len(), 1);
+        assert_eq!(body.agents.sessions[0].pid, 4242);
+        assert_eq!(
+            body.agents.sessions[0].workspace_id.as_deref(),
+            Some(workspace_id.as_str())
+        );
+        assert!(!body.tasks.available);
+        assert!(body.tasks.boards.is_empty());
     }
 }

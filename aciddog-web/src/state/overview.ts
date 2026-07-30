@@ -34,7 +34,14 @@ export interface OverviewState {
   // feeds, never as a page-level banner.
   error: string | null;
   workspaces: { id: string; name: string }[];
+  // The sessions themselves stay a flat list — every derivation here and the
+  // subscription badges in Settings read it as one. Whether the bridge could
+  // *ask* rides beside it, because an empty list is a real answer and the card
+  // may not render "we could not ask" as "nothing is running".
   agents: OverviewAgent[];
+  agentsAvailable: boolean;
+  // The bridge's reason when agentsAvailable is false; null otherwise.
+  agentsUnavailable: string | null;
   tasks: { available: boolean; boards: OverviewBoard[] };
   // CPU/memory/disk of the machine the bridge runs on. Each metric is
   // independently absent — see resourceBars() below.
@@ -73,6 +80,15 @@ export function agentStateCounts(agents: OverviewAgent[]): (AgentBadge & { count
       count,
     }))
     .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+}
+
+// The Agents card's offline line, one for one with resourceHints(): the bridge
+// sends the runner's own diagnosis ("'aciddog-run' is not installed"), so it is
+// used verbatim, and the generic fallback covers a snapshot that reported
+// unavailability with no reason at all.
+export function agentHint(state: OverviewState): string | null {
+  if (state.agentsAvailable) return null;
+  return state.agentsUnavailable ?? 'Live agent sessions are unavailable.';
 }
 
 export interface AgentRow {
@@ -392,6 +408,8 @@ export function createOverviewStore() {
     error: null,
     workspaces: [],
     agents: [],
+    agentsAvailable: false,
+    agentsUnavailable: null,
     tasks: { available: false, boards: [] },
     resources: noResources(),
   });
@@ -417,7 +435,15 @@ export function createOverviewStore() {
       // and fresh proxies for a byte-identical payload would re-notify every
       // memo derived from it.
       setState('workspaces', reconcile(snap.workspaces ?? [], { key: 'id' }));
-      setState('agents', reconcile(snap.agents ?? [], { key: 'pid' }));
+      // One block on the wire, flattened: the sessions keep their own key so
+      // reconcile can diff them, and the availability it came with rides beside
+      // them rather than nesting the list a level deeper for every reader.
+      const agents = snap.agents ?? { available: false, sessions: [], unavailable: null };
+      setState('agents', reconcile(agents.sessions ?? [], { key: 'pid' }));
+      setState({
+        agentsAvailable: agents.available,
+        agentsUnavailable: agents.unavailable ?? null,
+      });
       setState('tasks', reconcile(snap.tasks ?? { available: false, boards: [] }, { key: 'id' }));
       // Reconciled whole: the block has no id, and its rows are keyed by mount
       // rather than the `id` the other three use.

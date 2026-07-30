@@ -18,6 +18,8 @@ const { state, start, stop, usage } = vi.hoisted(() => ({
     error: null,
     workspaces: [],
     agents: [],
+    agentsAvailable: true,
+    agentsUnavailable: null,
     tasks: { available: true, boards: [] },
     resources: { cpu: null, memory: null, disks: [], unavailable: [] },
   } as OverviewState,
@@ -76,6 +78,8 @@ function mount(snapshot: Partial<OverviewState> = {}) {
     error: null,
     workspaces: [{ id: 'ws-1', name: 'One' }],
     agents: [],
+    agentsAvailable: true,
+    agentsUnavailable: null,
     tasks: { available: true, boards: [] },
     resources: noResources,
     ...snapshot,
@@ -162,6 +166,22 @@ describe('Dashboard agents card', () => {
   it('says so when nothing is running', () => {
     const { host } = mount();
     expect(cardByTitle(host, 'Agents').textContent).toContain('No agent sessions are running');
+  });
+
+  // "we could not ask aciddog-run" is a different claim from "nothing is
+  // running", and the card used to render the first as the second.
+  it("shows the bridge's reason instead of a zero when the runner is unavailable", () => {
+    const { host } = mount({
+      agents: [],
+      agentsAvailable: false,
+      agentsUnavailable: "'aciddog-run' is not installed",
+    });
+    const card = cardByTitle(host, 'Agents');
+    expect(statValue(host, 'Agents')).toBe('—');
+    expect(card.textContent).toContain("'aciddog-run' is not installed");
+    expect(card.textContent).not.toContain('No agent sessions are running');
+    // The cards next to it are untouched — this is the whole contract.
+    expect(cardByTitle(host, 'Tasks').textContent).not.toContain('aciddog-run');
   });
 });
 

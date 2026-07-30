@@ -15,6 +15,8 @@ const { state, start, stop, api } = vi.hoisted(() => ({
     error: null,
     workspaces: [],
     agents: [],
+    agentsAvailable: true,
+    agentsUnavailable: null,
     tasks: { available: true, boards: [] },
     resources: { cpu: null, memory: null, disks: [], unavailable: [] },
   } as OverviewState,

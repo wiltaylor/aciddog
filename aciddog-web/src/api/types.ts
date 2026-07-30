@@ -597,6 +597,19 @@ export interface OverviewTasks {
   boards: OverviewBoard[];
 }
 
+// Live sessions, with the same shape as OverviewTasks and for the same reason:
+// an empty list is a real answer ("nothing is running"), so "we could not ask
+// aciddog-run" needs a flag of its own — plus the reason, which is what the
+// resources block carries per metric.
+export interface OverviewAgents {
+  // False when aciddog-run is not installed or would not answer. The route
+  // still answers 200.
+  available: boolean;
+  sessions: OverviewAgent[];
+  // Why, when `available` is false; null while available.
+  unavailable: string | null;
+}
+
 // Which basis a resource percentage is measured against. It is on the wire
 // because the two answers differ by ~3x on a machine with no cgroup limits, so
 // the card has to say which question it is answering (bridge overview/resources.rs).
@@ -640,7 +653,7 @@ export interface OverviewResources {
 
 export interface OverviewSnapshot {
   workspaces: OverviewWorkspace[];
-  agents: OverviewAgent[];
+  agents: OverviewAgents;
   tasks: OverviewTasks;
   resources: OverviewResources;
 }

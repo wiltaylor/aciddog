@@ -394,7 +394,13 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `board.list`/`column.list`/`task.list`/`agent.list` bucketed in Rust (no
   daemon change; all four accept the unscoped form). taskd down =
   `{"available": false, "boards": []}` and **HTTP 200** — the dashboard must
-  render when the daemon is off. Frontend state is `src/state/overview.ts`
+  render when the daemon is off. **No read on this route returns an error**, so
+  a `?` in `overview.rs` is a bug by construction: each block degrades on its
+  own. The agents block is one too (`{"available", "sessions", "unavailable"}`,
+  not a bare list) — a missing or wedged `aciddog-run` used to `?` out and take
+  the Tasks, Resources and subscription cards with it, and an empty list is a
+  real answer that the card must not confuse with "we could not ask".
+  Frontend state is `src/state/overview.ts`
   (module singleton, pure derivations unit-tested); it rides the **existing**
   event socket (session.ts forwards `state_changed`/`agent_state`/
   `task_changed`) plus a 30 s interval, and only while the component is

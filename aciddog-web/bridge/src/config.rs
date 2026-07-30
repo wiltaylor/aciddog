@@ -512,7 +512,6 @@ pub(crate) mod testing {
     pub(crate) enum Daemon {
         Memory,
         RemoteControl,
-        #[allow(dead_code)] // no task-daemon test dials it through here yet
         Task,
     }
 

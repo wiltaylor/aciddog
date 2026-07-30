@@ -11,6 +11,7 @@ import {
   agentCountDetail,
   agentCountLabel,
   agentCountsBySubscription,
+  agentHint,
   agentStateCounts,
   createOverviewStore,
   formatBytes,
@@ -70,6 +71,8 @@ const snapshot = (overrides: Partial<OverviewState> = {}): OverviewState => ({
     { id: 'ws-2', name: 'Two' },
   ],
   agents: [],
+  agentsAvailable: true,
+  agentsUnavailable: null,
   tasks: { available: true, boards: [] },
   resources: noResources,
   ...overrides,
@@ -144,6 +147,29 @@ describe('workspaceAgentRows', () => {
 
   it('has no rows at all when nothing is running', () => {
     expect(workspaceAgentRows(snapshot())).toEqual([]);
+  });
+});
+
+describe('agentHint', () => {
+  it('says nothing while the runner is answering', () => {
+    expect(agentHint(snapshot())).toBeNull();
+  });
+
+  it("uses the bridge's own reason so the card can say what is wrong", () => {
+    expect(
+      agentHint(
+        snapshot({
+          agentsAvailable: false,
+          agentsUnavailable: "'aciddog-run' is not installed",
+        }),
+      ),
+    ).toBe("'aciddog-run' is not installed");
+  });
+
+  it('falls back to a generic line when unavailability came with no reason', () => {
+    expect(agentHint(snapshot({ agentsAvailable: false }))).toBe(
+      'Live agent sessions are unavailable.',
+    );
   });
 });
 
@@ -622,7 +648,7 @@ describe('resourceHints', () => {
 
 const body: OverviewSnapshot = {
   workspaces: [{ id: 'ws-1', name: 'One' }],
-  agents: [agent()],
+  agents: { available: true, sessions: [agent()], unavailable: null },
   tasks: { available: true, boards: [board({ active: 1 })] },
   resources: {
     cpu: { used_pct: 12.5, cores: 32, scope: 'host' },
@@ -783,6 +809,27 @@ describe('createOverviewStore', () => {
     });
     expect(store.state.error).toBeNull();
     expect(store.state.loaded).toBe(true);
+  });
+
+  it('flattens the agents block and keeps the other cards when the runner is down', async () => {
+    // The runner half of the same contract: the bridge answers 200 with the
+    // reason, so the tasks and resource cards must be untouched by it.
+    stubOverview({
+      ...body,
+      agents: { available: false, sessions: [], unavailable: "'aciddog-run' is not installed" },
+    });
+    const store = createOverviewStore();
+    await store.refresh();
+    expect(store.state.agentsAvailable).toBe(false);
+    expect(agentHint(store.state)).toBe("'aciddog-run' is not installed");
+    expect(store.state.agents).toEqual([]);
+    expect(store.state.error).toBeNull();
+    expect(store.state.tasks.available).toBe(true);
+    expect(resourceBars(store.state).map((b) => b.key)).toEqual([
+      'cpu',
+      'memory',
+      'disk:/home/overseer',
+    ]);
   });
 
   it('keeps the resource cards working when taskd is down', async () => {
