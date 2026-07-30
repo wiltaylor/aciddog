@@ -14,6 +14,7 @@ mod chatlogs;
 mod config;
 mod cron;
 mod desktop;
+mod dispatch;
 mod error;
 mod files;
 mod git;
@@ -126,7 +127,7 @@ async fn main() -> Result<()> {
     let (taskd_tx, taskd_available) = tokio::sync::watch::channel(false);
     let agent_supervisor_notify = Arc::new(tokio::sync::Notify::new());
     let (dispatch_tx, mut dispatch_rx) =
-        tokio::sync::mpsc::unbounded_channel::<taskman::DispatchRequest>();
+        tokio::sync::mpsc::unbounded_channel::<dispatch::DispatchRequest>();
     tokio::spawn(taskman::subscriber(
         cfg.taskd_sock.clone(),
         bus.clone(),
@@ -192,42 +193,16 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Column automation: agent dispatch and the done-column reap remain
-    // serialized (the reap must not race a spawn for the same ticket, and a
-    // stop is bounded by aciddog-run's SIGTERM grace); scripts spawn
-    // independently so a long compile never stalls subsequent entries.
+    // Column automation: one worker, draining the channel in order. What a
+    // request means — the drain check, the routing, the three arms — is
+    // `dispatch::execute`'s alone (#21); this owns the task and nothing else,
+    // so the serialization the reap depends on is the only property visible
+    // from here.
     {
         let state = state.clone();
         tokio::spawn(async move {
             while let Some(request) = dispatch_rx.recv().await {
-                // A container swap drains ticket pickup first. Park what
-                // arrives in that window rather than starting an agent this
-                // process is about to be replaced out from under — the daemon
-                // emits each entry event once, so dropping it drops it for
-                // good. The next bridge replays them.
-                if state.updates.is_draining() {
-                    selfupdate::defer_dispatch(&state, &request);
-                    continue;
-                }
-                match request {
-                    taskman::DispatchRequest::Agent { task, definition } => {
-                        taskman::auto_dispatch(&state, &task, &definition).await;
-                    }
-                    taskman::DispatchRequest::Script {
-                        task,
-                        script,
-                        column,
-                    } => {
-                        taskman::start_script_dispatch(&state, task, script, column).await;
-                    }
-                    taskman::DispatchRequest::Done {
-                        task,
-                        board,
-                        column,
-                    } => {
-                        taskman::reap_ticket_agents(&state, &task, &board, &column).await;
-                    }
-                }
+                dispatch::execute(&state, request).await;
             }
         });
     }

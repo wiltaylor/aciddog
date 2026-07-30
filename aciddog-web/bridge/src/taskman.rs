@@ -13,7 +13,7 @@ use std::time::Duration;
 use axum::extract::{Query, State};
 use axum::Json;
 use forge_server::EventBus;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -61,32 +61,12 @@ pub async fn call(sock: &Path, method: &str, params: Value) -> Result<Value, Tas
     crate::jsonrpc::Rpc::at(sock).call(method, params).await
 }
 
-/// Column automation extracted from a daemon entry event.
-///
-/// Serializable because a self-update drain parks pending dispatches on disk
-/// and the bridge that boots after the swap replays them — the daemon emits
-/// each entry event once, so anything dropped in that window is dropped for
-/// good (see `selfupdate::defer_dispatch`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DispatchRequest {
-    Agent {
-        task: String,
-        definition: String,
-    },
-    Script {
-        task: String,
-        script: String,
-        column: String,
-    },
-    /// A card moved into a column that may be its board's done column — if it
-    /// is, the instances spawned for that ticket have finished and are reaped.
-    Done {
-        task: String,
-        board: String,
-        column: String,
-    },
-}
+/// What one daemon entry event asks for, and how it is routed, live in
+/// `dispatch` since #21 — this module only feeds the parser and runs the three
+/// arms it picks. The re-export is here because `selfupdate` names the type as
+/// `crate::taskman::DispatchRequest` and that module is out of #21's scope;
+/// fold it away with the next change that may touch `selfupdate/`.
+pub use crate::dispatch::DispatchRequest;
 
 /// Long-lived subscription: connect (forever, with capped backoff — the
 /// daemon may not be installed at all), subscribe, and re-publish every
@@ -128,7 +108,15 @@ pub async fn subscriber(
         bus.publish("task_changed", json!({"kind": "daemon", "available": true}));
         let mut lines = BufReader::new(read_half).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(event) = notification_event(&line) {
+            // Deserialize each line exactly once and hand the same value to
+            // all three consumers (#21): the bus payload, the supervisor nudge
+            // and the dispatch decision each used to run their own
+            // `from_str` over it, and the last two of those turned one
+            // `task.moved` into two channel messages.
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(event) = notification_event(&value) {
                 if event["kind"].as_str().is_some_and(|kind| {
                     // Mail may need a worker spawned; chat lifecycle changes
                     // may need participant instances spawned or reaped.
@@ -136,10 +124,7 @@ pub async fn subscriber(
                 }) {
                     agent_supervisor.notify_one();
                 }
-                if let Some(req) = dispatch_request(&line) {
-                    let _ = dispatch.send(req);
-                }
-                if let Some(req) = done_request(&line) {
+                if let Some(req) = crate::dispatch::from_event(&value) {
                     let _ = dispatch.send(req);
                 }
                 bus.publish("task_changed", event);
@@ -154,12 +139,11 @@ pub async fn subscriber(
     }
 }
 
-/// Map a daemon `event` notification line to the bus payload. The payload is
+/// Map a daemon `event` notification to the bus payload. The payload is
 /// intentionally shrunk to `{kind, seq, board?}` — the UI refetches by kind
 /// (scoped to its active board), so there's no reason to fan whole objects
-/// out to every client.
-fn notification_event(line: &str) -> Option<Value> {
-    let v: Value = serde_json::from_str(line).ok()?;
+/// out to every client. Takes the already-deserialized line (#21).
+fn notification_event(v: &Value) -> Option<Value> {
     if v.get("method").and_then(Value::as_str) != Some("event") {
         return None;
     }
@@ -178,83 +162,6 @@ fn notification_event(line: &str) -> Option<Value> {
         "seq": v.pointer("/params/seq").and_then(Value::as_u64),
         "board": board,
     }))
-}
-
-/// A task actively entering an automation-bound column wants its agent or
-/// script launched. Queued entries carry no binding until they dequeue;
-/// an unblock is a fresh column entry (the daemon stamps the binding only
-/// when the card comes out active and unassigned).
-fn dispatch_request(line: &str) -> Option<DispatchRequest> {
-    let v: Value = serde_json::from_str(line).ok()?;
-    let kind = v.pointer("/params/kind").and_then(Value::as_str)?;
-    if kind != "task.moved"
-        && kind != "task.created"
-        && kind != "task.dequeued"
-        && kind != "task.unblocked"
-    {
-        return None;
-    }
-    let payload = v.pointer("/params/payload")?;
-    if !payload.pointer("/task/assignee")?.is_null() {
-        return None;
-    }
-    if payload
-        .pointer("/task/blocked")
-        .is_some_and(|blocked| !blocked.is_null())
-    {
-        return None;
-    }
-    let task_id = payload.pointer("/task/id").and_then(Value::as_str)?;
-    if let Some(definition) = payload.get("column_agent").and_then(Value::as_str) {
-        return Some(DispatchRequest::Agent {
-            task: task_id.to_string(),
-            definition: definition.to_string(),
-        });
-    }
-    let script = payload.get("column_script").and_then(Value::as_str)?;
-    let column = payload.pointer("/task/column").and_then(Value::as_str)?;
-    Some(DispatchRequest::Script {
-        task: task_id.to_string(),
-        script: script.to_string(),
-        column: column.to_string(),
-    })
-}
-
-/// A card changing column may have just completed. Whether the destination is
-/// the board's *done* column needs the board's column list, which the event
-/// does not carry, so that check happens in the worker (`reap_ticket_agents`);
-/// this only pulls out the coordinates.
-///
-/// A column that binds an agent is skipped: the worker's `Agent` dispatch for
-/// this very move is about to spawn an instance for the ticket, and reaping
-/// would kill it the moment it registered.
-fn done_request(line: &str) -> Option<DispatchRequest> {
-    let v: Value = serde_json::from_str(line).ok()?;
-    if v.pointer("/params/kind").and_then(Value::as_str)? != "task.moved" {
-        return None;
-    }
-    let payload = v.pointer("/params/payload")?;
-    if payload
-        .get("column_agent")
-        .and_then(Value::as_str)
-        .is_some()
-    {
-        return None;
-    }
-    Some(DispatchRequest::Done {
-        task: payload
-            .pointer("/task/id")
-            .and_then(Value::as_str)?
-            .to_string(),
-        board: payload
-            .pointer("/task/board")
-            .and_then(Value::as_str)?
-            .to_string(),
-        column: payload
-            .pointer("/task/column")
-            .and_then(Value::as_str)?
-            .to_string(),
-    })
 }
 
 /// The board's done column is its rightmost by `order` — the daemon's
@@ -1542,130 +1449,18 @@ mod tests {
 
     #[test]
     fn notification_event_maps_kinds() {
-        let ev = notification_event(
+        let line = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let ev = notification_event(&line(
             r#"{"jsonrpc":"2.0","method":"event","params":{"seq":7,"kind":"task.moved","payload":{"task":{"board":"b-1"}}}}"#,
-        )
+        ))
         .unwrap();
         assert_eq!(ev["kind"], "task.moved");
         assert_eq!(ev["seq"], 7);
         assert_eq!(ev["board"], "b-1");
-        assert!(notification_event(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#).is_none());
-        assert!(notification_event("not json").is_none());
-    }
-
-    #[test]
-    fn dispatch_request_fires_only_for_unassigned_entry_into_bound_column() {
-        let line = |kind: &str, agent: &str, script: &str, assignee: &str, blocked: &str| {
-            format!(
-                r#"{{"jsonrpc":"2.0","method":"event","params":{{"seq":1,"kind":"{kind}","payload":{{"task":{{"id":"t-1","board":"b-1","column":"c-1","assignee":{assignee},"blocked":{blocked}}},"column_agent":{agent},"column_script":{script},"workspace":"ws1"}}}}}}"#
-            )
-        };
-        assert_eq!(
-            dispatch_request(&line("task.moved", "\"worker\"", "null", "null", "null")),
-            Some(DispatchRequest::Agent {
-                task: "t-1".into(),
-                definition: "worker".into(),
-            })
-        );
-        assert_eq!(
-            dispatch_request(&line("task.created", "null", "\"lint\"", "null", "null")),
-            Some(DispatchRequest::Script {
-                task: "t-1".into(),
-                script: "lint".into(),
-                column: "c-1".into(),
-            })
-        );
-        // A dequeued card entering a free WIP slot dispatches like a move.
-        assert_eq!(
-            dispatch_request(&line("task.dequeued", "\"worker\"", "null", "null", "null")),
-            Some(DispatchRequest::Agent {
-                task: "t-1".into(),
-                definition: "worker".into(),
-            })
-        );
-        // An unblock into a free slot is a fresh entry and dispatches too;
-        // a queued or assigned re-entry carries no binding.
-        assert_eq!(
-            dispatch_request(&line(
-                "task.unblocked",
-                "\"worker\"",
-                "null",
-                "null",
-                "null"
-            )),
-            Some(DispatchRequest::Agent {
-                task: "t-1".into(),
-                definition: "worker".into(),
-            })
-        );
-        assert_eq!(
-            dispatch_request(&line("task.unblocked", "null", "null", "null", "null")),
-            None
-        );
-        assert_eq!(
-            dispatch_request(&line(
-                "task.unblocked",
-                "\"worker\"",
-                "null",
-                "\"a-1\"",
-                "null"
-            )),
-            None
-        );
-        // No binding, already assigned, or an unrelated kind → no dispatch.
-        assert_eq!(
-            dispatch_request(&line("task.moved", "null", "null", "null", "null")),
-            None
-        );
-        assert_eq!(
-            dispatch_request(&line("task.moved", "\"worker\"", "null", "\"a-1\"", "null")),
-            None
-        );
-        assert_eq!(
-            dispatch_request(&line("task.updated", "\"worker\"", "null", "null", "null")),
-            None
-        );
-        assert_eq!(
-            dispatch_request(&line(
-                "task.moved",
-                "null",
-                "\"lint\"",
-                "null",
-                "{\"reason\":\"stop\"}"
-            )),
-            None
-        );
-    }
-
-    #[test]
-    fn done_request_reports_every_move_except_agent_bound_columns() {
-        let line = |kind: &str, agent: &str| {
-            format!(
-                r#"{{"jsonrpc":"2.0","method":"event","params":{{"seq":1,"kind":"{kind}","payload":{{"task":{{"id":"t-1","board":"b-1","column":"c-9","assignee":null,"blocked":null}},"column_agent":{agent},"column_script":null}}}}}}"#
-            )
-        };
-        // Whether c-9 is actually the done column is the worker's call — the
-        // event carries no column list, so every move is a candidate.
-        assert_eq!(
-            done_request(&line("task.moved", "null")),
-            Some(DispatchRequest::Done {
-                task: "t-1".into(),
-                board: "b-1".into(),
-                column: "c-9".into(),
-            })
-        );
-        // Assigned cards move to done too (the agent that finished the work
-        // usually still owns the card), so unlike dispatch this ignores it.
-        let assigned =
-            line("task.moved", "null").replace("\"assignee\":null", "\"assignee\":\"a-1\"");
-        assert!(done_request(&assigned).is_some());
-        // A column that spawns its own agent for the ticket is left alone —
-        // the same move's Agent dispatch is about to start that instance.
-        assert_eq!(done_request(&line("task.moved", "\"reviewer\"")), None);
-        // Only moves: a create or an unblock is not a completion.
-        assert_eq!(done_request(&line("task.created", "null")), None);
-        assert_eq!(done_request(&line("task.unblocked", "null")), None);
-        assert_eq!(done_request("not json"), None);
+        assert!(notification_event(&line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#)).is_none());
+        // A line that isn't JSON never reaches here — the subscriber drops it
+        // at the single deserialization (#21).
+        assert!(serde_json::from_str::<Value>("not json").is_err());
     }
 
     #[tokio::test]
