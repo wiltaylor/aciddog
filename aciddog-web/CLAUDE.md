@@ -1309,9 +1309,56 @@ closed it.
   `source_directory()` and `[group]` — `ubuntu-latest` ships none at all, and
   Ubuntu 24.04's apt `just` (1.16) would fail for the wrong reason.
 
-The frontend half of the same "a fresh worktree cannot run the gate" family —
-`web-typecheck` and the other pnpm-backed recipes, which need `pnpm install` —
-is **not** fixed by this and is carded separately (t-04934dfc7a06).
+## `node_modules/` is a run-time dependency of every pnpm-backed recipe
+
+The frontend half of the same "a fresh worktree cannot run the gate" family
+(t-04934dfc7a06). `node_modules/` is gitignored install output, so it is absent
+from every fresh checkout and every new `.tree/` worktree — and `web-typecheck`
+was bare `pnpm exec tsc --noEmit` with no prerequisite, so it died as
+`ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL  Command "tsc" not found` (a partially
+installed tree reads as `TS2688: Cannot find type definition file for 'node'`
+instead). Neither message names `pnpm install` or `node_modules`, and
+`web-typecheck` is the first pnpm-backed step of `check`, so the whole gate —
+frontend *and* Rust — was unsatisfiable in a fresh worktree. Under load the
+failure is not even fast: the failing `pnpm exec` was measured at ~11 minutes.
+
+- Every recipe that needs the installed tree depends on the private
+  `web-ensure-deps`: `web-typecheck`, `web-lint`, `web-fmt-check`, `web-fmt`,
+  `web-test`, `build`, `dev`, `preview` and `dev-all`. `web-css-check` and
+  `web-favicon-check` (and both their `-test` recipes) deliberately do **not** —
+  their scripts import only `node:` builtins and shell out to nothing in
+  `node_modules`.
+- **The sentinel never shells into pnpm.** It is two `test` calls on
+  `node_modules/.modules.yaml`, pnpm's own install-state file: reinstall only if
+  it is missing *or older than `pnpm-lock.yaml`*. `pnpm -v` alone was measured at
+  22s on a loaded machine, so the already-installed path must not pay for a pnpm
+  process; the mtime half catches the worktree rebased onto a main that bumped a
+  dependency, which a bare existence check gets silently wrong.
+- **The install is `--frozen-lockfile`**, matching the `web` job in
+  `.github/workflows/ci.yml`, which installs immediately before
+  `pnpm exec tsc` — the local gate was simply missing the step CI has. Frozen is
+  load-bearing twice over: it cannot rewrite `pnpm-lock.yaml` mid-gate, and a
+  lockfile that has genuinely diverged from `package.json` fails naming its own
+  fix. `install` itself stays non-frozen and is *not* wrapped in the preflight.
+- It is cheap enough that auto-installing beats guarding: measured at **741ms**,
+  311/311 packages reused from the warm store, zero downloads. That is the
+  measurement that settled "install or fail fast?" — see the ticket.
+- **When the install cannot succeed** (cold store with no network, outdated
+  lockfile) the preflight fails naming `just aciddog-web::install` and the
+  sibling forge checkout, rather than falling through to `pnpm exec` and
+  reproducing the original confusing error.
+- **It does not detect a partial or corrupted install** — an interrupted or
+  `--filter`ed install leaves `.modules.yaml` present and new while the tree is
+  incomplete, which is the `TS2688` shape. `just aciddog-web::install` is the
+  answer there.
+- A missing `@forge/*` **type surface** is a different failure with a different
+  fix: those deps are pnpm `link:`s (symlinks) into `../../forge/packages/*`, so
+  a reinstall cannot repair them — forge gitignores `dist/`, so the packages
+  have to be rebuilt **in forge**. See "The forge revision pin"; `forge-check`
+  runs first in `check` and catches the rev skew.
+- Tested by `scripts/web-deps.test.sh` (`just aciddog-web web-deps-test`):
+  throwaway fixtures over the **real** justfile with a stub `pnpm` on PATH, so
+  no install runs and a case can assert pnpm was never reached at all.
 
 ## Abandoned tests corrupt the *next* test (`src/vitest-abandonment.test.ts`)
 

@@ -11,9 +11,48 @@ main:
 install:
 	pnpm install
 
+# Install `node_modules/` if it is missing or older than the lockfile, so a
+# pnpm-backed recipe can RUN in a tree that has never installed. `node_modules/`
+# is gitignored install output (.gitignore:1), so it is absent from every fresh
+# checkout and every new `.tree/` worktree — and without it `pnpm exec tsc` dies
+# as `ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL  Command "tsc" not found` (a partial
+# tree reads as `TS2688: Cannot find type definition file for 'node'` instead),
+# neither of which names `pnpm install` or `node_modules`. `check` stops at
+# `web-typecheck`, its first pnpm-backed step, so the whole gate was
+# unsatisfiable there. Same step, same reason, as the `web` job in
+# .github/workflows/ci.yml, which installs immediately before `pnpm exec tsc`.
+#
+# The sentinel is two `test` calls on pnpm's own install-state file and never
+# shells into pnpm — `pnpm -v` alone was measured at 22s on a loaded machine, so
+# the already-installed path must not pay for it. `--frozen-lockfile` matches CI
+# and cannot rewrite pnpm-lock.yaml; a lockfile that has genuinely diverged from
+# package.json fails here naming its own fix rather than being papered over.
+# The mtime half catches a worktree rebased onto a main that bumped a dependency.
+# It does NOT detect a partial or interrupted install (the TS2688 shape) — the
+# state file is present and new, so the answer there is `just aciddog-web::install`.
+[private]
+web-ensure-deps:
+	#!/usr/bin/env bash
+	set -euo pipefail
+	web="{{ source_directory() }}"
+	lock="$web/pnpm-lock.yaml"
+	state="$web/node_modules/.modules.yaml"
+	if [ -f "$state" ] && [ ! "$lock" -nt "$state" ]; then exit 0; fi
+	if [ -f "$state" ]; then
+		why='node_modules/ is older than pnpm-lock.yaml'
+	else
+		why='node_modules/ is missing'
+	fi
+	echo "aciddog-web: $why — running \`pnpm install --frozen-lockfile\`" >&2
+	cd "$web"
+	pnpm install --frozen-lockfile || {
+		echo 'error: `pnpm install --frozen-lockfile` failed, so aciddog-web/node_modules is unusable and no pnpm-backed recipe can run. Run `just aciddog-web::install` (non-frozen: it may update pnpm-lock.yaml), and check the sibling ../../forge checkout exists at the pinned revision — the @forge/* deps are link: deps into it.' >&2
+		exit 1
+	}
+
 # Run the frontend dev server only (http://localhost:5175)
 [group('dev')]
-dev:
+dev: web-ensure-deps
 	pnpm dev
 
 # Create `dist/` if it is missing, so the bridge can be COMPILED in a tree that
@@ -40,7 +79,7 @@ bridge: bridge-ensure-dist
 
 # Run the bridge and frontend together (Ctrl-C stops both)
 [group('dev')]
-dev-all: bridge-ensure-dist
+dev-all: bridge-ensure-dist web-ensure-deps
 	#!/usr/bin/env bash
 	set -euo pipefail
 	cargo build -p aciddog-run --bin aciddog-run -p aciddog-pkg --bin aciddog-pkg
@@ -58,7 +97,7 @@ hash password:
 
 # Type-check and build the frontend for production
 [group('build')]
-build:
+build: web-ensure-deps
 	pnpm build
 
 # Build the bridge in release mode. Deliberately does NOT depend on
@@ -73,7 +112,7 @@ bridge-build:
 
 # Preview the production build
 [group('build')]
-preview:
+preview: web-ensure-deps
 	pnpm preview
 
 # --- check ----------------------------------------------------------------
@@ -89,12 +128,12 @@ forge-check:
 
 # Run the frontend tests (vitest)
 [group('check')]
-web-test:
+web-test: web-ensure-deps
 	pnpm test
 
 # Lint the frontend (eslint)
 [group('check')]
-web-lint:
+web-lint: web-ensure-deps
 	pnpm lint
 
 # Fail if any class the markup emits is defined by no stylesheet index.tsx
@@ -133,17 +172,17 @@ web-favicon-render:
 
 # Check frontend formatting (prettier)
 [group('check')]
-web-fmt-check:
+web-fmt-check: web-ensure-deps
 	pnpm format:check
 
 # Format the frontend in place (prettier)
 [group('check')]
-web-fmt:
+web-fmt: web-ensure-deps
 	pnpm format
 
 # Type-check the frontend without emitting
 [group('check')]
-web-typecheck:
+web-typecheck: web-ensure-deps
 	pnpm exec tsc --noEmit
 
 # Run the bridge tests (cargo test)
@@ -163,6 +202,11 @@ helper-test:
 bridge-dist-test:
 	@"{{ source_directory() }}/scripts/bridge-dist.test.sh"
 
+# Test the node_modules preflight (stub pnpm, no install, no network)
+[group('check')]
+web-deps-test:
+	@"{{ source_directory() }}/scripts/web-deps.test.sh"
+
 # Lint the bridge (clippy, warnings are errors)
 [group('check')]
 bridge-lint: bridge-ensure-dist
@@ -180,7 +224,7 @@ bridge-fmt:
 
 # Run all tests
 [group('check')]
-test: web-css-check-test web-favicon-check-test web-test bridge-dist-test bridge-test helper-test
+test: web-css-check-test web-favicon-check-test web-deps-test web-test bridge-dist-test bridge-test helper-test
 
 # Lint everything
 [group('check')]
@@ -192,7 +236,7 @@ fmt: web-fmt bridge-fmt
 
 # Everything CI runs: types, lint, format, tests (both halves)
 [group('check')]
-check: forge-check web-typecheck web-lint web-css-check web-css-check-test web-favicon-check web-favicon-check-test web-fmt-check web-test bridge-fmt-check bridge-dist-test bridge-lint bridge-test helper-test
+check: forge-check web-typecheck web-lint web-css-check web-css-check-test web-favicon-check web-favicon-check-test web-deps-test web-fmt-check web-test bridge-fmt-check bridge-dist-test bridge-lint bridge-test helper-test
 
 # --- demo container ---------------------------------------------------------
 
