@@ -578,16 +578,94 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
     Ok(())
 }
 
-/// Rewrite only the identity, preserving the agent, repo and package
-/// definitions on disk (the in-memory `Workspace` doesn't carry the agents).
+/// The read-modify-write every mutation in this file is, and **the only one
+/// there is** (#39).
+///
+/// `read(root)` → mutate → `write(&ws)` was copied into each of the fifteen
+/// wrappers below, and two things about the copies were wrong:
+///
+/// 1. **Nothing serialised them.** Not against each other, and not against
+///    [`write_identity`] — and every one of them rewrites the *whole file*
+///    from the snapshot its own `read` took, so two overlapping writers lose
+///    whichever blocks the loser's parse predates. `gitrepo::GitLocks::wcl`
+///    covered three of the eight handlers; a lock three of eight writers hold
+///    is not one. The lock here is per workspace root and is held for the
+///    whole read-modify-write, so there is no way to write this file without
+///    holding it.
+/// 2. **[`write_identity`] absorbed its read failure** instead of refusing —
+///    see there.
+///
+/// The returned [`StoredWorkspace`] is the mutated one, not a re-read. Nothing
+/// depends on that yet; the parse count is the next commit's subject.
+///
+/// `edit`'s own value rides back alongside, for callers that need something
+/// from the *pre*-edit state.
+pub fn mutate<T>(
+    root: &Path,
+    edit: impl FnOnce(&mut StoredWorkspace) -> Result<T>,
+) -> Result<(StoredWorkspace, T)> {
+    let _file = lock_workspace_file(root);
+    let mut ws = read(root)?;
+    let extra = edit(&mut ws)?;
+    write(&ws)?;
+    Ok((ws, extra))
+}
+
+/// One mutex per workspace root, guarding the whole read-modify-write.
+///
+/// Keyed by the root **as the caller spells it**, which is safe because every
+/// caller gets it from `Sessions::workspace_root` — one `String` on the
+/// snapshot, cloned. Canonicalising here would be the more obviously correct
+/// key and is deliberately not done: it is a syscall on the hot path that
+/// fails for a workspace being deleted, and a fallback key would reintroduce
+/// exactly the split this exists to prevent.
+///
+/// Entries are never removed. A workspace root is a slug under
+/// `workspaces_dir`, the count is the number of workspaces the bridge has
+/// touched since boot, and each entry is a `PathBuf` plus a mutex — a leak in
+/// the strict sense, not one that grows with traffic.
+fn lock_workspace_file(root: &Path) -> std::sync::MutexGuard<'static, ()> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, &'static Mutex<()>>>> = OnceLock::new();
+    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap();
+    let file = *locks
+        .entry(root.to_path_buf())
+        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))));
+    drop(locks);
+    // A panic inside `mutate` leaves the file poisoned, and refusing every
+    // later save of that workspace would turn one bad edit into a dead
+    // workspace. The guarded data is `()` — there is no invariant to have
+    // been left broken — so the guard is taken back either way.
+    file.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Rewrite only the identity, preserving the definitions on disk (the
+/// in-memory `Workspace` carries none of them).
+///
+/// **The read failure is refused, not absorbed** (#39). This used to fall back
+/// to `StoredWorkspace::empty` when its read failed and then write *that*, so
+/// a transient failure — an unlucky `ENOMEM`, a file being replaced by a
+/// concurrent save, a `workspace.wcl` momentarily unreadable — silently
+/// rewrote the file with empty agent, repo, package, script, test, cron,
+/// vault and webhook blocks. A rename is not a destructive operation and must
+/// not be able to become one: with `mutate`'s `?` the operator gets
+/// `save workspace: parse …` and a file that still has their definitions in
+/// it.
+///
+/// Going through [`mutate`] closes the other half too. `Sessions::
+/// rename_workspace` already serialises against *itself* on an `identity`
+/// mutex (`bb748f8`), which does nothing about the definition handlers writing
+/// the same file: a save that parsed before the rename's write would rewrite
+/// the old name back over it, and a rename that parsed before a save's write
+/// would drop the block that save added. They now take the same per-root lock.
 pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
-    let mut ws = read(root).unwrap_or_else(|_| {
-        StoredWorkspace::empty(String::new(), String::new(), root.to_path_buf())
-    });
-    ws.id = id.to_string();
-    ws.name = name.to_string();
-    ws.root = root.to_path_buf();
-    write(&ws)
+    mutate(root, |ws| {
+        ws.id = id.to_string();
+        ws.name = name.to_string();
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 /// The vault's upsert — create-only, and deliberately so.
@@ -620,18 +698,19 @@ pub fn add_vault(root: &Path, name: &str) -> Result<()> {
     if !valid_slug(name) {
         bail!("vault name must be a kebab-case slug");
     }
-    let mut ws = read(root)?;
-    if ws.vaults.iter().any(|v| v.name == name) {
-        bail!("vault already exists");
-    }
-    blockkind::upsert_block(
-        &mut ws.vaults,
-        VaultDef {
-            name: name.to_string(),
-        },
-        None,
-    )?;
-    write(&ws)
+    mutate(root, |ws| {
+        if ws.vaults.iter().any(|v| v.name == name) {
+            bail!("vault already exists");
+        }
+        blockkind::upsert_block(
+            &mut ws.vaults,
+            VaultDef {
+                name: name.to_string(),
+            },
+            None,
+        )
+    })
+    .map(|_| ())
 }
 
 /// Delete a vault declaration **and revoke the grants that named it**.
@@ -661,10 +740,12 @@ pub fn add_vault(root: &Path, name: &str) -> Result<()> {
 /// `vault not found`; it reaches an operator as an `ApiError::internal`
 /// string.
 pub fn delete_vault(root: &Path, name: &str) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::delete_block(&mut ws.vaults, name)?;
-    revoke_vault_grants(&mut ws.agents, &format!("workspace/{name}"));
-    write(&ws)
+    mutate(root, |ws| {
+        blockkind::delete_block(&mut ws.vaults, name)?;
+        revoke_vault_grants(&mut ws.agents, &format!("workspace/{name}"));
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 /// Revoke the grants naming a vault that is gone — the cascade on its own,
@@ -675,9 +756,11 @@ pub fn delete_vault(root: &Path, name: &str) -> Result<()> {
 /// That is the sharpest argument for keeping revocation outside the trait:
 /// this call has no block, no kind and no list of its own to operate on.
 pub fn remove_vault_grants(root: &Path, selector: &str) -> Result<()> {
-    let mut ws = read(root)?;
-    revoke_vault_grants(&mut ws.agents, selector);
-    write(&ws)
+    mutate(root, |ws| {
+        revoke_vault_grants(&mut ws.agents, selector);
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 /// Drop every `vault "<selector>" {}` grant from every agent definition.
@@ -704,15 +787,14 @@ fn valid_vault_selector(value: &str) -> bool {
 /// mutator takes the list alone, so it has no way to reach `StoredWorkspace`
 /// — which is what keeps a kind testable against a bare vector.
 pub fn upsert_agent(root: &Path, def: AgentDef, prev_name: Option<&str>) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::upsert_block(&mut ws.agents, def, prev_name)?;
-    write(&ws)
+    mutate(root, |ws| {
+        blockkind::upsert_block(&mut ws.agents, def, prev_name)
+    })
+    .map(|_| ())
 }
 
 pub fn delete_agent(root: &Path, name: &str) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::delete_block(&mut ws.agents, name)?;
-    write(&ws)
+    mutate(root, |ws| blockkind::delete_block(&mut ws.agents, name)).map(|_| ())
 }
 
 /// Insert or replace a script definition, renaming the entry called
@@ -723,39 +805,36 @@ pub fn delete_agent(root: &Path, name: &str) -> Result<()> {
 /// `ByPrevName` arm was written by copying this — so the wording of both
 /// refusals is unchanged and no caller can tell the difference.
 pub fn upsert_script(root: &Path, def: ScriptDef, prev_name: Option<&str>) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::upsert_block(&mut ws.scripts, def, prev_name)?;
-    write(&ws)
+    mutate(root, |ws| {
+        blockkind::upsert_block(&mut ws.scripts, def, prev_name)
+    })
+    .map(|_| ())
 }
 
 pub fn delete_script(root: &Path, name: &str) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::delete_block(&mut ws.scripts, name)?;
-    write(&ws)
+    mutate(root, |ws| blockkind::delete_block(&mut ws.scripts, name)).map(|_| ())
 }
 
 pub fn upsert_test(root: &Path, def: TestDef, prev_name: Option<&str>) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::upsert_block(&mut ws.tests, def, prev_name)?;
-    write(&ws)
+    mutate(root, |ws| {
+        blockkind::upsert_block(&mut ws.tests, def, prev_name)
+    })
+    .map(|_| ())
 }
 
 pub fn delete_test(root: &Path, name: &str) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::delete_block(&mut ws.tests, name)?;
-    write(&ws)
+    mutate(root, |ws| blockkind::delete_block(&mut ws.tests, name)).map(|_| ())
 }
 
 pub fn upsert_cron(root: &Path, def: CronDef, prev_name: Option<&str>) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::upsert_block(&mut ws.crons, def, prev_name)?;
-    write(&ws)
+    mutate(root, |ws| {
+        blockkind::upsert_block(&mut ws.crons, def, prev_name)
+    })
+    .map(|_| ())
 }
 
 pub fn delete_cron(root: &Path, name: &str) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::delete_block(&mut ws.crons, name)?;
-    write(&ws)
+    mutate(root, |ws| blockkind::delete_block(&mut ws.crons, name)).map(|_| ())
 }
 
 /// Insert or replace a repo definition (keyed by name).
@@ -789,15 +868,11 @@ pub fn delete_cron(root: &Path, name: &str) -> Result<()> {
 /// `Host aciddog-<ws>-<repo>` aliases follow too. Nothing keyed on the old
 /// name survives anywhere in the credential path.
 pub fn upsert_repo(root: &Path, def: RepoDef) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::upsert_block(&mut ws.repos, def, None)?;
-    write(&ws)
+    mutate(root, |ws| blockkind::upsert_block(&mut ws.repos, def, None)).map(|_| ())
 }
 
 pub fn delete_repo(root: &Path, name: &str) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::delete_block(&mut ws.repos, name)?;
-    write(&ws)
+    mutate(root, |ws| blockkind::delete_block(&mut ws.repos, name)).map(|_| ())
 }
 
 /// `into` must name a declared workspace repo.
@@ -825,10 +900,11 @@ fn validate_package_into(ws: &StoredWorkspace, decl: &PackageDecl) -> Result<()>
 
 /// Insert or replace a package declaration (keyed by name).
 pub fn upsert_package(root: &Path, decl: PackageDecl) -> Result<()> {
-    let mut ws = read(root)?;
-    validate_package_into(&ws, &decl)?;
-    blockkind::upsert_block(&mut ws.packages, decl, None)?;
-    write(&ws)
+    mutate(root, |ws| {
+        validate_package_into(ws, &decl)?;
+        blockkind::upsert_block(&mut ws.packages, decl, None)
+    })
+    .map(|_| ())
 }
 
 /// Rename a package declaration: replace the entry called `prev_name`.
@@ -854,16 +930,15 @@ pub fn upsert_package(root: &Path, decl: PackageDecl) -> Result<()> {
 /// it is the only thing that will notice if that never happens.
 #[allow(dead_code)]
 pub fn rename_package(root: &Path, prev_name: &str, decl: PackageDecl) -> Result<()> {
-    let mut ws = read(root)?;
-    validate_package_into(&ws, &decl)?;
-    blockkind::upsert_block(&mut ws.packages, decl, Some(prev_name))?;
-    write(&ws)
+    mutate(root, |ws| {
+        validate_package_into(ws, &decl)?;
+        blockkind::upsert_block(&mut ws.packages, decl, Some(prev_name))
+    })
+    .map(|_| ())
 }
 
 pub fn delete_package(root: &Path, name: &str) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::delete_block(&mut ws.packages, name)?;
-    write(&ws)
+    mutate(root, |ws| blockkind::delete_block(&mut ws.packages, name)).map(|_| ())
 }
 
 /// Insert or replace a webhook definition, renaming the entry called
@@ -888,17 +963,16 @@ pub fn delete_package(root: &Path, name: &str) -> Result<()> {
 /// the `allow` here is a different claim from the one #36 deleted.
 #[allow(dead_code)]
 pub fn upsert_webhook(root: &Path, def: WebhookDef, prev_name: Option<&str>) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::upsert_block(&mut ws.webhooks, def, prev_name)?;
-    write(&ws)
+    mutate(root, |ws| {
+        blockkind::upsert_block(&mut ws.webhooks, def, prev_name)
+    })
+    .map(|_| ())
 }
 
 /// Remove a webhook definition. See [`upsert_webhook`] — no route yet.
 #[allow(dead_code)]
 pub fn delete_webhook(root: &Path, name: &str) -> Result<()> {
-    let mut ws = read(root)?;
-    blockkind::delete_block(&mut ws.webhooks, name)?;
-    write(&ws)
+    mutate(root, |ws| blockkind::delete_block(&mut ws.webhooks, name)).map(|_| ())
 }
 
 /// A WCL double-quoted string literal (escapes: `\\ \" \n \t \r`).
@@ -2236,6 +2310,139 @@ pub(crate) mod blockkind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A workspace with one block of every kind that has one, so a test about
+    /// *cost* or *loss* has something to lose.
+    fn stocked(temp: &tempfile::TempDir) -> StoredWorkspace {
+        let ws = create(temp.path(), "Stocked").unwrap();
+        upsert_repo(
+            &ws.root,
+            RepoDef {
+                name: "core".into(),
+                url: "https://example.com/core.git".into(),
+                credential: None,
+            },
+        )
+        .unwrap();
+        upsert_agent(
+            &ws.root,
+            AgentDef {
+                name: "keeper".into(),
+                harness: "claude".into(),
+                model: None,
+                prompt: None,
+                system_prompt: None,
+                system_prompt_mode: None,
+                subscription: None,
+                vaults: Vec::new(),
+                disabled_tools: Vec::new(),
+                remotes: Vec::new(),
+                api: None,
+                pinned: false,
+                task_worktree: true,
+                mailbox: true,
+                leader: false,
+            },
+            None,
+        )
+        .unwrap();
+        upsert_package(
+            &ws.root,
+            PackageDecl {
+                name: "rust-dev".into(),
+                repo: None,
+                version: None,
+                into: None,
+                worktrees: true,
+                git_exclude: true,
+            },
+        )
+        .unwrap();
+        read(&ws.root).unwrap()
+    }
+
+    fn a_cron(name: &str) -> CronDef {
+        CronDef {
+            name: name.into(),
+            schedule: Some("0 9 * * 1-5".into()),
+            every: None,
+            script: Some("report".into()),
+            mail: None,
+            ticket: None,
+            enabled: true,
+        }
+    }
+
+    /// **An identity rewrite whose read fails refuses** (#39).
+    ///
+    /// `write_identity` used to fall back to `StoredWorkspace::empty` and then
+    /// write *that*, so one unlucky read turned a rename into the deletion of
+    /// every agent, repo, package, script, test, cron, vault and webhook block
+    /// in the file — silently, with the rename reported as a success.
+    #[test]
+    fn an_identity_rewrite_whose_read_fails_keeps_every_block() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = stocked(&temp);
+        let config = ws.root.join("workspace.wcl");
+        let before = std::fs::read_to_string(&config).unwrap();
+
+        // Unparseable rather than unreadable: a chmod is a no-op for root,
+        // which is who the container's tests run as.
+        std::fs::write(&config, "workspace {{{ not wcl").unwrap();
+        let refused = write_identity(&ws.root, &ws.id, "Renamed");
+        assert!(refused.is_err(), "a failed read must refuse the write");
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "workspace {{{ not wcl",
+            "the refused write must not have touched the file"
+        );
+
+        // And with the file back, the rename lands and keeps the blocks.
+        std::fs::write(&config, &before).unwrap();
+        write_identity(&ws.root, &ws.id, "Renamed").unwrap();
+        let after = read(&ws.root).unwrap();
+        assert_eq!(after.name, "Renamed");
+        assert_eq!(after.agents.len(), 1);
+        assert_eq!(after.repos.len(), 1);
+        assert_eq!(after.packages.len(), 1);
+    }
+
+    /// **Identity rewrites and definition saves cannot interleave** (#39).
+    ///
+    /// Every writer regenerates the whole file from the snapshot its own
+    /// `read` took, so two overlapping ones lose whichever blocks the loser's
+    /// parse predates — and `Sessions::rename_workspace`'s `identity` mutex
+    /// (`bb748f8`) only ever serialised renames against *other renames*.
+    ///
+    /// Runs the two against each other for real. Without the lock in `mutate`
+    /// this loses cron blocks; with it, every save either wrote or refused,
+    /// and the last name written is the one on disk.
+    #[test]
+    fn identity_rewrites_and_definition_saves_do_not_lose_blocks() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = stocked(&temp);
+        let saves = std::thread::scope(|scope| {
+            let renamer = scope.spawn(|| {
+                for round in 0..40 {
+                    write_identity(&ws.root, &ws.id, &format!("Round {round}")).unwrap();
+                }
+            });
+            let saver = scope.spawn(|| {
+                for round in 0..40 {
+                    upsert_cron(&ws.root, a_cron(&format!("job-{round}")), None).unwrap();
+                }
+                40
+            });
+            renamer.join().unwrap();
+            saver.join().unwrap()
+        });
+        let after = read(&ws.root).unwrap();
+        assert_eq!(after.crons.len(), saves, "a rename dropped a cron block");
+        assert_eq!(after.agents.len(), 1);
+        assert_eq!(after.repos.len(), 1);
+        assert_eq!(after.packages.len(), 1);
+        assert_eq!(after.name, "Round 39");
+    }
 
     #[test]
     fn creates_discovers_and_renames_workspaces() {
