@@ -31,16 +31,21 @@
 //!    already documents for a test definition's own `env` pairs.
 //! 2. [`Child::finish`] seals it, and that is where the git-config guard goes
 //!    on. A caller cannot get the built command out any other way, so it
-//!    cannot forget the guard or run it too early.
+//!    cannot forget the guard or run it too early — and since #40 what comes
+//!    back is a `gitcred::Sealed`, which has no `env` left to call at all, so
+//!    "guard last" is a compile error to break rather than a rule to remember.
 //!
 //! [`ChildCommand`] is a trait and not a concrete `tokio::process::Command`
 //! because the PTY spawn builds a `portable_pty::CommandBuilder` instead, has
-//! no async, and needs `gitcred::guard_pty_env` rather than
-//! `guard_command_env` — a different type and a different guard call for the
+//! no async, and answers "what environment will the child read?" in a
+//! completely different way — a different type and a different reading of the
 //! same eight concerns. Implementing the trait for it is all that spawn needs
 //! from this module. That is no longer hypothetical: #25 moved the terminal
 //! and agent pane spawn (`sessions::pty`) onto it, which is the sixth site and
-//! the one the trait was shaped for.
+//! the one the trait was shaped for. Since #40 the environment half of that
+//! trait is `gitcred::GuardEnv`, taken here as a supertrait, so the two
+//! builders describe their environment **once** for both this module and the
+//! guard rather than once each.
 //!
 //! Sealing hands the PTY spawn a builder it runs itself; for everything the
 //! bridge waits on there are **two** run methods on
@@ -78,9 +83,10 @@
 //! git-config guard (that is `aciddog_common::gitconfig`, and changing it is
 //! its own work).
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use aciddog_common::gitconfig;
 
 use crate::error::ApiError;
 use crate::routes::AppState;
@@ -131,55 +137,40 @@ impl<'a> Purpose<'a> {
     }
 }
 
-/// A child-process builder this module can put a workspace environment onto.
+/// A child-process builder this module can put a workspace environment onto:
+/// [`GuardEnv`](crate::gitcred::GuardEnv) — an environment that can be read and
+/// written — plus somewhere to run.
 ///
-/// The three methods are the whole surface because they are all the two
-/// concrete builders share: `tokio::process::Command` for anything the bridge
-/// waits on, and `portable_pty::CommandBuilder` for a spawn that hands the
-/// child a terminal. Note that `guard_git_config` is on the trait rather than
-/// done generically through `set_env`: the guard has to read the *effective*
-/// child environment, and the two builders answer that question in completely
-/// different ways (an overlay on `std::env::vars` versus
-/// `iter_full_env_as_str`).
-pub(crate) trait ChildCommand {
+/// The two are one trait rather than two bounds because a builder that cannot
+/// do both is of no use here, and the split is where the two halves come from:
+/// the environment half is the guard's vocabulary and belongs to `gitcred`,
+/// which owns the `GIT_CONFIG_*` rule for both of the bridge's builders, while
+/// the working directory is this module's own concern and nothing the guard
+/// has an opinion about.
+///
+/// It was three methods of its own before #40, and the third of them —
+/// `guard_git_config` — was `GuardEnv` in miniature: the same "the two builders
+/// answer *what will the child read* in completely different ways" observation,
+/// solved twice. Taking `GuardEnv` as a supertrait is that reconciliation;
+/// [`Child::finish`] then seals through `gitcred::seal`, which is generic over
+/// it, and this trait is left with the one method the guard genuinely does not
+/// care about.
+pub(crate) trait ChildCommand: crate::gitcred::GuardEnv {
     fn set_cwd(&mut self, dir: &Path);
-    fn set_env(&mut self, key: &str, value: &OsStr);
-    /// Repair the effective `GIT_CONFIG_*` set if it is one git would refuse.
-    /// `child` names the target in the log; `applied` is the pair vector this
-    /// spawn injected, for the debug line only.
-    fn guard_git_config(&mut self, child: &str, applied: &[(String, String)]);
 }
 
 impl ChildCommand for tokio::process::Command {
     fn set_cwd(&mut self, dir: &Path) {
         self.current_dir(dir);
     }
-
-    fn set_env(&mut self, key: &str, value: &OsStr) {
-        self.env(key, value);
-    }
-
-    fn guard_git_config(&mut self, child: &str, applied: &[(String, String)]) {
-        crate::gitcred::guard_command_env(self, child, applied);
-    }
 }
 
-/// The PTY form (#25). A pane's child is not waited on, gets a terminal
-/// rather than pipes, and reads its effective environment straight off the
-/// builder — `CommandBuilder` seeds itself from `environ` and `as_command`
-/// re-applies the lot, so `iter_full_env_as_str` **is** what the child will
-/// see and the guard needs no overlay.
+/// The PTY form (#25). A pane's child is not waited on and gets a terminal
+/// rather than pipes; its half of the guard's vocabulary lives with the other
+/// builder's, in `gitcred`.
 impl ChildCommand for portable_pty::CommandBuilder {
     fn set_cwd(&mut self, dir: &Path) {
         self.cwd(dir);
-    }
-
-    fn set_env(&mut self, key: &str, value: &OsStr) {
-        self.env(key, value);
-    }
-
-    fn guard_git_config(&mut self, child: &str, applied: &[(String, String)]) {
-        crate::gitcred::guard_pty_env(self, child, applied);
     }
 }
 
@@ -287,22 +278,33 @@ impl WorkspaceEnv {
         purpose: Purpose<'_>,
     ) -> Result<Child<C>, String> {
         let cwd = confine(&self.root, cwd)?;
+        let label = purpose.describe(&self.id);
         command.set_cwd(&cwd);
         // Registers the child with the task daemon as belonging to this
         // workspace; every site sets it and every site sets it to this.
-        command.set_env("ACIDDOG_TASK_WORKSPACE", OsStr::new(&self.id));
+        command.set_env("ACIDDOG_TASK_WORKSPACE", &self.id);
         // GUI apps the child launches (headed browsers, xterm, …) must land on
         // the workspace's isolated X display. None outside the container.
         if let Some(n) = self.display {
-            command.set_env("DISPLAY", OsStr::new(&format!(":{n}")));
+            command.set_env("DISPLAY", &format!(":{n}"));
         }
-        command.set_env("PATH", OsStr::new(&self.path));
+        command.set_env("PATH", &self.path);
         for (key, value) in &self.git_env {
-            command.set_env(key, OsStr::new(value));
+            command.set_env(key, value);
         }
+        // One debug line naming the set this spawn injects, plus a warning when
+        // it lands on a longer inherited one, whose entries then stop being read
+        // — a recurrence with no log line correlating a child to its set is why
+        // t-51e53d5a3f64 went so long without a root cause.
+        //
+        // Here, where the pairs are applied, rather than threaded on to the
+        // guard as a second argument. The guard's subject is the *effective*
+        // set and never the applied vector, so carrying that vector as far as
+        // the seal was a log-only parameter in every signature between the two
+        // (#40).
+        gitconfig::log_injection(&label, &self.git_env);
         Ok(Child {
-            label: purpose.describe(&self.id),
-            git_env: self.git_env.clone(),
+            label,
             cwd,
             command,
         })
@@ -315,9 +317,6 @@ impl WorkspaceEnv {
 pub(crate) struct Child<C: ChildCommand> {
     /// The rendered [`Purpose`], for the guard's log lines.
     label: String,
-    /// Kept so the guard can report what this spawn injected, distinctly from
-    /// what it inherited — which is the distinction the whole guard exists for.
-    git_env: Vec<(String, String)>,
     cwd: PathBuf,
     command: C,
 }
@@ -347,9 +346,13 @@ impl<C: ChildCommand> Child<C> {
     /// built no set of its own is just as exposed as one that did. Callers may
     /// also set `GIT_CONFIG_*` themselves — a test definition's `env` block
     /// can — which is the other reason this cannot happen any earlier.
-    pub(crate) fn finish(mut self) -> C {
-        self.command.guard_git_config(&self.label, &self.git_env);
-        self.command
+    ///
+    /// Since #40 that ordering is the type's to enforce rather than this
+    /// comment's: what comes back is a [`Sealed`](crate::gitcred::Sealed)
+    /// command with no `env` left to call, readable through `Deref` and
+    /// spawnable exactly once.
+    pub(crate) fn finish(self) -> crate::gitcred::Sealed<C> {
+        crate::gitcred::seal(self.command, &self.label)
     }
 }
 
@@ -376,12 +379,17 @@ impl Child<tokio::process::Command> {
     /// keeps this call waiting until the deadline — as it always did — and now
     /// the deadline takes the daemon with it.
     pub(crate) async fn output(self, timeout: Duration) -> Result<std::process::Output, RunError> {
-        let mut command = self.finish();
-        command
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let (mut child, mut group) = spawn_group(&mut command)?;
+        // Inside the seal's spawn closure, which is where a guarded command is
+        // allowed to be a builder again — and the last of it, since it dies
+        // with the closure. Stdio is not environment, so nothing here can undo
+        // the guard.
+        let (mut child, mut group) = self.finish().spawn_with(|mut command| {
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            spawn_group(&mut command)
+        })?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         // All three concurrently: waiting on the child before draining the
@@ -425,7 +433,9 @@ impl Child<tokio::process::Command> {
         cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
         on_output: impl FnMut(&str),
     ) -> ExecEnd {
-        run_process(self.finish(), timeout, cancel_rx, on_output).await
+        self.finish()
+            .spawn_with(|command| run_process(command, timeout, cancel_rx, on_output))
+            .await
     }
 }
 
@@ -540,6 +550,14 @@ pub(crate) enum ExecEnd {
 /// it takes a `Command`: [`Child::stream`] is the workspace-shaped entry, this
 /// is the bare one, and `testrunner::run_host_process` is the name the
 /// self-update path already calls it by.
+///
+/// It takes a builder rather than a sealed command because **both** of its
+/// callers hand it one out of a `spawn_with` closure — [`Child::stream`] from
+/// [`Child::finish`], `selfupdate::binaries` from `selfupdate::shell` — so it
+/// is a spawn site in the seal's sense, not a place a guard could be skipped.
+/// Naming the sealed type here instead would be better still, and is #41's:
+/// it changes `testrunner::run_host_process`' signature, which is the one hop
+/// between this function and the self-update path.
 pub(crate) async fn run_process(
     mut command: tokio::process::Command,
     timeout: Duration,

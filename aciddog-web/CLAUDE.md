@@ -587,11 +587,27 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   the vector the builder returned: that vector is provably atomic, and it was
   an *inherited fragment* that cost one session every git command
   (t-51e53d5a3f64). Every spawner therefore guards last, after the pairs are
-  on the command — `sessions::pty` and aciddog-run's `runner::pty` via
-  `gitcred::guard_pty_env` (`CommandBuilder::iter_full_env_as_str` **is** the
-  effective env), the four script paths and `spawn_agent_definition` via
-  `gitcred::guard_command_env` (`Command::get_envs` overlaid on
-  `std::env::vars`).
+  on the command — and since #40 "last" is the **type's** job, not a comment's:
+  the guard *consumes* the builder and hands back an
+  `aciddog_common::gitconfig::Sealed`, which has no `env` left to call, so a
+  pair applied after the guard is a compile error. The bridge's binding of that
+  rule to its own two builders is `gitcred::seal` over `gitcred::GuardEnv` —
+  a **local** trait, because both `gitconfig::CommandEnv` and the two builders
+  are foreign here and the orphan rule forbids the direct impl (aciddog-run met
+  the same wall in #38 and answered it with a newtype; with two builders a
+  local trait plus one generic adapter is cheaper, and it leaves every caller
+  naming the builder it actually holds). `portable_pty::CommandBuilder`'s
+  `iter_full_env_as_str` **is** the effective env; a tokio `Command` carries
+  only deltas, so `Command::get_envs` is overlaid on `std::env::vars`
+  (`gitcred::effective_git_config`). `workspace_spawn::ChildCommand` takes
+  `GuardEnv` as a supertrait and adds only a working directory, so the six
+  workspace children describe their environment once for the module and the
+  guard both. `gitcred::guard_pty_env`/`guard_command_env` are the un-sealed
+  predecessors: unused, kept under `#[allow(dead_code)]` only until #41 deletes
+  them. Naming the pairs a site injected is now the *injection*'s business —
+  `gitconfig::log_injection` is called where the pairs go on
+  (`WorkspaceEnv::child`, `pkg::run_bin_env`) rather than dragged to the guard
+  as a log-only argument.
   **And so does every place the bridge runs git itself**, which is the half
   that inheritance hits hardest — and there are now **three** of them, not
   six. `bridge/src/git.rs` is the runner every bridge-run git goes through:

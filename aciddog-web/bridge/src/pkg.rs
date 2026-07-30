@@ -456,14 +456,6 @@ pub(crate) async fn run_bin_env(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    // Every pkg/subman/pkgdraft/playwright child funnels through here, and
-    // the CLIs run git themselves — so this is the one place that has to hold
-    // for all of them: a GIT_CONFIG_COUNT naming a pair that is not there
-    // (from an inherited set, or from a credential's own) makes git refuse
-    // every command the CLI would run (t-51e53d5a3f64).
     // The child's own name, which is also what every failure downstream is
     // reported as: this is the only place that knows it.
     let name = bin
@@ -481,8 +473,25 @@ pub(crate) async fn run_bin_env(
         .copied()
         .unwrap_or_default();
     let label = format!("{name} {subcommand}");
-    crate::gitcred::guard_command_env(&mut cmd, label.trim(), extra_env);
-    let run = async {
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    // Here, where the pairs go on, rather than as an argument to the guard: a
+    // promote's `pkgcred::git_env` really does inject a `GIT_CONFIG_*` set, and
+    // the debug line naming it — plus the warning when it lands on a longer
+    // inherited one — belongs to the injection. The guard decides over the
+    // effective set and never over this vector (#40).
+    aciddog_common::gitconfig::log_injection(label.trim(), extra_env);
+    // Every pkg/subman/pkgdraft/playwright child funnels through here, and
+    // the CLIs run git themselves — so this is the one place that has to hold
+    // for all of them: a GIT_CONFIG_COUNT naming a pair that is not there
+    // (from an inherited set, or from a credential's own) makes git refuse
+    // every command the CLI would run (t-51e53d5a3f64).
+    let sealed = crate::gitcred::seal(cmd, label.trim());
+    // The builder comes back only inside the spawn closure, which is also
+    // where the piped stdin has to be written — the child is not reachable any
+    // other way, and nothing in here can put another `env` pair on.
+    let run = sealed.spawn_with(|mut cmd| async move {
         let mut child = cmd.spawn()?;
         if let Some(data) = stdin_data {
             use tokio::io::AsyncWriteExt;
@@ -492,7 +501,7 @@ pub(crate) async fn run_bin_env(
             }
         }
         child.wait_with_output().await
-    };
+    });
     match tokio::time::timeout(timeout, run).await {
         // A spawn or wait that errored: the child never produced a status, so
         // there is none to report — but there is still a binary that was

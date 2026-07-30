@@ -2677,8 +2677,10 @@ mod tests {
             .env("GIT_AUTHOR_EMAIL", "t@t")
             .env("GIT_COMMITTER_NAME", "t")
             .env("GIT_COMMITTER_EMAIL", "t@t");
-        crate::gitcred::guard_command_env(&mut cmd, "fixture git", &[]);
-        cmd.output().await.unwrap()
+        crate::gitcred::seal(cmd, "fixture git")
+            .spawn_with(|mut cmd| async move { cmd.output().await })
+            .await
+            .unwrap()
     }
 
     async fn sh_git(dir: &Path, args: &[&str]) {

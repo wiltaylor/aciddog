@@ -227,7 +227,10 @@ impl PtySession {
         }
         // Sealing is what applies the git-config guard, over the effective
         // child env and last of all — there is no other way to get the command
-        // out, so this spawn cannot run past the repair.
+        // out, so this spawn cannot run past the repair. Since #40 the sealed
+        // command hands the builder back only *inside* the spawn closure, where
+        // it dies with the call: a pane cannot be given another `env` pair
+        // after the guard has decided over its set.
         let cmd = child.finish();
 
         let pair = native_pty_system().openpty(PtySize {
@@ -236,7 +239,7 @@ impl PtySession {
             pixel_width: 0,
             pixel_height: 0,
         })?;
-        let mut child = pair.slave.spawn_command(cmd)?;
+        let mut child = cmd.spawn_with(|cmd| pair.slave.spawn_command(cmd))?;
         drop(pair.slave); // the parent must not hold the slave side
 
         let child_pid = child.process_id();

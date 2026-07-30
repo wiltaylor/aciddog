@@ -471,6 +471,143 @@ pub fn effective_git_config(
     effective
 }
 
+/* ------------------------- the bridge's sealed command -------------------- */
+
+/// A command builder the git-config guard can read and rewrite — the bridge's
+/// own name for [`gitconfig::CommandEnv`], and a **local** trait, which is the
+/// whole reason it exists.
+///
+/// `CommandEnv` is foreign (aciddog-common) and so are both builders that have
+/// to satisfy it here (`tokio::process::Command`, `portable_pty::CommandBuilder`),
+/// so the orphan rule forbids implementing the one for the other directly. The
+/// same constraint hit aciddog-run in #38, which answered it with a newtype per
+/// builder. Two builders is where that answer stops paying: a local trait plus
+/// **one** generic adapter (`Adapt`, below) covers both, and — unlike a newtype
+/// — it leaves every caller naming the builder it actually holds, so
+/// `workspace_spawn::Child<tokio::process::Command>` stays the type five
+/// modules already spell.
+///
+/// It is the same three operations `CommandEnv` asks for, in the same order and
+/// with the same contracts; `workspace_spawn::ChildCommand` takes it as a
+/// supertrait and adds only a working directory (#40).
+pub trait GuardEnv {
+    /// Every protocol variable the child would **actually read** — see
+    /// [`gitconfig::CommandEnv::effective_git_config`]. The two builders answer
+    /// this in completely different ways, which is why it is a trait method and
+    /// not something the guard derives from `set_env` calls.
+    fn effective_git_config(&self) -> std::collections::BTreeMap<String, String>;
+    /// `env(key, value)` in the builder's own vocabulary.
+    fn set_env(&mut self, key: &str, value: &str);
+    /// `env_remove(key)` in the builder's own vocabulary.
+    fn remove_env(&mut self, key: &str);
+}
+
+impl GuardEnv for tokio::process::Command {
+    fn effective_git_config(&self) -> std::collections::BTreeMap<String, String> {
+        effective_git_config(self)
+    }
+
+    fn set_env(&mut self, key: &str, value: &str) {
+        self.env(key, value);
+    }
+
+    fn remove_env(&mut self, key: &str) {
+        self.env_remove(key);
+    }
+}
+
+/// The PTY builder. `CommandBuilder` seeds itself from `environ` and
+/// `as_command` clears and re-applies the lot, so `iter_full_env_as_str` *is*
+/// the effective child env and no overlay onto `std::env::vars` is needed —
+/// unlike a tokio `Command`, which carries only its deltas.
+impl GuardEnv for portable_pty::CommandBuilder {
+    fn effective_git_config(&self) -> std::collections::BTreeMap<String, String> {
+        gitconfig::protocol_vars(self.iter_full_env_as_str())
+    }
+
+    fn set_env(&mut self, key: &str, value: &str) {
+        self.env(key, value);
+    }
+
+    fn remove_env(&mut self, key: &str) {
+        self.env_remove(key);
+    }
+}
+
+/// The orphan-rule bridge, and the entire cost of it: a local type the foreign
+/// [`gitconfig::CommandEnv`] *can* be implemented for, generic over the local
+/// [`GuardEnv`] so that one impl serves every builder the bridge spawns.
+///
+/// Private, and never handed out: it exists between [`seal`] and
+/// [`Sealed::spawn_with`] and nowhere else.
+struct Adapt<C>(C);
+
+impl<C: GuardEnv> gitconfig::CommandEnv for Adapt<C> {
+    fn effective_git_config(&self) -> std::collections::BTreeMap<String, String> {
+        self.0.effective_git_config()
+    }
+
+    fn set_env(&mut self, key: &str, value: &str) {
+        self.0.set_env(key, value);
+    }
+
+    fn remove_env(&mut self, key: &str) {
+        self.0.remove_env(key);
+    }
+}
+
+/// A guarded command, which is therefore a command nothing further can be
+/// applied to: no `env`, no `&mut`, and the only way back to a builder is
+/// [`Sealed::spawn_with`] at the spawn call.
+///
+/// A wrapper over `gitconfig::Sealed<Adapt<C>>` rather than that type itself
+/// for two reasons, both about the bridge rather than the rule. The adapter is
+/// an orphan-rule artefact and no caller should have to name it. And every
+/// existing reader of a built command — `as_std()`, the suites' `env_of`,
+/// [`effective_git_config`] — asks for a `&C`, which is exactly what the seal
+/// permits, so [`Deref`](std::ops::Deref) hands one out. There is deliberately
+/// **no** `DerefMut`: read-only access is the seal's whole guarantee, and the
+/// `&mut` an `env` call needs is the thing that must not exist.
+#[must_use = "a sealed command that is never spawned is a child that never ran"]
+pub struct Sealed<C: GuardEnv>(gitconfig::Sealed<Adapt<C>>);
+
+impl<C: GuardEnv> Sealed<C> {
+    /// Hand the guarded builder to the spawn call. Consuming, and the only way
+    /// back to a bare builder — the closure is written at the spawn site and
+    /// the command dies with it, so nothing guarded-but-still-mutable is left
+    /// lying around for a later `env` call to find.
+    pub fn spawn_with<R>(self, spawn: impl FnOnce(C) -> R) -> R {
+        self.0.spawn_with(|adapted| spawn(adapted.0))
+    }
+}
+
+impl<C: GuardEnv> std::ops::Deref for Sealed<C> {
+    type Target = C;
+
+    fn deref(&self) -> &C {
+        &self.0.command().0
+    }
+}
+
+/// Guard `cmd`'s effective `GIT_CONFIG_*` set and seal it: the last hop before
+/// a spawn, and the bridge's binding of `aciddog_common::gitconfig`'s rule to
+/// its own two builders.
+///
+/// Call it after every `env` pair is on the builder — including a definition's
+/// own `env`, which can set these variables too. That ordering is no longer a
+/// comment: the guard *consumes* the command, so a pair applied afterwards is a
+/// compile error (#20, #40).
+///
+/// `child` names the target in the log lines (`"cron job (workspace ws-1)"`).
+/// There is no `applied` parameter: naming the pairs a site injected is the
+/// *injection*'s business, so the sites that inject a set call
+/// `gitconfig::log_injection` where they apply it, and the guard — whose
+/// subject is the effective set and never the applied vector — no longer drags
+/// a log-only argument through every signature between the two (#40).
+pub fn seal<C: GuardEnv>(cmd: C, child: &str) -> Sealed<C> {
+    Sealed(gitconfig::seal(Adapt(cmd), child, &[]))
+}
+
 /// Last hop before a script/agent child spawns: log what is being injected and
 /// repair the effective `GIT_CONFIG_*` set if it is one git would refuse. Call
 /// it *after* every `env` pair is on the command — including a definition's own
@@ -478,6 +615,12 @@ pub fn effective_git_config(
 ///
 /// `child` names the target in the log line (`"cron job (workspace ws-1)"`).
 /// `applied` is the pair vector this site injected, for the debug line only.
+///
+/// **Superseded by [`seal`] and unused since #40**, which moved every bridge
+/// spawner onto the sealed command; kept only because deleting the un-sealed
+/// entry points is #41, the contract half of the expand-contract, and a
+/// migration that also deleted them would be both halves at once.
+#[allow(dead_code)]
 pub fn guard_command_env(
     cmd: &mut tokio::process::Command,
     child: &str,
@@ -503,6 +646,10 @@ pub fn guard_command_env(
 /// aciddog-run's harness spawner carries its own copy of these few lines: it is
 /// on a different `portable-pty` major, so the `CommandBuilder` is a different
 /// type. The rule they share lives in `aciddog_common::gitconfig`.
+///
+/// **Superseded by [`seal`] and unused since #40** — see [`guard_command_env`];
+/// deleting it is #41.
+#[allow(dead_code)]
 pub fn guard_pty_env(
     cmd: &mut portable_pty::CommandBuilder,
     child: &str,
@@ -645,6 +792,89 @@ pub async fn delete_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`GuardEnv`]'s contract is the **effective** set — what the child will
+    /// actually read, inherited entries included — and honouring it for both of
+    /// the bridge's builders is the whole of the bridge's share of the guard.
+    /// Reporting only what a caller applied would prove nothing: that vector is
+    /// atomic by construction, and it was an *inherited* fragment that took git
+    /// away from a session entirely (t-51e53d5a3f64).
+    ///
+    /// The two answer it in genuinely different ways — a tokio `Command`
+    /// carries only its deltas and has to be overlaid on `std::env::vars`,
+    /// while a `CommandBuilder` seeds itself from `environ` and already *is*
+    /// the child's environment — so both are asserted, and the assertions are
+    /// the invariants rather than any particular count: what this process
+    /// inherited is the test runner's business, not this suite's.
+    #[test]
+    fn both_builders_report_what_their_child_would_read() {
+        let ambient = gitconfig::protocol_vars(std::env::vars());
+
+        let mut host = tokio::process::Command::new("/bin/true");
+        assert_eq!(
+            GuardEnv::effective_git_config(&host),
+            ambient,
+            "a builder with no deltas hands on exactly what it inherited"
+        );
+        host.set_env(gitconfig::COUNT, "7");
+        assert_eq!(
+            GuardEnv::effective_git_config(&host)
+                .get(gitconfig::COUNT)
+                .map(String::as_str),
+            Some("7"),
+            "an applied pair overrides the inherited one"
+        );
+        host.remove_env(gitconfig::COUNT);
+        assert!(
+            !GuardEnv::effective_git_config(&host).contains_key(gitconfig::COUNT),
+            "a removal has to take the inherited entry with it, not only the applied one"
+        );
+
+        let mut pane = portable_pty::CommandBuilder::new("/bin/true");
+        assert_eq!(
+            GuardEnv::effective_git_config(&pane),
+            ambient,
+            "the PTY builder carries the whole environment, not a delta"
+        );
+        pane.set_env(gitconfig::COUNT, "7");
+        assert_eq!(
+            GuardEnv::effective_git_config(&pane)
+                .get(gitconfig::COUNT)
+                .map(String::as_str),
+            Some("7")
+        );
+        pane.remove_env(gitconfig::COUNT);
+        assert!(!GuardEnv::effective_git_config(&pane).contains_key(gitconfig::COUNT));
+    }
+
+    /// The repair has to be on the command the **spawn call** receives, not
+    /// only in a `Repair` value or on some copy the seal kept — and it has to
+    /// be visible through the read-only view every suite in this crate takes of
+    /// a built command (`Deref`, which is what `as_std()` and the `env_of`
+    /// helpers go through). Both views, because the adapter that carries the
+    /// builder from one to the other is this crate's own (#40).
+    #[test]
+    fn sealing_repairs_the_command_the_spawn_call_receives() {
+        let mut cmd = tokio::process::Command::new("/bin/true");
+        // A count with no pairs behind it: the shape git refuses outright.
+        cmd.env(gitconfig::COUNT, "20");
+        let sealed = seal(cmd, "test child");
+
+        let read = effective_git_config(&sealed);
+        assert_ne!(
+            read.get(gitconfig::COUNT).map(String::as_str),
+            Some("20"),
+            "the declared count survived: {read:?}"
+        );
+        assert_eq!(gitconfig::inspect(&read), None, "{read:?}");
+
+        let spawned = sealed.spawn_with(|cmd| effective_git_config(&cmd));
+        assert_eq!(
+            gitconfig::inspect(&spawned),
+            None,
+            "the builder handed to the spawn call still needs repairing: {spawned:?}"
+        );
+    }
 
     fn meta(name: &str, kind: CredKind, username: Option<&str>) -> Meta {
         Meta {

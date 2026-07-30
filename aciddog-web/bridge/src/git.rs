@@ -586,8 +586,14 @@ impl<'a> Git<'a> {
     }
 
     async fn output(&self, op: &Op<'_>) -> Result<std::process::Output, Failure> {
-        let mut cmd = build(self.dir, op, self.cred);
-        match tokio::time::timeout(self.timeout, cmd.output()).await {
+        // The seal hands the builder back only inside this closure, so the
+        // command is spawned or dropped and never handed on for a late `env`.
+        // The `async move` is what keeps it alive across the await: `output`
+        // borrows the builder, and a closure returning that future directly
+        // would be returning a borrow of its own local.
+        let run =
+            build(self.dir, op, self.cred).spawn_with(|mut cmd| async move { cmd.output().await });
+        match tokio::time::timeout(self.timeout, run).await {
             Ok(out) => out.map_err(|e| Failure::Spawn(format!("run git {}: {e}", op.name()))),
             Err(_) => Err(Failure::Timeout(format!(
                 "git {} timed out after {:?}",
@@ -613,8 +619,15 @@ impl<'a> Git<'a> {
 /// - `kill_on_drop` — the timeout below drops this future, and without it the
 ///   git behind a hung fetch keeps running (and keeps its lock) for as long
 ///   as its transport takes to give up.
-/// - the guard, **last** — see below.
-fn build(dir: &Path, op: &Op<'_>, cred: Cred<'_>) -> tokio::process::Command {
+/// - the guard, **last** — see below. Since #40 that is not an ordering this
+///   function has to remember: it returns a *sealed* command, so a caller (or a
+///   later line of this function) that wanted to add an environment pair after
+///   the guard would not compile.
+fn build(
+    dir: &Path,
+    op: &Op<'_>,
+    cred: Cred<'_>,
+) -> crate::gitcred::Sealed<tokio::process::Command> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C").arg(dir);
     // git only reads `-c` before the subcommand, so helper-disabling has to
@@ -641,8 +654,12 @@ fn build(dir: &Path, op: &Op<'_>, cred: Cred<'_>) -> tokio::process::Command {
     // no `GIT_CONFIG_*` at all (that is `gitrepo::CredEnv::as_env_pairs`, for
     // children that run git themselves), so whatever the bridge inherited
     // reaches git untouched.
-    crate::gitcred::guard_command_env(&mut cmd, &format!("bridge git {}", op.name()), cred.vars);
-    cmd
+    //
+    // Which is also why nothing here names an injected set for the log: this
+    // site injects none. `cred.vars` used to be passed for that line and could
+    // never produce one, since the injection log keys on `GIT_CONFIG_COUNT`
+    // (#40).
+    crate::gitcred::seal(cmd, &format!("bridge git {}", op.name()))
 }
 
 /// Fixture git for the suites that need a real repo to run operations
@@ -672,8 +689,10 @@ pub(crate) mod fixture {
             .env("GIT_AUTHOR_EMAIL", "t@t")
             .env("GIT_COMMITTER_NAME", "t")
             .env("GIT_COMMITTER_EMAIL", "t@t");
-        crate::gitcred::guard_command_env(&mut cmd, "fixture git", &[]);
-        let out = cmd.output().await.unwrap();
+        let out = crate::gitcred::seal(cmd, "fixture git")
+            .spawn_with(|mut cmd| async move { cmd.output().await })
+            .await
+            .unwrap();
         assert!(
             out.status.success(),
             "git {args:?}: {}",

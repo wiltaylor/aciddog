@@ -923,7 +923,7 @@ pub async fn output_handler(
 /// `cmd` under `/bin/sh -c` in `cwd`. Every build/install step goes through
 /// this so its output streams to the UI under one cursor. `git` must never
 /// stop for input here — an update run has no terminal to prompt on.
-pub(crate) fn shell(cwd: &Path, cmd: &str) -> tokio::process::Command {
+pub(crate) fn shell(cwd: &Path, cmd: &str) -> crate::gitcred::Sealed<tokio::process::Command> {
     let mut command = tokio::process::Command::new("/bin/sh");
     command
         .arg("-c")
@@ -937,8 +937,11 @@ pub(crate) fn shell(cwd: &Path, cmd: &str) -> tokio::process::Command {
     // pairs of its own, so the hazard is purely what the bridge inherited —
     // which is the half that ticket was actually about, and the half a build
     // that "just stopped authenticating" gives no other trace of.
-    crate::gitcred::guard_command_env(&mut command, &format!("selfupdate shell ({cmd})"), &[]);
-    command
+    //
+    // Sealing is what makes "last" structural rather than positional (#40):
+    // this function hands back a command with no `env` left, so a build step
+    // that wanted one more variable would have to ask for it above this line.
+    crate::gitcred::seal(command, &format!("selfupdate shell ({cmd})"))
 }
 
 #[cfg(test)]
