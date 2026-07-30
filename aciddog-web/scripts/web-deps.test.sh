@@ -243,6 +243,9 @@ done
 
 start 'loaded-sheets.mjs resolves through node_modules — it is why web-css-check needs the preflight'
 fixture
+# The only case here that needs a real interpreter. Say so rather than letting
+# a missing one surface as "expected the output to mention 'is not installed'".
+command -v node >/dev/null || fail 'this case needs a real `node` on PATH'
 mkdir -p "$web/src"
 cp "$real_web/src/index.tsx" "$web/src/index.tsx"
 last_output=$(node --input-type=module -e "

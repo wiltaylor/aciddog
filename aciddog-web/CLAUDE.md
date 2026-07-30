@@ -1101,7 +1101,10 @@ the `forge-rev` job. The five that had none — `web-css-check`,
 `web` job, in local order after `Install`) and `bridge-dist-test` (in the
 `bridge` job) — are now steps there, invoked directly rather than through
 `just`, which is what the repo already did for `selfupdate-helper.test.sh` and
-`forge-rev.test.sh`.
+`forge-rev.test.sh`. **`web-deps-test`** joined the chain and the `bridge` job
+in the same commit (t-04934dfc7a06), under the rule below; it sits beside
+`bridge-dist-test` because both test recipe *text* and so both need that job's
+pinned `just`, which the `web` job has no reason to install.
 
 Two things this does **not** license saying:
 
@@ -1366,7 +1369,10 @@ failure is not even fast: the failing `pnpm exec` was measured at ~11 minutes.
   runs first in `check` and catches the rev skew.
 - Tested by `scripts/web-deps.test.sh` (`just aciddog-web web-deps-test`):
   throwaway fixtures over the **real** justfile with a stub `pnpm` on PATH, so
-  no install runs and a case can assert pnpm was never reached at all.
+  no install runs and a case can assert pnpm was never reached at all. CI runs
+  it in the **`bridge`** job beside `bridge-dist-test` — see "What CI runs of
+  this subproject's `check` chain": both test recipe text, so both need that
+  job's pinned `just`.
 
 ## Abandoned tests corrupt the *next* test (`src/vitest-abandonment.test.ts`)
 

@@ -240,6 +240,13 @@ jobs:
       # `just` 1.16 would fail for the wrong reason. (The root justfile's `mod`
       # needs >= 1.31, but nothing on this path parses the root justfile.)
       - run: ../scripts/bridge-dist.test.sh
+      # Same reason, same job: the `web-ensure-deps` preflight is recipe TEXT
+      # too, so its suite also copies the justfile into a fixture and needs the
+      # `just` set up above — which the `web` job does not have. It stubs pnpm,
+      # node and cargo itself, so it needs no install and no network; the one
+      # case that deliberately skips the stub (the real `loaded-sheets.mjs`
+      # resolver) uses the node the runner image already ships.
+      - run: ../scripts/web-deps.test.sh
 
   aciddog-run:
     name: aciddog-run (fmt, clippy, cargo test)
