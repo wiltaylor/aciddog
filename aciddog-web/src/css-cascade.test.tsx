@@ -4,7 +4,7 @@
  *
  *   1. COVERAGE IS THE FIXTURE LIST AND NOTHING ELSE. This is the headline
  *      limitation, and it is the one to read before quoting this suite. It
- *      witnesses the 10 elements in FIXTURES below. custom.css holds ~53
+ *      witnesses the 13 elements in FIXTURES below. custom.css holds ~53
  *      override-shaped rules and the forge sheets another ~36; all but the 8
  *      named in TARGET_OVERRIDES are uncovered. A green run means "the
  *      witnessed elements still cascade as recorded" — it does NOT mean "CSS
@@ -392,21 +392,57 @@ const FIXTURES: Fixture[] = [
     // using forge's <IconButton>, and toggles `is-active` with classList; the
     // fixture mirrors that, holding both states at once so the base override
     // and the `.is-active` one are each witnessed on their own element.
+    //
+    // The bell is mounted inside the real topbar header (App.tsx:262), not on
+    // its own, because the header is what decides whether the open dropdown is
+    // visible at all: `.ftopbar` is sticky with a z-index, so it opens a
+    // stacking context and its OWN z-index — not `.notif-panel`'s 70 — is what
+    // competes with `.task-detail` (t-3218e9738f8f). The `.app-topbar` and
+    // `.notif-panel` witnesses pin both halves of that comparison; the
+    // `.task-detail` fixture below pins the other side of it. happy-dom has no
+    // paint order, so this records the numbers, not the resolved stacking —
+    // a green run is not evidence the dropdown is on top.
     mount: () => (
-      <div class="notif-bell">
-        <button class="ftopbar-icon-btn" data-witness="idle" title="Notifications">
-          bell
-        </button>
-        <button class="ftopbar-icon-btn is-active" data-witness="open" title="Notifications">
-          bell
-        </button>
-        <span class="notif-count">3</span>
-      </div>
+      <header class="ftopbar app-topbar">
+        <div class="notif-bell">
+          <button class="ftopbar-icon-btn" data-witness="idle" title="Notifications">
+            bell
+          </button>
+          <button class="ftopbar-icon-btn is-active" data-witness="open" title="Notifications">
+            bell
+          </button>
+          <span class="notif-count">3</span>
+          <div class="notif-panel">
+            <div class="notif-head">
+              <span class="eyebrow">Notifications</span>
+            </div>
+            <div class="notif-empty">Nothing needs your attention.</div>
+          </div>
+        </div>
+      </header>
     ),
     witnesses: {
+      topbar: 'header.app-topbar',
       'bell button': '[data-witness="idle"]',
       'bell button, panel open': '[data-witness="open"]',
       'unread count': 'span.notif-count',
+      'dropdown panel': 'div.notif-panel',
+    },
+  },
+  {
+    // The drawer the dropdown has to paint over. Hand-authored rather than
+    // mounted from TaskDetail.tsx, which needs the taskman store and the API
+    // client; the cascade depends only on the class, and this is aciddog's own
+    // markup, so there is no component → class mapping to discover here.
+    name: 'task properties panel',
+    widths: [DESKTOP, MOBILE],
+    mount: () => (
+      <div class="task-detail">
+        <div class="task-detail-body">worklog</div>
+      </div>
+    ),
+    witnesses: {
+      'detail drawer': 'div.task-detail',
     },
   },
   {

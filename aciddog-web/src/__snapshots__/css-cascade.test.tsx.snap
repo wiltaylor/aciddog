@@ -1054,6 +1054,168 @@ exports[`the loaded cascade is what it was > witnesses remote machine row at 140
 }
 `;
 
+exports[`the loaded cascade is what it was > witnesses task properties panel at 500px 1`] = `
+{
+  "detail drawer": {
+    "background": {
+      "by": ".task-detail",
+      "value": "var(--bg-1)",
+    },
+    "border-left-color": {
+      "by": ".task-detail",
+      "value": "var(--border-strong)",
+    },
+    "border-left-style": {
+      "by": ".task-detail",
+      "value": "var(--border-strong)",
+    },
+    "border-left-width": {
+      "by": ".task-detail",
+      "value": "var(--border-strong)",
+    },
+    "bottom": {
+      "by": ".task-detail",
+      "value": "0px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "display": {
+      "by": ".task-detail",
+      "value": "flex",
+    },
+    "flex-direction": {
+      "by": ".task-detail",
+      "value": "column",
+    },
+    "gap": {
+      "by": ".task-detail",
+      "value": "var(--sp-4)",
+    },
+    "overflow": {
+      "by": ".task-detail",
+      "value": "hidden",
+    },
+    "padding-bottom": {
+      "by": ".task-detail",
+      "value": "0px",
+    },
+    "padding-left": {
+      "by": ".task-detail",
+      "value": "16px",
+    },
+    "padding-right": {
+      "by": ".task-detail",
+      "value": "16px",
+    },
+    "padding-top": {
+      "by": ".task-detail",
+      "value": "14px",
+    },
+    "position": {
+      "by": ".task-detail",
+      "value": "fixed",
+    },
+    "right": {
+      "by": ".task-detail",
+      "value": "0px",
+    },
+    "top": {
+      "by": ".task-detail @media (max-width: 768px)",
+      "value": "48px",
+    },
+    "width": {
+      "by": ".task-detail @media (max-width: 768px)",
+      "value": "100vw",
+    },
+    "z-index": {
+      "by": ".task-detail",
+      "value": "40",
+    },
+  },
+}
+`;
+
+exports[`the loaded cascade is what it was > witnesses task properties panel at 1400px 1`] = `
+{
+  "detail drawer": {
+    "background": {
+      "by": ".task-detail",
+      "value": "var(--bg-1)",
+    },
+    "border-left-color": {
+      "by": ".task-detail",
+      "value": "var(--border-strong)",
+    },
+    "border-left-style": {
+      "by": ".task-detail",
+      "value": "var(--border-strong)",
+    },
+    "border-left-width": {
+      "by": ".task-detail",
+      "value": "var(--border-strong)",
+    },
+    "bottom": {
+      "by": ".task-detail",
+      "value": "0px",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "display": {
+      "by": ".task-detail",
+      "value": "flex",
+    },
+    "flex-direction": {
+      "by": ".task-detail",
+      "value": "column",
+    },
+    "gap": {
+      "by": ".task-detail",
+      "value": "var(--sp-4)",
+    },
+    "overflow": {
+      "by": ".task-detail",
+      "value": "hidden",
+    },
+    "padding-bottom": {
+      "by": ".task-detail",
+      "value": "0px",
+    },
+    "padding-left": {
+      "by": ".task-detail",
+      "value": "16px",
+    },
+    "padding-right": {
+      "by": ".task-detail",
+      "value": "16px",
+    },
+    "padding-top": {
+      "by": ".task-detail",
+      "value": "14px",
+    },
+    "position": {
+      "by": ".task-detail",
+      "value": "fixed",
+    },
+    "right": {
+      "by": ".task-detail",
+      "value": "0px",
+    },
+    "top": {
+      "by": ".task-detail",
+      "value": "48px",
+    },
+    "z-index": {
+      "by": ".task-detail",
+      "value": "40",
+    },
+  },
+}
+`;
+
 exports[`the loaded cascade is what it was > witnesses topbar notification bell at 500px 1`] = `
 {
   "bell button": {
@@ -1374,6 +1536,106 @@ exports[`the loaded cascade is what it was > witnesses topbar notification bell 
     "width": {
       "by": ".ftopbar-icon-btn",
       "value": "var(--h-sm)",
+    },
+  },
+  "dropdown panel": {
+    "background": {
+      "by": ".notif-panel",
+      "value": "var(--bg-1)",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "max-height": {
+      "by": ".notif-panel",
+      "value": "60vh",
+    },
+    "overflow-y": {
+      "by": ".notif-panel",
+      "value": "auto",
+    },
+    "position": {
+      "by": ".notif-panel",
+      "value": "absolute",
+    },
+    "right": {
+      "by": ".notif-panel",
+      "value": "0px",
+    },
+    "top": {
+      "by": ".notif-panel",
+      "value": "calc(100% + 6px)",
+    },
+    "width": {
+      "by": ".notif-panel",
+      "value": "320px",
+    },
+    "z-index": {
+      "by": ".notif-panel",
+      "value": "70",
+    },
+  },
+  "topbar": {
+    "align-items": {
+      "by": ".ftopbar",
+      "value": "center",
+    },
+    "background": {
+      "by": ".ftopbar",
+      "value": "var(--bg-0)",
+    },
+    "border-bottom-color": {
+      "by": ".ftopbar",
+      "value": "var(--border-subtle)",
+    },
+    "border-bottom-style": {
+      "by": ".ftopbar",
+      "value": "var(--border-subtle)",
+    },
+    "border-bottom-width": {
+      "by": ".ftopbar",
+      "value": "var(--border-subtle)",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "display": {
+      "by": ".ftopbar",
+      "value": "flex",
+    },
+    "gap": {
+      "by": ".ftopbar",
+      "value": "14px",
+    },
+    "padding-bottom": {
+      "by": ".ftopbar",
+      "value": "0px",
+    },
+    "padding-left": {
+      "by": ".ftopbar",
+      "value": "16px",
+    },
+    "padding-right": {
+      "by": ".ftopbar",
+      "value": "16px",
+    },
+    "padding-top": {
+      "by": ".ftopbar",
+      "value": "0px",
+    },
+    "position": {
+      "by": ".ftopbar",
+      "value": "sticky",
+    },
+    "top": {
+      "by": ".ftopbar",
+      "value": "0px",
+    },
+    "z-index": {
+      "by": ".app-topbar",
+      "value": "45",
     },
   },
   "unread count": {
@@ -1789,6 +2051,106 @@ exports[`the loaded cascade is what it was > witnesses topbar notification bell 
     "width": {
       "by": ".ftopbar-icon-btn",
       "value": "var(--h-sm)",
+    },
+  },
+  "dropdown panel": {
+    "background": {
+      "by": ".notif-panel",
+      "value": "var(--bg-1)",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "max-height": {
+      "by": ".notif-panel",
+      "value": "60vh",
+    },
+    "overflow-y": {
+      "by": ".notif-panel",
+      "value": "auto",
+    },
+    "position": {
+      "by": ".notif-panel",
+      "value": "absolute",
+    },
+    "right": {
+      "by": ".notif-panel",
+      "value": "0px",
+    },
+    "top": {
+      "by": ".notif-panel",
+      "value": "calc(100% + 6px)",
+    },
+    "width": {
+      "by": ".notif-panel",
+      "value": "320px",
+    },
+    "z-index": {
+      "by": ".notif-panel",
+      "value": "70",
+    },
+  },
+  "topbar": {
+    "align-items": {
+      "by": ".ftopbar",
+      "value": "center",
+    },
+    "background": {
+      "by": ".ftopbar",
+      "value": "var(--bg-0)",
+    },
+    "border-bottom-color": {
+      "by": ".ftopbar",
+      "value": "var(--border-subtle)",
+    },
+    "border-bottom-style": {
+      "by": ".ftopbar",
+      "value": "var(--border-subtle)",
+    },
+    "border-bottom-width": {
+      "by": ".ftopbar",
+      "value": "var(--border-subtle)",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "display": {
+      "by": ".ftopbar",
+      "value": "flex",
+    },
+    "gap": {
+      "by": ".ftopbar",
+      "value": "14px",
+    },
+    "padding-bottom": {
+      "by": ".ftopbar",
+      "value": "0px",
+    },
+    "padding-left": {
+      "by": ".ftopbar",
+      "value": "16px",
+    },
+    "padding-right": {
+      "by": ".ftopbar",
+      "value": "16px",
+    },
+    "padding-top": {
+      "by": ".ftopbar",
+      "value": "0px",
+    },
+    "position": {
+      "by": ".ftopbar",
+      "value": "sticky",
+    },
+    "top": {
+      "by": ".ftopbar",
+      "value": "0px",
+    },
+    "z-index": {
+      "by": ".app-topbar",
+      "value": "45",
     },
   },
   "unread count": {

@@ -1471,6 +1471,31 @@ body.pane-dragging .pane-frame-head {
 .diff-line.meta { color: var(--fg-3); }
 .diff-line.ctx { color: var(--fg-1); }
 
+/* ----- topbar stacking (forge .ftopbar chrome) ------------------------------
+   .ftopbar is `position: sticky; z-index: 10` (console.css:57-63), so it opens
+   a stacking context and caps everything inside it at 10 — including
+   .notif-panel's 70, which then loses to .task-detail's 40 and paints the
+   notification dropdown *behind* the properties panel (t-3218e9738f8f). 45
+   lifts the whole bar above .task-detail (40) and keeps it below
+   .taskman-modal-backdrop (50); not 50, which would tie with the modal layer
+   and let source order decide. Raising the whole bar rather than portalling the
+   panel out of it covers the next positioned thing added to the topbar too, and
+   costs nothing visually: .task-detail is `top: 48px`, exactly the bar's
+   height, so the two never overlap.
+
+   The 45 sits on an aciddog-owned class, not on a bare .ftopbar override,
+   because css-orphan-check cannot see a lost override of a class forge still
+   defines (CLAUDE.md, "The CSS orphan check") — but it does see a class the
+   markup emits and no sheet defines. Deleting this rule now fails that gate
+   instead of silently reverting the fix. Same reason as .app-crumbs /
+   .crumb-name. Deliberately outside the mobile block below: .app-backdrop is
+   `inset: 48px 0 0 0`, so it starts under the bar and never dimmed it at any
+   z-index — a mobile-only value would only re-lower the bar under .task-detail.
+   Emitted by <header class="ftopbar app-topbar"> in App.tsx. */
+.app-topbar {
+  z-index: 45;
+}
+
 /* ----- mobile / phone layout ------------------------------------------------
    Below 768px the workspaces/agents sidebar collapses into a hamburger drawer
    and panes are shown one at a time via a secondary pane-tab row. The Forge

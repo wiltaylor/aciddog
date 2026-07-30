@@ -259,7 +259,7 @@ function Shell() {
 
   return (
     <div class="app-shell">
-      <header class="ftopbar">
+      <header class="ftopbar app-topbar">
         <button
           class="ftopbar-icon-btn ftopbar-hamburger"
           title="Menu"
