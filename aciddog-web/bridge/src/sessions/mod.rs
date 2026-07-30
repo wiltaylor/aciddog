@@ -6,6 +6,8 @@
 //! sections, never across an await. PTY spawning happens between two lock
 //! sections with re-validation, so a slow spawn can't block other mutations.
 
+#[cfg(test)]
+pub mod fakepty;
 pub mod layout;
 pub mod pty;
 
@@ -18,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use layout::{Direction, LayoutNode, Position};
-use pty::PtySession;
+use pty::{PtyHost, PtySession, PtySpawn, SystemPtyHost};
 
 /// Harnesses `aciddog-run run <name>` accepts. The name becomes an argv
 /// element of the spawned runner, so it is allowlisted, never sanitized.
@@ -243,6 +245,11 @@ pub struct SubmanLogin {
 pub struct Sessions {
     state: Mutex<SessionState>,
     ptys: Mutex<HashMap<String, Arc<PtySession>>>,
+    /// Where terminal panes come from (#17). Production is always
+    /// [`SystemPtyHost`]; a test substitutes the recording fake and drives
+    /// every pane path with nothing forked. Held rather than called
+    /// statically so the substitution point is a field, not a convention.
+    pty_host: Arc<dyn PtyHost>,
     /// Serializes workspace identity rewrites. `rename_workspace` persists to
     /// `workspace.wcl` *outside* the state lock (the write is slow enough to
     /// stall every `snapshot()` if held), which leaves the write and the
@@ -292,6 +299,7 @@ impl Sessions {
         bus: EventBus,
     ) -> (Arc<Sessions>, mpsc::UnboundedReceiver<String>) {
         Self::build(
+            Arc::new(SystemPtyHost),
             shell,
             scrollback,
             home,
@@ -319,6 +327,7 @@ impl Sessions {
         desktop_enabled: bool,
     ) -> (Arc<Sessions>, mpsc::UnboundedReceiver<String>) {
         Self::build(
+            Arc::new(SystemPtyHost),
             shell,
             scrollback,
             home,
@@ -332,8 +341,43 @@ impl Sessions {
         )
     }
 
+    /// The same store with the PTY host substituted — the seam's whole point,
+    /// and test-only because the only other adapter is the recording fake.
+    /// Every other constructor is `SystemPtyHost`, so a test that wants a
+    /// real fork has to keep asking for one by name.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_pty_host(
+        pty_host: Arc<dyn PtyHost>,
+        shell: String,
+        scrollback: usize,
+        home: PathBuf,
+        fs_root: PathBuf,
+        aciddog_run_bin: String,
+        subman_bin: String,
+        gitcred_dir: PathBuf,
+        bus: EventBus,
+        workspace_base: Option<PathBuf>,
+        desktop_enabled: bool,
+    ) -> (Arc<Sessions>, mpsc::UnboundedReceiver<String>) {
+        Self::build(
+            pty_host,
+            shell,
+            scrollback,
+            home,
+            fs_root,
+            aciddog_run_bin,
+            subman_bin,
+            gitcred_dir,
+            bus,
+            workspace_base,
+            desktop_enabled,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(
+        pty_host: Arc<dyn PtyHost>,
         shell: String,
         scrollback: usize,
         home: PathBuf,
@@ -350,6 +394,7 @@ impl Sessions {
             Arc::new_cyclic(|self_ref| Sessions {
                 state: Mutex::new(SessionState::default()),
                 ptys: Mutex::new(HashMap::new()),
+                pty_host,
                 identity: Mutex::new(()),
                 shell,
                 scrollback,
@@ -1094,18 +1139,21 @@ impl Sessions {
             // terminal hits the same "could not read Username" wall an agent
             // does, and both come through here.
             let git_env = self.workspace_git_env(&pane.workspace_id);
-            match PtySession::spawn(
-                pane.id.clone(),
-                &pane.workspace_id,
-                self.display_number(&pane.workspace_id),
+            // Through the seam, never `PtySession::spawn` directly: what a
+            // pane runs is a decision this function makes, and the fork is
+            // the host's business (#17).
+            match self.pty_host.spawn(PtySpawn {
+                pane_id: pane.id.clone(),
+                workspace_id: &pane.workspace_id,
+                display: self.display_number(&pane.workspace_id),
                 program,
-                &args,
-                &cwd,
-                chat_log_dir.as_deref(),
-                &git_env,
-                self.scrollback,
-                self.exit_tx.clone(),
-            ) {
+                args: &args,
+                cwd: &cwd,
+                chat_log_dir: chat_log_dir.as_deref(),
+                extra_env: &git_env,
+                scrollback: self.scrollback,
+                exit_tx: self.exit_tx.clone(),
+            }) {
                 Ok(p) => Some(Arc::new(p)),
                 Err(e) => return Err(SessionError::Spawn(e.to_string())),
             }
@@ -1655,48 +1703,77 @@ fn url_host(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::fakepty::FakePtyHost;
     use super::*;
 
-    fn make() -> Arc<Sessions> {
-        make_with_gitcred(PathBuf::from("/nonexistent-gitcred"))
-    }
+    /// The binaries a pane really would run. Naming them here is safe — and
+    /// is the assertion subject of `agent_panes_spawn_the_runner_…` — only
+    /// because every fixture below spawns through [`FakePtyHost`], which
+    /// forks nothing. Before the seam these had to be `/bin/true`, since PATH
+    /// resolves a bare name to the real binary and one `agent:` pane then
+    /// daemonised a `claude` that outlived the test binary and was reaped by
+    /// nothing (t-baa63c101d9f). That convention needed a source-text grep in
+    /// `config.rs` to hold; the seam holds itself.
+    const RUN_BIN: &str = "aciddog-run";
+    const SUBMAN_BIN: &str = "aciddog-subman";
 
-    /// The inert stand-ins every test `Sessions` spawns through. Never a bare
-    /// `"aciddog-run"`/`"aciddog-subman"`: PATH resolves those to the real
-    /// binaries, and one `agent: Some(...)` pane then daemonises a real
-    /// `claude` that outlives the test binary and is reaped by nothing
-    /// (t-baa63c101d9f). `/bin/true` exists, so the spawn still succeeds and
-    /// the assertions on the returned `Pane` still run — it just exits at
-    /// once.
-    const INERT_RUN_BIN: &str = "/bin/true";
-    const INERT_SUBMAN_BIN: &str = "/bin/true";
-
-    /// A `Sessions` whose `aciddog-run` is a binary that certainly exists, so
-    /// agent panes really spawn where the real one is absent (it exits at
-    /// once — the assertions are on the `Pane` open_pane returns, not on a
-    /// live session).
-    fn make_with_run_bin(bin: &str) -> Arc<Sessions> {
-        let (sessions, _exit_rx) = Sessions::new(
+    /// The store as every test here gets it: real logic, no child processes.
+    /// `home` and `fs_root` are `/` unless a test needs confinement.
+    fn fake_store(
+        home: PathBuf,
+        fs_root: PathBuf,
+        gitcred_dir: PathBuf,
+        workspace_base: Option<PathBuf>,
+    ) -> (Arc<Sessions>, Arc<FakePtyHost>) {
+        let host = Arc::new(FakePtyHost::default());
+        let (sessions, _exit_rx) = Sessions::with_pty_host(
+            host.clone(),
             "/bin/sh".into(),
             4096,
-            PathBuf::from("/"),
-            PathBuf::from("/"),
-            bin.into(),
-            INERT_SUBMAN_BIN.into(),
-            PathBuf::from("/nonexistent-gitcred"),
+            home,
+            fs_root,
+            RUN_BIN.into(),
+            SUBMAN_BIN.into(),
+            gitcred_dir,
             EventBus::new(),
+            workspace_base,
+            false,
         );
-        sessions
+        (sessions, host)
+    }
+
+    fn make() -> Arc<Sessions> {
+        with_host().0
+    }
+
+    fn with_host() -> (Arc<Sessions>, Arc<FakePtyHost>) {
+        fake_store(
+            PathBuf::from("/"),
+            PathBuf::from("/"),
+            PathBuf::from("/nonexistent-gitcred"),
+            None,
+        )
     }
 
     fn make_with_gitcred(gitcred_dir: PathBuf) -> Arc<Sessions> {
+        fake_store(PathBuf::from("/"), PathBuf::from("/"), gitcred_dir, None).0
+    }
+
+    /// The one fixture that forks, asked for by name. Only
+    /// `terminal_panes_spawn_with_the_workspace_git_credentials` uses it:
+    /// that the credential env reaches the process on the far side of a real
+    /// PTY is precisely what a fake cannot show. It opens plain terminals
+    /// only, so the harness binaries are absolute and nonexistent — a spawn
+    /// path a unit test does reach must fail closed rather than run
+    /// something, the same rule `Config::for_tests` holds to.
+    fn real_store_with_gitcred(gitcred_dir: PathBuf) -> Arc<Sessions> {
         let (sessions, _exit_rx) = Sessions::new(
             "/bin/sh".into(),
             4096,
             PathBuf::from("/"),
             PathBuf::from("/"),
-            INERT_RUN_BIN.into(),
-            INERT_SUBMAN_BIN.into(),
+            "/nonexistent/aciddog-run".into(),
+            "/nonexistent/aciddog-subman".into(),
             gitcred_dir,
             EventBus::new(),
         );
@@ -1736,17 +1813,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("workspaces");
         let make_persistent = || {
-            Sessions::new_with_workspace_base(
-                "/bin/sh".into(),
-                4096,
+            fake_store(
                 temp.path().to_path_buf(),
                 temp.path().to_path_buf(),
-                INERT_RUN_BIN.into(),
-                INERT_SUBMAN_BIN.into(),
                 temp.path().join("gitcred"),
-                EventBus::new(),
-                base.clone(),
-                false,
+                Some(base.clone()),
             )
             .0
         };
@@ -1773,17 +1844,11 @@ mod tests {
     fn a_failed_persist_leaves_the_workspace_name_alone() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("workspaces");
-        let sessions = Sessions::new_with_workspace_base(
-            "/bin/sh".into(),
-            4096,
+        let sessions = fake_store(
             temp.path().to_path_buf(),
             temp.path().to_path_buf(),
-            INERT_RUN_BIN.into(),
-            INERT_SUBMAN_BIN.into(),
             temp.path().join("gitcred"),
-            EventBus::new(),
-            base.clone(),
-            false,
+            Some(base.clone()),
         )
         .0;
         sessions.bootstrap_persistent();
@@ -2167,15 +2232,11 @@ mod tests {
             Err(SessionError::BadRequest(_))
         ));
         // Outside fs_root.
-        let (confined, _rx) = Sessions::new(
-            "/bin/sh".into(),
-            4096,
+        let (confined, _host) = fake_store(
             PathBuf::from("/tmp"),
             PathBuf::from("/tmp"),
-            INERT_RUN_BIN.into(),
-            INERT_SUBMAN_BIN.into(),
             PathBuf::from("/nonexistent-gitcred"),
-            EventBus::new(),
+            None,
         );
         assert!(matches!(
             confined.create_workspace(None, Some(PathBuf::from("/etc"))),
@@ -2185,10 +2246,7 @@ mod tests {
 
     #[test]
     fn agent_pane_sets_metadata_and_validates_harness() {
-        // An inert stand-in, never the real `aciddog-run`: a valid harness
-        // reaches the spawn path, and the real binary daemonises an agent
-        // nothing here would ever stop.
-        let s = make_with_run_bin(INERT_RUN_BIN);
+        let s = make();
         let _ws = s.create_workspace(None, None).unwrap();
         let tab = s.snapshot().tabs[0].id.clone();
 
@@ -2222,7 +2280,8 @@ mod tests {
         // A valid harness: the pane opens and carries the agent metadata.
         // Asserted unconditionally — an `Err(Spawn)` arm here would pass
         // whether the pane spawned nothing, a stub, or a real agent, which is
-        // exactly how the leak hid.
+        // exactly how the leak hid. What it actually spawned is the subject
+        // of `agent_panes_spawn_the_runner_with_the_harness`.
         let p = s
             .open_pane(OpenPane {
                 tab_id: tab,
@@ -2242,7 +2301,7 @@ mod tests {
 
     #[test]
     fn attached_agent_pane_is_titled_by_its_definition_name() {
-        let s = make_with_run_bin("/bin/sh");
+        let s = make();
         let _ws = s.create_workspace(None, None).unwrap();
         let tab = s.snapshot().tabs[0].id.clone();
 
@@ -2268,7 +2327,7 @@ mod tests {
 
     #[test]
     fn attached_agent_pane_without_a_name_falls_back_to_harness_and_pid() {
-        let s = make_with_run_bin("/bin/sh");
+        let s = make();
         let _ws = s.create_workspace(None, None).unwrap();
         let tab = s.snapshot().tabs[0].id.clone();
 
@@ -2288,6 +2347,167 @@ mod tests {
             .unwrap();
         assert_eq!(p.title, "claude · 4242");
         assert!(p.agent_name.is_none());
+    }
+
+    /// What a pane actually runs — the decision `open_pane` makes and the
+    /// only thing the old fixtures could not check, because the observable
+    /// was the returned `Pane` and a pane that spawned `/bin/true` looks
+    /// exactly like one that spawned the harness.
+    #[test]
+    fn agent_panes_spawn_the_runner_with_the_harness() {
+        let (s, host) = with_host();
+        let _ws = s
+            .create_workspace(None, Some(PathBuf::from("/tmp")))
+            .unwrap();
+        let tab = s.snapshot().tabs[0].id.clone();
+
+        // The seed terminal is the plain shell in the workspace root, with no
+        // chat log: an agent pane differs in all three.
+        let seeded = host.last();
+        assert_eq!(seeded.command(), ["/bin/sh"]);
+        assert_eq!(seeded.cwd, Path::new("/tmp"));
+        assert!(seeded.chat_log_dir.is_none());
+
+        s.open_pane(OpenPane {
+            tab_id: tab.clone(),
+            kind: PaneKind::Terminal,
+            cwd: None,
+            url: None,
+            target: None,
+            agent: Some("claude".into()),
+            agent_name: None,
+            subman_login: None,
+        })
+        .unwrap();
+        let run = host.last();
+        assert_eq!(run.command(), [RUN_BIN, "run", "claude"]);
+        assert_eq!(run.cwd, Path::new("/tmp"));
+        assert_eq!(
+            run.chat_log_dir.as_deref(),
+            Some(Path::new("/tmp/.aciddog/chat-logs"))
+        );
+        // Per-workspace desktops are off in this fixture, so nothing forces a
+        // DISPLAY on the child and the host's own wins.
+        assert_eq!(run.display, None);
+
+        // An attach pane joins an existing session instead of starting one.
+        s.open_pane(OpenPane {
+            tab_id: tab,
+            kind: PaneKind::Terminal,
+            cwd: None,
+            url: None,
+            target: None,
+            agent: Some("attach:4242:claude".into()),
+            agent_name: None,
+            subman_login: None,
+        })
+        .unwrap();
+        assert_eq!(
+            host.last().command(),
+            [RUN_BIN, "attach", "--session", "4242"]
+        );
+    }
+
+    /// Subscription logins are interactive OAuth flows, so they get a real
+    /// terminal running subman — and both of their arguments are argv
+    /// elements, which is why the validation refuses before the spawn rather
+    /// than sanitizing.
+    #[test]
+    fn subman_login_panes_spawn_the_interactive_flow() {
+        let (s, host) = with_host();
+        let _ws = s.create_workspace(None, None).unwrap();
+        let tab = s.snapshot().tabs[0].id.clone();
+        let login = |provider: &str, name: &str| OpenPane {
+            tab_id: tab.clone(),
+            kind: PaneKind::Terminal,
+            cwd: None,
+            url: None,
+            target: None,
+            agent: None,
+            agent_name: None,
+            subman_login: Some(SubmanLogin {
+                provider: provider.into(),
+                name: name.into(),
+            }),
+        };
+
+        let p = s.open_pane(login("claude", "work")).unwrap();
+        assert_eq!(p.title, "login: claude");
+        assert_eq!(
+            host.last().command(),
+            [SUBMAN_BIN, "login", "claude", "--name", "work"]
+        );
+
+        let spawned = host.spawns().len();
+        // zai's "login" is an API key handled over HTTP: no flow to host.
+        assert!(matches!(
+            s.open_pane(login("zai", "work")),
+            Err(SessionError::BadRequest(_))
+        ));
+        assert!(matches!(
+            s.open_pane(login("claude", "--oops")),
+            Err(SessionError::BadRequest(_))
+        ));
+        assert_eq!(
+            host.spawns().len(),
+            spawned,
+            "a refused login must not reach the spawn"
+        );
+    }
+
+    #[test]
+    fn write_to_pane_reaches_the_pane_process() {
+        let s = make();
+        let _ws = s.create_workspace(None, None).unwrap();
+        let pane = s.snapshot().panes[0].id.clone();
+
+        s.write_to_pane(&pane, b"echo hi\n").unwrap();
+        s.write_to_pane(&pane, b"exit\n").unwrap();
+        assert_eq!(
+            s.pty(&pane).unwrap().recorded_input(),
+            b"echo hi\nexit\n".to_vec()
+        );
+        // A pane with no terminal behind it is not found, not a silent no-op.
+        assert!(matches!(
+            s.write_to_pane("p-gone", b"x"),
+            Err(SessionError::NotFound(_))
+        ));
+    }
+
+    /// A refused spawn leaves no pane, no layout leaf and no PTY — and does
+    /// not take the workspace with it: the seed terminal is best-effort
+    /// (`register_workspace` warns and carries on, so the user gets an empty
+    /// tab with an add-pane prompt), while an explicit open is an error.
+    #[test]
+    fn a_refused_spawn_leaves_the_workspace_usable() {
+        let (s, host) = with_host();
+        host.fail_next("openpty: no ptys left");
+        let ws = s.create_workspace(None, None).unwrap();
+
+        let snap = s.snapshot();
+        assert!(snap.workspaces.iter().any(|w| w.id == ws));
+        assert_eq!(snap.tabs.len(), 1);
+        assert!(snap.panes.is_empty());
+        assert!(!snap.layouts.contains_key(&snap.tabs[0].id));
+        // The attempt is still recorded: what the store *tried* to run is
+        // exactly what a refusal is about.
+        assert_eq!(host.last().command(), ["/bin/sh"]);
+
+        host.fail_next("openpty: no ptys left");
+        assert!(matches!(
+            s.open_pane(OpenPane {
+                tab_id: snap.tabs[0].id.clone(),
+                kind: PaneKind::Terminal,
+                cwd: None,
+                url: None,
+                target: None,
+                agent: None,
+                agent_name: None,
+                subman_login: None,
+            }),
+            Err(SessionError::Spawn(_))
+        ));
+        assert!(s.snapshot().panes.is_empty());
     }
 
     #[test]
@@ -2400,15 +2620,18 @@ mod tests {
     }
 
     /// A workspace with one https and one ssh repo, each naming a stored
-    /// credential, plus the tempdir keeping the store alive.
+    /// credential, plus the tempdir keeping the store alive. `build` picks
+    /// the PTY host: the env-building assertion needs no child, the
+    /// end-of-the-path one needs a real PTY.
     fn workspace_with_credentialed_repo(
         secret: &str,
+        build: fn(PathBuf) -> Arc<Sessions>,
     ) -> (tempfile::TempDir, Arc<Sessions>, String) {
         let temp = tempfile::tempdir().unwrap();
         let gitcred = temp.path().join("gitcred");
         write_gh_cred(&gitcred, "gh", secret);
         write_ssh_cred(&gitcred, "key");
-        let s = make_with_gitcred(gitcred);
+        let s = build(gitcred);
         s.register_workspace(
             "ws-git".into(),
             "git".into(),
@@ -2437,7 +2660,7 @@ mod tests {
 
     #[test]
     fn workspace_git_env_is_built_from_the_cached_repo_blocks() {
-        let (temp, s, _pane) = workspace_with_credentialed_repo("tok-123");
+        let (temp, s, _pane) = workspace_with_credentialed_repo("tok-123", make_with_gitcred);
         let env = s.workspace_git_env("ws-git");
         let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
         assert_eq!(get("GIT_CONFIG_COUNT").unwrap(), "2");
@@ -2465,12 +2688,17 @@ mod tests {
         assert!(plain.workspace_git_env(&ws).is_empty());
     }
 
-    /// The end of the pane path: the credential env really does reach the
+    /// The end of the pane path, and the reason the real adapter keeps a
+    /// store-level test at all: the credential env really does reach the
     /// process on the other side of the PTY (agent panes and plain terminals
-    /// share this spawn).
+    /// share this spawn). A recorded `PtySpawn` would only prove the store
+    /// *asked* for those pairs — `PtySession::spawn` applies them, guards
+    /// them against the inherited set and hands them to a child, and none of
+    /// that is above the seam.
     #[tokio::test]
     async fn terminal_panes_spawn_with_the_workspace_git_credentials() {
-        let (_temp, s, pane_id) = workspace_with_credentialed_repo("tok-secret");
+        let (_temp, s, pane_id) =
+            workspace_with_credentialed_repo("tok-secret", real_store_with_gitcred);
         let pty = s.pty(&pane_id).expect("seeded terminal");
         let (_snap, mut rx, client) = pty.attach();
         // The marker is assembled from a variable so the PTY's echo of the

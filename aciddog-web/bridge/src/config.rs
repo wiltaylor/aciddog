@@ -565,13 +565,23 @@ mod tests {
         );
     }
 
-    /* ------------- the test fixtures must not name a real binary ---------- */
+    /* ---------- a test config must not name a real binary either ---------- */
 
-    /// The value half of the guard. A bare name is resolved through `PATH` to
-    /// the real installed binary, and `aciddog-run run <harness>` daemonises
-    /// an agent that reparents to init and outlives the test binary — nothing
-    /// in the bridge, the daemon or the reap paths can even see it
-    /// afterwards, because it registers no agent, task, workspace or pane.
+    /// A bare name is resolved through `PATH` to the real installed binary,
+    /// and `aciddog-run run <harness>` daemonises an agent that reparents to
+    /// init and outlives the test binary — nothing in the bridge, the daemon
+    /// or the reap paths can even see it afterwards, because it registers no
+    /// agent, task, workspace or pane (t-baa63c101d9f).
+    ///
+    /// This used to be one half of a pair: the other half grepped every
+    /// `#[cfg(test)]` region in the crate for the same names, because the
+    /// leak came from a struct literal in `sessions::tests`, where no
+    /// assertion on `Config` could reach it. That grep is gone (#17). The
+    /// session store now spawns through a `PtyHost` seam whose only test
+    /// adapter forks nothing, so the hazard it policed is structural rather
+    /// than conventional there. It is *not* structural here: `aciddog_run_bin`
+    /// and `aciddog_task_bin` still reach real `Command::new` calls in
+    /// taskman, pkg and the test runner, so the value half stays.
     #[test]
     fn config_for_tests_never_names_a_bare_binary() {
         let temp = tempfile::tempdir().unwrap();
@@ -594,172 +604,5 @@ mod tests {
         // The `Option` fields say the same thing by being absent.
         assert!(cfg.pkg_bin.is_none());
         assert!(cfg.subman_bin.is_none());
-    }
-
-    /// Names PATH resolves. Every one of these is a real binary on a dev or
-    /// deploy box, whatever a test's comment claims about the environment.
-    const BARE_BINARIES: [&str; 3] = ["\"aciddog-run\"", "\"aciddog-task\"", "\"aciddog-subman\""];
-
-    /// Shapes that turn a name into the thing a child process is spawned
-    /// from. A name used as a *name* (a lookup key, a table entry, an error
-    /// message) matches none of these.
-    const BINARY_USES: [&str; 6] = [
-        ".into()",
-        "_bin",
-        "Command::new(",
-        "String::from(",
-        ".to_string()",
-        ".to_owned()",
-    ];
-
-    /// Files whose test regions mention a bare name for a reason. Verified
-    /// inert: `selfupdate/binaries.rs` holds the table of binary *names* the
-    /// image ships and the `smoke()` cases, which point at paths inside a
-    /// tempdir and never resolve anything through PATH.
-    const ALLOWED_FILES: [&str; 1] = ["selfupdate/binaries.rs"];
-
-    /// The source half of the guard, and the load-bearing one: the leak this
-    /// exists for came from a struct literal in a test helper
-    /// (`sessions::tests::make_with_gitcred`), not from `Config::for_tests` —
-    /// so no assertion on `for_tests` could ever have caught it. Same
-    /// reasoning as `every_aciddog_run_spawn_scrubs_the_ambient_environment`
-    /// in `aciddog-run/tests/`.
-    #[test]
-    fn test_fixtures_never_name_a_bare_binary() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut offenders = Vec::new();
-        for file in rust_sources(&src) {
-            let rel = file.strip_prefix(&src).unwrap().display().to_string();
-            if ALLOWED_FILES.contains(&rel.as_str()) {
-                continue;
-            }
-            let source = std::fs::read_to_string(&file).unwrap();
-            let lines: Vec<&str> = source.lines().collect();
-            for (start, end) in test_regions(&lines) {
-                for (offset, line) in lines[start..=end].iter().enumerate() {
-                    let bare = BARE_BINARIES.iter().any(|name| line.contains(name));
-                    let used = BINARY_USES.iter().any(|use_| line.contains(use_));
-                    if bare && used {
-                        offenders.push(format!("  {rel}:{}: {}", start + offset + 1, line.trim()));
-                    }
-                }
-            }
-        }
-        assert!(
-            offenders.is_empty(),
-            "these test fixtures name a binary PATH resolves to the real one — \
-             a spawn from a unit test then leaks a live agent nothing reaps. \
-             Point them at an absolute inert path (`/bin/true`) or an absolute \
-             nonexistent one:\n{}",
-            offenders.join("\n")
-        );
-    }
-
-    /// A guard that scans nothing passes forever. This pins that the region
-    /// walk really covers the helper the leak came from — an earlier cut of
-    /// it stopped at the `use super::*;` on the first line of every `mod
-    /// tests` and reported the whole crate clean.
-    #[test]
-    fn the_source_guard_covers_the_helper_the_leak_came_from() {
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sessions/mod.rs");
-        let source = std::fs::read_to_string(&file).unwrap();
-        let lines: Vec<&str> = source.lines().collect();
-        let helper = lines
-            .iter()
-            .position(|line| line.contains("fn make_with_gitcred("))
-            .expect("sessions::tests::make_with_gitcred");
-        let regions = test_regions(&lines);
-        assert!(
-            regions.iter().any(|(s, e)| (*s..=*e).contains(&helper)),
-            "make_with_gitcred (line {}) is in no #[cfg(test)] region: {regions:?}",
-            helper + 1
-        );
-        // …and the walk stops where the item does, rather than swallowing the
-        // production code after a test-only method in the middle of an impl.
-        let mark = lines
-            .iter()
-            .position(|line| line.contains("fn mark_agent_for_test("))
-            .expect("Sessions::mark_agent_for_test");
-        let (_, end) = regions
-            .iter()
-            .find(|(s, e)| (*s..=*e).contains(&mark))
-            .unwrap();
-        assert!(*end < helper, "the mid-impl region ran on past its item");
-    }
-
-    #[test]
-    fn test_regions_end_with_their_item() {
-        let source = "\
-#[cfg(test)]
-use x::y;
-fn loose() {}
-impl Thing {
-    #[cfg(test)]
-    fn only_in_tests(&self) {
-        if x {
-            y;
-        }
-    }
-
-    fn production(&self) {}
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn helper() {}
-}
-";
-        let lines: Vec<&str> = source.lines().collect();
-        assert_eq!(test_regions(&lines), vec![(0, 1), (4, 9), (13, 17)]);
-    }
-
-    /// Every `.rs` file under `dir`, recursively.
-    fn rust_sources(dir: &Path) -> Vec<PathBuf> {
-        let mut found = Vec::new();
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                found.extend(rust_sources(&path));
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                found.push(path);
-            }
-        }
-        found.sort();
-        found
-    }
-
-    /// Inclusive line-index ranges covered by a `#[cfg(test)]` item. rustfmt
-    /// puts an item's closing brace at the attribute's own indent, which is
-    /// what makes this reliable without parsing Rust — and it matters that it
-    /// is a region rather than "everything after the first `#[cfg(test)]`",
-    /// because several modules here carry a test-only method in the middle of
-    /// a production `impl`.
-    fn test_regions(lines: &[&str]) -> Vec<(usize, usize)> {
-        let mut regions = Vec::new();
-        for (start, line) in lines.iter().enumerate() {
-            if line.trim() != "#[cfg(test)]" {
-                continue;
-            }
-            let indent = line.len() - line.trim_start().len();
-            let closing = " ".repeat(indent) + "}";
-            let mut end = start;
-            let mut opened = false;
-            for (offset, line) in lines[start + 1..].iter().enumerate() {
-                end = start + 1 + offset;
-                if !opened {
-                    // An item with no block (`#[cfg(test)] use …;`) ends on
-                    // its own statement.
-                    if line.contains('{') {
-                        opened = true;
-                    } else if line.trim_end().ends_with(';') {
-                        break;
-                    }
-                } else if line.trim_end() == closing {
-                    break;
-                }
-            }
-            regions.push((start, end));
-        }
-        regions
     }
 }

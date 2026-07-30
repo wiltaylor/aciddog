@@ -1,6 +1,14 @@
 //! One PTY-hosted shell per terminal pane. Output fans out to any number of
 //! attached WebSocket clients through a broadcast channel, with a byte ring
 //! buffer replayed on attach so a (re)connecting browser gets recent history.
+//!
+//! [`PtyHost`] is the seam the session store spawns through (#17). Everything
+//! above it — which program, which argv, which cwd and env a pane gets — is
+//! store logic and wants exercising without forking anything; everything below
+//! it is the part that only a real child process can prove (the reader
+//! thread's ring + broadcast under one lock, the wait thread's reaping, the
+//! child's inherited env). So the store holds a host, tests substitute one,
+//! and the tests that exist *for* the fork keep the real one.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -22,10 +30,62 @@ pub const MAX_ROWS: u16 = 200;
 /// rather than ever stalling the PTY reader.
 const OUTPUT_CHANNEL_CAP: usize = 512;
 
+/// Everything a pane needs spawning: the store's whole decision about what a
+/// terminal pane *is*. A struct rather than ten positional arguments because
+/// it is what crosses the seam — the fake host records it verbatim, so the
+/// program, argv, cwd and env the store chose become assertable without a
+/// fork ever happening.
+pub struct PtySpawn<'a> {
+    pub pane_id: String,
+    pub workspace_id: &'a str,
+    pub display: Option<u32>,
+    pub program: &'a str,
+    pub args: &'a [String],
+    pub cwd: &'a Path,
+    pub chat_log_dir: Option<&'a Path>,
+    pub extra_env: &'a [(String, String)],
+    pub scrollback: usize,
+    pub exit_tx: mpsc::UnboundedSender<String>,
+}
+
+/// The seam under the PTY host (#17). `Sessions` holds one of these instead
+/// of calling [`PtySession::spawn`] itself, so the store's pane paths — open,
+/// close, move, exit, re-validate — can run with nothing forked.
+///
+/// **Two adapters, and there is deliberately no room for a third**:
+/// [`SystemPtyHost`] is production, and `sessions::fakepty::FakePtyHost`
+/// (test-only) records requests and hands back an inert session. The fake is
+/// also what retired the *convention* that used to stand in for this type —
+/// test fixtures naming `/bin/true` so a stray `agent:` pane could not
+/// daemonise a real `claude` that outlives the test binary (t-baa63c101d9f).
+/// That convention needed a source-text grep to police it; a seam does not,
+/// because a fixture cannot forget to route through one.
+pub trait PtyHost: Send + Sync {
+    fn spawn(&self, req: PtySpawn<'_>) -> anyhow::Result<PtySession>;
+}
+
+/// The production adapter: one real forked child on a real PTY per pane.
+pub struct SystemPtyHost;
+
+impl PtyHost for SystemPtyHost {
+    fn spawn(&self, req: PtySpawn<'_>) -> anyhow::Result<PtySession> {
+        PtySession::spawn(
+            req.pane_id,
+            req.workspace_id,
+            req.display,
+            req.program,
+            req.args,
+            req.cwd,
+            req.chat_log_dir,
+            req.extra_env,
+            req.scrollback,
+            req.exit_tx,
+        )
+    }
+}
+
 pub struct PtySession {
-    master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    backend: Backend,
     /// Ring of recent output. The reader thread appends and broadcasts under
     /// this lock, and `attach` snapshots + subscribes under it — which is what
     /// makes the replay gap- and duplicate-free.
@@ -39,6 +99,34 @@ pub struct PtySession {
     /// OS pid of the spawned child (agent panes use it to locate the
     /// aciddog-run status socket, which is keyed by the runner's pid).
     child_pid: Option<u32>,
+}
+
+/// What a session's writes, kills and resizes actually reach. The fan-out
+/// half above (ring, broadcast, client sizes, exit watch) is identical either
+/// way, so only the child-owning half varies — and the inert half is
+/// `#[cfg(test)]`, so the shipped binary contains no way to build a pane that
+/// hosts no process.
+enum Backend {
+    Pty(RealPty),
+    #[cfg(test)]
+    Inert(InertPty),
+}
+
+struct RealPty {
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+}
+
+/// A pane with no child behind it: input is recorded rather than written, and
+/// `kill` stands in for the wait thread by reporting the exit itself, so the
+/// store's close/reap paths run exactly as they do in production.
+#[cfg(test)]
+struct InertPty {
+    pane_id: String,
+    input: Mutex<Vec<u8>>,
+    exited_tx: watch::Sender<bool>,
+    exit_tx: mpsc::UnboundedSender<String>,
 }
 
 struct Ring {
@@ -177,9 +265,11 @@ impl PtySession {
         });
 
         Ok(PtySession {
-            master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
-            killer: Mutex::new(killer),
+            backend: Backend::Pty(RealPty {
+                master: Mutex::new(pair.master),
+                writer: Mutex::new(writer),
+                killer: Mutex::new(killer),
+            }),
             ring,
             out_tx,
             clients: Mutex::new(HashMap::new()),
@@ -188,6 +278,49 @@ impl PtySession {
             exited_rx,
             child_pid,
         })
+    }
+
+    /// A session with no child process, for the seam's fake host. Same
+    /// fan-out machinery (so `attach`, `detach` and `client_resize` behave),
+    /// no fork: `write_input` records, `kill` reports the exit the wait
+    /// thread would have. `child_pid` is synthetic — the store only ever
+    /// passes it to the agent monitor as a socket-path key, and nothing
+    /// signals it.
+    #[cfg(test)]
+    pub fn inert(
+        pane_id: String,
+        scrollback: usize,
+        child_pid: Option<u32>,
+        exit_tx: mpsc::UnboundedSender<String>,
+    ) -> PtySession {
+        let (out_tx, _) = broadcast::channel(OUTPUT_CHANNEL_CAP);
+        let (exited_tx, exited_rx) = watch::channel(false);
+        PtySession {
+            backend: Backend::Inert(InertPty {
+                pane_id,
+                input: Mutex::new(Vec::new()),
+                exited_tx,
+                exit_tx,
+            }),
+            ring: Arc::new(Mutex::new(Ring::new(scrollback))),
+            out_tx,
+            clients: Mutex::new(HashMap::new()),
+            size: Mutex::new((DEFAULT_COLS, DEFAULT_ROWS)),
+            next_client: AtomicU64::new(1),
+            exited_rx,
+            child_pid,
+        }
+    }
+
+    /// Everything written to an inert session, in order (the fake host's
+    /// half of `write_to_pane`). Panics on a real PTY rather than answering
+    /// "nothing was written", which would read as a passing assertion.
+    #[cfg(test)]
+    pub fn recorded_input(&self) -> Vec<u8> {
+        match &self.backend {
+            Backend::Pty(_) => panic!("this pane hosts a real PTY; its input went to the child"),
+            Backend::Inert(inert) => inert.input.lock().unwrap().clone(),
+        }
     }
 
     /// OS pid of the spawned child, when the platform reports one.
@@ -238,25 +371,56 @@ impl PtySession {
         *cur = (cols, rows);
         drop(cur);
 
-        if let Ok(master) = self.master.lock() {
-            let _ = master.resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            });
+        match &self.backend {
+            Backend::Pty(real) => {
+                if let Ok(master) = real.master.lock() {
+                    let _ = master.resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
+            }
+            // No tty to retune; the negotiated size above is still recorded.
+            #[cfg(test)]
+            Backend::Inert(_) => {}
         }
     }
 
     pub fn write_input(&self, data: &[u8]) -> std::io::Result<()> {
-        let mut w = self.writer.lock().unwrap();
-        w.write_all(data)?;
-        w.flush()
+        match &self.backend {
+            Backend::Pty(real) => {
+                let mut w = real.writer.lock().unwrap();
+                w.write_all(data)?;
+                w.flush()
+            }
+            #[cfg(test)]
+            Backend::Inert(inert) => {
+                inert.input.lock().unwrap().extend_from_slice(data);
+                Ok(())
+            }
+        }
     }
 
     /// Terminate the child. The wait thread reaps it and reports the exit.
     pub fn kill(&self) {
-        let _ = self.killer.lock().unwrap().kill();
+        match &self.backend {
+            Backend::Pty(real) => {
+                let _ = real.killer.lock().unwrap().kill();
+            }
+            // Nothing to signal, so this *is* the wait thread: flip the watch
+            // and report the exit once, so the reaper path is the same one
+            // production takes (a second kill must not report twice —
+            // `handle_pane_exit` tolerates it, the exit channel needn't).
+            #[cfg(test)]
+            Backend::Inert(inert) => {
+                if !*inert.exited_tx.borrow() {
+                    let _ = inert.exited_tx.send(true);
+                    let _ = inert.exit_tx.send(inert.pane_id.clone());
+                }
+            }
+        }
     }
 
     /// Watch that flips to true when the child has exited.
