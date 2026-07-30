@@ -178,6 +178,15 @@ fn subman_bin(cfg: &crate::config::Config) -> Result<PathBuf, PkgError> {
 
 /// Run aciddog-subman to completion. Args are pre-validated; `stdin_data`
 /// (the zai API key) is piped so secrets never appear in argv or /proc.
+///
+/// This is the subman counterpart of `pkg::run_pkg_env` and nothing more:
+/// resolve the binary, add the one env pair subman needs, hand the rest to
+/// the shared runner. It used to be a near-verbatim fork of that runner whose
+/// two error arms were byte-identical expressions and whose only real
+/// difference was the stdin pipe — which `run_bin_env` now takes. The fork
+/// also never applied `gitcred::guard_command_env`, so a malformed inherited
+/// `GIT_CONFIG_*` set reached every subman child; folding it in closes that
+/// (#18, and t-51e53d5a3f64 for what the guard is for).
 async fn run_subman(
     cfg: &crate::config::Config,
     args: &[&str],
@@ -185,47 +194,13 @@ async fn run_subman(
     timeout: Duration,
 ) -> Result<std::process::Output, PkgError> {
     let bin = subman_bin(cfg)?;
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    let path = std::env::var("PATH").unwrap_or_default();
-    let path = format!("{home}/.local/bin:{path}");
-    let mut cmd = tokio::process::Command::new(&bin);
-    cmd.args(args)
-        .current_dir(&home)
-        .env("PATH", path)
-        // Model discovery shells back out to aciddog-run; point it at the
-        // same binary agent panes use (may be off-PATH in the container).
-        .env("ACIDDOG_SUBMAN_RUN_BIN", &cfg.aciddog_run_bin)
-        .stdin(if stdin_data.is_some() {
-            std::process::Stdio::piped()
-        } else {
-            std::process::Stdio::null()
-        })
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-
-    let run = async {
-        let mut child = cmd.spawn()?;
-        if let Some(data) = stdin_data {
-            use tokio::io::AsyncWriteExt;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(data).await?;
-                // Dropping closes the pipe; subman reads the key to EOF.
-            }
-        }
-        child.wait_with_output().await
-    };
-    match tokio::time::timeout(timeout, run).await {
-        Ok(out) => out.map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: e.to_string(),
-        }),
-        Err(_) => Err(PkgError::Timeout(format!(
-            "aciddog-subman {} timed out after {}s",
-            args.first().unwrap_or(&""),
-            timeout.as_secs()
-        ))),
-    }
+    // Model discovery shells back out to aciddog-run; point it at the same
+    // binary agent panes use (may be off-PATH in the container).
+    let env = [(
+        "ACIDDOG_SUBMAN_RUN_BIN".to_string(),
+        cfg.aciddog_run_bin.clone(),
+    )];
+    pkg::run_bin_env(&bin, args, None, timeout, &env, stdin_data).await
 }
 
 /* ------------------------------- handlers -------------------------------- */
@@ -488,6 +463,74 @@ pub async fn login_key_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Subman children were the one family that never got the git-config
+    /// guard: the deleted fork simply omitted it, so a `GIT_CONFIG_COUNT`
+    /// inherited by the bridge and outrunning its pairs made git refuse
+    /// everything `aciddog-subman` runs — and subman runs git of its own
+    /// (t-51e53d5a3f64). Now that the fork is gone the guard comes with the
+    /// runner, and this asserts it arrives through *this* entry point rather
+    /// than trusting the fold (#18).
+    ///
+    /// The hazard can only be inherited here — `run_subman` injects no
+    /// `GIT_CONFIG_*` pairs of its own, so unlike `pkg::run_bin_env` there is
+    /// no argument to stage it on. Poisoning this process's env would redden
+    /// every other test that spawns git, so the check re-runs this one test
+    /// as a child under a deliberately truncated set — same shape, and same
+    /// reasoning, as `selfupdate::tests::shell_repairs_a_truncated_git_config_set`.
+    ///
+    /// `subman_bin` points at `/bin/sh` so a real child runs without the real
+    /// CLI: `run_subman` is a binary resolution over `pkg::run_bin_env`, and
+    /// which binary it resolves is not what is under test. The assertion is
+    /// the invariant rather than a number — what the contiguous prefix comes
+    /// to depends on the env the test itself runs under.
+    #[tokio::test]
+    async fn subman_children_get_the_git_config_guard() {
+        use aciddog_common::gitconfig;
+
+        const MARKER: &str = "ACIDDOG_TEST_POISONED_GIT_CONFIG";
+        const DECLARED: &str = "20";
+
+        if std::env::var(MARKER).is_err() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "subman::tests::subman_children_get_the_git_config_guard",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(MARKER, "1")
+                // Declares twenty pairs and supplies none: the shape git
+                // refuses, before doing any work.
+                .env(gitconfig::COUNT, DECLARED)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "an inherited truncated set reached a subman child unrepaired"
+            );
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let mut cfg = crate::config::Config::for_tests(&root, None);
+        cfg.subman_bin = Some(PathBuf::from("/bin/sh"));
+
+        let out = run_subman(
+            &cfg,
+            &["-c", &crate::pkg::tests::git_config_probe(&root)],
+            None,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("run sh");
+        assert!(
+            out.status.success(),
+            "git failed in the child: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        crate::pkg::tests::assert_the_child_set_was_repaired(&root);
+    }
 
     #[test]
     fn providers_are_allowlisted() {

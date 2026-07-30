@@ -600,8 +600,10 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   forge-sync` and `just forge-check` both fetch; it was the one site that
   went unguarded, and being inheritance-only is exactly why nothing on a
   clean machine ever showed it), and
-  `pkg::run_bin_env` (the choke point for every aciddog-pkg/playwright child —
-  the CLI runs git of its own). None of them clears the set, and `CredEnv`'s
+  `pkg::run_bin_env` (the choke point for every aciddog-pkg/aciddog-subman/
+  playwright/npm child — those CLIs run git of their own; subman reached it
+  by way of #18, which deleted the forked runner in subman.rs that had
+  silently omitted this call). None of them clears the set, and `CredEnv`'s
   own vars carry no `GIT_CONFIG_*`, so before the guard a malformed set in the
   bridge's environment would have cost the bridge every git operation it
   performs — and the bridge's `/proc/PID/environ` is root-only, so that is

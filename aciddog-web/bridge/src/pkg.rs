@@ -363,18 +363,32 @@ pub(crate) async fn run_pkg_env(
     timeout: Duration,
     extra_env: &[(String, String)],
 ) -> Result<std::process::Output, PkgError> {
-    run_bin_env(&pkg_bin(cfg)?, args, cwd, timeout, extra_env).await
+    run_bin_env(&pkg_bin(cfg)?, args, cwd, timeout, extra_env, None).await
 }
 
 /// Run an arbitrary pre-resolved binary with the same hermetic setup as the
 /// aciddog-pkg runner (argv-only, ~/.local/bin prepended to PATH,
-/// kill_on_drop, timeout). Shared with the playwright module.
+/// kill_on_drop, timeout, the git-config guard). Every sibling binary the
+/// bridge runs goes through here — aciddog-pkg, aciddog-subman, playwright
+/// and npm.
+///
+/// `stdin_data`, when present, is piped to the child so a secret never
+/// appears in argv or `/proc/PID/cmdline` (the zai API key handed to
+/// `aciddog-subman login`). It is written to completion *before* the child's
+/// output is drained, which would deadlock against a child that fills a pipe
+/// buffer before reading its own stdin — fine for the one caller, which
+/// writes at most 512 bytes and gets a handful of lines back.
+///
+/// This used to have a near-verbatim fork in subman.rs whose only real
+/// difference was that stdin pipe, and which silently omitted the git-config
+/// guard below (#18).
 pub(crate) async fn run_bin_env(
     bin: &Path,
     args: &[&str],
     cwd: Option<&Path>,
     timeout: Duration,
     extra_env: &[(String, String)],
+    stdin_data: Option<&[u8]>,
 ) -> Result<std::process::Output, PkgError> {
     let dir = cwd.map(Path::to_path_buf).unwrap_or_else(home_dir);
     // Harness detection/version probing and npm-installed harnesses live in
@@ -385,15 +399,26 @@ pub(crate) async fn run_bin_env(
     cmd.args(args)
         .current_dir(&dir)
         .env("PATH", path)
+        // Spelled out rather than left to `Command::output`, which we no
+        // longer call: the piped-stdin path has to spawn the child itself.
+        // `null` (not `inherit`) is what `output` would have given us, and is
+        // what keeps a child that decides to prompt from reading the bridge's
+        // own stdin.
+        .stdin(match stdin_data {
+            Some(_) => std::process::Stdio::piped(),
+            None => std::process::Stdio::null(),
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    // Every pkg/pkgdraft/playwright child funnels through here, and the CLI
-    // runs git itself — so this is the one place that has to hold for all of
-    // them: a GIT_CONFIG_COUNT naming a pair that is not there (from an
-    // inherited set, or from a credential's own) makes git refuse every
-    // command the CLI would run (t-51e53d5a3f64).
+    // Every pkg/subman/pkgdraft/playwright child funnels through here, and
+    // the CLIs run git themselves — so this is the one place that has to hold
+    // for all of them: a GIT_CONFIG_COUNT naming a pair that is not there
+    // (from an inherited set, or from a credential's own) makes git refuse
+    // every command the CLI would run (t-51e53d5a3f64).
     // Labelled by binary + subcommand, skipping flags and anything that is
     // plainly not a subcommand: the first argument is `-c` for the
     // `/bin/sh -c <script>` shape, and naming every such child "-c" — or
@@ -410,7 +435,17 @@ pub(crate) async fn run_bin_env(
         .unwrap_or_default();
     let label = format!("{name} {subcommand}");
     crate::gitcred::guard_command_env(&mut cmd, label.trim(), extra_env);
-    let run = cmd.output();
+    let run = async {
+        let mut child = cmd.spawn()?;
+        if let Some(data) = stdin_data {
+            use tokio::io::AsyncWriteExt;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(data).await?;
+                // Dropping closes the pipe; the child reads the value to EOF.
+            }
+        }
+        child.wait_with_output().await
+    };
     match tokio::time::timeout(timeout, run).await {
         Ok(out) => out.map_err(|e| PkgError::CliFailed {
             status: None,
@@ -1373,8 +1408,12 @@ pub async fn promote_handler(
 
 /* --------------------------------- tests --------------------------------- */
 
+/// `pub(crate)` for the two `git_config_probe`/`assert_the_child_set_was_repaired`
+/// helpers alone: subman.rs proves the same guard over the same runner
+/// through its own entry point, and a second copy of the assertion is exactly
+/// the duplication #18 exists to remove.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn test_root(tag: &str) -> PathBuf {
@@ -1385,35 +1424,21 @@ mod tests {
         std::fs::canonicalize(&root).unwrap()
     }
 
-    /// Every pkg, pkgdraft and playwright child funnels through
-    /// `run_bin_env`, and the CLI runs git itself — a `GIT_CONFIG_COUNT`
-    /// naming pairs that are not there would cost it every one of those
-    /// commands (t-51e53d5a3f64). The assertion is the invariant rather than a
-    /// number: what the contiguous prefix comes to depends on the env this
-    /// test itself runs under.
-    #[tokio::test]
-    async fn run_bin_env_repairs_a_truncated_git_config_set() {
-        let root = test_root("gitconfig");
-        let script = format!(
-            "env | grep '^GIT_CONFIG_' > '{}/env.txt'; git init -q repo && git -C repo rev-parse --git-dir",
+    /// The script the guard tests run: dump the child's own `GIT_CONFIG_*`
+    /// view, then make git actually do something with it. It `cd`s rather
+    /// than relying on the runner's CWD, because the subman entry point does
+    /// not take one — and a `git init` landing in the real `$HOME` is not a
+    /// test.
+    pub(crate) fn git_config_probe(root: &Path) -> String {
+        format!(
+            "cd '{0}' && env | grep '^GIT_CONFIG_' > '{0}/env.txt'; git init -q repo && git -C repo rev-parse --git-dir",
             root.display()
-        );
-        // Over-count with no pairs of its own: fatal to git as it stands.
-        let out = run_bin_env(
-            Path::new("/bin/sh"),
-            &["-c", &script],
-            Some(&root),
-            Duration::from_secs(30),
-            &[("GIT_CONFIG_COUNT".to_string(), "20".to_string())],
         )
-        .await
-        .expect("run sh");
-        assert!(
-            out.status.success(),
-            "git failed in the child: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    }
 
+    /// The invariant, asserted rather than a number: what the contiguous
+    /// prefix comes to depends on the env the test itself runs under.
+    pub(crate) fn assert_the_child_set_was_repaired(root: &Path) {
         let dumped = std::fs::read_to_string(root.join("env.txt")).unwrap_or_default();
         let effective = aciddog_common::gitconfig::protocol_vars(
             dumped
@@ -1433,6 +1458,70 @@ mod tests {
             None,
             "the child's set still needs repairing: {effective:?}"
         );
+    }
+
+    /// Every pkg, subman, pkgdraft and playwright child funnels through
+    /// `run_bin_env`, and the CLIs run git themselves — a `GIT_CONFIG_COUNT`
+    /// naming pairs that are not there would cost them every one of those
+    /// commands (t-51e53d5a3f64).
+    #[tokio::test]
+    async fn run_bin_env_repairs_a_truncated_git_config_set() {
+        let root = test_root("gitconfig");
+        // Over-count with no pairs of its own: fatal to git as it stands.
+        let out = run_bin_env(
+            Path::new("/bin/sh"),
+            &["-c", &git_config_probe(&root)],
+            Some(&root),
+            Duration::from_secs(30),
+            &[("GIT_CONFIG_COUNT".to_string(), "20".to_string())],
+            None,
+        )
+        .await
+        .expect("run sh");
+        assert!(
+            out.status.success(),
+            "git failed in the child: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_the_child_set_was_repaired(&root);
+    }
+
+    /// The stdin pipe is the one capability the deleted subman fork had that
+    /// the shared runner did not, and it exists so a secret never reaches
+    /// argv (`aciddog-subman login zai --api-key -`). Nothing else in the
+    /// bridge reads a child's stdin, so it is worth proving the bytes arrive
+    /// and the pipe is closed — a child blocked reading to EOF would hang
+    /// until the timeout instead of failing (#18).
+    #[tokio::test]
+    async fn run_bin_env_pipes_stdin_and_closes_it() {
+        let root = test_root("stdin");
+        let out = run_bin_env(
+            Path::new("/bin/sh"),
+            &["-c", "cat"],
+            Some(&root),
+            Duration::from_secs(30),
+            &[],
+            Some(b"sk-not-a-real-key"),
+        )
+        .await
+        .expect("run sh");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "sk-not-a-real-key");
+
+        // Without a value the child gets /dev/null, not the bridge's own
+        // stdin — a CLI that decides to prompt must reach EOF immediately.
+        let out = run_bin_env(
+            Path::new("/bin/sh"),
+            &["-c", "cat"],
+            Some(&root),
+            Duration::from_secs(30),
+            &[],
+            None,
+        )
+        .await
+        .expect("run sh");
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty());
     }
 
     #[test]

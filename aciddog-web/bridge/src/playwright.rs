@@ -125,7 +125,7 @@ pub(crate) fn invalidate_cli_cache() {
 }
 
 async fn probe_version(bin: &Path) -> Option<String> {
-    let out = pkg::run_bin_env(bin, &["--version"], None, FAST_TIMEOUT, &[])
+    let out = pkg::run_bin_env(bin, &["--version"], None, FAST_TIMEOUT, &[], None)
         .await
         .ok()?;
     if !out.status.success() {
@@ -220,6 +220,7 @@ pub async fn cli_install_handler(
                 None,
                 pkg::slow(&state2.cfg),
                 &env,
+                None,
             )
             .await?;
             invalidate_cli_cache();
@@ -256,6 +257,7 @@ pub async fn browser_install_handler(
             None,
             pkg::slow(&state2.cfg),
             &[],
+            None,
         )
         .await?;
         pkg::text_result(out)
