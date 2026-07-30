@@ -118,6 +118,16 @@ env prefix is a legacy naming choice).
     grants are still issued, with a boot warning and
     `apiGrantsEnforced: false` on `/api/bridge/info`. Not a sandbox — a
     granted agent has a shell and can edit workspace.wcl directly.
+    **A def save revokes only what actually narrowed** (`Revocations` in
+    `routes/agents.rs`, over the def's vaults / remotes / api): all three
+    credential families are delivered once, as env vars at spawn, so revoking
+    disarms every *running* instance, and a pinned definition has no next spawn
+    to re-issue at. An unchanged or widened grant is therefore left alone — the
+    live instance keeps its current, narrower access and picks the wider grant
+    up at its next spawn — while a removed or narrowed one still revokes, as
+    does every family under the old name of a rename or a delete. Each drop is
+    logged with the agent, the count and the cause, because the holder is never
+    told (t-2da26a892357).
   - Config from env only (`.env.example`): forge's `FORGE_JWT_SECRET`/
     `AUTH_USERS`/`HOST`/`PORT`/`VNC_ENABLE`/`DESKTOP_ALLOW_HOSTS` + app-specific
     `HERDR_WEB_FS_ROOT`/`SHELL`/`SCROLLBACK_BYTES`/…. **Unset FORGE_JWT_SECRET

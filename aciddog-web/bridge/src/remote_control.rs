@@ -93,14 +93,16 @@ pub async fn issue(
     .await?;
     Ok(value["token"].as_str().map(str::to_owned))
 }
-pub async fn revoke_agent(cfg: &Config, workspace: &str, agent: &str) -> Result<()> {
-    call(
+/// Drop every capability held by one definition in one workspace, returning
+/// how many were dropped so the caller can say what a live instance just lost.
+pub async fn revoke_agent(cfg: &Config, workspace: &str, agent: &str) -> Result<u64> {
+    let result = call(
         cfg,
         "session.revoke_agent",
         json!({"workspace":workspace,"agent":agent}),
     )
     .await?;
-    Ok(())
+    Ok(result["revoked"].as_u64().unwrap_or_default())
 }
 pub async fn revoke(cfg: &Config, token: &str) -> Result<()> {
     call(cfg, "session.revoke", json!({"token":token})).await?;

@@ -190,12 +190,27 @@ impl Store {
         }).collect())
     }
 
+    /// Resolve a capability token, distinguishing *aged out* from *gone*.
+    ///
+    /// The two are different diagnoses and the caller acts on them
+    /// differently: an expired capability means a session outlived its TTL, a
+    /// missing one means something took the capability away (`session.revoke`,
+    /// `session.revoke_agent`) or it was never issued. Folding both into one
+    /// "invalid or expired" string sent t-2da26a892357 chasing a 24h TTL that
+    /// could not possibly have lapsed in the five minutes the session had been
+    /// up — it had in fact been revoked by an agent-definition save.
     fn capability(&self, token: &str) -> Result<&Capability> {
-        self.registry
+        let now = Utc::now().timestamp();
+        match self
+            .registry
             .capabilities
             .iter()
-            .find(|c| ct_eq(&c.token, token) && c.expires_at > Utc::now().timestamp())
-            .context("invalid or expired memory capability")
+            .find(|c| ct_eq(&c.token, token))
+        {
+            Some(capability) if capability.expires_at > now => Ok(capability),
+            Some(_) => bail!("memory capability expired"),
+            None => bail!("unknown or revoked memory capability"),
+        }
     }
 
     /// Resolve `selector` to a vault for `caller`, refusing a write the caller
@@ -788,6 +803,41 @@ mod tests {
         );
         assert_eq!(s.revoke_agent("agent", "ws").unwrap(), 1);
         assert!(s.accessible(&token).is_err());
+    }
+
+    /// A capability that was taken away must not claim it timed out. The
+    /// token here has an hour to run when `revoke_agent` drops it — which is
+    /// what an agent-definition save used to do to a live instance
+    /// (t-2da26a892357) — and "expired" pointed diagnosis at the TTL.
+    #[test]
+    fn revoked_capability_reports_revoked_not_expired() {
+        let (_t, mut s, token) = setup();
+        assert!(s.accessible(&token).is_ok());
+        assert_eq!(s.revoke_agent("agent", "ws").unwrap(), 1);
+        assert_eq!(
+            s.accessible(&token).unwrap_err().to_string(),
+            "unknown or revoked memory capability"
+        );
+        // A token that was never issued at all reads the same way: from here
+        // there is no telling the two apart.
+        assert_eq!(
+            s.accessible("deadbeef").unwrap_err().to_string(),
+            "unknown or revoked memory capability"
+        );
+    }
+
+    /// The other half: a capability that really did age out still says so.
+    /// `issue` clamps its TTL to at least 60s, so the only way to reach this
+    /// state is to walk the clock past it.
+    #[test]
+    fn aged_out_capability_still_reports_expiry() {
+        let (_t, mut s, token) = setup();
+        assert!(s.accessible(&token).is_ok());
+        s.registry.capabilities[0].expires_at = Utc::now().timestamp() - 1;
+        assert_eq!(
+            s.accessible(&token).unwrap_err().to_string(),
+            "memory capability expired"
+        );
     }
 
     #[test]

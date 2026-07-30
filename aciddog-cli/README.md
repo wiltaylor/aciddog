@@ -70,6 +70,14 @@ granted definition are spawned by the bridge with **`$ACIDDOG_TOKEN`** (an
 opaque, revocable capability — not a forge JWT) and **`$ACIDDOG_URL`** already
 in their environment, so the CLI needs no login there.
 
+The token is delivered once, at spawn, so **granting or widening api access
+reaches an instance at its next spawn** — an already-running one keeps the
+access it started with (no token in its environment means `aciddog` still
+returns 401 there). Narrowing or revoking, by contrast, drops the capability
+immediately, running instances included. The same rule covers the vault and
+remote-machine grants: a save that leaves a grant unchanged or wider does not
+disturb the credentials a live instance is holding.
+
 The bridge enforces the scope server-side. A `workspace` grant reaches only
 the workspace its definition lives in; anything else is
 **403 `outside this agent's grant`** (exit 1), and `GET /api/state` comes back

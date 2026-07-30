@@ -243,6 +243,174 @@ fn check_api_escalation(
     )))
 }
 
+/// Which of a definition's three credential families a save must revoke.
+///
+/// Credentials are delivered exactly once, as env vars at spawn, so revoking
+/// disarms every instance that is already running — and a pinned definition
+/// has no next spawn to re-issue at, so it runs on a dead token for the
+/// container's lifetime. That is t-2da26a892357: adding `api { scope = ... }`
+/// to the leader took away the memory access it already had.
+///
+/// So a grant that did not change is left alone — the capabilities minted from
+/// it are still exactly what the definition says. A grant that was removed or
+/// narrowed is still revoked, because a live instance must not keep access the
+/// definition no longer gives it. A *widened* grant revokes nothing: the
+/// instance keeps its current, narrower access and picks the wider one up at
+/// its next spawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Revocations {
+    memory: bool,
+    remote: bool,
+    api: bool,
+}
+
+impl Revocations {
+    /// Everything under this name goes — a delete, or a rename's old name.
+    fn all() -> Self {
+        Self {
+            memory: true,
+            remote: true,
+            api: true,
+        }
+    }
+
+    fn for_save(
+        old: Option<&crate::workspace_store::AgentDef>,
+        new: &crate::workspace_store::AgentDef,
+        renamed: bool,
+    ) -> Self {
+        // A rename revokes under the old name unconditionally, and so does a
+        // definition that did not exist before: a freed name can still have
+        // capabilities registered against it, and nothing is running under a
+        // definition that is only now being created, so there is nothing to
+        // protect either way.
+        let Some(old) = old.filter(|_| !renamed) else {
+            return Self::all();
+        };
+        Self {
+            memory: !vaults_keep(&old.vaults, &new.vaults),
+            remote: !remotes_keep(&old.remotes, &new.remotes),
+            api: !api_keeps(old.api, new.api),
+        }
+    }
+}
+
+/// Does `new` still carry every vault grant `old` had, at no less access?
+///
+/// Grant *order* in a `workspace.wcl` agent block is presentation, not
+/// meaning, so this is a containment test rather than a sequence comparison.
+/// Anything that is not provably still granted counts as narrowed and revokes
+/// — a removal, a `write` demoted to `read`, and an access string this build
+/// does not understand.
+fn vaults_keep(
+    old: &[crate::workspace_store::VaultGrant],
+    new: &[crate::workspace_store::VaultGrant],
+) -> bool {
+    old.iter().all(|prev| {
+        new.iter().any(|next| {
+            next.vault == prev.vault
+                && (next.access == prev.access || (next.access == "write" && prev.access == "read"))
+        })
+    })
+}
+
+/// Same question for remote-machine grants. A machine still granted with the
+/// same or more elevation and interactivity, and with none of its command
+/// blocks added to, is unchanged-or-wider; anything else narrows.
+fn remotes_keep(
+    old: &[crate::workspace_store::RemoteGrant],
+    new: &[crate::workspace_store::RemoteGrant],
+) -> bool {
+    old.iter().all(|prev| {
+        new.iter().any(|next| {
+            next.machine == prev.machine
+                && (!prev.elevation || next.elevation)
+                && (!prev.interactive || next.interactive)
+                // A blocked pattern that is new here is a *narrowing*, so the
+                // new list may only shrink.
+                && next
+                    .blocked_commands
+                    .iter()
+                    .all(|pattern| prev.blocked_commands.contains(pattern))
+        })
+    })
+}
+
+/// And for the single API grant. Going from none to some, or from `workspace`
+/// to `global`, is a widening; dropping the grant or pulling `global` back to
+/// `workspace` is not.
+fn api_keeps(
+    old: Option<crate::workspace_store::ApiGrant>,
+    new: Option<crate::workspace_store::ApiGrant>,
+) -> bool {
+    use crate::workspace_store::ApiScope;
+    match (old, new) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(prev), Some(next)) => next.scope == prev.scope || next.scope == ApiScope::Global,
+    }
+}
+
+/// Write `def`, returning the definition it replaced **and** the resulting
+/// list. The read has to happen before the write or it reads back what was
+/// just written: the old grants are what decide which capabilities the save may
+/// take away, and comparing a definition against itself would say "nothing
+/// changed" for every save and revoke nothing, ever.
+///
+/// `prev_name` is the name to look the old definition up under, since a rename
+/// files it under one name and stores it under another.
+fn save_agent_def(
+    root: &std::path::Path,
+    def: crate::workspace_store::AgentDef,
+    prev_name: Option<&str>,
+) -> anyhow::Result<(
+    Option<crate::workspace_store::AgentDef>,
+    Vec<crate::workspace_store::AgentDef>,
+)> {
+    let lookup = prev_name.unwrap_or(&def.name).to_string();
+    let previous = crate::workspace_store::read(root)?
+        .agents
+        .into_iter()
+        .find(|agent| agent.name == lookup);
+    crate::workspace_store::upsert_agent(root, def, prev_name)?;
+    Ok((previous, crate::workspace_store::read(root)?.agents))
+}
+
+/// Drop the credential families `families` names, saying in the log what a
+/// live instance just lost. A revocation is invisible to the agent holding the
+/// token — its next call fails with an error that names no cause — so it must
+/// not also be invisible to whoever reads the bridge log (t-2da26a892357).
+async fn revoke_agent_credentials(
+    state: &AppState,
+    workspace: &str,
+    agent: &str,
+    cause: &str,
+    families: Revocations,
+) {
+    if families.memory {
+        match crate::memory::revoke_agent(&state.cfg, workspace, agent).await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(%workspace, %agent, count, %cause,
+                "revoked memory capabilities; live instances of this definition lose their token"),
+            Err(error) => tracing::warn!(%workspace, %agent, error = ?error, %cause,
+                "revoke memory capabilities failed; stale tokens may remain until expiry"),
+        }
+    }
+    if families.remote {
+        match crate::remote_control::revoke_agent(&state.cfg, workspace, agent).await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(%workspace, %agent, count, %cause,
+                "revoked remote-control capabilities; live instances of this definition lose their token"),
+            Err(error) => tracing::warn!(%workspace, %agent, error = ?error, %cause,
+                "revoke remote-control capabilities failed"),
+        }
+    }
+    if families.api {
+        // Logs its own count on success (apigrant.rs).
+        state.api_tokens.revoke_agent(workspace, agent);
+    }
+}
+
 pub(super) async fn agent_def_save(
     auth: AuthUser,
     State(state): State<AppState>,
@@ -448,40 +616,31 @@ pub(super) async fn agent_def_save(
         mailbox: req.mailbox,
         leader: req.leader,
     };
-    let defs = tokio::task::spawn_blocking(move || {
-        crate::workspace_store::upsert_agent(&root, def, prev_for_write.as_deref())?;
-        Ok::<_, anyhow::Error>(crate::workspace_store::read(&root)?.agents)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("save agent: {e}")))?
-    .map_err(|e| ApiError::bad_request(format!("save agent: {e:#}")))?;
-    if let Err(error) = crate::memory::revoke_agent(
-        &state.cfg,
+    let saved = def.clone();
+    let (previous, defs) =
+        tokio::task::spawn_blocking(move || save_agent_def(&root, def, prev_for_write.as_deref()))
+            .await
+            .map_err(|e| ApiError::internal(format!("save agent: {e}")))?
+            .map_err(|e| ApiError::bad_request(format!("save agent: {e:#}")))?;
+    // Only what the save actually changed is revoked: an unchanged grant is
+    // left alone, so a live instance keeps working. A *widened* grant is not
+    // delivered to a running instance either — credentials are env vars fixed
+    // at spawn — so it keeps its current, narrower access and picks the wider
+    // one up at its next spawn. A removed or narrowed grant still goes at once.
+    // Capabilities live under the *previous* name: on a rename the old name's
+    // are stale and all go, so the comparison is skipped for one.
+    let revoke_name = previous_name.as_deref().unwrap_or(&agent_name);
+    let renamed = previous_name
+        .as_deref()
+        .is_some_and(|prev| prev != agent_name);
+    revoke_agent_credentials(
+        &state,
         &workspace_id,
-        previous_name.as_deref().unwrap_or(&agent_name),
+        revoke_name,
+        "agent definition save",
+        Revocations::for_save(previous.as_ref(), &saved, renamed),
     )
-    .await
-    {
-        tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
-            "revoke memory capabilities on agent save failed; stale tokens may remain until expiry");
-    }
-    if let Err(error) = crate::remote_control::revoke_agent(
-        &state.cfg,
-        &workspace_id,
-        previous_name.as_deref().unwrap_or(&agent_name),
-    )
-    .await
-    {
-        tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
-            "revoke remote-control capabilities on agent save failed");
-    }
-    // The saved definition may have dropped or narrowed its api grant, so
-    // every capability minted under the old one goes; live instances lose
-    // their key and the next spawn mints one from the new grant.
-    state.api_tokens.revoke_agent(
-        &workspace_id,
-        previous_name.as_deref().unwrap_or(&agent_name),
-    );
+    .await;
     state.sessions.refresh_workspace_agents(&workspace_id);
     state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
@@ -965,17 +1124,16 @@ pub(super) async fn agent_def_delete(
     .await
     .map_err(|e| ApiError::internal(format!("delete agent: {e}")))?
     .map_err(|e| ApiError::bad_request(format!("delete agent: {e:#}")))?;
-    if let Err(error) = crate::memory::revoke_agent(&state.cfg, &workspace_id, &agent_name).await {
-        tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
-            "revoke memory capabilities on agent delete failed; stale tokens may remain until expiry");
-    }
-    if let Err(error) =
-        crate::remote_control::revoke_agent(&state.cfg, &workspace_id, &agent_name).await
-    {
-        tracing::warn!(workspace = %workspace_id, agent = %agent_name, error = ?error,
-            "revoke remote-control capabilities on agent delete failed");
-    }
-    state.api_tokens.revoke_agent(&workspace_id, &agent_name);
+    // The definition is gone, so every capability held under its name is
+    // stale — there is nothing left to compare against and nothing to protect.
+    revoke_agent_credentials(
+        &state,
+        &workspace_id,
+        &agent_name,
+        "agent definition delete",
+        Revocations::all(),
+    )
+    .await;
     state.sessions.refresh_workspace_agents(&workspace_id);
     state.agent_supervisor_notify.notify_one();
     Ok(Json(json!({"defs": defs})))
@@ -1826,6 +1984,276 @@ pub(super) async fn workspace_agent_attach(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace_store::{AgentDef, ApiGrant, ApiScope, RemoteGrant, VaultGrant};
+
+    fn vault(name: &str, access: &str) -> VaultGrant {
+        VaultGrant {
+            vault: format!("workspace/{name}"),
+            access: access.into(),
+        }
+    }
+
+    fn remote(machine: &str) -> RemoteGrant {
+        RemoteGrant {
+            machine: machine.into(),
+            elevation: false,
+            interactive: false,
+            blocked_commands: Vec::new(),
+        }
+    }
+
+    /// The leader definition from t-2da26a892357, before the save that broke
+    /// it: one write grant on the knowledge vault, one remote, no api.
+    fn leader() -> AgentDef {
+        AgentDef {
+            vaults: vec![vault("aciddog-knowledge", "write"), vault("notes", "read")],
+            remotes: vec![remote("builder"), remote("laptop")],
+            pinned: true,
+            ..agent_def("aciddog-leader")
+        }
+    }
+
+    /// The incident itself: the edit that took the leader's memory access away
+    /// was an edit that *granted* it API access. Nothing about its vaults or
+    /// remotes changed, so nothing about them may be revoked — a pinned agent
+    /// has no next spawn to re-issue at, so a dropped capability is dead for
+    /// the container's lifetime.
+    #[test]
+    fn adding_an_api_grant_revokes_nothing() {
+        let old = leader();
+        let new = AgentDef {
+            api: Some(ApiGrant {
+                scope: ApiScope::Workspace,
+            }),
+            ..leader()
+        };
+        assert_eq!(
+            Revocations::for_save(Some(&old), &new, false),
+            Revocations {
+                memory: false,
+                remote: false,
+                api: false,
+            }
+        );
+    }
+
+    /// An edit that touches no grant at all — the overwhelmingly common save.
+    #[test]
+    fn an_unrelated_edit_revokes_nothing() {
+        let old = leader();
+        let new = AgentDef {
+            model: Some("opus".into()),
+            prompt: Some("be brief".into()),
+            ..leader()
+        };
+        assert_eq!(
+            Revocations::for_save(Some(&old), &new, false),
+            Revocations {
+                memory: false,
+                remote: false,
+                api: false,
+            }
+        );
+    }
+
+    /// Grant order in `workspace.wcl` is presentation. A rewrite that reorders
+    /// the block must not read as a changed grant.
+    #[test]
+    fn reordering_grants_revokes_nothing() {
+        let old = leader();
+        let new = AgentDef {
+            vaults: vec![vault("notes", "read"), vault("aciddog-knowledge", "write")],
+            remotes: vec![remote("laptop"), remote("builder")],
+            ..leader()
+        };
+        assert_eq!(
+            Revocations::for_save(Some(&old), &new, false),
+            Revocations {
+                memory: false,
+                remote: false,
+                api: false,
+            }
+        );
+    }
+
+    /// The case the unconditional revoke existed to cover: access the
+    /// definition no longer gives must not survive in a live instance.
+    #[test]
+    fn removing_or_narrowing_a_grant_still_revokes() {
+        let old = leader();
+
+        let removed = AgentDef {
+            vaults: vec![vault("aciddog-knowledge", "write")],
+            ..leader()
+        };
+        assert!(Revocations::for_save(Some(&old), &removed, false).memory);
+
+        let narrowed = AgentDef {
+            vaults: vec![vault("aciddog-knowledge", "read"), vault("notes", "read")],
+            ..leader()
+        };
+        assert!(Revocations::for_save(Some(&old), &narrowed, false).memory);
+
+        let remote_dropped = AgentDef {
+            remotes: vec![remote("builder")],
+            ..leader()
+        };
+        assert!(Revocations::for_save(Some(&old), &remote_dropped, false).remote);
+
+        // Widening is not narrowing: the extra vault takes effect at the next
+        // spawn and the live instance keeps the access it already has.
+        let widened = AgentDef {
+            vaults: vec![
+                vault("aciddog-knowledge", "write"),
+                vault("notes", "read"),
+                vault("scratch", "write"),
+            ],
+            ..leader()
+        };
+        assert!(!Revocations::for_save(Some(&old), &widened, false).memory);
+    }
+
+    /// An api grant that is dropped or pulled back in scope revokes; an
+    /// identical or wider one does not.
+    #[test]
+    fn api_grant_revokes_only_when_it_narrows() {
+        let workspace = AgentDef {
+            api: Some(ApiGrant {
+                scope: ApiScope::Workspace,
+            }),
+            ..leader()
+        };
+        let global = AgentDef {
+            api: Some(ApiGrant {
+                scope: ApiScope::Global,
+            }),
+            ..leader()
+        };
+        assert!(!Revocations::for_save(Some(&workspace), &workspace.clone(), false).api);
+        assert!(!Revocations::for_save(Some(&workspace), &global, false).api);
+        assert!(Revocations::for_save(Some(&workspace), &leader(), false).api);
+        assert!(Revocations::for_save(Some(&global), &workspace, false).api);
+    }
+
+    /// A rename leaves every capability filed under a name no definition
+    /// claims any more, so all three families go regardless of the grants —
+    /// and a definition that did not exist before is treated the same way,
+    /// since a freed name can still have capabilities against it.
+    #[test]
+    fn a_rename_or_a_new_definition_revokes_everything() {
+        let old = leader();
+        let renamed = AgentDef {
+            name: "aciddog-boss".into(),
+            ..leader()
+        };
+        assert_eq!(
+            Revocations::for_save(Some(&old), &renamed, true),
+            Revocations::all()
+        );
+        assert_eq!(
+            Revocations::for_save(None, &leader(), false),
+            Revocations::all()
+        );
+    }
+
+    /// A remote grant narrows along three axes besides being removed, and a
+    /// *new* command block is one of them — so the block list may only shrink.
+    #[test]
+    fn a_remote_grant_narrows_by_powers_and_by_new_command_blocks() {
+        let full = RemoteGrant {
+            machine: "builder".into(),
+            elevation: true,
+            interactive: true,
+            blocked_commands: vec!["rm -rf /".into()],
+        };
+        let one = [full.clone()];
+        assert!(remotes_keep(&one, &one.clone()));
+
+        for narrowed in [
+            RemoteGrant {
+                elevation: false,
+                ..full.clone()
+            },
+            RemoteGrant {
+                interactive: false,
+                ..full.clone()
+            },
+            RemoteGrant {
+                blocked_commands: vec!["rm -rf /".into(), "dd".into()],
+                ..full.clone()
+            },
+            RemoteGrant {
+                machine: "laptop".into(),
+                ..full.clone()
+            },
+        ] {
+            assert!(
+                !remotes_keep(&one, std::slice::from_ref(&narrowed)),
+                "{narrowed:?}"
+            );
+        }
+
+        // Dropping a block, and adding a whole machine, are widenings.
+        assert!(remotes_keep(
+            &one,
+            &[RemoteGrant {
+                blocked_commands: Vec::new(),
+                ..full.clone()
+            }]
+        ));
+        assert!(remotes_keep(&one, &[full, remote("laptop")]));
+    }
+
+    /// The whole fix rests on reading the old definition *before* the write:
+    /// read it after and every save compares a definition against itself,
+    /// concludes nothing changed, and revokes nothing at all — the removed
+    /// grant that `Revocations` exists to catch would sail straight through.
+    /// The grant-comparison tests above cannot see that; only this can.
+    #[test]
+    fn the_previous_definition_is_the_one_from_before_the_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = crate::workspace_store::create(temp.path(), "Saves").unwrap();
+        let old = AgentDef {
+            vaults: vec![vault("notes", "write")],
+            ..agent_def("keeper")
+        };
+
+        // A definition that did not exist before has no previous.
+        let (previous, defs) = save_agent_def(&ws.root, old.clone(), None).unwrap();
+        assert_eq!(previous, None);
+        assert_eq!(defs, vec![old.clone()]);
+
+        // An in-place save sees the grants as they were, not as they now are —
+        // so dropping the vault reads as the narrowing it is.
+        let narrowed = AgentDef {
+            vaults: Vec::new(),
+            ..old.clone()
+        };
+        let (previous, defs) = save_agent_def(&ws.root, narrowed.clone(), None).unwrap();
+        assert_eq!(previous.as_ref(), Some(&old));
+        assert_eq!(defs, vec![narrowed.clone()]);
+        assert!(Revocations::for_save(previous.as_ref(), &narrowed, false).memory);
+
+        // A rename looks the previous definition up under the *old* name,
+        // which is also where its capabilities are filed.
+        let renamed = AgentDef {
+            name: "minder".into(),
+            ..narrowed.clone()
+        };
+        let (previous, defs) = save_agent_def(&ws.root, renamed.clone(), Some("keeper")).unwrap();
+        assert_eq!(previous.as_ref(), Some(&narrowed));
+        assert_eq!(defs, vec![renamed]);
+    }
+
+    /// A vault access string this build does not know is never read as wider
+    /// than what it replaces — an unparsed grant must fail closed.
+    #[test]
+    fn an_unknown_vault_access_is_not_a_widening() {
+        let old = [vault("notes", "read")];
+        assert!(!vaults_keep(&old, &[vault("notes", "admin")]));
+        assert!(vaults_keep(&old, &[vault("notes", "write")]));
+        assert!(vaults_keep(&[], &[]));
+    }
 
     fn agent_def(name: &str) -> crate::workspace_store::AgentDef {
         crate::workspace_store::AgentDef {

@@ -238,14 +238,16 @@ pub async fn issue(cfg: &Config, workspace: &str, def: &AgentDef) -> Result<Opti
     Ok(value["token"].as_str().map(str::to_owned))
 }
 
-pub async fn revoke_agent(cfg: &Config, workspace: &str, agent: &str) -> Result<()> {
-    admin_call(
+/// Drop every capability held by one definition in one workspace, returning
+/// how many were dropped so the caller can say what a live instance just lost.
+pub async fn revoke_agent(cfg: &Config, workspace: &str, agent: &str) -> Result<u64> {
+    let result = admin_call(
         cfg,
         "session.revoke_agent",
         json!({"workspace":workspace,"agent":agent}),
     )
     .await?;
-    Ok(())
+    Ok(result["revoked"].as_u64().unwrap_or_default())
 }
 
 pub async fn reconcile_workspace(
