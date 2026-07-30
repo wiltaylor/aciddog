@@ -595,7 +595,11 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   **And so does every place the bridge runs git itself**, which is the half
   that inheritance hits hardest: `gitrepo::git_repo` (clone/fetch/pull/push/
   status/worktree), `files::git` (the Files tab's status and branch diffs),
-  `pkgdraft::repo::draft_git`, `selfupdate::binaries`' checkout probe, and
+  `pkgdraft::repo::draft_git`, `selfupdate::binaries`' checkout probe,
+  `selfupdate::shell` (every build/install step of an update run — `just
+  forge-sync` and `just forge-check` both fetch; it was the one site that
+  went unguarded, and being inheritance-only is exactly why nothing on a
+  clean machine ever showed it), and
   `pkg::run_bin_env` (the choke point for every aciddog-pkg/playwright child —
   the CLI runs git of its own). None of them clears the set, and `CredEnv`'s
   own vars carry no `GIT_CONFIG_*`, so before the guard a malformed set in the

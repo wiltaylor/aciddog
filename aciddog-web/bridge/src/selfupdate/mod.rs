@@ -930,6 +930,14 @@ pub(crate) fn shell(cwd: &Path, cmd: &str) -> tokio::process::Command {
         .arg(cmd)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0");
+    // Last, over the effective env, like every other spawner. These steps run
+    // `just forge-sync` and `just forge-check`, which fetch, and a
+    // `GIT_CONFIG_COUNT` that outruns its pairs makes git refuse *every*
+    // invocation before doing any work (t-51e53d5a3f64). Nothing here injects
+    // pairs of its own, so the hazard is purely what the bridge inherited —
+    // which is the half that ticket was actually about, and the half a build
+    // that "just stopped authenticating" gives no other trace of.
+    crate::gitcred::guard_command_env(&mut command, &format!("selfupdate shell ({cmd})"), &[]);
     command
 }
 
@@ -942,6 +950,57 @@ mod tests {
         let cfg = Arc::new(Config::for_tests(temp.path(), None));
         let runs = UpdateRuns::new(cfg, EventBus::new());
         (runs, temp)
+    }
+
+    /// Every build/install step of an update run is spawned through `shell`,
+    /// and `just forge-sync`/`just forge-check` fetch — so a
+    /// `GIT_CONFIG_COUNT` that outruns its pairs makes git refuse every
+    /// invocation before it does any work (t-51e53d5a3f64).
+    ///
+    /// `shell` injects no pairs of its own, so the only source is what the
+    /// bridge *inherited* — which makes this the one guard site whose hazard
+    /// cannot be staged on the command. Asserting in-process would pass
+    /// vacuously on any clean machine (it did), and poisoning this process's
+    /// env would redden every other test that reads it, so the check re-runs
+    /// this one test as a child under a deliberately truncated set.
+    #[test]
+    fn shell_repairs_a_truncated_git_config_set() {
+        use aciddog_common::gitconfig;
+
+        const MARKER: &str = "ACIDDOG_TEST_POISONED_GIT_CONFIG";
+        const DECLARED: &str = "9";
+
+        if std::env::var(MARKER).is_err() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "selfupdate::tests::shell_repairs_a_truncated_git_config_set",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(MARKER, "1")
+                // Declares nine pairs and supplies none: the shape git refuses.
+                .env(gitconfig::COUNT, DECLARED)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "an inherited truncated set reached the build step unrepaired"
+            );
+            return;
+        }
+
+        let command = shell(Path::new("/tmp"), "just forge-sync");
+        let effective = crate::gitcred::effective_git_config(&command);
+        assert_ne!(
+            effective.get(gitconfig::COUNT).map(String::as_str),
+            Some(DECLARED),
+            "the inherited count survived: {effective:?}"
+        );
+        assert_eq!(
+            gitconfig::inspect(&effective),
+            None,
+            "the build step's set still needs repairing: {effective:?}"
+        );
     }
 
     #[tokio::test]
