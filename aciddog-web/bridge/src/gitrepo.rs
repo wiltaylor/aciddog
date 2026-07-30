@@ -2887,7 +2887,6 @@ mod tests {
         let descriptions = board.descriptions.lock().unwrap();
         assert_eq!(descriptions.len(), 1);
         let card = &descriptions[0];
-        println!("-----8<-----\n{card}\n----->8-----");
         for expected in [
             "uncommitted changes",
             "?? scratch.txt",
