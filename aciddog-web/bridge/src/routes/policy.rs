@@ -133,6 +133,7 @@ pub(crate) fn rule_for(path: &str) -> Rule {
         | "/api/repo/pull"
         | "/api/repo/worktree/create"
         | "/api/repo/worktree/delete"
+        | "/api/repo/worktree/sweep"
         | "/api/desktop/ensure"
         | "/api/memory/vaults"
         | "/api/tab/create" => Some(Workspace(WorkspaceId)),

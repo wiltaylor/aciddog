@@ -175,6 +175,7 @@ they have something to add.
 | `GET /api/repo/list\|info` | `repo list\|info` |
 | `POST /api/repo/add\|remove\|fetch\|pull` | `repo add\|rm\|fetch\|pull` |
 | `POST /api/repo/worktree/create\|delete` | `repo worktree add\|rm` |
+| `POST /api/repo/worktree/sweep` | `repo worktree sweep --repo <n> [--dry-run]` |
 | `GET /api/gitcred/list` | `gitcred list` |
 | `POST /api/gitcred/save\|delete` | `gitcred save\|rm` (secret via file/stdin only) |
 

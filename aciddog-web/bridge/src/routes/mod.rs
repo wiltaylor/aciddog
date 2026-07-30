@@ -294,6 +294,10 @@ pub fn router(state: AppState) -> Router {
             "/api/repo/worktree/delete",
             post(crate::gitrepo::worktree_delete_handler),
         )
+        .route(
+            "/api/repo/worktree/sweep",
+            post(crate::gitrepo::worktree_sweep_handler),
+        )
         // Settings: package/harness manager (shells out to aciddog-pkg).
         .route("/api/pkg/harnesses", get(pkg::harnesses_handler))
         .route(

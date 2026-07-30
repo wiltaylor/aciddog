@@ -1211,6 +1211,707 @@ pub async fn worktree_delete_handler(
     ))
 }
 
+/* ----------------------- orphan ticket-worktree sweep --------------------- */
+
+/// How often the background sweeper reconciles `.tree/*` against the board.
+/// An orphan lives for hours before anyone notices one; nothing here is
+/// urgent, and a slow tick keeps the blast radius of a bug small.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Ticket worktrees are named after the task id — `t-` plus 12 hex digits —
+/// and **only** those may ever be reaped. Two things live in `.tree/` that
+/// this rule spares: hand-made worktrees ([`create_worktree`] accepts any
+/// kebab-case slug, so `feat-x` is legal), and `forge`, which is not a
+/// worktree of this repo at all but a separate clone of another repository
+/// that happens to sit inside `.tree/` and never appears in
+/// `git worktree list`.
+fn is_ticket_worktree(name: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"^t-[0-9a-f]{12}$").unwrap())
+        .is_match(name)
+}
+
+/// The deterministic title a report card for `name` carries. Built from the
+/// worktree name and the repo alone — never a timestamp, never the refusal
+/// reason — because this string *is* the dedupe key: the sweep runs every ten
+/// minutes and a marker that varies between ticks files a fresh card each
+/// time.
+fn orphan_card_title(name: &str, repo: &str) -> String {
+    format!("orphan worktree {name} needs manual cleanup ({repo})")
+}
+
+/// The board rows the sweep reads: which tickets are alive, and which cards
+/// already cover an orphan.
+#[derive(Debug, Clone)]
+pub(crate) struct TaskRow {
+    pub id: String,
+    pub title: String,
+    pub worktree: Option<String>,
+}
+
+/// The board side of the sweep. Behind a trait so every decision below —
+/// including "have I already filed a card for this?" — is testable without a
+/// running task daemon.
+pub(crate) trait SweepBoard {
+    /// Every task the daemon knows about. `Err` means the daemon could not be
+    /// reached, which the sweep must read as "reap nothing" (see
+    /// [`sweep_repo`]).
+    ///
+    /// Deliberately unscoped rather than filtered to one board: a workspace
+    /// can carry extra boards beside its default one, task ids are globally
+    /// unique, and a worktree belonging to a live card on a sibling board
+    /// would look orphaned to a board-scoped list.
+    fn list_tasks(&self) -> impl std::future::Future<Output = Result<Vec<TaskRow>, String>> + Send;
+
+    /// File a report card for an orphan too dangerous to reap; returns its id.
+    fn create_card(
+        &self,
+        title: &str,
+        description: &str,
+    ) -> impl std::future::Future<Output = Result<String, String>> + Send;
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Reaped {
+    pub name: String,
+    pub branch: Option<String>,
+    pub head: String,
+    pub branch_deleted: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UnsafeOrphan {
+    pub name: String,
+    pub branch: Option<String>,
+    pub head: String,
+    /// Why reaping it would have destroyed work.
+    pub reason: String,
+    /// The board card covering it — one this sweep filed, or one that already
+    /// existed. `None` when no card could be created.
+    pub card: Option<String>,
+    /// False when `card` names a card that was already there.
+    pub card_created: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Skipped {
+    pub name: String,
+    pub reason: String,
+}
+
+/// Everything one sweep of one repo did and everything it refused to do.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SweepReport {
+    pub repo: String,
+    pub dry_run: bool,
+    pub reaped: Vec<Reaped>,
+    #[serde(rename = "unsafe")]
+    pub unsafe_: Vec<UnsafeOrphan>,
+    pub skipped: Vec<Skipped>,
+}
+
+impl SweepReport {
+    fn new(repo: &str, dry_run: bool) -> Self {
+        SweepReport {
+            repo: repo.to_string(),
+            dry_run,
+            reaped: Vec::new(),
+            unsafe_: Vec::new(),
+            skipped: Vec::new(),
+        }
+    }
+
+    /// Nothing was reaped and nothing needs a human. `skipped` is ignored: it
+    /// lists every live ticket's worktree, so it is never empty in practice
+    /// and a tick that only skipped is exactly the boring case the background
+    /// loop must stay silent about.
+    pub fn is_noop(&self) -> bool {
+        self.reaped.is_empty() && self.unsafe_.is_empty()
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "reaped {}, unsafe {}, skipped {}",
+            self.reaped.len(),
+            self.unsafe_.len(),
+            self.skipped.len()
+        )
+    }
+}
+
+/// One `.tree/*` entry the sweep has to make up its mind about.
+struct Candidate {
+    name: String,
+    path: PathBuf,
+    /// `None` for a stray directory git does not know about.
+    entry: Option<WorktreeEntry>,
+}
+
+/// A ref naming the default branch that actually resolves: the local branch
+/// when it exists, else the remote-tracking one. A repo cloned without ever
+/// checking out `main` has only the latter, and `merge-base --is-ancestor`
+/// against a name nothing resolves fails closed as "not merged" — which would
+/// report every clean orphan as unsafe.
+async fn default_ref(dir: &Path, default: &str) -> Result<String, GitError> {
+    for candidate in [
+        format!("refs/heads/{default}"),
+        format!("refs/remotes/origin/{default}"),
+    ] {
+        if git_check(dir, &["rev-parse", "--verify", "--quiet", &candidate]).await? {
+            return Ok(candidate);
+        }
+    }
+    Err(GitError::CliFailed(format!(
+        "the default branch '{default}' resolves to no ref"
+    )))
+}
+
+/// The `.tree/*` entries whose names are ticket ids, from both directions:
+/// what `git worktree list` registers, and what is on disk. The second catches
+/// a half-finished `worktree remove` — a directory with no branch and no
+/// status, which therefore cannot satisfy the merged/clean conditions and is
+/// reported rather than deleted.
+async fn sweep_candidates(dir: &Path) -> Result<(Vec<Candidate>, Vec<Skipped>), GitError> {
+    let listed = git_ok(
+        dir,
+        &["worktree", "list", "--porcelain"],
+        None,
+        FAST_TIMEOUT,
+    )
+    .await?;
+    let tree_base = std::fs::canonicalize(dir.join(".tree")).ok();
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut skipped: Vec<Skipped> = Vec::new();
+    // Skip index 0: `git worktree list` always leads with the main checkout,
+    // which is never under `.tree/` anyway.
+    for entry in parse_worktree_list(&listed).into_iter().skip(1) {
+        let path = std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+        if path.parent() != tree_base.as_deref() {
+            continue;
+        }
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if !is_ticket_worktree(&name) {
+            skipped.push(Skipped {
+                name,
+                reason: "not a ticket worktree name".into(),
+            });
+            continue;
+        }
+        candidates.push(Candidate {
+            name,
+            path,
+            entry: Some(entry),
+        });
+    }
+    if let Some(tree_base) = &tree_base {
+        let mut strays: Vec<Candidate> = Vec::new();
+        for dirent in std::fs::read_dir(tree_base).into_iter().flatten().flatten() {
+            let name = dirent.file_name().to_string_lossy().into_owned();
+            // Non-ticket names are not merely left unreaped, they are not even
+            // inspected: `.tree/forge` is another repository's clone.
+            if !is_ticket_worktree(&name) || candidates.iter().any(|c| c.name == name) {
+                continue;
+            }
+            if !dirent.path().is_dir() {
+                continue;
+            }
+            strays.push(Candidate {
+                name,
+                path: dirent.path(),
+                entry: None,
+            });
+        }
+        strays.sort_by(|a, b| a.name.cmp(&b.name));
+        candidates.extend(strays);
+    }
+    Ok((candidates, skipped))
+}
+
+/// Reconcile `<repo>/.tree/t-*` against the live task list and reap only what
+/// is provably safe: the directory is ticket-named, no task claims it, its
+/// branch is an ancestor of the default branch, and its working tree is
+/// clean. Anything that fails one of the last two is an *unsafe orphan* —
+/// left completely alone and reported to a human, because reaping it would
+/// destroy unmerged or uncommitted work.
+///
+/// `busy` is the set of directories an agent session is running in (plus this
+/// process's own cwd). A worktree containing one is skipped even when all
+/// four conditions hold.
+///
+/// The caller holds the per-repo lock.
+pub(crate) async fn sweep_repo<B: SweepBoard>(
+    board: &B,
+    repo: &str,
+    dir: &Path,
+    busy: &[PathBuf],
+    dry_run: bool,
+) -> Result<SweepReport, GitError> {
+    // Daemon down means every ticket looks gone. "Cannot enumerate tasks" is
+    // therefore "reap nothing", never "reap everything".
+    let tasks = board.list_tasks().await.map_err(|e| {
+        GitError::Conflict(format!(
+            "cannot enumerate tasks ({e}); reaping nothing in '{repo}'"
+        ))
+    })?;
+    let live: std::collections::HashSet<&str> = tasks
+        .iter()
+        .flat_map(|t| [Some(t.id.as_str()), t.worktree.as_deref()])
+        .flatten()
+        .collect();
+
+    let default = default_branch(dir).await?;
+    let default_ref = default_ref(dir, &default).await?;
+    let (candidates, skipped) = sweep_candidates(dir).await?;
+    let mut report = SweepReport::new(repo, dry_run);
+    report.skipped = skipped;
+
+    let mut reaped_any = false;
+    for candidate in candidates {
+        let Candidate { name, path, entry } = candidate;
+        if live.contains(name.as_str()) {
+            report.skipped.push(Skipped {
+                name,
+                reason: "a live ticket claims it".into(),
+            });
+            continue;
+        }
+        if busy.iter().any(|cwd| cwd.starts_with(&path)) {
+            report.skipped.push(Skipped {
+                name,
+                reason: "an agent session is running in it".into(),
+            });
+            continue;
+        }
+        let (branch, head) = match &entry {
+            Some(entry) => (entry.branch.clone(), entry.head.clone()),
+            None => (None, String::new()),
+        };
+        let refusal = match &entry {
+            None => Some("not a registered worktree — a previous removal left the directory behind, so there is no branch or status to prove it safe".to_string()),
+            Some(_) => match &branch {
+                None => Some("detached HEAD, so there is no branch to prove merged".to_string()),
+                // Every branch here fails closed: a check that cannot be run
+                // is a refusal, not a pass, and it refuses this one candidate
+                // rather than aborting the sweep — a single corrupt checkout
+                // must not stop the others from being reconciled.
+                Some(branch) => match git_ok(&path, &["status", "--porcelain"], None, FAST_TIMEOUT).await {
+                    Err(e) => Some(format!("its working tree status could not be read ({e:?})")),
+                    Ok(status) if !status.is_empty() => {
+                        Some("uncommitted changes in the working tree".to_string())
+                    }
+                    Ok(_) => match git_check(dir, &["merge-base", "--is-ancestor", branch, &default_ref]).await {
+                        Err(e) => Some(format!("whether it is merged could not be established ({e:?})")),
+                        Ok(false) => None,
+                        Ok(true) => None,
+                    },
+                },
+            },
+        };
+        if let Some(reason) = refusal {
+            tracing::warn!(
+                repo,
+                worktree = %name,
+                branch = ?branch,
+                head = %head,
+                "orphan ticket worktree refused: {reason}"
+            );
+            report.unsafe_.push(
+                report_unsafe_orphan(
+                    board,
+                    repo,
+                    dir,
+                    &name,
+                    &path,
+                    branch,
+                    head,
+                    reason,
+                    &default_ref,
+                    &tasks,
+                    dry_run,
+                )
+                .await,
+            );
+            continue;
+        }
+        if dry_run {
+            report.reaped.push(Reaped {
+                name,
+                branch,
+                head,
+                branch_deleted: false,
+            });
+            continue;
+        }
+        let rel = format!(".tree/{name}");
+        if let Err(e) = git_ok(dir, &["worktree", "remove", "--", &rel], None, FAST_TIMEOUT).await {
+            // A concurrent create/delete, or the tree turning dirty between
+            // the check and the removal. Never fatal for the whole sweep.
+            tracing::warn!(repo, worktree = %name, "could not remove orphan worktree: {e:?}");
+            report.skipped.push(Skipped {
+                name,
+                reason: format!("removal failed: {e:?}"),
+            });
+            continue;
+        }
+        let branch_deleted = match &branch {
+            // Merged-only; never -D. The ancestor check above is what makes
+            // this succeed, so a failure here means the state moved.
+            Some(branch) => git_repo(dir, &["branch", "-d", branch], None, FAST_TIMEOUT)
+                .await
+                .is_ok_and(|o| o.status.success()),
+            None => false,
+        };
+        reaped_any = true;
+        tracing::info!(
+            repo,
+            worktree = %name,
+            branch = ?branch,
+            head = %head,
+            branch_deleted,
+            "reaped an orphan ticket worktree: its ticket is gone, its branch is merged and its tree was clean"
+        );
+        report.reaped.push(Reaped {
+            name,
+            branch,
+            head,
+            branch_deleted,
+        });
+    }
+    if reaped_any {
+        let _ = git_ok(dir, &["worktree", "prune"], None, FAST_TIMEOUT).await;
+    }
+    Ok(report)
+}
+
+/// Warn about an unsafe orphan and make sure exactly one board card covers
+/// it. Dedupe is re-derived from the board on every tick with no local state,
+/// so it survives a bridge restart and a container swap — and a card a human
+/// closed *without* fixing the worktree is never recreated, because the check
+/// spans every column, Done included.
+#[allow(clippy::too_many_arguments)]
+async fn report_unsafe_orphan<B: SweepBoard>(
+    board: &B,
+    repo: &str,
+    dir: &Path,
+    name: &str,
+    path: &Path,
+    branch: Option<String>,
+    head: String,
+    reason: String,
+    default_ref: &str,
+    tasks: &[TaskRow],
+    dry_run: bool,
+) -> UnsafeOrphan {
+    let title = orphan_card_title(name, repo);
+    let mut orphan = UnsafeOrphan {
+        name: name.to_string(),
+        branch: branch.clone(),
+        head: head.clone(),
+        reason: reason.clone(),
+        card: None,
+        card_created: false,
+    };
+    if let Some(existing) = tasks.iter().find(|t| t.title.contains(&title)) {
+        tracing::warn!(
+            repo,
+            worktree = %name,
+            card = %existing.id,
+            "orphan worktree already has a board card; not filing another"
+        );
+        orphan.card = Some(existing.id.clone());
+        return orphan;
+    }
+    if dry_run {
+        return orphan;
+    }
+    let description = orphan_card_description(
+        repo,
+        dir,
+        name,
+        path,
+        branch.as_deref(),
+        &head,
+        &reason,
+        default_ref,
+    )
+    .await;
+    match board.create_card(&title, &description).await {
+        Ok(id) => {
+            tracing::info!(repo, worktree = %name, card = %id, "filed a board card for an unsafe orphan worktree");
+            orphan.card = Some(id);
+            orphan.card_created = true;
+        }
+        // Reporting must never gate reaping, and the next tick retries.
+        Err(e) => {
+            tracing::warn!(repo, worktree = %name, "could not file a card for the orphan worktree: {e}")
+        }
+    }
+    orphan
+}
+
+/// The evidence a human needs to resolve an orphan without re-deriving any of
+/// it, plus the commands for both outcomes.
+#[allow(clippy::too_many_arguments)]
+async fn orphan_card_description(
+    repo: &str,
+    dir: &Path,
+    name: &str,
+    path: &Path,
+    branch: Option<&str>,
+    head: &str,
+    reason: &str,
+    default_ref: &str,
+) -> String {
+    let or_empty = |s: String| {
+        if s.is_empty() {
+            "(empty)".to_string()
+        } else {
+            s
+        }
+    };
+    let status = or_empty(
+        git_ok(path, &["status", "--porcelain"], None, FAST_TIMEOUT)
+            .await
+            .unwrap_or_else(|e| format!("(unavailable: {e:?})")),
+    );
+    // With no branch there is nothing to diff against the default, and
+    // nothing to delete either — the two sections below say so rather than
+    // printing a command a human would paste and watch fail.
+    let (unmerged, keep, discard_branch) = match branch {
+        Some(branch) => {
+            let range = format!("{default_ref}..{branch}");
+            let log = or_empty(
+                git_ok(dir, &["log", "--oneline", &range], None, FAST_TIMEOUT)
+                    .await
+                    .unwrap_or_else(|e| format!("(unavailable: {e:?})")),
+            );
+            (
+                format!("`git log --oneline {range}`:\n\n```\n{log}\n```"),
+                format!(
+                    "# keep the work — read it, then merge or cherry-pick what matters\n\
+                     git -C {} log -p {range}\n\n",
+                    dir.display()
+                ),
+                format!("git -C {} branch -D {branch}\n", dir.display()),
+            )
+        }
+        None => (
+            "It has no branch, so there is nothing to compare against the default branch."
+                .to_string(),
+            String::new(),
+            String::new(),
+        ),
+    };
+    format!(
+        "The bridge's orphan-worktree sweep found `{path}` on disk with no task \
+         `{name}` on any board, and refused to reap it: {reason}.\n\n\
+         Reaping it would have destroyed work, so nothing was touched — a human \
+         has to decide which way it goes.\n\n\
+         - repo: `{repo}`\n\
+         - worktree: `{path}`\n\
+         - branch: `{branch}`\n\
+         - tip: `{head}`\n\n\
+         `git status --porcelain` in the worktree:\n\n```\n{status}\n```\n\n\
+         {unmerged}\n\n\
+         Resolve it either way from the repo's main checkout:\n\n\
+         ```bash\n\
+         {keep}\
+         # or discard it, once you are sure there is nothing to keep\n\
+         git -C {repo_dir} worktree remove --force -- .tree/{name}\n\
+         {discard_branch}\
+         git -C {repo_dir} worktree prune\n\
+         ```\n\n\
+         Close this card once the checkout is gone. The sweep re-derives its \
+         dedupe from the board on every run and will not file this again while \
+         a card titled `{title}` exists in any column, Done included — so \
+         closing it *without* removing the worktree means the orphan is never \
+         reported again.",
+        path = path.display(),
+        branch = branch.unwrap_or("(none)"),
+        head = if head.is_empty() { "(unknown)" } else { head },
+        repo_dir = dir.display(),
+        title = orphan_card_title(name, repo),
+    )
+}
+
+/// [`SweepBoard`] over the real task daemon.
+struct TaskdBoard<'a> {
+    sock: &'a Path,
+    /// Where a report card is filed. The board id *is* the workspace id — the
+    /// same identity `repository.reconcile` already uses.
+    board: &'a str,
+    repo: &'a str,
+}
+
+impl SweepBoard for TaskdBoard<'_> {
+    async fn list_tasks(&self) -> Result<Vec<TaskRow>, String> {
+        let value = crate::taskman::call(self.sock, "task.list", json!({}))
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        let tasks = value["tasks"]
+            .as_array()
+            .ok_or_else(|| "task.list returned no tasks array".to_string())?;
+        Ok(tasks
+            .iter()
+            .map(|t| TaskRow {
+                id: t["id"].as_str().unwrap_or_default().to_string(),
+                title: t["title"].as_str().unwrap_or_default().to_string(),
+                worktree: t["worktree"].as_str().map(str::to_string),
+            })
+            .collect())
+    }
+
+    async fn create_card(&self, title: &str, description: &str) -> Result<String, String> {
+        let params = orphan_card_params(self.board, self.repo, title, description);
+        let value = crate::taskman::call(self.sock, "task.create", params)
+            .await
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(value["task"]["id"].as_str().unwrap_or_default().to_string())
+    }
+}
+
+/// The `task.create` params a report card is filed with.
+///
+/// `column` is passed explicitly rather than left to default to the board's
+/// leftmost: this card exists *because* a human has to look at it, and a
+/// column that binds an agent (Ready binds `aciddog-triage`) would dispatch
+/// one the moment the card was born. `tags` is deliberately absent — the
+/// daemon rejects a tag that does not already exist on the board, and dedupe
+/// hangs off the title, never a tag. Setting `repository` makes the daemon
+/// reserve the *new* card its own worktree; that is expected and is not the
+/// orphan's.
+fn orphan_card_params(board: &str, repo: &str, title: &str, description: &str) -> Value {
+    json!({
+        "board": board,
+        "column": "Backlog",
+        "title": title,
+        "description": description,
+        "repository": repo,
+    })
+}
+
+/// Directories the sweep must not touch: every agent session's cwd in the
+/// workspace, plus this process's own.
+async fn busy_dirs(state: &AppState, workspace_id: &str) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = crate::routes::runner_sessions(state, workspace_id)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| std::fs::canonicalize(&s.cwd).ok())
+        .collect();
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd);
+    }
+    dirs
+}
+
+/// Reconcile one repo's ticket worktrees against the live task list. The
+/// single decision point behind the endpoint, the CLI and the background
+/// loop, so all three can never disagree about what is safe to remove.
+pub(crate) async fn sweep_orphan_worktrees(
+    state: &AppState,
+    workspace_id: &str,
+    repo: &str,
+    dry_run: bool,
+) -> Result<SweepReport, ApiError> {
+    let root = workspace_root(state, workspace_id)?;
+    find_repo(&root, repo)?;
+    let dir = repo_dir(state, &root, repo)?;
+    // Enumerating sessions shells out, so do it before taking the lock.
+    let busy = busy_dirs(state, workspace_id).await;
+    let board = TaskdBoard {
+        sock: &state.cfg.taskd_sock,
+        board: workspace_id,
+        repo,
+    };
+    let _repo = state.git_locks.repo(&dir);
+    let _repo = _repo.lock().await;
+    Ok(sweep_repo(&board, repo, &dir, &busy, dry_run).await?)
+}
+
+#[derive(Deserialize)]
+pub struct WorktreeSweepReq {
+    workspace_id: String,
+    repo: String,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+pub async fn worktree_sweep_handler(
+    _auth: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<WorktreeSweepReq>,
+) -> Result<Json<Value>, ApiError> {
+    let report = sweep_orphan_worktrees(&state, &req.workspace_id, &req.repo, req.dry_run).await?;
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()))
+}
+
+/// The automatic converger: the reviewer removing its own worktree is still
+/// the desired behaviour, and this is the floor under it. Sleeps *before* the
+/// first run so a bridge restart never races the workspace load or a
+/// self-update flip, and stays completely silent on a tick that did nothing —
+/// it runs 144 times a day.
+pub fn spawn_orphan_sweeper(state: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SWEEP_INTERVAL).await;
+            sweep_tick(&state).await;
+        }
+    });
+}
+
+async fn sweep_tick(state: &AppState) {
+    // A container swap is no time to be deleting checkouts, and a daemon we
+    // cannot reach makes every ticket look gone.
+    if state.updates.is_draining() || !*state.taskd_available.borrow() {
+        return;
+    }
+    let workspaces: Vec<(String, PathBuf)> = state
+        .sessions
+        .snapshot()
+        .workspaces
+        .iter()
+        .map(|w| (w.id.clone(), PathBuf::from(&w.root)))
+        .collect();
+    for (workspace_id, root) in workspaces {
+        if !root.join("workspace.wcl").is_file() {
+            continue;
+        }
+        let repos = {
+            let root = root.clone();
+            match tokio::task::spawn_blocking(move || workspace_store::read(&root)).await {
+                Ok(Ok(stored)) => stored.repos,
+                Ok(Err(error)) => {
+                    tracing::warn!(workspace = %workspace_id, "worktree sweep: read workspace.wcl: {error:#}");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(workspace = %workspace_id, "worktree sweep: {error}");
+                    continue;
+                }
+            }
+        };
+        for repo in repos {
+            match sweep_orphan_worktrees(state, &workspace_id, &repo.name, false).await {
+                Ok(report) if report.is_noop() => {}
+                Ok(report) => tracing::info!(
+                    workspace = %workspace_id,
+                    repo = %repo.name,
+                    "orphan worktree sweep: {}",
+                    report.summary()
+                ),
+                Err(error) => tracing::warn!(
+                    workspace = %workspace_id,
+                    repo = %repo.name,
+                    "orphan worktree sweep failed: {error:?}"
+                ),
+            }
+        }
+    }
+}
+
 /* --------------------------- agent spawn target --------------------------- */
 
 /// Resolve the cwd for a headless agent spawn: workspace root, a repo's main
@@ -2014,6 +2715,535 @@ mod tests {
         )
         .await
         .unwrap());
+    }
+
+    /* ----- orphan ticket-worktree sweep ----- */
+
+    /// Ticket-shaped worktree names for the fixtures. Real ids are 12 hex
+    /// digits; these are too, so `is_ticket_worktree` treats them exactly as
+    /// it treats a live one.
+    const ORPHAN: &str = "t-0123456789ab";
+    const ORPHAN_2: &str = "t-ba9876543210";
+
+    /// A board that behaves like the daemon in the one way that matters for
+    /// dedupe: a card it creates is visible to the *next* `list_tasks`.
+    #[derive(Default)]
+    struct FakeBoard {
+        /// (row, column) — the column is never read by the sweep, which is
+        /// the point of the "moved to Done" leg of the flood test.
+        rows: std::sync::Mutex<Vec<(TaskRow, String)>>,
+        fail_list: bool,
+        fail_create: bool,
+        creates: std::sync::Mutex<u32>,
+        descriptions: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeBoard {
+        fn with_tasks(names: &[&str]) -> Self {
+            let board = FakeBoard::default();
+            for name in names {
+                board.rows.lock().unwrap().push((
+                    TaskRow {
+                        id: (*name).to_string(),
+                        title: format!("some work on {name}"),
+                        worktree: Some((*name).to_string()),
+                    },
+                    "Ready".to_string(),
+                ));
+            }
+            board
+        }
+
+        fn cards(&self) -> Vec<String> {
+            self.rows
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| t.title.starts_with("orphan worktree "))
+                .map(|(t, _)| t.title.clone())
+                .collect()
+        }
+
+        fn move_all_to(&self, column: &str) {
+            for (_, col) in self.rows.lock().unwrap().iter_mut() {
+                *col = column.to_string();
+            }
+        }
+    }
+
+    impl SweepBoard for FakeBoard {
+        async fn list_tasks(&self) -> Result<Vec<TaskRow>, String> {
+            if self.fail_list {
+                return Err("connection refused".into());
+            }
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(t, _)| t.clone())
+                .collect())
+        }
+
+        async fn create_card(&self, title: &str, description: &str) -> Result<String, String> {
+            if self.fail_create {
+                return Err("no column 'Backlog'".into());
+            }
+            self.descriptions
+                .lock()
+                .unwrap()
+                .push(description.to_string());
+            let mut rows = self.rows.lock().unwrap();
+            let id = format!("t-cccccccccc{:02x}", rows.len());
+            rows.push((
+                TaskRow {
+                    id: id.clone(),
+                    title: title.to_string(),
+                    worktree: None,
+                },
+                "Backlog".to_string(),
+            ));
+            *self.creates.lock().unwrap() += 1;
+            Ok(id)
+        }
+    }
+
+    /// A repo with `.tree/<name>` present, branched off main and clean.
+    async fn fixture_with_worktree(temp: &Path, name: &str) -> PathBuf {
+        let repo = temp.join("r");
+        if !repo.exists() {
+            fixture_repo(&repo).await;
+        }
+        create_worktree(&repo, name).await.unwrap();
+        repo
+    }
+
+    fn worktree_exists(repo: &Path, name: &str) -> bool {
+        worktree_path(repo, name).is_dir()
+    }
+
+    async fn branch_exists(repo: &Path, name: &str) -> bool {
+        let branch = format!("refs/heads/{name}");
+        git_check(repo, &["rev-parse", "--verify", "--quiet", &branch])
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sweep_reaps_a_clean_merged_orphan() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
+        let board = FakeBoard::default();
+
+        let report = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+
+        assert_eq!(report.reaped.len(), 1, "{report:?}");
+        assert_eq!(report.reaped[0].name, ORPHAN);
+        assert!(report.reaped[0].branch_deleted);
+        assert!(report.unsafe_.is_empty());
+        assert!(!worktree_exists(&repo, ORPHAN));
+        assert!(!branch_exists(&repo, ORPHAN).await);
+        let listed = git_ok(
+            &repo,
+            &["worktree", "list", "--porcelain"],
+            None,
+            FAST_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert!(!listed.contains(ORPHAN), "still listed: {listed}");
+        assert_eq!(board.cards(), Vec::<String>::new());
+        // Idempotent: a second sweep finds nothing left to do.
+        let again = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+        assert!(again.is_noop(), "{again:?}");
+    }
+
+    #[tokio::test]
+    async fn sweep_refuses_a_dirty_orphan() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
+        std::fs::write(worktree_path(&repo, ORPHAN).join("scratch.txt"), "wip\n").unwrap();
+        let board = FakeBoard::default();
+
+        let report = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+
+        assert!(report.reaped.is_empty(), "{report:?}");
+        assert_eq!(report.unsafe_.len(), 1);
+        assert!(report.unsafe_[0].reason.contains("uncommitted"));
+        assert!(worktree_exists(&repo, ORPHAN));
+        assert!(branch_exists(&repo, ORPHAN).await);
+        assert_eq!(board.cards().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_report_card_carries_the_evidence_a_human_needs() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
+        std::fs::write(worktree_path(&repo, ORPHAN).join("scratch.txt"), "wip\n").unwrap();
+        let board = FakeBoard::default();
+
+        sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+
+        let descriptions = board.descriptions.lock().unwrap();
+        assert_eq!(descriptions.len(), 1);
+        let card = &descriptions[0];
+        println!("-----8<-----\n{card}\n----->8-----");
+        for expected in [
+            "uncommitted changes",
+            "?? scratch.txt",
+            &format!("branch: `{ORPHAN}`"),
+            &format!("worktree remove --force -- .tree/{ORPHAN}"),
+            &format!("branch -D {ORPHAN}"),
+            "worktree prune",
+            &orphan_card_title(ORPHAN, "r"),
+        ] {
+            assert!(card.contains(expected), "missing {expected:?} in:\n{card}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_refuses_an_unmerged_orphan() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
+        let wt = worktree_path(&repo, ORPHAN);
+        std::fs::write(wt.join("feature.txt"), "shipped\n").unwrap();
+        sh_git(&wt, &["add", "."]).await;
+        sh_git(&wt, &["commit", "-m", "unmerged work"]).await;
+        let tip = git_ok(&wt, &["rev-parse", "HEAD"], None, FAST_TIMEOUT)
+            .await
+            .unwrap();
+        let board = FakeBoard::default();
+
+        let report = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+
+        assert!(report.reaped.is_empty(), "{report:?}");
+        assert_eq!(report.unsafe_.len(), 1);
+        assert!(report.unsafe_[0].reason.contains("not in 'main'"));
+        assert!(worktree_exists(&repo, ORPHAN));
+        // The commit is still reachable.
+        assert!(git_check(&repo, &["cat-file", "-e", &tip]).await.unwrap());
+        assert_eq!(board.cards().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sweep_reports_a_stray_directory_instead_of_deleting_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("r");
+        fixture_repo(&repo).await;
+        // A half-finished `worktree remove`: the directory outlived the
+        // registration, so it has no branch and no status to prove it safe.
+        let stray = worktree_path(&repo, ORPHAN);
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("leftover.txt"), "?\n").unwrap();
+        let board = FakeBoard::default();
+
+        let report = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+
+        assert!(report.reaped.is_empty(), "{report:?}");
+        assert_eq!(report.unsafe_.len(), 1);
+        assert!(report.unsafe_[0]
+            .reason
+            .contains("not a registered worktree"));
+        assert!(stray.join("leftover.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn sweep_spares_live_tickets_including_done_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
+        create_worktree(&repo, ORPHAN_2).await.unwrap();
+        let board = FakeBoard::with_tasks(&[ORPHAN, ORPHAN_2]);
+        // A card in the done column still owns its worktree.
+        board.move_all_to("Done");
+
+        let report = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+
+        assert!(report.reaped.is_empty(), "{report:?}");
+        assert!(report.unsafe_.is_empty());
+        assert!(worktree_exists(&repo, ORPHAN));
+        assert!(worktree_exists(&repo, ORPHAN_2));
+        assert_eq!(
+            report
+                .skipped
+                .iter()
+                .filter(|s| s.reason.contains("live ticket"))
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_spares_non_ticket_names_and_a_nested_clone() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
+        create_worktree(&repo, "feat-x").await.unwrap();
+        // `.tree/forge`: a separate clone of another repository living inside
+        // `.tree/`, invisible to `git worktree list`. Walking the directory
+        // finds it; only the `t-<12 hex>` name rule spares it.
+        let forge = repo.join(".tree").join("forge");
+        fixture_repo(&forge).await;
+        let board = FakeBoard::default();
+
+        let report = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+
+        assert_eq!(report.reaped.len(), 1, "only the orphan: {report:?}");
+        assert_eq!(report.reaped[0].name, ORPHAN);
+        assert!(worktree_exists(&repo, "feat-x"));
+        assert!(branch_exists(&repo, "feat-x").await);
+        assert!(forge.join("readme.md").is_file());
+        assert!(forge.join(".git").is_dir(), "forge is still a clone");
+        assert!(!report.unsafe_.iter().any(|u| u.name == "forge"));
+        assert!(report
+            .skipped
+            .iter()
+            .any(|s| s.name == "feat-x" && s.reason.contains("not a ticket worktree name")));
+    }
+
+    #[tokio::test]
+    async fn sweep_reaps_nothing_when_the_task_daemon_is_unreachable() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
+        let board = FakeBoard {
+            fail_list: true,
+            ..Default::default()
+        };
+
+        let error = sweep_repo(&board, "r", &repo, &[], false)
+            .await
+            .unwrap_err();
+
+        match error {
+            GitError::Conflict(m) => assert!(m.contains("cannot enumerate tasks"), "{m}"),
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        assert!(worktree_exists(&repo, ORPHAN));
+        assert!(branch_exists(&repo, ORPHAN).await);
+        assert_eq!(*board.creates.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn sweep_spares_a_worktree_an_agent_is_working_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
+        let busy = vec![std::fs::canonicalize(worktree_path(&repo, ORPHAN)).unwrap()];
+        let board = FakeBoard::default();
+
+        let report = sweep_repo(&board, "r", &repo, &busy, false).await.unwrap();
+
+        assert!(report.reaped.is_empty(), "{report:?}");
+        assert!(report.unsafe_.is_empty());
+        assert!(worktree_exists(&repo, ORPHAN));
+        assert!(report
+            .skipped
+            .iter()
+            .any(|s| s.name == ORPHAN && s.reason.contains("agent session")));
+    }
+
+    /// The single most important property of the whole feature: a fully
+    /// automatic ten-minute loop that creates cards must create exactly one.
+    #[tokio::test]
+    async fn sweep_never_files_a_second_card_for_the_same_orphan() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
+        std::fs::write(worktree_path(&repo, ORPHAN).join("scratch.txt"), "wip\n").unwrap();
+        let board = FakeBoard::default();
+
+        let first = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+        assert!(first.unsafe_[0].card_created);
+        let card = first.unsafe_[0].card.clone().unwrap();
+
+        let second = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+        assert_eq!(board.cards().len(), 1, "a second card was filed");
+        assert!(!second.unsafe_[0].card_created);
+        assert_eq!(second.unsafe_[0].card.as_deref(), Some(card.as_str()));
+
+        // A human closed the card without fixing the worktree: still no new
+        // card, because dedupe spans every column.
+        board.move_all_to("Done");
+        let third = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+        assert_eq!(board.cards().len(), 1, "a card was refiled after Done");
+        assert!(!third.unsafe_[0].card_created);
+        assert_eq!(third.unsafe_[0].card.as_deref(), Some(card.as_str()));
+        assert_eq!(*board.creates.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failing_card_creation_does_not_block_reaping() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
+        // ORPHAN is clean+merged; ORPHAN_2 is dirty, so it wants a card.
+        create_worktree(&repo, ORPHAN_2).await.unwrap();
+        std::fs::write(worktree_path(&repo, ORPHAN_2).join("scratch.txt"), "wip\n").unwrap();
+        let board = FakeBoard {
+            fail_create: true,
+            ..Default::default()
+        };
+
+        let report = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
+
+        assert_eq!(report.reaped.len(), 1, "{report:?}");
+        assert_eq!(report.reaped[0].name, ORPHAN);
+        assert!(!worktree_exists(&repo, ORPHAN));
+        assert_eq!(report.unsafe_.len(), 1);
+        assert_eq!(report.unsafe_[0].name, ORPHAN_2);
+        assert!(report.unsafe_[0].card.is_none());
+        assert!(worktree_exists(&repo, ORPHAN_2));
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_changes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
+        create_worktree(&repo, ORPHAN_2).await.unwrap();
+        std::fs::write(worktree_path(&repo, ORPHAN_2).join("scratch.txt"), "wip\n").unwrap();
+        let board = FakeBoard::default();
+
+        let report = sweep_repo(&board, "r", &repo, &[], true).await.unwrap();
+
+        assert_eq!(report.reaped.len(), 1, "{report:?}");
+        assert_eq!(report.reaped[0].name, ORPHAN);
+        assert_eq!(report.unsafe_.len(), 1);
+        // …and afterwards every worktree, branch and card is as it was.
+        assert!(worktree_exists(&repo, ORPHAN));
+        assert!(branch_exists(&repo, ORPHAN).await);
+        assert!(worktree_exists(&repo, ORPHAN_2));
+        assert_eq!(board.cards(), Vec::<String>::new());
+        assert_eq!(*board.creates.lock().unwrap(), 0);
+    }
+
+    /// A real `AppState` around one workspace holding one repo with one
+    /// clean, merged, unclaimed orphan — the worktree a working tick reaps.
+    /// Everything about it is reapable, so the only reason it can survive a
+    /// tick is a guard.
+    async fn tick_harness() -> (
+        AppState,
+        PathBuf,
+        tokio::sync::watch::Sender<bool>,
+        tempfile::TempDir,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let cfg = Arc::new(crate::config::Config::for_tests(&root, None));
+        std::fs::create_dir_all(&cfg.workspaces_dir).unwrap();
+        let bus = forge_server::EventBus::new();
+        let (sessions, _exit) = crate::sessions::Sessions::new_with_workspace_base(
+            cfg.shell.clone(),
+            cfg.scrollback_bytes,
+            cfg.home.clone(),
+            cfg.fs_root.clone(),
+            cfg.aciddog_run_bin.clone(),
+            "aciddog-subman".into(),
+            cfg.gitcred_dir.clone(),
+            bus.clone(),
+            cfg.workspaces_dir.clone(),
+            false,
+        );
+        let workspace_id = sessions
+            .create_workspace(Some("alpha".into()), None)
+            .unwrap();
+        let ws_root = sessions.workspace_root(&workspace_id).unwrap();
+        let repo = ws_root.join("r");
+        fixture_repo(&repo).await;
+        create_worktree(&repo, ORPHAN).await.unwrap();
+        workspace_store::upsert_repo(
+            &ws_root,
+            RepoDef {
+                name: "r".into(),
+                url: "https://example.com/r.git".into(),
+                credential: None,
+            },
+        )
+        .unwrap();
+        sessions.refresh_workspace_repos(&workspace_id);
+        let (taskd_tx, taskd_available) = tokio::sync::watch::channel(false);
+        let state = AppState {
+            cfg: cfg.clone(),
+            desktops: crate::desktop::new_tracker(),
+            sessions,
+            pkg_lock: Arc::new(tokio::sync::Mutex::new(())),
+            subman_lock: Arc::new(tokio::sync::Mutex::new(())),
+            git_locks: GitLocks::default(),
+            taskd_available,
+            agent_supervisor: Arc::new(tokio::sync::Mutex::new(Default::default())),
+            agent_supervisor_notify: Arc::new(tokio::sync::Notify::new()),
+            script_runs: Arc::new(tokio::sync::Mutex::new(Default::default())),
+            runner_config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            tests: crate::testrunner::TestRuns::new(cfg.clone(), bus.clone()),
+            crons: crate::cron::CronRuntime::default(),
+            api_tokens: crate::apigrant::ApiTokens::ephemeral(),
+            updates: crate::selfupdate::UpdateRuns::new(cfg.clone(), bus.clone()),
+        };
+        (state, repo, taskd_tx, temp)
+    }
+
+    #[tokio::test]
+    async fn the_background_tick_reaps_nothing_while_draining_or_daemon_down() {
+        let (state, repo, taskd_tx, _temp) = tick_harness().await;
+
+        // Daemon down: every ticket would look gone.
+        sweep_tick(&state).await;
+        assert!(worktree_exists(&repo, ORPHAN));
+
+        // Daemon up but a container swap is draining: no time to be deleting
+        // checkouts.
+        taskd_tx.send(true).unwrap();
+        state.updates.set_draining(true);
+        sweep_tick(&state).await;
+        assert!(worktree_exists(&repo, ORPHAN));
+
+        // Both guards open, but `cfg.taskd_sock` points at nothing, so task
+        // enumeration fails — which is still "reap nothing", not
+        // "reap everything".
+        state.updates.set_draining(false);
+        sweep_tick(&state).await;
+        assert!(worktree_exists(&repo, ORPHAN));
+        assert!(branch_exists(&repo, ORPHAN).await);
+    }
+
+    #[test]
+    fn ticket_worktree_names_are_the_only_reapable_shape() {
+        assert!(is_ticket_worktree("t-0123456789ab"));
+        for bad in [
+            "forge",
+            "feat-x",
+            "t-0123456789AB",
+            "t-0123456789a",
+            "t-0123456789abc",
+            "T-0123456789ab",
+            "xt-0123456789ab",
+            "t-0123456789ag",
+            "",
+        ] {
+            assert!(!is_ticket_worktree(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_report_card_lands_in_backlog_with_no_tags() {
+        let title = orphan_card_title(ORPHAN, "r");
+        let params = orphan_card_params("ws1", "r", &title, "evidence");
+        assert_eq!(params["column"], "Backlog");
+        // Ready binds the triage agent: a card born there dispatches an agent
+        // for work that exists precisely because a human has to look at it.
+        assert_ne!(params["column"], "Ready");
+        assert!(params.get("tags").is_none(), "tags must stay empty");
+        assert_eq!(params["board"], "ws1");
+        assert_eq!(params["repository"], "r");
+        assert_eq!(params["title"], title);
+    }
+
+    #[test]
+    fn the_card_title_marker_is_stable_across_ticks() {
+        assert_eq!(
+            orphan_card_title(ORPHAN, "aciddog"),
+            "orphan worktree t-0123456789ab needs manual cleanup (aciddog)"
+        );
+        // No timestamp, no reason: two ticks must produce the same string or
+        // dedupe silently stops working.
+        assert_eq!(
+            orphan_card_title(ORPHAN, "aciddog"),
+            orphan_card_title(ORPHAN, "aciddog")
+        );
     }
 
     #[tokio::test]

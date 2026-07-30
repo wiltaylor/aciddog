@@ -1168,6 +1168,17 @@ pub enum WorktreeCmd {
         #[arg(long)]
         delete_branch: bool,
     },
+    /// Reap ticket worktrees whose ticket is gone, their branch merged and
+    /// their tree clean; report the rest as board cards
+    Sweep {
+        #[arg(long)]
+        repo: String,
+        #[command(flatten)]
+        ws: WsOpt,
+        /// Report what a real run would do and change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

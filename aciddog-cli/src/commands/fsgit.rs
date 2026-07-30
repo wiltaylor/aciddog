@@ -203,8 +203,92 @@ async fn worktree(ctx: &Ctx, cmd: WorktreeCmd) -> Result<()> {
                 .await?;
             emit(ctx, &v);
         }
+        WorktreeCmd::Sweep { repo, ws, dry_run } => {
+            let id = ws_id(ctx, &ws).await?;
+            let v = ctx
+                .client
+                .post_slow(
+                    "/api/repo/worktree/sweep",
+                    json!({"workspace_id": id, "repo": repo, "dry_run": dry_run}),
+                )
+                .await?;
+            if ctx.json {
+                emit(ctx, &v);
+            } else {
+                print_sweep(&v, dry_run);
+            }
+        }
     }
     Ok(())
+}
+
+/// The sweep report as a human reads it: what went, what a human has to look
+/// at, and what was left alone and why.
+fn print_sweep(v: &Value, dry_run: bool) {
+    let empty = Vec::new();
+    let rows = |key: &str| {
+        v.get(key)
+            .and_then(|r| r.as_array())
+            .unwrap_or(&empty)
+            .clone()
+    };
+    if dry_run {
+        println!("dry run — nothing was changed");
+    }
+    let reaped = rows("reaped");
+    let unsafe_ = rows("unsafe");
+    let skipped = rows("skipped");
+    println!(
+        "{} worktree(s) {}, {} needing a human, {} left alone",
+        reaped.len(),
+        if dry_run { "would be reaped" } else { "reaped" },
+        unsafe_.len(),
+        skipped.len()
+    );
+    if !reaped.is_empty() {
+        println!();
+        print_table(
+            &["REAPED", "BRANCH", "TIP", "BRANCH DELETED"],
+            &reaped
+                .iter()
+                .map(|r| {
+                    vec![
+                        str_field(r, "name"),
+                        str_field(r, "branch"),
+                        str_field(r, "head"),
+                        str_field(r, "branch_deleted"),
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    if !unsafe_.is_empty() {
+        println!();
+        print_table(
+            &["UNSAFE", "BRANCH", "REASON", "CARD"],
+            &unsafe_
+                .iter()
+                .map(|r| {
+                    vec![
+                        str_field(r, "name"),
+                        str_field(r, "branch"),
+                        str_field(r, "reason"),
+                        str_field(r, "card"),
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    if !skipped.is_empty() {
+        println!();
+        print_table(
+            &["SKIPPED", "REASON"],
+            &skipped
+                .iter()
+                .map(|r| vec![str_field(r, "name"), str_field(r, "reason")])
+                .collect::<Vec<_>>(),
+        );
+    }
 }
 
 pub async fn gitcred(ctx: &Ctx, cmd: GitcredCmd) -> Result<()> {

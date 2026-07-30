@@ -452,7 +452,10 @@ impl UpdateRuns {
         self.0.draining.load(Ordering::SeqCst)
     }
 
-    fn set_draining(&self, draining: bool) {
+    /// Crate-visible so the tests of the machinery that *observes* the drain
+    /// window (the orphan-worktree sweeper) can open it; production only ever
+    /// flips it from the container-swap path in `updater.rs`.
+    pub(crate) fn set_draining(&self, draining: bool) {
         self.0.draining.store(draining, Ordering::SeqCst);
         self.0
             .bus

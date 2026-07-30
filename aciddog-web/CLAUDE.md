@@ -472,9 +472,35 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `<workspace root>/<name>` and worktrees at `<name>/.tree/<wt>` (excluded via
   the git common-dir's `info/exclude`, branched off the detected default
   branch). `bridge/src/gitrepo.rs` → `/api/repo/*` (list/add/remove/info/
-  fetch/pull/worktree create+delete): git shelled out with per-repo async
+  fetch/pull/worktree create+delete/worktree sweep): git shelled out with
+  per-repo async
   locks + one wcl-rewrite lock; deletes refuse while agent sessions run
-  inside (cwd-prefix check). `bridge/src/gitcred.rs` → `/api/gitcred/*`:
+  inside (cwd-prefix check).
+  **The orphan sweep** (`gitrepo::sweep_orphan_worktrees`, exposed as
+  `POST /api/repo/worktree/sweep` + `aciddog repo worktree sweep --repo <n>
+  [--dry-run]`, and converged automatically by `spawn_orphan_sweeper` every
+  10 min) is the floor under the reviewer's "clean up the worktree" prose:
+  nothing else in the bridge has ever removed a ticket worktree, and deleting
+  a card cannot repair it either — `task.deleted` carries `{task_id}` only,
+  and the record holding `repository`/`worktree` is already gone, so a
+  delete-time hook provably cannot find the checkout. Hence a *reconciling*
+  sweep. It reaps only what is provably safe — name matches
+  `^t-[0-9a-f]{12}$`, **no** task anywhere claims it (the task list is
+  unscoped on purpose: a sibling board's live card would look orphaned to a
+  board-scoped one, and Done cards still own their worktrees), branch is an
+  ancestor of the default branch, tree clean — plus a liveness guard
+  (`sessions_under` + the bridge's own cwd). Anything failing merged/clean is
+  left completely alone and reported as **one** board card in `Backlog`
+  (never Ready — it binds triage), deduped by re-deriving from the board every
+  tick against the marker title `orphan worktree <name> needs manual cleanup
+  (<repo>)` — no local state, no timestamp in the marker, or a 10-minute loop
+  files 144 cards a day. Two traps the name rule exists for: `.tree/forge` is
+  a *separate clone of another repo* living inside `.tree/` and invisible to
+  `git worktree list`, and hand-made worktrees take any kebab-case slug. A
+  task list that cannot be fetched means **reap nothing**, never reap
+  everything; ticks are skipped while `updates.is_draining()` or the taskd
+  connection is down, and a no-op tick logs nothing.
+  `bridge/src/gitcred.rs` → `/api/gitcred/*`:
   named credentials (ssh_key | user_pass | github_token) stored subman-style
   (0700 dirs, 0600 `meta.json`+`secret`, flock); repos reference one by name
   and auth is injected per git invocation via env only — `GIT_SSH_COMMAND -i

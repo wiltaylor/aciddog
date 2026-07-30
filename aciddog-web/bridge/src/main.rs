@@ -237,6 +237,12 @@ async fn main() -> Result<()> {
     // workspace.wcl so definition edits take effect without a restart.
     cron::spawn_scheduler(state.clone());
 
+    // A ticket worktree outliving its ticket is desired state too — the
+    // reviewer is supposed to remove its own, and nothing used to notice when
+    // it didn't. Reconcile `.tree/*` against the live task list on a slow
+    // timer; only provably safe checkouts are reaped, the rest get a card.
+    gitrepo::spawn_orphan_sweeper(state.clone());
+
     // Pinned definitions are desired state, not one-shot launches. Reconcile
     // immediately after loading workspaces and periodically thereafter so a
     // crashed or manually stopped organizer returns without browser activity.
