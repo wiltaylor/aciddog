@@ -332,12 +332,18 @@ fn new_file_target(root: &Path, p: &Path) -> Result<PathBuf, FsError> {
 const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 async fn git(dir: &Path, args: &[&str]) -> Result<std::process::Output, FsError> {
-    let run = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .kill_on_drop(true)
-        .output();
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C").arg(dir).args(args).kill_on_drop(true);
+    // A malformed `GIT_CONFIG_*` set inherited by the bridge would make every
+    // one of these refuse to run, so the file browser's git status and branch
+    // diffs would report "not a repo" for a repo that is fine
+    // (t-51e53d5a3f64).
+    crate::gitcred::guard_command_env(
+        &mut cmd,
+        &format!("files git {}", args.first().copied().unwrap_or("")),
+        &[],
+    );
+    let run = cmd.output();
     match tokio::time::timeout(GIT_TIMEOUT, run).await {
         Ok(out) => out.map_err(FsError::io),
         Err(_) => Err(FsError::Io(format!("git {} timed out", args.join(" ")))),
@@ -708,18 +714,23 @@ mod tests {
         assert_eq!(files[4]["status"], "modified");
     }
 
+    /// Fixture git, through the same guard production git goes through. Not
+    /// belt and braces: these helpers are why a truncated `GIT_CONFIG_*` set
+    /// in the *test runner's own* environment reddened 18 suites and read as a
+    /// code regression, which is half of what sent t-51e53d5a3f64's triage the
+    /// wrong way. A test that fails because of the shell it was started from
+    /// is a test that lies.
     async fn sh_git(dir: &Path, args: &[&str]) {
-        let out = tokio::process::Command::new("git")
-            .arg("-C")
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.arg("-C")
             .arg(dir)
             .args(args)
             .env("GIT_AUTHOR_NAME", "t")
             .env("GIT_AUTHOR_EMAIL", "t@t")
             .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .await
-            .unwrap();
+            .env("GIT_COMMITTER_EMAIL", "t@t");
+        crate::gitcred::guard_command_env(&mut cmd, "fixture git", &[]);
+        let out = cmd.output().await.unwrap();
         assert!(
             out.status.success(),
             "git {args:?}: {}",

@@ -26,9 +26,19 @@
 //! An **over**-count is fatal; an **under**-count is harmless. So clamping
 //! `COUNT` down to the largest contiguous prefix is never worse than what the
 //! child would otherwise have got, and — unlike dropping the set wholesale —
-//! it keeps a usable credential when one is present. A truncated set is
-//! strictly worse than no set: with no set the child falls back to ambient
-//! auth and git still works.
+//! it keeps whatever entries are genuinely there.
+//!
+//! Be precise about what that last part buys, because the builder's own shape
+//! makes it less than it sounds: for one credentialed https repo index 0 is
+//! the helper **reset** (`credential.<url>.helper` = empty, so an ambient
+//! helper cannot shadow the assigned one) and index 1 is the helper itself. So
+//! the reported `COUNT=2`-with-only-index-0 case clamps to a set that
+//! *disables* helpers for that URL rather than one that authenticates it: git
+//! works again — which is the point, and is strictly better than no git at all
+//! — but that repo gets neither its assigned credential nor ambient fallback
+//! until the next spawn rebuilds the env. A truncated set is still strictly
+//! worse than no set: with no set the child falls back to ambient auth and git
+//! works *and* authenticates.
 //!
 //! The set a child actually reads is (inherited ∪ applied), so the guard runs
 //! over the **effective** env at the last hop before spawn, never over the
@@ -196,16 +206,23 @@ pub fn injected_keys(applied: &[(String, String)]) -> Vec<&str> {
         .collect()
 }
 
-/// Two independently-built sets meeting in one child: `GIT_CONFIG_COUNT` is a
-/// single global slot per process, so an applied set does not merge with an
-/// inherited one — it replaces indices `0..applied` and everything the
-/// inherited set had beyond that is silently ignored. Returns the two counts
-/// when that is about to happen.
+/// Two independently-built sets meeting in one child, *and losing entries by
+/// it*: `GIT_CONFIG_COUNT` is a single global slot per process, so an applied
+/// set does not merge with an inherited one — it replaces indices
+/// `0..applied`, and anything the inherited set had at `applied..inherited`
+/// stops being read at all. Returns the two counts only when the inherited
+/// count is the larger one, which is the only case where something is
+/// actually dropped: applying a set of equal or greater length overwrites
+/// entries the caller meant to overwrite, which is not a hazard and must not
+/// be reported as one.
 pub fn collision<'a>(
     inherited_count: Option<&'a str>,
     applied: &'a [(String, String)],
 ) -> Option<(&'a str, &'a str)> {
-    Some((inherited_count?, injected_count(applied)?))
+    let inherited = inherited_count?;
+    let declared = injected_count(applied)?;
+    let lost = inherited.trim().parse::<usize>().ok()? > declared.trim().parse::<usize>().ok()?;
+    lost.then_some((inherited, declared))
 }
 
 /// One line per injection, so a recurrence has something to correlate
@@ -227,7 +244,7 @@ pub fn log_injection(child: &str, applied: &[(String, String)]) {
             child = %child,
             inherited = %inherited,
             applied = %applied,
-            "a second GIT_CONFIG_* set is being applied over an inherited one; GIT_CONFIG_COUNT is one global slot, so the inherited entries are replaced index-by-index and any beyond the new count are silently ignored"
+            "a shorter GIT_CONFIG_* set is being applied over a longer inherited one; GIT_CONFIG_COUNT is one global slot, so the inherited entries from the new count onwards stop being read and whatever credential they carried is silently gone"
         );
     }
 }
@@ -391,13 +408,24 @@ mod tests {
         assert!(injected_keys(&[]).is_empty());
     }
 
-    /// Two independently-built sets in one child: the smaller count wins and
-    /// the other set's credentials are silently ignored. Nothing can merge
-    /// them, so the only defence is noticing.
+    /// Two independently-built sets in one child: nothing merges them, so the
+    /// only defence is noticing. Noticing has to be *accurate* — a warning
+    /// that fires whenever two sets meet would cry wolf on every ordinary
+    /// spawn, since inheritance makes meeting the default. Entries are only
+    /// lost when the inherited set is the longer one.
     #[test]
-    fn a_set_landing_on_an_inherited_set_is_a_collision() {
+    fn a_collision_is_reported_only_when_the_inherited_set_is_longer() {
+        // Inherited 2, applied 1: the inherited index 1 stops being read.
         assert_eq!(collision(Some("2"), &well_formed(1)), Some(("2", "1")));
+        // Equal or longer: every inherited entry is overwritten by one the
+        // caller meant to apply. Nothing is dropped, so nothing is reported.
+        assert_eq!(collision(Some("1"), &well_formed(1)), None);
+        assert_eq!(collision(Some("1"), &well_formed(4)), None);
+        // Nothing to collide with, or nothing being applied.
         assert_eq!(collision(None, &well_formed(1)), None);
         assert_eq!(collision(Some("2"), &[]), None);
+        // A count neither side can parse says nothing about what is lost; the
+        // guard repairs that env on its own account.
+        assert_eq!(collision(Some("two"), &well_formed(1)), None);
     }
 }

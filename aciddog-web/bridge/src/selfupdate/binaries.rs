@@ -142,14 +142,21 @@ pub async fn source_status(cfg: &UpdateConfig) -> Value {
 /// One `git` read, trimmed. `None` when the command fails — a status route
 /// must degrade rather than 500 because a checkout is mid-rebase.
 async fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = tokio::process::Command::new("git")
-        .arg("-C")
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
         .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .await
-        .ok()?;
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // Degrading is this function's contract, which is exactly why the guard
+    // belongs here: a malformed inherited set would make every read fail and
+    // the update page would report the source checkout as unavailable, with
+    // nothing anywhere saying why (t-51e53d5a3f64).
+    crate::gitcred::guard_command_env(
+        &mut cmd,
+        &format!("selfupdate git {}", args.first().copied().unwrap_or("")),
+        &[],
+    );
+    let output = cmd.output().await.ok()?;
     output
         .status
         .success()

@@ -988,7 +988,10 @@ mod tests {
         );
 
         // A workspace with no credentialed repos yields an empty vec, which
-        // must leave the child's env untouched.
+        // must leave the child's env untouched — with one lawful exception:
+        // if the *ambient* env is itself malformed, the guard repairs it here,
+        // and that is the whole point of the guard. Assert the exception
+        // rather than assuming this test's own environment is clean.
         let plain = host_command(
             &def,
             Path::new("/tmp"),
@@ -998,10 +1001,20 @@ mod tests {
             None,
             &[],
         );
-        assert!(!plain
-            .as_std()
-            .get_envs()
-            .any(|(k, _)| k == "GIT_CONFIG_COUNT"));
+        let ambient_needs_repair =
+            gitconfig::inspect(&gitconfig::protocol_vars(std::env::vars())).is_some();
+        if ambient_needs_repair {
+            assert_eq!(
+                gitconfig::inspect(&crate::gitcred::effective_git_config(&plain)),
+                None,
+                "an ambient malformed set must be repaired, not passed on"
+            );
+        } else {
+            assert!(!plain
+                .as_std()
+                .get_envs()
+                .any(|(k, _)| k == "GIT_CONFIG_COUNT"));
+        }
     }
 
     /// A `GIT_CONFIG_COUNT` naming pairs that are not there makes git refuse

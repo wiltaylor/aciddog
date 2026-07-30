@@ -1129,19 +1129,24 @@ mod tests {
         );
 
         // A workspace with no credentialed repos yields an empty vec, which
-        // must leave the child's env untouched.
-        let plain = command_env(&script_command(
-            &sock,
-            path_env,
-            None,
-            &[],
-            "demo",
-            &ws.root,
-            "job",
-            &script,
-        ));
-        assert!(!plain.contains_key("GIT_CONFIG_COUNT"));
+        // must leave the child's env untouched — with one lawful exception:
+        // if the *ambient* env is itself malformed, the guard repairs it here,
+        // and that is the whole point of the guard. Assert the exception
+        // rather than assuming this test's own environment is clean.
+        let command = script_command(&sock, path_env, None, &[], "demo", &ws.root, "job", &script);
+        let ambient_needs_repair =
+            gitconfig::inspect(&gitconfig::protocol_vars(std::env::vars())).is_some();
+        let plain = command_env(&command);
         assert!(!plain.keys().any(|k| k.starts_with("ACIDDOG_WS_GIT")));
+        if ambient_needs_repair {
+            assert_eq!(
+                gitconfig::inspect(&crate::gitcred::effective_git_config(&command)),
+                None,
+                "an ambient malformed set must be repaired, not passed on"
+            );
+        } else {
+            assert!(!plain.contains_key("GIT_CONFIG_COUNT"));
+        }
     }
 
     /// A count that outruns its pairs is fatal to *every* git command in the

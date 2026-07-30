@@ -39,6 +39,16 @@ pub(super) async fn draft_git(
     for (k, v) in env {
         cmd.env(k, v);
     }
+    // Two reasons, not one. This is git itself, so an inherited malformed set
+    // takes every draft clone/fetch/push away; and `env` is an
+    // independently-built `GIT_CONFIG_*` set (pkgcred's per-URL helpers)
+    // landing on whatever the bridge already carries, which is the collision
+    // the guard also reports (t-51e53d5a3f64).
+    crate::gitcred::guard_command_env(
+        &mut cmd,
+        &format!("draft git {}", args.first().copied().unwrap_or("")),
+        env,
+    );
     match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(out) => out.map_err(|e| PkgError::CliFailed {
             status: None,
@@ -330,4 +340,50 @@ pub async fn reset_handler(
     let _lock = lock.lock().await;
     let st = reset(&state, &req.repo).await?;
     Ok(Json(json!({ "status": st })))
+}
+
+#[cfg(test)]
+mod tests {
+    use aciddog_common::gitconfig;
+
+    use super::*;
+
+    /// Draft git is the bridge running git itself, *and* the one place a
+    /// second, independently-built `GIT_CONFIG_*` set (pkgcred's per-URL
+    /// helpers) is applied over whatever the bridge inherited — so it is both
+    /// halves of t-51e53d5a3f64 in one function. A count that outruns its
+    /// pairs must never reach the child: it would cost every draft clone,
+    /// fetch and push, with an error naming a config key rather than the
+    /// credential machinery.
+    #[tokio::test]
+    async fn draft_git_repairs_a_truncated_git_config_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        // Over-declared count with no pairs behind it: fatal to git as it
+        // stands, whatever else the environment holds.
+        let env = [(gitconfig::COUNT.to_string(), "20".to_string())];
+
+        let out = draft_git(
+            Some(&dir),
+            &["init", "-q", "-b", "main"],
+            &env,
+            FAST_TIMEOUT,
+        )
+        .await
+        .expect("git ran");
+        assert!(
+            out.status.success(),
+            "git refused the repaired set: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = draft_git(Some(&dir), &["rev-parse", "--git-dir"], &env, FAST_TIMEOUT)
+            .await
+            .expect("git ran");
+        assert!(
+            out.status.success(),
+            "git refused the repaired set: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(".git"));
+    }
 }

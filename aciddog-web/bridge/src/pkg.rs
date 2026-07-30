@@ -394,17 +394,22 @@ pub(crate) async fn run_bin_env(
     // them: a GIT_CONFIG_COUNT naming a pair that is not there (from an
     // inherited set, or from a credential's own) makes git refuse every
     // command the CLI would run (t-51e53d5a3f64).
-    crate::gitcred::guard_command_env(
-        &mut cmd,
-        &format!(
-            "{} {}",
-            bin.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            args.first().unwrap_or(&"")
-        ),
-        extra_env,
-    );
+    // Labelled by binary + subcommand, skipping flags and anything that is
+    // plainly not a subcommand: the first argument is `-c` for the
+    // `/bin/sh -c <script>` shape, and naming every such child "-c" — or
+    // pasting a whole script into the log line — would defeat the point of
+    // naming the child at all.
+    let name = bin
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let subcommand = args
+        .iter()
+        .find(|a| !a.starts_with('-') && !a.contains(char::is_whitespace))
+        .copied()
+        .unwrap_or_default();
+    let label = format!("{name} {subcommand}");
+    crate::gitcred::guard_command_env(&mut cmd, label.trim(), extra_env);
     let run = cmd.output();
     match tokio::time::timeout(timeout, run).await {
         Ok(out) => out.map_err(|e| PkgError::CliFailed {

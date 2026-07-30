@@ -225,10 +225,16 @@ impl CredEnv {
                 (gitconfig::key_var(0), "credential.helper".into()),
                 (gitconfig::value_var(0), String::new()),
             ]);
-            if let Ok(inherited) = std::env::var(gitconfig::COUNT) {
+            // Reported through the shared rule, so "is anything actually
+            // lost?" is answered in one place: only a *longer* inherited set
+            // loses entries here, and warning on the mere presence of one
+            // would fire on every ordinary child and teach the reader to
+            // ignore the line.
+            let inherited = std::env::var(gitconfig::COUNT).ok();
+            if let Some((inherited, _)) = gitconfig::collision(inherited.as_deref(), &vars) {
                 tracing::warn!(
                     inherited = %inherited,
-                    "the bridge's own GIT_CONFIG_* set is landing under a credential's helper-disable set; the inherited entries are replaced index-by-index and any beyond count 1 are silently ignored"
+                    "a longer GIT_CONFIG_* set is being inherited under a credential's helper-disable set (count 1); its entries from index 1 on stop being read and whatever credential they carried is silently gone"
                 );
             }
         }
@@ -516,6 +522,17 @@ async fn git_repo(
             cmd.env(k, v);
         }
     }
+    // This *is* git, so it is the one place a malformed inherited set costs
+    // the bridge its own clone/fetch/pull/push rather than an agent's. Nothing
+    // above clears the set — `cred.vars` carries no `GIT_CONFIG_*` at all
+    // (that is `CredEnv::as_env_pairs`, for children that run git themselves)
+    // — so whatever the bridge process inherited reaches git untouched
+    // (t-51e53d5a3f64).
+    crate::gitcred::guard_command_env(
+        &mut cmd,
+        &format!("bridge git {}", args.first().copied().unwrap_or("")),
+        &[],
+    );
     match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(out) => out.map_err(|e| GitError::Io(format!("run git: {e}"))),
         Err(_) => Err(GitError::Timeout(format!(
@@ -2656,18 +2673,23 @@ mod tests {
 
     /* ----- fixture-repo integration tests (local git, no network) ----- */
 
+    /// Fixture git, through the same guard production git goes through. Not
+    /// belt and braces: these helpers are why a truncated `GIT_CONFIG_*` set
+    /// in the *test runner's own* environment reddened 18 suites and read as a
+    /// code regression, which is half of what sent t-51e53d5a3f64's triage the
+    /// wrong way. A test that fails because of the shell it was started from
+    /// is a test that lies.
     async fn sh_git(dir: &Path, args: &[&str]) {
-        let out = tokio::process::Command::new("git")
-            .arg("-C")
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.arg("-C")
             .arg(dir)
             .args(args)
             .env("GIT_AUTHOR_NAME", "t")
             .env("GIT_AUTHOR_EMAIL", "t@t")
             .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t")
-            .output()
-            .await
-            .unwrap();
+            .env("GIT_COMMITTER_EMAIL", "t@t");
+        crate::gitcred::guard_command_env(&mut cmd, "fixture git", &[]);
+        let out = cmd.output().await.unwrap();
         assert!(
             out.status.success(),
             "git {args:?}: {}",
@@ -2682,6 +2704,42 @@ mod tests {
         std::fs::write(dir.join("readme.md"), "hello\n").unwrap();
         sh_git(dir, &["add", "."]).await;
         sh_git(dir, &["commit", "-m", "init"]).await;
+    }
+
+    /// The bridge's *own* git — every clone, fetch, pull, push, status and
+    /// worktree op goes through `git_repo` — must survive a malformed
+    /// `GIT_CONFIG_*` set as surely as an agent's does. This is the one
+    /// surface the triage could never rule out, because the bridge's own
+    /// environ is root-only and was never readable (t-51e53d5a3f64), and
+    /// nothing on this path clears the set: `CredEnv::vars` carries no
+    /// `GIT_CONFIG_*` of its own, so whatever the process inherited is what
+    /// git would parse.
+    #[tokio::test]
+    async fn git_repo_repairs_a_truncated_git_config_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("r");
+        fixture_repo(&repo).await;
+
+        // Over-declared count with no pairs behind it: fatal to git as it
+        // stands, whatever else the environment holds.
+        let cred = CredEnv {
+            vars: vec![(gitconfig::COUNT.to_string(), "20".to_string())],
+            disable_helpers: false,
+        };
+        let out = git_repo(
+            &repo,
+            &["rev-parse", "--git-dir"],
+            Some(&cred),
+            FAST_TIMEOUT,
+        )
+        .await
+        .expect("git ran");
+        assert!(
+            out.status.success(),
+            "git refused the repaired set: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(".git"));
     }
 
     #[tokio::test]

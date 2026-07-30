@@ -591,13 +591,28 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `gitcred::guard_pty_env` (`CommandBuilder::iter_full_env_as_str` **is** the
   effective env), the four script paths and `spawn_agent_definition` via
   `gitcred::guard_command_env` (`Command::get_envs` overlaid on
-  `std::env::vars`). A repair logs one `warn` with both counts and the config
+  `std::env::vars`).
+  **And so does every place the bridge runs git itself**, which is the half
+  that inheritance hits hardest: `gitrepo::git_repo` (clone/fetch/pull/push/
+  status/worktree), `files::git` (the Files tab's status and branch diffs),
+  `pkgdraft::repo::draft_git`, `selfupdate::binaries`' checkout probe, and
+  `pkg::run_bin_env` (the choke point for every aciddog-pkg/playwright child —
+  the CLI runs git of its own). None of them clears the set, and `CredEnv`'s
+  own vars carry no `GIT_CONFIG_*`, so before the guard a malformed set in the
+  bridge's environment would have cost the bridge every git operation it
+  performs — and the bridge's `/proc/PID/environ` is root-only, so that is
+  precisely the risk the triage could never rule out. The test fixtures'
+  `sh_git` helpers guard too: a truncated set in the *test runner's* env used
+  to redden 18 suites and read as a code regression.
+  A repair logs one `warn` with both counts and the config
   **key names only** — a `GIT_CONFIG_VALUE_n` for a helper expands the secret
   vars — and each injection logs one `debug` line, because a recurrence with no
   log line is why that ticket had no root cause. `CredEnv::as_env_pairs` builds
-  a second, independent set and warns when it lands on an inherited one: the
-  smaller count wins, and a silently ignored per-URL credential looks exactly
-  like one that was never assigned.
+  a second, independent set and warns when it lands on a **longer** inherited
+  one — the only case where entries are actually lost, since `COUNT` is one
+  global slot and the inherited indices from the new count onwards stop being
+  read. A silently ignored per-URL credential looks exactly like one that was
+  never assigned; a warning on every ordinary spawn would just cry wolf.
   ssh keys can't ride there (`GIT_SSH_COMMAND` is one
   process-global var with no per-URL scoping), so they get a **generated
   per-workspace ssh_config** instead — `gitcred::ensure_workspace_ssh_config`
