@@ -364,6 +364,10 @@ pub async fn auto_dispatch(state: &AppState, task_id: &str, definition: &str) {
 enum ScriptCompletion {
     Exit(Option<i32>),
     Timeout,
+    /// The run produced no exit status at all, already phrased for the
+    /// worklog — since #23 this is `workspace_spawn::RunError`'s own wording
+    /// ("could not start: …"), so the arm below reads it out rather than
+    /// prefixing a second copy of the same clause.
     Error(String),
 }
 
@@ -387,7 +391,7 @@ fn script_failure(
         ScriptCompletion::Exit(Some(code)) => Some(format!("failed (exit {code})")),
         ScriptCompletion::Exit(None) => Some("failed (terminated by signal)".into()),
         ScriptCompletion::Timeout => Some(format!("timed out after {timeout_secs}s")),
-        ScriptCompletion::Error(error) => Some(format!("could not start: {error}")),
+        ScriptCompletion::Error(error) => Some(error.clone()),
     }
 }
 
@@ -479,6 +483,49 @@ pub(crate) fn script_path(state: &AppState) -> String {
     prepend.join(":")
 }
 
+/// Assemble the column script's child. Returns the still-unsealed
+/// [`workspace_spawn::Child`] rather than a `Command`, so the git-config guard
+/// stays where the module puts it — on the way out — and so this, the half of
+/// the spawn worth asserting on, is reachable from a test without starting a
+/// process. Before #23 it was not: the command was built inline in
+/// `run_script_on_task`, between two daemon round-trips.
+///
+/// `taskd_sock` is a parameter rather than something [`WorkspaceEnv`] applies.
+/// `ACIDDOG_TASK_SOCKET` is not a property of a workspace — it is one
+/// installation-wide path, and it is set by the sites whose children are
+/// *expected to drive the daemon* (this one, the mailbox script, cron). The
+/// agent spawn deliberately does not set it, so folding it into the workspace
+/// environment would hand it — and everything a harness starts, which inherits
+/// it — a variable it has never had, for no gain here.
+fn column_script_command(
+    workspace: &crate::workspace_spawn::WorkspaceEnv,
+    cwd: &Path,
+    script: &crate::workspace_store::ScriptDef,
+    task_id: &str,
+    taskd_sock: &Path,
+) -> Result<crate::workspace_spawn::Child<tokio::process::Command>, String> {
+    let mut child = workspace.child(
+        tokio::process::Command::new("/bin/sh"),
+        cwd,
+        crate::workspace_spawn::Purpose::new("column script", Some(&script.name)).on_task(task_id),
+    )?;
+    child
+        .command()
+        .arg("-c")
+        .arg(&script.command)
+        // The card the script must move, queue or block, and the daemon to
+        // say so to — the whole contract a column script is written against.
+        .env("ACIDDOG_TASK_TASK", task_id)
+        .env("ACIDDOG_TASK_SOCKET", taskd_sock)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        // A timed-out run drops the output future; without this the script
+        // would outlive the deadline it was given.
+        .kill_on_drop(true);
+    Ok(child)
+}
+
 async fn run_script_on_task(state: &AppState, task_id: &str, script_name: &str, column_id: &str) {
     let current = match call(
         &state.cfg.taskd_sock,
@@ -546,26 +593,20 @@ async fn run_script_on_task(state: &AppState, task_id: &str, script_name: &str, 
         .await;
         return;
     };
-    let Some(root) = state.sessions.workspace_root(workspace) else {
-        report_script_failure(
-            state,
-            task_id,
-            script_name,
-            "has no workspace directory",
-            "",
-            false,
-        )
-        .await;
-        return;
-    };
-    let root = match std::fs::canonicalize(root) {
-        Ok(root) => root,
+    // Resolves the workspace and starts its desktop; from here the whole
+    // workspace half of the spawn is this value's to apply. The desktop is new
+    // for a column script — it used to point DISPLAY at an X server it never
+    // ensured was up, so a script launching a headed browser found nothing
+    // there.
+    let workspace_env = match crate::workspace_spawn::WorkspaceEnv::resolve(state, workspace).await
+    {
+        Ok(env) => env,
         Err(error) => {
             report_script_failure(
                 state,
                 task_id,
                 script_name,
-                &format!("could not resolve its workspace: {error}"),
+                &format!("could not resolve its workspace: {error:?}"),
                 "",
                 false,
             )
@@ -575,7 +616,7 @@ async fn run_script_on_task(state: &AppState, task_id: &str, script_name: &str, 
     };
     let cwd = match crate::gitrepo::resolve_ticket_dir(
         state,
-        &root,
+        workspace_env.root(),
         task["repository"].as_str(),
         task["worktree"].as_str().unwrap_or(task_id),
     )
@@ -596,51 +637,44 @@ async fn run_script_on_task(state: &AppState, task_id: &str, script_name: &str, 
         }
     };
 
-    let mut command = tokio::process::Command::new("/bin/sh");
-    command
-        .arg("-c")
-        .arg(&definition.command)
-        .current_dir(cwd)
-        .env("ACIDDOG_TASK_WORKSPACE", workspace)
-        .env("ACIDDOG_TASK_TASK", task_id)
-        .env("ACIDDOG_TASK_SOCKET", &state.cfg.taskd_sock)
-        .env("PATH", script_path(state))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(n) = state.sessions.display_number(workspace) {
-        command.env("DISPLAY", format!(":{n}"));
-    }
-    // The workspace's repo credentials, so the script's own `git fetch/pull/
-    // push` authenticate (the bridge's clone/fetch already do). Built from the
-    // cached repo blocks; a repo with no credential contributes nothing.
-    let git_env = state.sessions.workspace_git_env(workspace);
-    for (k, v) in &git_env {
-        command.env(k, v);
-    }
-    // Inherited fragments count too: a GIT_CONFIG_COUNT naming a pair that is
-    // not there makes git refuse every command in the script (t-51e53d5a3f64).
-    crate::gitcred::guard_command_env(
-        &mut command,
-        &format!("column script (task {task_id}, workspace {workspace})"),
-        &git_env,
-    );
+    // Confinement is the module's, and unconditional: a ticket directory is
+    // trusted input only as far as `resolve_ticket_dir` proves it, and its
+    // no-repository arm returns the workspace root itself, so a legitimate
+    // card still passes. A refusal is a blocked card with the reason in the
+    // worklog, never a script run somewhere unintended.
+    let child = match column_script_command(
+        &workspace_env,
+        &cwd,
+        &definition,
+        task_id,
+        &state.cfg.taskd_sock,
+    ) {
+        Ok(child) => child,
+        Err(reason) => {
+            report_script_failure(
+                state,
+                task_id,
+                script_name,
+                &format!("could not run in {}: {reason}", cwd.display()),
+                "",
+                false,
+            )
+            .await;
+            return;
+        }
+    };
 
-    let (completion, output) = match command.spawn() {
-        Ok(child) => match tokio::time::timeout(
-            Duration::from_secs(definition.timeout_secs),
-            child.wait_with_output(),
-        )
+    let (completion, output) = match child
+        .output(Duration::from_secs(definition.timeout_secs))
         .await
-        {
-            Ok(Ok(output)) => (
-                ScriptCompletion::Exit(output.status.code()),
-                output_tail(&output.stdout, &output.stderr, 4000),
-            ),
-            Ok(Err(error)) => (ScriptCompletion::Error(error.to_string()), String::new()),
-            Err(_) => (ScriptCompletion::Timeout, String::new()),
-        },
+    {
+        Ok(output) => (
+            ScriptCompletion::Exit(output.status.code()),
+            output_tail(&output.stdout, &output.stderr, 4000),
+        ),
+        Err(crate::workspace_spawn::RunError::TimedOut(_)) => {
+            (ScriptCompletion::Timeout, String::new())
+        }
         Err(error) => (ScriptCompletion::Error(error.to_string()), String::new()),
     };
 
@@ -1709,6 +1743,122 @@ mod tests {
             script_failure(&ScriptCompletion::Timeout, 60, &moved, "c-1").as_deref(),
             Some("timed out after 60s")
         );
+    }
+
+    /// A workspace root with a repo checkout holding the card's worktree —
+    /// what `gitrepo::resolve_ticket_dir` hands the spawn.
+    fn ticket_workspace(temp: &Path) -> (PathBuf, PathBuf) {
+        let root = temp.join("workspaces/aciddog");
+        let worktree = crate::gitrepo::worktree_path(&root.join("aciddog"), "t-5fc2a90076df");
+        std::fs::create_dir_all(&worktree).unwrap();
+        (std::fs::canonicalize(root).unwrap(), worktree)
+    }
+
+    fn script_def(name: &str, command: &str) -> crate::workspace_store::ScriptDef {
+        crate::workspace_store::ScriptDef {
+            name: name.into(),
+            command: command.into(),
+            timeout_secs: 600,
+            mailbox: false,
+        }
+    }
+
+    fn env_of(command: &tokio::process::Command) -> std::collections::HashMap<String, String> {
+        command
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect()
+    }
+
+    /// The contract a column script is written against: it runs in the card's
+    /// worktree and finds the three `ACIDDOG_TASK_*` variables it needs to
+    /// move, queue or block the card. The workspace half — PATH, DISPLAY, the
+    /// repo credentials, the workspace registration — arrives because the
+    /// spawn goes through `workspace_spawn`, not because this builder
+    /// remembers it, which is exactly why it is asserted here.
+    #[test]
+    fn a_column_script_runs_in_the_cards_worktree_with_the_task_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, worktree) = ticket_workspace(temp.path());
+        let workspace = crate::workspace_spawn::WorkspaceEnv::new(
+            "aciddog",
+            root,
+            Some(7),
+            vec![("GIT_SSH_COMMAND".into(), "ssh -F /store/ws.config".into())],
+            "/home/overseer/.local/bin:/usr/bin",
+        );
+        let command = column_script_command(
+            &workspace,
+            &worktree,
+            &script_def("deploy", "just deploy"),
+            "t-5fc2a90076df",
+            Path::new("/run/aciddog-task/daemon.sock"),
+        )
+        .unwrap()
+        .finish();
+
+        assert_eq!(
+            command.as_std().get_current_dir(),
+            Some(std::fs::canonicalize(&worktree).unwrap().as_path())
+        );
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["-c".to_string(), "just deploy".to_string()]);
+
+        let env = env_of(&command);
+        let get = |key: &str| env.get(key).map(String::as_str);
+        assert_eq!(get("ACIDDOG_TASK_TASK"), Some("t-5fc2a90076df"));
+        assert_eq!(
+            get("ACIDDOG_TASK_SOCKET"),
+            Some("/run/aciddog-task/daemon.sock")
+        );
+        assert_eq!(get("ACIDDOG_TASK_WORKSPACE"), Some("aciddog"));
+        assert_eq!(get("DISPLAY"), Some(":7"));
+        assert_eq!(get("PATH"), Some("/home/overseer/.local/bin:/usr/bin"));
+        assert_eq!(get("GIT_SSH_COMMAND"), Some("ssh -F /store/ws.config"));
+    }
+
+    /// The refusal this site did not have before #23: it trusted whatever
+    /// directory the ticket resolver returned, and the bridge's own cwd under
+    /// supervisord is `/`, so a card whose worktree quietly failed to resolve
+    /// used to run its script in the root of the container (t-5fc2a90076df).
+    /// A legitimate ticket directory — the worktree, the repo's main checkout,
+    /// or the workspace root for a card with no repository — still passes.
+    #[test]
+    fn a_column_script_outside_the_workspace_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, worktree) = ticket_workspace(temp.path());
+        let workspace = crate::workspace_spawn::WorkspaceEnv::new(
+            "aciddog",
+            root.clone(),
+            None,
+            Vec::new(),
+            "/usr/bin",
+        );
+        let start = |cwd: &Path| {
+            column_script_command(
+                &workspace,
+                cwd,
+                &script_def("deploy", "just deploy"),
+                "t-5fc2a90076df",
+                Path::new("/run/daemon.sock"),
+            )
+            .map(|child| child.cwd().to_path_buf())
+        };
+
+        assert!(start(&worktree).is_ok());
+        assert!(start(&root.join("aciddog")).is_ok());
+        assert!(start(&root).is_ok());
+
+        assert!(start(Path::new("/")).is_err());
+        assert!(start(&root.join("aciddog/.tree/t-gone")).is_err());
+        let sibling = temp.path().join("workspaces/aciddog-copy");
+        std::fs::create_dir_all(&sibling).unwrap();
+        assert!(start(&sibling).is_err());
     }
 
     #[test]

@@ -53,24 +53,44 @@ use crate::routes::AppState;
 /// warning about an environment repair — a recurrence with no log line naming
 /// the workspace is exactly why t-51e53d5a3f64 had no root cause for so long.
 ///
-/// `kind` reads as a noun phrase (`agent`, `cron job`, `test`) and `name` is
-/// the definition it instantiates.
+/// `kind` reads as a noun phrase (`agent`, `cron job`, `test`), `name` is the
+/// definition it instantiates, and `task` is the card it was started for.
+///
+/// The card is a third field rather than something folded into `name` because
+/// the two answer different questions and a site can have both: the column
+/// script's guard label named only its task (`column script (task t-…,
+/// workspace …)`), which says which card wedged but not which definition to go
+/// read, while every other site named only its definition. One definition
+/// running two cards is two children with one label otherwise — and telling
+/// those apart is the entire job of this string.
 pub(crate) struct Purpose<'a> {
     kind: &'a str,
     name: Option<&'a str>,
+    task: Option<&'a str>,
 }
 
 impl<'a> Purpose<'a> {
     pub(crate) fn new(kind: &'a str, name: Option<&'a str>) -> Self {
-        Self { kind, name }
+        Self {
+            kind,
+            name,
+            task: None,
+        }
+    }
+
+    /// Name the card this child is running for. Separate from [`Self::new`] so
+    /// that the sites with no card — the agent spawn, cron, test runs — keep a
+    /// two-argument constructor instead of every one of them passing `None`.
+    pub(crate) fn on_task(mut self, task: &'a str) -> Self {
+        self.task = Some(task);
+        self
     }
 
     /// `agent 'worker' (workspace aciddog)` — the string the guard logs under.
     fn describe(&self, workspace_id: &str) -> String {
-        match self.name {
-            Some(name) => format!("{} '{name}' (workspace {workspace_id})", self.kind),
-            None => format!("{} (workspace {workspace_id})", self.kind),
-        }
+        let name = self.name.map(|n| format!(" '{n}'")).unwrap_or_default();
+        let task = self.task.map(|t| format!("task {t}, ")).unwrap_or_default();
+        format!("{}{name} ({task}workspace {workspace_id})", self.kind)
     }
 }
 
@@ -512,7 +532,9 @@ mod tests {
 
     /// The guard's log line is the only trace a spawn leaves in a warning
     /// about an environment repair, so it has to name the site and the
-    /// workspace both.
+    /// workspace both — and, for the sites that run one card at a time, the
+    /// card, which is the only thing that tells two runs of one definition
+    /// apart.
     #[test]
     fn a_purpose_names_the_site_and_the_workspace() {
         assert_eq!(
@@ -520,8 +542,18 @@ mod tests {
             "agent 'worker' (workspace aciddog)"
         );
         assert_eq!(
-            Purpose::new("mailbox script", None).describe("aciddog"),
-            "mailbox script (workspace aciddog)"
+            Purpose::new("mailbox script", Some("triage")).describe("aciddog"),
+            "mailbox script 'triage' (workspace aciddog)"
+        );
+        assert_eq!(
+            Purpose::new("cron job", None).describe("aciddog"),
+            "cron job (workspace aciddog)"
+        );
+        assert_eq!(
+            Purpose::new("column script", Some("deploy"))
+                .on_task("t-5fc2a90076df")
+                .describe("aciddog"),
+            "column script 'deploy' (task t-5fc2a90076df, workspace aciddog)"
         );
     }
 

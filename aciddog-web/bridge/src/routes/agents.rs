@@ -993,8 +993,7 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
             if now < retry.next_spawn {
                 continue;
             }
-            let drained =
-                run_script_mailbox(state, &workspace.id, &workspace.root, script, agent_id).await;
+            let drained = run_script_mailbox(state, &workspace.id, script, agent_id).await;
             if drained {
                 retry.attempts = 0;
                 retry.next_spawn = now;
@@ -1007,6 +1006,57 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
     }
 }
 
+/// Assemble one delivery's child. Returns the still-unsealed
+/// [`workspace_spawn::Child`] rather than a `Command`, so the git-config guard
+/// stays where the module puts it — on the way out — and so the assembly is
+/// reachable from a test without starting a process. Before #23 it was not:
+/// the command was built inline in the delivery loop, between two daemon
+/// round-trips.
+///
+/// `taskd_sock` is a parameter rather than something [`WorkspaceEnv`] applies.
+/// `ACIDDOG_TASK_SOCKET` is not a property of a workspace — it is one
+/// installation-wide path, set by the sites whose children are *expected to
+/// drive the daemon* (this one, the column script, cron). The agent spawn
+/// deliberately does not set it, so folding it into the workspace environment
+/// would hand it — and everything a harness starts, which inherits it — a
+/// variable it has never had, for no gain here.
+fn mailbox_script_command(
+    workspace: &crate::workspace_spawn::WorkspaceEnv,
+    script: &crate::workspace_store::ScriptDef,
+    taskd_sock: &Path,
+    id: &str,
+    message: &Value,
+) -> Result<crate::workspace_spawn::Child<tokio::process::Command>, String> {
+    // The workspace root, not a checkout: a mailbox script serves the whole
+    // workspace. The checkouts are below it and env is inherited, so
+    // `cd <repo> && git push` still authenticates.
+    let mut child = workspace.child(
+        tokio::process::Command::new("/bin/sh"),
+        workspace.root(),
+        crate::workspace_spawn::Purpose::new("mailbox script", Some(&script.name)),
+    )?;
+    let command = child.command();
+    command
+        .arg("-c")
+        .arg(&script.command)
+        .env("ACIDDOG_TASK_SOCKET", taskd_sock)
+        .env("ACIDDOG_MAIL_ID", id)
+        .env("ACIDDOG_MAIL_FROM", message["from"].as_str().unwrap_or(""))
+        .env("ACIDDOG_MAIL_BODY", message["body"].as_str().unwrap_or(""))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        // A timed-out delivery drops the output future; without this the
+        // script would outlive the deadline it was given.
+        .kill_on_drop(true);
+    // Absent rather than empty when the mail names no card: `""` would read to
+    // a script as a card whose id happens to be blank.
+    if let Some(task) = message["task"].as_str() {
+        command.env("ACIDDOG_MAIL_TASK", task);
+    }
+    Ok(child)
+}
+
 /// Deliver a script mailbox's unread messages: run the script once per
 /// message, oldest first, acking each on exit 0. Stops at the first
 /// failure (that message stays unread for the retry/backoff loop).
@@ -1014,7 +1064,6 @@ pub(crate) async fn reconcile_agents(state: &AppState) {
 async fn run_script_mailbox(
     state: &AppState,
     workspace_id: &str,
-    workspace_root: &str,
     script: &crate::workspace_store::ScriptDef,
     agent_id: &str,
 ) -> bool {
@@ -1031,70 +1080,55 @@ async fn run_script_mailbox(
             return false;
         }
     };
+    if messages.is_empty() {
+        return true;
+    }
+    // Resolved once for the whole batch, and only once there is mail to
+    // deliver — resolving starts the workspace's desktop, which is new for a
+    // mailbox script (it used to point DISPLAY at an X server it never ensured
+    // was up) and must not happen on an idle supervisor tick.
+    let workspace = match crate::workspace_spawn::WorkspaceEnv::resolve(state, workspace_id).await {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            tracing::warn!(workspace = %workspace_id, script = %script.name, error = ?error, "resolve workspace for script mailbox");
+            return false;
+        }
+    };
     for message in messages {
         let Some(id) = message["id"].as_str() else {
             continue;
         };
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg(&script.command)
-            .current_dir(workspace_root)
-            .env("ACIDDOG_TASK_WORKSPACE", workspace_id)
-            .env("ACIDDOG_TASK_SOCKET", &state.cfg.taskd_sock)
-            .env("ACIDDOG_MAIL_ID", id)
-            .env("ACIDDOG_MAIL_FROM", message["from"].as_str().unwrap_or(""))
-            .env("ACIDDOG_MAIL_BODY", message["body"].as_str().unwrap_or(""))
-            .env("PATH", crate::taskman::script_path(state))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(n) = state.sessions.display_number(workspace_id) {
-            command.env("DISPLAY", format!(":{n}"));
-        }
-        // The workspace's repo credentials, so the script's own `git fetch/
-        // pull/push` authenticate (the bridge's clone/fetch already do). Built
-        // from the cached repo blocks; a repo with no credential contributes
-        // nothing. cwd is the workspace root, but the checkouts are below it
-        // and env is inherited, so `cd <repo> && git push` is covered too.
-        let git_env = state.sessions.workspace_git_env(workspace_id);
-        for (k, v) in &git_env {
-            command.env(k, v);
-        }
-        if let Some(task) = message["task"].as_str() {
-            command.env("ACIDDOG_MAIL_TASK", task);
-        }
-        // Inherited fragments count too: a GIT_CONFIG_COUNT naming a pair that
-        // is not there makes git refuse every command the script runs
-        // (t-51e53d5a3f64).
-        crate::gitcred::guard_command_env(
-            &mut command,
-            &format!("mailbox script (workspace {workspace_id})"),
-            &git_env,
-        );
-        let outcome = match command.spawn() {
-            Ok(child) => {
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(script.timeout_secs),
-                    child.wait_with_output(),
-                )
-                .await
-                {
-                    Ok(Ok(output)) if output.status.success() => Ok(()),
-                    Ok(Ok(output)) => Err(format!(
-                        "exit {:?}: {}",
-                        output.status.code(),
-                        String::from_utf8_lossy(&output.stderr)
-                            .chars()
-                            .take(400)
-                            .collect::<String>()
-                            .trim()
-                    )),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(_) => Err(format!("timed out after {}s", script.timeout_secs)),
-                }
+        let child = match mailbox_script_command(
+            &workspace,
+            script,
+            &state.cfg.taskd_sock,
+            id,
+            &message,
+        ) {
+            Ok(child) => child,
+            Err(reason) => {
+                // Unconditional confinement, so this site has a refusal path
+                // it never had: the message stays unread and the backoff loop
+                // retries it, which is what a workspace root that is briefly
+                // not there deserves.
+                tracing::warn!(workspace = %workspace_id, script = %script.name, message = %id, "script mailbox delivery refused: {reason}");
+                return false;
             }
+        };
+        let outcome = match child
+            .output(std::time::Duration::from_secs(script.timeout_secs))
+            .await
+        {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => Err(format!(
+                "exit {:?}: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+                    .chars()
+                    .take(400)
+                    .collect::<String>()
+                    .trim()
+            )),
             Err(error) => Err(error.to_string()),
         };
         match outcome {
@@ -2529,6 +2563,111 @@ mod tests {
             None,
             "the agent's set still needs repairing: {effective:?}"
         );
+    }
+
+    fn script_def(name: &str, command: &str) -> crate::workspace_store::ScriptDef {
+        crate::workspace_store::ScriptDef {
+            name: name.into(),
+            command: command.into(),
+            timeout_secs: 600,
+            mailbox: true,
+        }
+    }
+
+    /// The contract a mailbox script is written against: the message in
+    /// `ACIDDOG_MAIL_*`, the daemon socket to ack it on, and the workspace
+    /// root to run in. The workspace half — PATH, the repo credentials, the
+    /// workspace registration — arrives because the spawn goes through
+    /// `workspace_spawn`, which is invisible from this builder's body and so
+    /// is asserted here.
+    #[test]
+    fn a_mailbox_script_carries_the_message_and_the_workspace_environment() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _) = workspace(temp.path());
+        let env = workspace_env(
+            &root,
+            vec![("GIT_SSH_COMMAND".into(), "ssh -F /store/ws.config".into())],
+        );
+        let command = mailbox_script_command(
+            &env,
+            &script_def("triage", "handle-mail"),
+            Path::new("/run/aciddog-task/daemon.sock"),
+            "m-1",
+            &json!({"from": "system", "body": "please look", "task": "t-5fc2a90076df"}),
+        )
+        .unwrap()
+        .finish();
+
+        assert_eq!(command.as_std().get_current_dir(), Some(root.as_path()));
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["-c".to_string(), "handle-mail".to_string()]);
+
+        let env: std::collections::HashMap<String, String> = command
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        let get = |key: &str| env.get(key).map(String::as_str);
+        assert_eq!(get("ACIDDOG_MAIL_ID"), Some("m-1"));
+        assert_eq!(get("ACIDDOG_MAIL_FROM"), Some("system"));
+        assert_eq!(get("ACIDDOG_MAIL_BODY"), Some("please look"));
+        assert_eq!(get("ACIDDOG_MAIL_TASK"), Some("t-5fc2a90076df"));
+        assert_eq!(
+            get("ACIDDOG_TASK_SOCKET"),
+            Some("/run/aciddog-task/daemon.sock")
+        );
+        assert_eq!(get("ACIDDOG_TASK_WORKSPACE"), Some("aciddog"));
+        assert_eq!(get("PATH"), Some("/home/overseer/.local/bin:/usr/bin"));
+        assert_eq!(get("GIT_SSH_COMMAND"), Some("ssh -F /store/ws.config"));
+
+        // A message with no card carries no `ACIDDOG_MAIL_TASK` — an empty
+        // one would read to a script as a card called "".
+        let plain = mailbox_script_command(
+            &workspace_env(&root, Vec::new()),
+            &script_def("triage", "handle-mail"),
+            Path::new("/run/daemon.sock"),
+            "m-2",
+            &json!({"from": "user"}),
+        )
+        .unwrap()
+        .finish();
+        assert!(!plain
+            .as_std()
+            .get_envs()
+            .any(|(k, _)| k == "ACIDDOG_MAIL_TASK"));
+    }
+
+    /// The confinement this site did not have before #23: the cwd was the
+    /// snapshot's raw workspace-root string, passed to the child unresolved.
+    /// It is now proven to be a directory that exists, and the child is
+    /// refused — naming the directory — rather than assembled against one that
+    /// is not there.
+    #[test]
+    fn a_mailbox_script_is_confined_to_the_workspace_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _) = workspace(temp.path());
+        let build = |env: &WorkspaceEnv| {
+            mailbox_script_command(
+                env,
+                &script_def("triage", "handle-mail"),
+                Path::new("/run/daemon.sock"),
+                "m-1",
+                &json!({}),
+            )
+            .map(|child| child.cwd().to_path_buf())
+        };
+
+        // An unresolved spelling of the root — what the snapshot holds — still
+        // lands the script in the canonical one.
+        let spelled = root.join("aciddog/..");
+        assert_eq!(build(&workspace_env(&spelled, Vec::new())).unwrap(), root);
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(build(&workspace_env(&root, Vec::new())).is_err());
     }
 
     /// A mail worker addresses its definition's mailbox record *by id*, and
