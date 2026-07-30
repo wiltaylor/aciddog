@@ -562,3 +562,284 @@ pub fn router(state: AppState) -> Router {
         .layer(policy)
         .with_state(state)
 }
+
+#[cfg(test)]
+pub(crate) mod testkit {
+    //! The whole application — state, router and middleware — stood up over
+    //! the fake PTY host, shared by every route module's tests (#33).
+    //!
+    //! **Requests go through [`super::router`], never into a handler
+    //! directly.** That is what the API-grant suite has always needed (its
+    //! bespoke harness is now this one), and it is the only way the pane and
+    //! tab suites can see the parts of a handler that are *not* the store
+    //! call it wraps: the missing-field 400s, the `{tab_id}` answer bodies,
+    //! the `SessionError` → HTTP status mapping, and `pane_open`'s detached
+    //! desktop ensure. It also means a duplicate route or a handler whose
+    //! extractors stop composing fails every test here rather than at boot.
+    //!
+    //! **Nothing forks.** `Sessions::with_pty_host` takes the recording
+    //! [`FakePtyHost`] (#17), so `create_workspace`'s seed terminal and every
+    //! `pane/open` under test are *recorded* instead of run — the policy
+    //! suite used to leave two real shells per harness — and what a pane
+    //! would have run becomes assertable through [`Harness::pty`].
+    //!
+    //! What a fake-based route test still cannot catch (#25): `SpawnRecord`
+    //! keeps what the store passed and drops `workspace_root` and `path`, so
+    //! cwd confinement and the PATH prepend are provable only through the
+    //! real host and `workspace_spawn`'s own tests. Do not read a green run
+    //! here as covering either.
+
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use crate::sessions::fakepty::FakePtyHost;
+    use crate::workspace_store::{AgentDef, ApiGrant, ApiScope};
+
+    use super::AppState;
+
+    /// Two workspaces, always: the API-grant suite's entire subject is what a
+    /// grant over the first must not reach in the second, and a suite that
+    /// only ever had one could not tell "scoped" from "allowed everything".
+    const WORKSPACE_NAMES: [&str; 2] = ["alpha", "beta"];
+
+    /// The user the minted forge JWT names. Nothing checks it — the bridge's
+    /// own routes validate the signature and take `Caller::User` from that —
+    /// but a request that arrives as somebody is closer to a real one.
+    const USER: &str = "tester";
+
+    pub(crate) struct Harness {
+        pub(crate) router: axum::Router,
+        pub(crate) state: AppState,
+        /// Every spawn the store asked for, for tests whose subject is the
+        /// process a pane would have hosted.
+        pub(crate) pty: Arc<FakePtyHost>,
+        /// The ids of [`WORKSPACE_NAMES`], in order.
+        pub(crate) workspaces: Vec<String>,
+        user_token: String,
+        run_calls: PathBuf,
+        _temp: tempfile::TempDir,
+    }
+
+    /// The application with per-workspace desktops off — `Config::for_tests`'
+    /// default, the shipped default outside the container, and what every
+    /// test that is not about the desktop wants.
+    pub(crate) fn harness() -> Harness {
+        build(false)
+    }
+
+    /// …and with the desktop feature on, which is what `pane_open` gates its
+    /// detached `desktop::ensure_for_workspace` on. Handle with care: a real
+    /// ensure runs `desktop-up`, which inside the container is a real binary
+    /// that starts an X server — see the pane suite's desktop test for how it
+    /// is caught before it gets there.
+    pub(crate) fn harness_with_desktop() -> Harness {
+        build(true)
+    }
+
+    fn build(feature_desktop: bool) -> Harness {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let (run_bin, run_calls) = recording_run_bin(&root);
+        let mut cfg = crate::config::Config::for_tests(&root, Some("x".repeat(32)));
+        cfg.aciddog_run_bin = run_bin.to_string_lossy().into_owned();
+        cfg.feature_desktop = feature_desktop;
+        let cfg = std::sync::Arc::new(cfg);
+        std::fs::create_dir_all(&cfg.workspaces_dir).unwrap();
+        let bus = forge_server::EventBus::new();
+        let pty = Arc::new(FakePtyHost::default());
+        let (sessions, _exit) = crate::sessions::Sessions::with_pty_host(
+            pty.clone(),
+            cfg.shell.clone(),
+            cfg.scrollback_bytes,
+            cfg.home.clone(),
+            cfg.fs_root.clone(),
+            cfg.aciddog_run_bin.clone(),
+            // The real name, like the store's own fixtures since #17: the
+            // fake forks nothing, so a login pane's argv is assertable
+            // instead of being a path chosen to fail closed.
+            "aciddog-subman".into(),
+            cfg.gitcred_dir.clone(),
+            bus.clone(),
+            Some(cfg.workspaces_dir.clone()),
+            // One flag, one meaning: the feature that makes the routes ensure
+            // a desktop is the feature that makes the store export DISPLAY.
+            feature_desktop,
+        );
+        let workspaces = WORKSPACE_NAMES
+            .iter()
+            .map(|name| {
+                sessions
+                    .create_workspace(Some((*name).to_string()), None)
+                    .unwrap()
+            })
+            .collect();
+        let (_taskd_tx, taskd_available) = tokio::sync::watch::channel(false);
+        let state = AppState {
+            cfg: cfg.clone(),
+            desktops: crate::desktop::new_tracker(),
+            sessions,
+            pkg_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            subman_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            git_locks: crate::gitrepo::GitLocks::default(),
+            taskd_available,
+            agent_supervisor: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
+            agent_supervisor_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            script_runs: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
+            runner_config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            tests: crate::testrunner::TestRuns::new(cfg.clone(), bus.clone()),
+            crons: crate::cron::CronRuntime::default(),
+            api_tokens: crate::apigrant::ApiTokens::ephemeral(),
+            updates: crate::selfupdate::UpdateRuns::new(cfg.clone(), bus.clone()),
+            cpu_sampler: crate::overview::CpuTracker::default(),
+        };
+        Harness {
+            router: super::router(state.clone()),
+            user_token: mint_user_token(&cfg),
+            state,
+            pty,
+            workspaces,
+            run_calls,
+            _temp: temp,
+        }
+    }
+
+    /// A recording `aciddog-run` inside the test's own tempdir. Routes under
+    /// test shell out to `aciddog-run sessions --json`, and the real binary
+    /// answers about the *live machine* — these assertions would then depend
+    /// on what happens to be running on the host, one route change away from
+    /// being a mutating call (t-baa63c101d9f). The stub records its argv and
+    /// answers with an empty session list.
+    ///
+    /// Note this is the *shell-out* path, not the PTY one: an agent pane
+    /// reaches the same binary through [`FakePtyHost`] and never runs it.
+    fn recording_run_bin(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("aciddog-run");
+        let calls = bin_dir.join("calls");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {calls}\n\
+                 if [ \"$1\" = sessions ]; then echo '{{\"sessions\":[]}}'; fi\nexit 0\n",
+                calls = calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (bin, calls)
+    }
+
+    /// A forge JWT, minted the way forge's own login route mints one, so the
+    /// bridge's `AuthUser` validates it exactly as it validates a browser's.
+    /// Auth stays *on* in every harness: open mode would let a request with
+    /// no credential at all through and quietly stop testing the extractor.
+    fn mint_user_token(cfg: &crate::config::Config) -> String {
+        use forge_server::auth::jwt::{encode_token, Claims};
+        let secret = cfg.jwt_secret.as_deref().expect("the harness sets one");
+        let claims = Claims::new(USER, Vec::new(), cfg.token_ttl_secs, None);
+        encode_token(&claims, secret).unwrap()
+    }
+
+    fn def(scope: ApiScope) -> AgentDef {
+        AgentDef {
+            name: "meta".into(),
+            harness: "claude".into(),
+            model: None,
+            prompt: None,
+            system_prompt: None,
+            system_prompt_mode: None,
+            subscription: None,
+            vaults: Vec::new(),
+            disabled_tools: Vec::new(),
+            remotes: Vec::new(),
+            api: Some(ApiGrant { scope }),
+            pinned: false,
+            task_worktree: true,
+            mailbox: true,
+            leader: false,
+        }
+    }
+
+    impl Harness {
+        /// Every `aciddog-run` invocation the routes made, one argv per line.
+        pub(crate) fn run_calls(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.run_calls)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// A capability token for an agent instance whose definition was
+        /// granted `scope` over `workspace`.
+        pub(crate) fn token(&self, workspace: &str, scope: ApiScope) -> String {
+            self.state
+                .api_tokens
+                .issue(workspace, &def(scope), "meta-1")
+                .unwrap()
+        }
+
+        pub(crate) async fn get(&self, uri: &str, token: Option<&str>) -> (StatusCode, String) {
+            self.send(Method::GET, uri, token, None).await
+        }
+
+        pub(crate) async fn post(&self, uri: &str, token: Option<&str>, body: Value) -> StatusCode {
+            self.send(Method::POST, uri, token, Some(body)).await.0
+        }
+
+        /// As a logged-in human — the caller every pane and tab route is for.
+        /// Answers with the body too: those routes' bodies *are* the contract
+        /// (`{tab_id}`, the `Pane`), unlike the policy suite's, where the
+        /// status is the whole answer.
+        pub(crate) async fn user_get(&self, uri: &str) -> (StatusCode, String) {
+            self.get(uri, Some(&self.user_token)).await
+        }
+
+        pub(crate) async fn user_post(&self, uri: &str, body: Value) -> (StatusCode, String) {
+            self.send(Method::POST, uri, Some(&self.user_token), Some(body))
+                .await
+        }
+
+        /// `GET /api/state` as a user, parsed. Route tests read their effect
+        /// back off the same snapshot the browser does rather than reaching
+        /// into the store, so a mutation that never reaches the wire fails.
+        pub(crate) async fn snapshot(&self) -> Value {
+            let (status, body) = self.user_get("/api/state").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str(&body).unwrap()
+        }
+
+        pub(crate) async fn send(
+            &self,
+            method: Method,
+            uri: &str,
+            token: Option<&str>,
+            body: Option<Value>,
+        ) -> (StatusCode, String) {
+            let mut builder = Request::builder().method(method).uri(uri);
+            if let Some(token) = token {
+                builder = builder.header("Authorization", format!("Bearer {token}"));
+            }
+            let request = match body {
+                Some(body) => builder
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+                None => builder.body(Body::empty()).unwrap(),
+            };
+            let response = self.router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    }
+}

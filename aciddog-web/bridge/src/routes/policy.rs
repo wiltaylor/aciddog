@@ -822,175 +822,17 @@ mod tests {
 
     /* --------------- end-to-end, through the real router ---------------- */
 
-    use crate::workspace_store::{AgentDef, ApiGrant, ApiScope};
+    // Two real workspaces behind the real router, so requests travel the same
+    // path production ones do — middleware included. That harness now belongs
+    // to `routes::testkit` (#33): the pane and tab suites need the same
+    // application, and since #17 it stands up over the fake PTY host, so the
+    // two shells this suite used to fork are gone. Everything this suite
+    // asserted on is still there — the recording `aciddog-run`, both
+    // workspaces, the capability tokens.
+    use super::super::testkit::harness;
+    use crate::workspace_store::ApiScope;
     use axum::http::StatusCode;
     use tower::ServiceExt;
-
-    struct Harness {
-        router: axum::Router,
-        state: AppState,
-        workspaces: Vec<String>,
-        run_calls: std::path::PathBuf,
-        _temp: tempfile::TempDir,
-    }
-
-    /// A recording `aciddog-run` inside the test's own tempdir. Routes under
-    /// test shell out to `aciddog-run sessions --json`, and the real binary
-    /// answers about the *live machine* — these assertions would then depend
-    /// on what happens to be running on the host, one route change away from
-    /// being a mutating call (t-baa63c101d9f). The stub records its argv and
-    /// answers with an empty session list.
-    fn recording_run_bin(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        let bin_dir = dir.join("bin");
-        std::fs::create_dir_all(&bin_dir).unwrap();
-        let bin = bin_dir.join("aciddog-run");
-        let calls = bin_dir.join("calls");
-        std::fs::write(
-            &bin,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {calls}\n\
-                 if [ \"$1\" = sessions ]; then echo '{{\"sessions\":[]}}'; fi\nexit 0\n",
-                calls = calls.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (bin, calls)
-    }
-
-    fn def(scope: ApiScope) -> AgentDef {
-        AgentDef {
-            name: "meta".into(),
-            harness: "claude".into(),
-            model: None,
-            prompt: None,
-            system_prompt: None,
-            system_prompt_mode: None,
-            subscription: None,
-            vaults: Vec::new(),
-            disabled_tools: Vec::new(),
-            remotes: Vec::new(),
-            api: Some(ApiGrant { scope }),
-            pinned: false,
-            task_worktree: true,
-            mailbox: true,
-            leader: false,
-        }
-    }
-
-    /// Two real workspaces behind the real router, so requests travel the
-    /// same path production ones do — middleware included.
-    fn harness() -> Harness {
-        let temp = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(temp.path()).unwrap();
-        let (run_bin, run_calls) = recording_run_bin(&root);
-        let mut cfg = crate::config::Config::for_tests(&root, Some("x".repeat(32)));
-        cfg.aciddog_run_bin = run_bin.to_string_lossy().into_owned();
-        let cfg = std::sync::Arc::new(cfg);
-        std::fs::create_dir_all(&cfg.workspaces_dir).unwrap();
-        let bus = forge_server::EventBus::new();
-        let (sessions, _exit) = crate::sessions::Sessions::new_with_workspace_base(
-            cfg.shell.clone(),
-            cfg.scrollback_bytes,
-            cfg.home.clone(),
-            cfg.fs_root.clone(),
-            cfg.aciddog_run_bin.clone(),
-            "/nonexistent/aciddog-subman".into(),
-            cfg.gitcred_dir.clone(),
-            bus.clone(),
-            cfg.workspaces_dir.clone(),
-            false,
-        );
-        let workspaces = vec![
-            sessions
-                .create_workspace(Some("alpha".into()), None)
-                .unwrap(),
-            sessions
-                .create_workspace(Some("beta".into()), None)
-                .unwrap(),
-        ];
-        let (_taskd_tx, taskd_available) = tokio::sync::watch::channel(false);
-        let state = AppState {
-            cfg: cfg.clone(),
-            desktops: crate::desktop::new_tracker(),
-            sessions,
-            pkg_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            subman_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            git_locks: crate::gitrepo::GitLocks::default(),
-            taskd_available,
-            agent_supervisor: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
-            agent_supervisor_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-            script_runs: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
-            runner_config_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-            tests: crate::testrunner::TestRuns::new(cfg.clone(), bus.clone()),
-            crons: crate::cron::CronRuntime::default(),
-            api_tokens: crate::apigrant::ApiTokens::ephemeral(),
-            updates: crate::selfupdate::UpdateRuns::new(cfg.clone(), bus.clone()),
-            cpu_sampler: crate::overview::CpuTracker::default(),
-        };
-        Harness {
-            router: super::super::router(state.clone()),
-            state,
-            workspaces,
-            run_calls,
-            _temp: temp,
-        }
-    }
-
-    impl Harness {
-        /// Every `aciddog-run` invocation the routes made, one argv per line.
-        fn run_calls(&self) -> Vec<String> {
-            std::fs::read_to_string(&self.run_calls)
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_string)
-                .collect()
-        }
-
-        fn token(&self, workspace: &str, scope: ApiScope) -> String {
-            self.state
-                .api_tokens
-                .issue(workspace, &def(scope), "meta-1")
-                .unwrap()
-        }
-
-        async fn get(&self, uri: &str, token: Option<&str>) -> (StatusCode, String) {
-            self.send(axum::http::Method::GET, uri, token, None).await
-        }
-
-        async fn post(&self, uri: &str, token: Option<&str>, body: Value) -> StatusCode {
-            self.send(axum::http::Method::POST, uri, token, Some(body))
-                .await
-                .0
-        }
-
-        async fn send(
-            &self,
-            method: axum::http::Method,
-            uri: &str,
-            token: Option<&str>,
-            body: Option<Value>,
-        ) -> (StatusCode, String) {
-            let mut builder = Request::builder().method(method).uri(uri);
-            if let Some(token) = token {
-                builder = builder.header("Authorization", format!("Bearer {token}"));
-            }
-            let request = match body {
-                Some(body) => builder
-                    .header("Content-Type", "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-                None => builder.body(Body::empty()).unwrap(),
-            };
-            let response = self.router.clone().oneshot(request).await.unwrap();
-            let status = response.status();
-            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-                .await
-                .unwrap();
-            (status, String::from_utf8_lossy(&bytes).into_owned())
-        }
-    }
 
     #[tokio::test]
     async fn a_workspace_grant_reaches_its_own_workspace_and_nothing_else() {
@@ -1363,7 +1205,9 @@ mod tests {
             .sessions
             .create_tab(&h.workspaces[0], Some("ours".into()))
             .unwrap();
-        // A Files pane: no PTY is spawned, so the test leaves no processes.
+        // A Files pane: nothing about this test needs a process. Since #17
+        // the harness could not start one anyway — the fake host records the
+        // request instead — but the pane kind still says what is under test.
         let pane = h
             .state
             .sessions

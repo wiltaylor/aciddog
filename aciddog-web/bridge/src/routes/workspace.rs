@@ -93,3 +93,166 @@ pub(super) async fn workspace_rename(
     state.sessions.rename_workspace(&req.workspace_id, name)?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+#[cfg(test)]
+mod tests {
+    //! Workspace lifecycle through the real router (#33).
+    //!
+    //! Two of these handlers carry a guard the store does not have — the
+    //! deletion confirmation and the required rename — and those are the
+    //! subject here. `state_snapshot`'s *filtering* limb belongs to a
+    //! capability grant and is tested in `policy.rs`
+    //! (`state_is_filtered_for_a_scoped_grant_and_whole_for_everyone_else`);
+    //! this module only pins the other half, that a human sees everything.
+
+    use axum::http::StatusCode;
+    use serde_json::{json, Value};
+
+    use super::super::testkit::{harness, Harness};
+
+    fn ids(snapshot: &Value) -> Vec<String> {
+        snapshot["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    async fn create(h: &Harness, body: Value) -> String {
+        let (status, body) = h.user_post("/api/workspace/create", body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        created["workspace_id"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_created_workspace_arrives_named_rooted_and_seeded() {
+        let h = harness();
+        let id = create(&h, json!({ "name": "gamma" })).await;
+
+        let snapshot = h.snapshot().await;
+        let created = snapshot["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == Value::String(id.clone()))
+            .expect("the created workspace is missing from the snapshot");
+        assert_eq!(created["name"], "gamma");
+        // Persistent, not in-memory: the harness gives the store a workspaces
+        // base, so a create writes a root and its identity file.
+        let root = std::path::PathBuf::from(created["root"].as_str().unwrap());
+        assert!(root.join("workspace.wcl").is_file(), "{root:?}");
+        // …and it comes up usable: one tab with the seed terminal in it.
+        assert!(snapshot["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["workspace_id"] == Value::String(id.clone())));
+        assert_eq!(h.pty.last().workspace_id, id);
+    }
+
+    /// The confirmation is the handler's own — the store deletes on request
+    /// — and it is the only thing standing between a mis-sent request and a
+    /// workspace's tabs, panes and task boards.
+    #[tokio::test]
+    async fn closing_a_workspace_requires_confirmation() {
+        let h = harness();
+        let doomed = h.workspaces[0].clone();
+
+        let (status, body) = h
+            .user_post("/api/workspace/close", json!({ "workspace_id": doomed }))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("confirmation"), "{body}");
+        assert!(ids(&h.snapshot().await).contains(&doomed));
+
+        // `confirm: false` is the same answer as no field at all — the
+        // default must not read as consent.
+        let (status, _) = h
+            .user_post(
+                "/api/workspace/close",
+                json!({ "workspace_id": doomed, "confirm": false }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, body) = h
+            .user_post(
+                "/api/workspace/close",
+                json!({ "workspace_id": doomed, "confirm": true }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let snapshot = h.snapshot().await;
+        assert!(!ids(&snapshot).contains(&doomed));
+        // Its tabs and panes go with it rather than being orphaned.
+        assert!(snapshot["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["workspace_id"] != Value::String(doomed.clone())));
+        assert!(snapshot["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["workspace_id"] != Value::String(doomed.clone())));
+        // The task-board cascade is best-effort against a daemon that is not
+        // running here; the close must succeed anyway, which is what the
+        // 204 above says.
+    }
+
+    #[tokio::test]
+    async fn renaming_a_workspace_needs_a_name_and_a_workspace() {
+        let h = harness();
+        let id = h.workspaces[0].clone();
+
+        let (status, body) = h
+            .user_post("/api/workspace/rename", json!({ "workspace_id": id }))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("missing 'name'"), "{body}");
+
+        let (status, _) = h
+            .user_post(
+                "/api/workspace/rename",
+                json!({ "workspace_id": "ws-gone", "name": "x" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, body) = h
+            .user_post(
+                "/api/workspace/rename",
+                json!({ "workspace_id": id, "name": "renamed" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let snapshot = h.snapshot().await;
+        let renamed = snapshot["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == Value::String(id.clone()))
+            .unwrap();
+        assert_eq!(renamed["name"], "renamed");
+    }
+
+    /// A human's snapshot is unfiltered, and it is the whole model: the four
+    /// collections the frontend rebuilds itself from.
+    #[tokio::test]
+    async fn a_user_sees_every_workspace_in_the_snapshot() {
+        let h = harness();
+        let snapshot = h.snapshot().await;
+        assert_eq!(ids(&snapshot), h.workspaces);
+        for key in ["workspaces", "tabs", "panes"] {
+            assert!(!snapshot[key].as_array().unwrap().is_empty(), "{key}");
+        }
+        // Every tab has a layout, or the grid renders empty for a tab that
+        // has panes in it.
+        for tab in snapshot["tabs"].as_array().unwrap() {
+            let id = tab["id"].as_str().unwrap();
+            assert!(snapshot["layouts"].get(id).is_some(), "no layout for {id}");
+        }
+    }
+}
