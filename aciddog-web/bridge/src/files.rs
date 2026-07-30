@@ -3,6 +3,15 @@
 //! editors. Every requested path is canonicalised and must stay under the
 //! configured root (`HERDR_WEB_FS_ROOT`, default `$HOME`) — a valid token is
 //! not a license to touch the whole container filesystem.
+//!
+//! The git half is read-only — status, diffs, branch comparisons — and runs
+//! entirely through [`crate::git`]. It used to build its own
+//! `tokio::process::Command`, and was the least defended of the four baselines
+//! that did: no `GIT_TERMINAL_PROMPT=0`, no askpass removal, no null stdin, no
+//! way to reach the auth-failure classification. Fourteen call sites each
+//! wrote their own success check and their own output trimming, two of them
+//! the same "is this a repo" probe (#26). Nothing here constructs a `Command`
+//! any more, so nothing here can drift from the baseline again.
 
 use std::path::{Path, PathBuf};
 
@@ -13,6 +22,7 @@ use serde_json::{json, Value};
 
 use crate::auth::AuthUser;
 use crate::error::ApiError;
+use crate::git::{self, Git, Op};
 use crate::routes::AppState;
 
 const MAX_ENTRIES: usize = 2000;
@@ -329,39 +339,58 @@ fn new_file_target(root: &Path, p: &Path) -> Result<PathBuf, FsError> {
 
 /* -------------------------------- git ----------------------------------- */
 
-const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// git's own failures in this module's vocabulary. `gitrepo` and
+/// `pkgdraft::repo` each own one of these for their own error type, for the
+/// reason given on `gitrepo`'s: `error.rs` knows nothing about git and should
+/// not have to.
+///
+/// Every variant lands on `Io`, and the classification survives in the
+/// **message** rather than in the status code. That is not indifference:
+/// `FsError`'s only 4xx variant is `Forbidden`, which `error.rs` renders as
+/// "path is outside the allowed root" — reporting an auth refusal as a
+/// confinement violation would send the reader to a problem they do not have.
+/// The credential hint [`git::Failure::Access`] carries is the useful half and
+/// is what this path never had before #26: a Files-tab git that was refused
+/// access used to arrive as an empty file list or a bare "git failed".
+impl From<git::Failure> for FsError {
+    fn from(e: git::Failure) -> Self {
+        match e {
+            git::Failure::Access(m) => FsError::Io(m),
+            git::Failure::Refused(m) => FsError::Io(m),
+            git::Failure::Timeout(m) => FsError::Io(m),
+            git::Failure::Spawn(m) => FsError::Io(m),
+        }
+    }
+}
 
-async fn git(dir: &Path, args: &[&str]) -> Result<std::process::Output, FsError> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C").arg(dir).args(args).kill_on_drop(true);
-    // A malformed `GIT_CONFIG_*` set inherited by the bridge would make every
-    // one of these refuse to run, so the file browser's git status and branch
-    // diffs would report "not a repo" for a repo that is fine
-    // (t-51e53d5a3f64).
-    crate::gitcred::guard_command_env(
-        &mut cmd,
-        &format!("files git {}", args.first().copied().unwrap_or("")),
-        &[],
-    );
-    let run = cmd.output();
-    match tokio::time::timeout(GIT_TIMEOUT, run).await {
-        Ok(out) => out.map_err(FsError::io),
-        Err(_) => Err(FsError::Io(format!("git {} timed out", args.join(" ")))),
+/// The root of the checkout containing `dir`, or `None` when there is no
+/// checkout there.
+///
+/// One call for what was the same `rev-parse --show-toplevel` written twice —
+/// `/api/git/status` wanted its output, `/api/git/branch_status` only wanted
+/// the yes/no, and each wrote its own success check (#26).
+async fn repo_root(dir: &Path) -> Result<Option<String>, FsError> {
+    match Git::at(dir).run(Op::TopLevel).await {
+        Ok(done) => Ok(Some(done.out)),
+        // "not a git repository" is an answer, not a fault: the Files tab is
+        // rooted at a workspace, and most directories under it are not
+        // checkouts. Everything else — a git that would not start, one that
+        // hung, one refused access — is a fault, and must not go on reading as
+        // "no repo here", which is what the old bare `!status.success()`
+        // reported for all of them alike.
+        Err(git::Failure::Refused(_)) => Ok(None),
+        Err(other) => Err(other.into()),
     }
 }
 
 /// Repo root + changed files (porcelain). `is_repo:false` outside a repo.
 pub async fn git_status(root: &Path, dir: &str) -> Result<Value, FsError> {
     let dir = resolve(root, dir)?;
-    let out = git(&dir, &["rev-parse", "--show-toplevel"]).await?;
-    if !out.status.success() {
+    let Some(root_path) = repo_root(&dir).await? else {
         return Ok(json!({ "is_repo": false, "root": Value::Null, "files": [] }));
-    }
-    let root_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-
-    let out = git(&dir, &["status", "--porcelain=v1", "--untracked-files=all"]).await?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let files = parse_porcelain(&text);
+    };
+    let status = Git::at(&dir).run(Op::StatusWithUntracked).await?;
+    let files = parse_porcelain(&status.out);
 
     Ok(json!({ "is_repo": true, "root": root_path, "files": files }))
 }
@@ -424,26 +453,32 @@ fn check_rel_path(path: &str) -> Result<(), FsError> {
 /// tracking ref (`origin/<default>`) so a stale local default doesn't skew
 /// the diff. Returns `(base_branch, merge_base_sha)`.
 async fn merge_base_with_default(dir: &Path) -> Result<(String, String), FsError> {
+    let git = Git::at(dir);
     let default = crate::gitrepo::default_branch(dir)
         .await
         .map_err(|e| FsError::Io(format!("{e:?}")))?;
     let remote = format!("refs/remotes/origin/{default}");
-    let base_branch = if git(dir, &["rev-parse", "--verify", "--quiet", &remote])
-        .await?
-        .status
-        .success()
-    {
+    let base_branch = if git.probe(Op::RefExists(&remote)).await? {
         format!("origin/{default}")
     } else {
         default
     };
-    let out = git(dir, &["merge-base", "HEAD", &base_branch]).await?;
-    if !out.status.success() {
-        return Err(FsError::Io(format!(
-            "no merge base between HEAD and {base_branch}"
-        )));
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let sha = git
+        .run(Op::MergeBase {
+            of: "HEAD",
+            with: &base_branch,
+        })
+        .await
+        .map_err(|e| match e {
+            // git says nothing at all when two histories simply do not meet,
+            // so the classified message would be an empty "git merge-base
+            // failed:". Every other shape of failure keeps git's own words.
+            git::Failure::Refused(_) => {
+                FsError::Io(format!("no merge base between HEAD and {base_branch}"))
+            }
+            other => other.into(),
+        })?
+        .out;
     Ok((base_branch, sha))
 }
 
@@ -453,18 +488,16 @@ async fn merge_base_with_default(dir: &Path) -> Result<(String, String), FsError
 /// tree, not HEAD), plus untracked files.
 pub async fn git_branch_status(root: &Path, dir: &str) -> Result<Value, FsError> {
     let dir = resolve(root, dir)?;
-    let probe = git(&dir, &["rev-parse", "--show-toplevel"]).await?;
-    if !probe.status.success() {
+    if repo_root(&dir).await?.is_none() {
         return Ok(json!({ "is_repo": false, "base_branch": Value::Null, "files": [] }));
     }
+    let git = Git::at(&dir);
     let (base_branch, base) = merge_base_with_default(&dir).await?;
 
-    let out = git(&dir, &["diff", "--name-status", "-M", &base]).await?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut files = parse_name_status(&text);
-    let out = git(&dir, &["status", "--porcelain=v1", "--untracked-files=all"]).await?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
+    let changed = git.run(Op::DiffNameStatus(&base)).await?;
+    let mut files = parse_name_status(&changed.out);
+    let status = git.run(Op::StatusWithUntracked).await?;
+    for line in status.out.lines() {
         if let Some(path) = line.strip_prefix("?? ") {
             files.push(json!({ "path": path, "status": "untracked" }));
         }
@@ -472,10 +505,11 @@ pub async fn git_branch_status(root: &Path, dir: &str) -> Result<Value, FsError>
 
     let (mut ahead, mut behind) = (0u64, 0u64);
     let range = format!("{base_branch}...HEAD");
-    let out = git(&dir, &["rev-list", "--left-right", "--count", &range]).await?;
-    if out.status.success() {
-        let counts = String::from_utf8_lossy(&out.stdout);
-        let mut parts = counts.split_whitespace();
+    // Deliberately forgiving, as it has always been: the counts are decoration
+    // beside the file list, and a range git will not walk (an unborn branch,
+    // a base that is not a commit) must not blank the whole review.
+    if let Ok(counts) = git.run(Op::CountAheadBehind(&range)).await {
+        let mut parts = counts.out.split_whitespace();
         behind = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
         ahead = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     }
@@ -520,29 +554,29 @@ fn parse_name_status(text: &str) -> Vec<Value> {
 pub async fn git_branch_diff(root: &Path, dir: &str, path: &str) -> Result<Value, FsError> {
     let dir = resolve(root, dir)?;
     check_rel_path(path)?;
-    let tracked = git(&dir, &["ls-files", "--error-unmatch", "--", path]).await?;
-    let out = if tracked.status.success() {
+    let git = Git::at(&dir);
+    let diff = if git.probe(Op::IsTracked(path)).await? {
         let (_, base) = merge_base_with_default(&dir).await?;
-        git(&dir, &["diff", &base, "--", path]).await?
+        git.run(Op::DiffPath { rev: &base, path }).await?
     } else {
-        git(&dir, &["diff", "--no-index", "--", "/dev/null", path]).await?
+        git.probe_output(Op::DiffUntracked(path)).await?
     };
-    Ok(json!({ "diff": String::from_utf8_lossy(&out.stdout) }))
+    Ok(json!({ "diff": diff.out }))
 }
 
 /// Unified diff for one file. Untracked files diff against /dev/null.
 pub async fn git_diff(root: &Path, dir: &str, path: &str) -> Result<Value, FsError> {
     let dir = resolve(root, dir)?;
     check_rel_path(path)?;
-    // untracked? then `git diff HEAD` won't show it — diff against /dev/null.
-    let tracked = git(&dir, &["ls-files", "--error-unmatch", "--", path]).await?;
-    let out = if tracked.status.success() {
-        git(&dir, &["diff", "HEAD", "--", path]).await?
+    let git = Git::at(&dir);
+    // untracked? then `git diff HEAD` won't show it — diff against /dev/null,
+    // which exits 1 on success and so is read with `probe_output`.
+    let diff = if git.probe(Op::IsTracked(path)).await? {
+        git.run(Op::DiffPath { rev: "HEAD", path }).await?
     } else {
-        git(&dir, &["diff", "--no-index", "--", "/dev/null", path]).await?
+        git.probe_output(Op::DiffUntracked(path)).await?
     };
-    // `--no-index` returns exit 1 when there is a diff; that's fine.
-    Ok(json!({ "diff": String::from_utf8_lossy(&out.stdout) }))
+    Ok(json!({ "diff": diff.out }))
 }
 
 #[cfg(test)]
@@ -714,32 +748,108 @@ mod tests {
         assert_eq!(files[4]["status"], "modified");
     }
 
-    /// Fixture git, through the same guard production git goes through. Not
-    /// belt and braces: these helpers are why a truncated `GIT_CONFIG_*` set
-    /// in the *test runner's own* environment reddened 18 suites and read as a
-    /// code regression, which is half of what sent t-51e53d5a3f64's triage the
-    /// wrong way. A test that fails because of the shell it was started from
-    /// is a test that lies.
-    async fn sh_git(dir: &Path, args: &[&str]) {
-        let mut cmd = tokio::process::Command::new("git");
-        cmd.arg("-C")
-            .arg(dir)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t");
-        crate::gitcred::guard_command_env(&mut cmd, "fixture git", &[]);
-        let out = cmd.output().await.unwrap();
+    /// The classification this path never had, at the seam where it lands.
+    ///
+    /// It cannot be provoked from a Files-tab request: every operation here is
+    /// a local read, and none of them authenticates against anything. What
+    /// *can* regress is this conversion — collapsing all four failures into
+    /// one `FsError::Io("git failed")` would drop the hint silently, and the
+    /// hint is the whole point of the classification.
+    #[test]
+    fn an_access_refusal_arrives_with_its_credential_hint_intact() {
+        let refused: FsError = git::Failure::Access(
+            "git status was refused access: fatal: Authentication failed\n\
+             Private repositories need a git credential … read:packages-only …"
+                .into(),
+        )
+        .into();
+        match refused {
+            FsError::Io(m) => {
+                assert!(m.contains("refused access"), "{m}");
+                assert!(m.contains("read:packages-only"), "{m}");
+            }
+            // Not `Forbidden`: `error.rs` renders that as "path is outside the
+            // allowed root", which would describe a problem the user does not
+            // have.
+            other => panic!("expected Io, got {other:?}"),
+        }
+        // git's own words survive the other three shapes too.
+        for f in [
+            git::Failure::Refused("git diff failed: fatal: bad object".into()),
+            git::Failure::Timeout("git status timed out after 15s".into()),
+            git::Failure::Spawn("run git status: No such file or directory".into()),
+        ] {
+            let FsError::Io(m) = FsError::from(f) else {
+                panic!("expected Io");
+            };
+            // The operation git was asked for is named — `git.rs` formats it
+            // in, and a conversion that replaced the message with a generic
+            // one would leave the reader with no idea which read failed.
+            assert!(m.contains("git status") || m.contains("git diff"), "{m}");
+        }
+    }
+
+    /// `/api/git/status` and `/api/git/diff` end to end against a real repo:
+    /// what the file browser lists, and the two shapes of diff behind it.
+    #[tokio::test]
+    async fn status_lists_every_untracked_file_and_diffs_both_kinds() {
+        let root = test_root("git-status");
+        let repo = root.join("r");
+        crate::git::fixture::repo(&repo).await;
+        std::fs::write(repo.join("readme.md"), "edited\n").unwrap();
+        std::fs::create_dir(repo.join("fresh")).unwrap();
+        std::fs::write(repo.join("fresh/new.txt"), "n\n").unwrap();
+
+        let dir = repo.display().to_string();
+        let status = git_status(&root, &dir).await.unwrap();
+        assert_eq!(status["is_repo"], true);
+        assert_eq!(status["root"], dir);
+        let files: Vec<(String, String)> = status["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["path"].as_str().unwrap().to_string(),
+                    f["status"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
         assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
+            files.contains(&("readme.md".into(), "modified".into())),
+            "{files:?}"
         );
+        // Why this is `Op::StatusWithUntracked` and not `Op::Status`: git's
+        // default collapses the new directory to one `fresh/` entry, and the
+        // browser has to render the file.
+        assert!(
+            files.contains(&("fresh/new.txt".into(), "untracked".into())),
+            "{files:?}"
+        );
+
+        let diff = git_diff(&root, &dir, "readme.md").await.unwrap();
+        assert!(diff["diff"].as_str().unwrap().contains("+edited"));
+        // The untracked one exits 1 *because* it found the difference, so the
+        // answer only survives a reader that treats the exit code as part of
+        // it (`Git::probe_output`).
+        let diff = git_diff(&root, &dir, "fresh/new.txt").await.unwrap();
+        assert!(diff["diff"].as_str().unwrap().contains("+n"));
+
+        // A plain directory is an answer, not a failure.
+        let outside = git_status(&root, root.to_str().unwrap()).await.unwrap();
+        assert_eq!(outside["is_repo"], false);
+        let outside = git_branch_status(&root, root.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(outside["is_repo"], false);
     }
 
     #[tokio::test]
     async fn branch_status_includes_commits_working_tree_and_untracked() {
+        // The fixture git lives in `git::fixture` — this module used to keep a
+        // byte-identical copy of it, and `gitrepo`'s suite a third (#26).
+        use crate::git::fixture::sh_git;
+
         let root = test_root("branch-status");
         let repo = root.join("r");
         std::fs::create_dir_all(&repo).unwrap();

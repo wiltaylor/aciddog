@@ -29,8 +29,8 @@
 //! and reads as a server fault. Three call sites in `gitrepo` used to build
 //! their own error from a raw `Output` and so could never produce the hint —
 //! reaching classification is now the default and bypassing it takes
-//! [`Git::probe`], which exists for the ops whose *non-zero exit is the
-//! answer*.
+//! [`Git::probe`] (or [`Git::probe_output`]), which exist for the ops whose
+//! *non-zero exit is the answer*.
 //!
 //! **Credentials never touch argv.** Secrets ride as child-process env
 //! ([`Cred::env`]); the one thing that cannot (a credential helper must be
@@ -154,8 +154,36 @@ pub enum Op<'a> {
     /// The shared `.git` directory — a worktree's own `.git` is a file, so
     /// anything writing `info/exclude` has to ask for this first.
     CommonDir,
+    /// The root of the checkout containing this directory. A *refusal* is the
+    /// interesting half: git exits 128 with "not a git repository", which is
+    /// how the Files tab answers `is_repo: false` for an ordinary directory.
+    TopLevel,
     /// Porcelain working-tree status; empty output means clean.
     Status,
+    /// Porcelain status with **every untracked file listed individually**.
+    ///
+    /// Not a flag on [`Op::Status`]: git's default (`--untracked-files=normal`)
+    /// collapses a new directory to one `fresh/` entry, which is the right
+    /// answer for "is this tree dirty?" and the wrong one for a file browser
+    /// that has to render each new file as a row.
+    StatusWithUntracked,
+    /// `<code>\t<path>` per file changed between `rev` and the **working
+    /// tree** — not HEAD, which is what makes one call cover "everything that
+    /// would land if this branch merged". `-M`, so a rename reads as one `R`
+    /// rather than a delete and an add.
+    DiffNameStatus(&'a str),
+    /// Unified diff of one path against `rev`.
+    DiffPath { rev: &'a str, path: &'a str },
+    /// Unified diff of an **untracked** file against nothing, so a file git
+    /// has never seen still shows its contents as additions.
+    ///
+    /// Read with [`Git::probe_output`], never [`Git::run`]: `--no-index`
+    /// implies `--exit-code`, so git exits 1 *because* it found the very
+    /// difference being asked for.
+    DiffUntracked(&'a str),
+    /// Does the index know this path? A question — untracked is a legitimate
+    /// answer, and the caller diffs it differently.
+    IsTracked(&'a str),
     /// Every checkout of this repo, porcelain.
     Worktrees,
     /// `<left> <right>` for an `a...b` range — commits in `a` and not `b`,
@@ -187,6 +215,11 @@ pub enum Op<'a> {
     DeleteBranch(&'a str),
     /// Is `branch` already contained in `onto`?
     IsAncestor { branch: &'a str, onto: &'a str },
+    /// The best common ancestor of two commits, as a sha. A branch review
+    /// diffs against *this*, not against the other branch's tip: the tip
+    /// carries every commit the other branch gained meanwhile, none of which
+    /// this branch is proposing.
+    MergeBase { of: &'a str, with: &'a str },
     /// One line per commit in a range.
     Log(&'a str),
     /// The URL `origin` currently points at. Local read: the package drafts
@@ -248,7 +281,24 @@ impl Op<'_> {
             Op::RefExists(r) => vec![s("rev-parse"), s("--verify"), s("--quiet"), s(r)],
             Op::UpstreamRef => vec![s("rev-parse"), s("--abbrev-ref"), s("@{upstream}")],
             Op::CommonDir => vec![s("rev-parse"), s("--git-common-dir")],
+            Op::TopLevel => vec![s("rev-parse"), s("--show-toplevel")],
             Op::Status => vec![s("status"), s("--porcelain")],
+            Op::StatusWithUntracked => {
+                vec![s("status"), s("--porcelain=v1"), s("--untracked-files=all")]
+            }
+            Op::DiffNameStatus(rev) => {
+                vec![s("diff"), s("--name-status"), s("-M"), s(rev)]
+            }
+            // `--` before every caller-supplied path here and below: a
+            // repo-relative path is data, and a leading dash must land as a
+            // path rather than as an option.
+            Op::DiffPath { rev, path } => vec![s("diff"), s(rev), s("--"), s(path)],
+            Op::DiffUntracked(path) => {
+                vec![s("diff"), s("--no-index"), s("--"), s("/dev/null"), s(path)]
+            }
+            Op::IsTracked(path) => {
+                vec![s("ls-files"), s("--error-unmatch"), s("--"), s(path)]
+            }
             Op::Worktrees => vec![s("worktree"), s("list"), s("--porcelain")],
             Op::CountAheadBehind(range) => {
                 vec![s("rev-list"), s("--left-right"), s("--count"), s(range)]
@@ -291,6 +341,7 @@ impl Op<'_> {
             Op::IsAncestor { branch, onto } => {
                 vec![s("merge-base"), s("--is-ancestor"), s(branch), s(onto)]
             }
+            Op::MergeBase { of, with } => vec![s("merge-base"), s(of), s(with)],
             Op::Log(range) => vec![s("log"), s("--oneline"), s(range)],
             Op::RemoteUrl => vec![s("remote"), s("get-url"), s("origin")],
             Op::ResetHard(target) => vec![s("reset"), s("--hard"), s(target)],
@@ -337,8 +388,10 @@ impl Op<'_> {
             Op::Clone { .. } => "clone",
             Op::SetOriginHead => "remote set-head",
             Op::OriginHead | Op::HeadBranch => "symbolic-ref",
-            Op::RefExists(_) | Op::UpstreamRef | Op::CommonDir => "rev-parse",
-            Op::Status => "status",
+            Op::RefExists(_) | Op::UpstreamRef | Op::CommonDir | Op::TopLevel => "rev-parse",
+            Op::Status | Op::StatusWithUntracked => "status",
+            Op::DiffNameStatus(_) | Op::DiffPath { .. } | Op::DiffUntracked(_) => "diff",
+            Op::IsTracked(_) => "ls-files",
             Op::Worktrees => "worktree list",
             Op::CountAheadBehind(_) => "rev-list",
             Op::Fetch { .. } | Op::FetchTags => "fetch",
@@ -347,7 +400,7 @@ impl Op<'_> {
             Op::RemoveWorktree { .. } => "worktree remove",
             Op::PruneWorktrees => "worktree prune",
             Op::DeleteBranch(_) => "branch -d",
-            Op::IsAncestor { .. } => "merge-base",
+            Op::IsAncestor { .. } | Op::MergeBase { .. } => "merge-base",
             Op::Log(_) => "log",
             Op::RemoteUrl => "remote get-url",
             Op::ResetHard(_) => "reset --hard",
@@ -365,7 +418,14 @@ impl Op<'_> {
 /// A git that ran and succeeded.
 #[derive(Debug, Clone)]
 pub struct Done {
-    /// Trimmed stdout — the answer, for the operations that have one.
+    /// Stdout with the trailing newline off — the answer, for the operations
+    /// that have one.
+    ///
+    /// Trailing only, never leading, and that is load-bearing: a porcelain
+    /// status line's **first column is a space** when the change is unstaged,
+    /// so a full `trim()` turns `" M readme.md"` into `"M readme.md"` and the
+    /// caller's `line[3..]` reads the path as `"eadme.md"`. Caught by
+    /// `files`' first run against a real repo (#26).
     pub out: String,
     /// Sanitized stderr. Not an error channel: git writes progress and its
     /// "From <url> / * branch …" summary there, and for `fetch` that summary
@@ -465,7 +525,7 @@ impl<'a> Git<'a> {
             return Err(classify(op.name(), sanitize_cli_output(&all)));
         }
         Ok(Done {
-            out: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            out: String::from_utf8_lossy(&out.stdout).trim_end().to_string(),
             log: sanitize_cli_output(&out.stderr),
         })
     }
@@ -481,6 +541,23 @@ impl<'a> Git<'a> {
     /// could not be started, or that hung, is still an error here.
     pub async fn probe(&self, op: Op<'_>) -> Result<bool, Failure> {
         Ok(self.output(&op).await?.status.success())
+    }
+
+    /// [`Git::probe`]'s contract with the *output* kept: the exit code is part
+    /// of the answer rather than a fault, and so is what git printed.
+    ///
+    /// One operation needs both halves and neither of the two readers above
+    /// gives them: [`Op::DiffUntracked`] exits 1 **precisely when it found the
+    /// difference being asked for**, so `run` would classify the successful
+    /// case as a failure and `probe` would throw the diff away. Reserved for
+    /// operations whose documentation says they behave that way — for anything
+    /// else a non-zero exit is a refusal and wants `run`, which classifies it.
+    pub async fn probe_output(&self, op: Op<'_>) -> Result<Done, Failure> {
+        let out = self.output(&op).await?;
+        Ok(Done {
+            out: String::from_utf8_lossy(&out.stdout).trim_end().to_string(),
+            log: sanitize_cli_output(&out.stderr),
+        })
     }
 
     async fn output(&self, op: &Op<'_>) -> Result<std::process::Output, Failure> {
@@ -543,6 +620,52 @@ fn build(dir: &Path, op: &Op<'_>, cred: Cred<'_>) -> tokio::process::Command {
     cmd
 }
 
+/// Fixture git for the suites that need a real repo to run operations
+/// against — this module's and `files`'.
+///
+/// Setting a repo up is not a bridge operation: `init`, `checkout -b` and
+/// `stash` are things a *test* does, so this deliberately takes an argv rather
+/// than an [`Op`] and never grows one. It lives here, beside the runner,
+/// because two suites had written the identical helper and a second copy of a
+/// fixture is how it drifts from the thing it stands in for (#26).
+///
+/// The `GIT_CONFIG_*` guard is not belt and braces: these helpers are why a
+/// truncated set in the *test runner's own* environment reddened 18 suites and
+/// read as a code regression, which is half of what sent t-51e53d5a3f64's
+/// triage the wrong way. A test that fails because of the shell it was started
+/// from is a test that lies.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use std::path::Path;
+
+    pub(crate) async fn sh_git(dir: &Path, args: &[&str]) {
+        let mut cmd = tokio::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t");
+        crate::gitcred::guard_command_env(&mut cmd, "fixture git", &[]);
+        let out = cmd.output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A repo with one commit on `main`.
+    pub(crate) async fn repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        sh_git(dir, &["init", "-q", "-b", "main"]).await;
+        std::fs::write(dir.join("readme.md"), "hello\n").unwrap();
+        sh_git(dir, &["add", "."]).await;
+        sh_git(dir, &["commit", "-q", "-m", "init"]).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,7 +686,16 @@ mod tests {
             Op::RefExists("refs/heads/main"),
             Op::UpstreamRef,
             Op::CommonDir,
+            Op::TopLevel,
             Op::Status,
+            Op::StatusWithUntracked,
+            Op::DiffNameStatus("abc123"),
+            Op::DiffPath {
+                rev: "HEAD",
+                path: "src/main.rs",
+            },
+            Op::DiffUntracked("fresh.txt"),
+            Op::IsTracked("src/main.rs"),
             Op::Worktrees,
             Op::CountAheadBehind("origin/main...HEAD"),
             Op::Fetch { prune: true },
@@ -595,6 +727,10 @@ mod tests {
                 branch: "x",
                 onto: "refs/heads/main",
             },
+            Op::MergeBase {
+                of: "HEAD",
+                with: "origin/main",
+            },
             Op::Log("main..x"),
             Op::RemoteUrl,
             Op::ResetHard("origin/main"),
@@ -622,7 +758,13 @@ mod tests {
                 | Op::RefExists(_)
                 | Op::UpstreamRef
                 | Op::CommonDir
+                | Op::TopLevel
                 | Op::Status
+                | Op::StatusWithUntracked
+                | Op::DiffNameStatus(_)
+                | Op::DiffPath { .. }
+                | Op::DiffUntracked(_)
+                | Op::IsTracked(_)
                 | Op::Worktrees
                 | Op::CountAheadBehind(_)
                 | Op::Fetch { .. }
@@ -633,6 +775,7 @@ mod tests {
                 | Op::PruneWorktrees
                 | Op::DeleteBranch(_)
                 | Op::IsAncestor { .. }
+                | Op::MergeBase { .. }
                 | Op::Log(_)
                 | Op::RemoteUrl
                 | Op::ResetHard(_)
@@ -769,33 +912,6 @@ mod tests {
     }
 
     /* ----- behavioural: a real git in a temp directory ----- */
-
-    /// A repo with one commit on `main`. Raw git, because this is fixture
-    /// setup rather than a bridge operation.
-    fn fixture_repo(dir: &Path) {
-        std::fs::create_dir_all(dir).unwrap();
-        let run = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@t")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@t")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-        run(&["init", "-q", "-b", "main"]);
-        std::fs::write(dir.join("readme.md"), "hello\n").unwrap();
-        run(&["add", "."]);
-        run(&["commit", "-q", "-m", "init"]);
-    }
 
     /// A stand-in for `ssh`, installed through the credential's own
     /// `GIT_SSH_COMMAND`, that records what git handed it and then does
@@ -939,12 +1055,20 @@ mod tests {
     async fn run_answers_with_output_and_probe_answers_with_a_bool() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("r");
-        fixture_repo(&repo);
+        fixture::repo(&repo).await;
         let git = Git::at(&repo);
 
         assert_eq!(git.run(Op::HeadBranch).await.unwrap().out, "main");
         // A clean tree is empty output, not an error.
         assert!(git.run(Op::Status).await.unwrap().out.is_empty());
+
+        // And a dirty one keeps porcelain's **first column**, which is a
+        // space when the change is unstaged. `Done::out` trims the end only
+        // for exactly this: a full `trim()` here leaves "M readme.md", and the
+        // caller reading `line[3..]` gets a path missing its first letter
+        // (#26).
+        std::fs::write(repo.join("readme.md"), "changed\n").unwrap();
+        assert_eq!(git.run(Op::Status).await.unwrap().out, " M readme.md");
 
         // A question: both answers are `Ok`, because a non-zero exit here is
         // git telling us "no", not git failing.
@@ -957,6 +1081,32 @@ mod tests {
             Failure::Refused(m) => assert!(m.starts_with("git log failed: "), "{m}"),
             other => panic!("expected Refused, got {other:?}"),
         }
+    }
+
+    /// The third reader, and the operation that forced it: `--no-index`
+    /// implies `--exit-code`, so a diff that *found* something exits 1. `run`
+    /// would report the answer as a refusal; `probe` would report `false` and
+    /// discard the diff.
+    #[tokio::test]
+    async fn an_untracked_diff_survives_its_own_non_zero_exit() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("r");
+        fixture::repo(&repo).await;
+        std::fs::write(repo.join("fresh.txt"), "new\n").unwrap();
+        let git = Git::at(&repo);
+
+        // git knows nothing about it yet — the question that picks the reader.
+        assert!(!git.probe(Op::IsTracked("fresh.txt")).await.unwrap());
+        assert!(git.probe(Op::IsTracked("readme.md")).await.unwrap());
+
+        let diff = git
+            .probe_output(Op::DiffUntracked("fresh.txt"))
+            .await
+            .unwrap();
+        assert!(diff.out.contains("+new"), "{}", diff.out);
+        // And the same operation through `run` is what this method exists to
+        // avoid: the answer, reported as a failure.
+        assert!(git.run(Op::DiffUntracked("fresh.txt")).await.is_err());
     }
 
     #[test]
