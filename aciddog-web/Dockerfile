@@ -139,7 +139,7 @@ FROM fedora:42 AS runtime
 RUN dnf -y install \
       tigervnc-server-minimal icewm xterm wmctrl xsetroot \
       dejavu-sans-mono-fonts supervisor procps-ng ca-certificates \
-      git gh ripgrep sqlite nodejs npm golang rust cargo rustfmt clippy fastfetch openssh-clients sudo \
+      git gh ripgrep sqlite nodejs npm golang rust cargo rustfmt clippy gcc-c++ fastfetch openssh-clients sudo \
       gawk tar gzip xz findutils unzip \
       moby-engine containerd runc fuse-overlayfs iptables-nft \
     && dnf clean all
@@ -152,12 +152,45 @@ RUN dnf -y install \
 # a future package rename fails this layer instead of the first `just check`.
 RUN cargo fmt --version && cargo clippy --version
 
-# ...and shipping them is only half the job: CI installs the version named in
-# `.rust-rev`, so the two lint sets agree only while this image ships that same
-# version. Fedora will move rust inside fedora:42 on its own at some point, and
-# the failure mode of that going unnoticed is the one t-3ad6065f176f closed —
-# clippy clean for an agent, red in CI. Break the image build instead, with the
-# new version in the message.
+# `gcc-c++` above is for the *linker*, not for compiling C++: `aciddog-memory`
+# depends on `fastembed` -> `ort`, whose `download-binaries` feature fetches a
+# prebuilt ONNX Runtime that has to be linked with `-lstdc++`. Without it every
+# in-container `cargo build`/`just check` of that crate dies at
+# `cannot find -lstdc++`, and self-update phase 1 (which runs
+# `cargo build --release` on it, right in here) cannot complete either —
+# t-17c69955ac1d.
+#
+# `libstdc++-devel` is NOT enough on Fedora x86_64: the x86_64 package ships
+# headers only, and `/usr/lib/gcc/*/libstdc++.so` — the symlink `ld -lstdc++`
+# actually resolves — is owned by `gcc-c++`. So do not swap the two in a future
+# "slim the image" pass, and note that an `rpm -q` assertion would happily pass
+# on the wrong package: this layer therefore performs a real link, which is the
+# only thing that can't be satisfied by a plausible-looking package list.
+#
+# The image build cannot notice this by itself — the builder stage is
+# `rust:1-trixie` (Debian, ships `g++`) and only the finished binary is copied
+# in, so nothing else in the build ever links C++ *on Fedora*. Same shape as
+# the rustfmt/clippy test above: t-95fc90ae89bf shipped that fix and it recurred
+# because nothing asserted it. Caveat, as for the `.rust-rev` layer below:
+# docker-image.yml only runs on push to main, so this fires after the merge.
+RUN printf 'int main(void){return 0;}\n' > /tmp/cxxlink.c \
+    && { cc /tmp/cxxlink.c -lstdc++ -o /tmp/cxxlink || { \
+         echo "cxx-link: the runtime stage cannot link -lstdc++." >&2; \
+         echo "  aciddog-memory (fastembed -> ort) needs it at link time, so" >&2; \
+         echo "  every in-container 'just check' and self-update phase 1 will" >&2; \
+         echo "  fail with 'cannot find -lstdc++'." >&2; \
+         echo "  Check that gcc-c++ is still in the dnf list above and still" >&2; \
+         echo "  the package shipping /usr/lib/gcc/*/libstdc++.so" >&2; \
+         echo "  (libstdc++-devel does NOT ship it on x86_64)." >&2; \
+         exit 1; }; } \
+    && rm -f /tmp/cxxlink.c /tmp/cxxlink
+
+# Shipping rustfmt and clippy is only half the job: CI installs the version
+# named in `.rust-rev`, so the two lint sets agree only while this image ships
+# that same version. Fedora will move rust inside fedora:42 on its own at some
+# point, and the failure mode of that going unnoticed is the one t-3ad6065f176f
+# closed — clippy clean for an agent, red in CI. Break the image build instead,
+# with the new version in the message.
 #
 # `just rust-check` runs the same comparison from the local gate, which is what
 # catches the drift EARLIER: this workflow only runs on push to main, so this

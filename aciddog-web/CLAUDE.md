@@ -184,7 +184,7 @@ build as a BuildKit named context (compose `additional_contexts: forge:
 packages are built in a dedicated stage (forge's .dockerignore ships no dist).
 - OS user **`overseer`**; `/home/overseer` is a **named volume** (files +
   agent configs persist; pane layout is in-memory and resets). Dev tools
-  (dnf): `git gh ripgrep nodejs npm golang rust cargo rustfmt clippy
+  (dnf): `git gh ripgrep nodejs npm golang rust cargo rustfmt clippy gcc-c++
   fastfetch` (rustfmt/clippy are separate Fedora packages — every crate's
   `just check` opens with `cargo fmt --check` / `cargo clippy`, so leaving
   them out means agents cannot run the Rust linters at all); standalone
@@ -194,6 +194,16 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   clippy that judges the PR — see "The Rust toolchain pin" below. A build-time
   assert next to the rustfmt/clippy smoke test fails the image when Fedora
   moves rust off the pin.
+  `gcc-c++` is there for the **linker**, not to compile C++: `aciddog-memory`
+  → `fastembed` → `ort` links a prebuilt ONNX Runtime with `-lstdc++`, so
+  without it that crate cannot build *in here* at all — every `just check` dies
+  at `cannot find -lstdc++` and self-update phase 1, which runs
+  `cargo build --release` in this container, cannot complete (t-17c69955ac1d).
+  `libstdc++-devel` is **not** a substitute on Fedora x86_64: it ships headers
+  only, and `gcc-c++` is what owns `/usr/lib/gcc/*/libstdc++.so`. The builder
+  stage is Debian, so the image build never links C++ on Fedora by itself —
+  hence a third build-time assert beside the other two, and it performs a real
+  link rather than an `rpm -q`, which would have passed on the wrong package.
 - **Built-in package repo:** `docker/builtin-pkgs/` (repo.wcl + package.wcl
   skeleton) is assembled into a git repo at `/usr/local/share/aciddog/
   pkg-repo` during the image build (the skill source is copied in from
