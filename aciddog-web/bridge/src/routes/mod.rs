@@ -788,22 +788,27 @@ pub(crate) mod testkit {
     ///
     /// Note this is the *shell-out* path, not the PTY one: an agent pane
     /// reaches the same binary through [`FakePtyHost`] and never runs it.
+    ///
+    /// The write goes through [`crate::config::testing::write_executable`]
+    /// rather than `fs::write` + `set_permissions`, because this stub is
+    /// exec'd: on Linux `execve` refuses a file open for writing *anywhere*,
+    /// and `fork` shares the file description, so a handle open here for
+    /// microseconds leaks into every child another test's thread spawns and
+    /// the exec fails `ETXTBSY`. #22 measured it and wrote the helper; its
+    /// header is the long version.
     fn recording_run_bin(dir: &Path) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let bin_dir = dir.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let bin = bin_dir.join("aciddog-run");
         let calls = bin_dir.join("calls");
-        std::fs::write(
+        crate::config::testing::write_executable(
             &bin,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {calls}\n\
                  if [ \"$1\" = sessions ]; then echo '{{\"sessions\":[]}}'; fi\nexit 0\n",
                 calls = calls.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (bin, calls)
     }
 

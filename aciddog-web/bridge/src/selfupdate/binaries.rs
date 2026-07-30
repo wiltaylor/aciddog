@@ -831,14 +831,20 @@ mod tests {
     /// EOF, so a sleeping script wedges a **purely local** git — no network,
     /// no server, no fake git. A git that was somehow not wedged returns
     /// `Ok`, and `unwrap_err` fails loudly rather than passing quietly.
+    ///
+    /// The wedge is written by [`crate::config::testing::write_executable`]
+    /// rather than `fs::write` + `set_permissions`: git *execs* it, and a
+    /// write handle open in this process for microseconds is inherited by
+    /// every child another test's thread spawns in that window, which makes
+    /// the exec `ETXTBSY`. #22 measured the mechanism and the fix; that
+    /// helper's header carries both.
     #[tokio::test]
     async fn a_wedged_probe_is_refused_on_a_deadline() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("src");
         checkout(&source).await;
         let wedge = temp.path().join("wedge.sh");
-        std::fs::write(&wedge, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&wedge, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::config::testing::write_executable(&wedge, "#!/bin/sh\nsleep 30\n");
         crate::git::fixture::sh_git(
             &source,
             &["config", "core.fsmonitor", wedge.to_str().unwrap()],
@@ -923,6 +929,10 @@ mod tests {
     /// The link check must not execute the binary — that is the whole reason
     /// it exists for the server. A shell script is not a loadable ELF, so
     /// `ldd` reports on it without ever running it.
+    ///
+    /// This one stays on `fs::write` deliberately: nothing execs it — the
+    /// assertion *is* that nothing does — so it has no `ETXTBSY` exposure and
+    /// `config::testing::write_executable` would only add noise here.
     #[tokio::test]
     async fn the_link_check_does_not_run_the_binary() {
         let temp = tempfile::tempdir().unwrap();

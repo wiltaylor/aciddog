@@ -694,10 +694,18 @@ pub(crate) mod testing {
     /// blocking step, and through `printf '%s'` rather than `echo` so no byte
     /// of it is interpreted on the way.
     ///
-    /// **Not every fixture is through here yet.** `selfupdate::binaries`,
-    /// `pkg` and `routes::mod` still write their own stubs in-process and are
-    /// exposed to exactly the same race; they were left alone only because
-    /// concurrent work owns those files.
+    /// **What is still outside.** `git`'s `ssh_spy` and `gitrepo`'s `deny.sh`
+    /// write exec'd stubs in-process and carry exactly this race; they were
+    /// left alone only because concurrent work owned those two files.
+    ///
+    /// Two more *look* like candidates and are not — annotated where they sit
+    /// rather than converted, so the next sweep does not re-flag them.
+    /// `pkg`'s executable-bit test only ever `stat`s its file, and the mode
+    /// flip 0o644 → 0o755 is its whole subject, which a writer that always
+    /// chmods 755 cannot express; `selfupdate::binaries`' link-check fixture
+    /// asserts that *nothing* execs its file. The exposure is being exec'd,
+    /// not carrying an exec bit: a fixture written and only read back has
+    /// none, and converting it would be noise.
     pub(crate) fn write_executable(path: &Path, script: &str) {
         let status = std::process::Command::new("/bin/sh")
             .arg("-c")

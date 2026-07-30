@@ -340,14 +340,20 @@ mod tests {
     /// installed through the credential's own `GIT_SSH_COMMAND`. It is how
     /// this suite gets a *refused push* out of a real git with no network,
     /// no server and no fake git.
+    ///
+    /// git execs it, so it is written by
+    /// [`crate::config::testing::write_executable`] — from a child process —
+    /// rather than by `fs::write` + `set_permissions`. A write handle open in
+    /// this process is shared into every child another test's thread forks in
+    /// that window, and `execve` then refuses the file with `ETXTBSY`; #22
+    /// measured the mechanism and that helper's header records it. The mode
+    /// widens 0o700 → 0o755, which is immaterial: the fixture is exec'd by
+    /// this same uid out of a tempdir.
     fn refusing_ssh(path: &Path) -> Vec<(String, String)> {
-        std::fs::write(
+        crate::config::testing::write_executable(
             path,
             "#!/bin/sh\necho 'git@nowhere.invalid: Permission denied (publickey).' >&2\nexit 255\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         vec![("GIT_SSH_COMMAND".to_string(), path.display().to_string())]
     }
 

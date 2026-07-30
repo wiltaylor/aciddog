@@ -1797,6 +1797,10 @@ pub(crate) mod tests {
         assert!(!s.contains("line10\n"));
     }
 
+    /// Deliberately **not** on `config::testing::write_executable`: nothing
+    /// execs this file — `find_binary` only stats it — so it has no `ETXTBSY`
+    /// exposure (#22), and the mode flip 0o644 → 0o755 *is* the subject here,
+    /// which a writer that always chmods 755 could not express.
     #[test]
     fn find_binary_checks_executable_bit() {
         use std::os::unix::fs::PermissionsExt;
