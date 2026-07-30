@@ -656,6 +656,14 @@ impl Sessions {
     pub fn rename_workspace(&self, id: &str, name: String) -> Result<(), SessionError> {
         // Held across the write *and* the assignment, so the two steps are one
         // unit against a concurrent rename. Readers never touch it.
+        //
+        // It stays even though `workspace_store::mutate` now takes a per-root
+        // lock of its own (#39), because the two guard different things: the
+        // store's covers the file, and this one covers the file *plus* the
+        // in-memory assignment below — without it two renames could write in
+        // one order and assign in the other, leaving the snapshot disagreeing
+        // with the disk. What it never covered, and the store's lock does, is
+        // a *definition save* writing the same file.
         let _identity = self.identity.lock().unwrap();
         let root = {
             let s = self.state.lock().unwrap();
@@ -752,112 +760,42 @@ impl Sessions {
         crate::gitrepo::workspace_cred_env(&self.gitcred_dir, workspace_id, &repos)
     }
 
-    /// Re-read the workspace's repo definitions from workspace.wcl into the
-    /// snapshot and notify clients. Called after every repo mutation.
-    pub fn refresh_workspace_repos(&self, id: &str) {
-        let Some(root) = self.workspace_root(id) else {
-            return;
-        };
-        let repos = if root.join("workspace.wcl").is_file() {
-            match crate::workspace_store::read(&root) {
-                Ok(ws) => ws.repos,
-                Err(e) => {
-                    tracing::warn!(workspace = %id, "refresh repos: {e:#}");
-                    return;
-                }
-            }
-        } else {
-            Vec::new()
-        };
+    /// Publish an **already-parsed** `workspace.wcl` into the snapshot and
+    /// notify clients. Called after every definition mutation, with the
+    /// workspace that mutation wrote.
+    ///
+    /// This was five near-identical `refresh_workspace_{repos,packages,tests,
+    /// crons,agents}`, each of which re-read and re-parsed the whole file —
+    /// all eight kinds — to update one list. That parse was the *fourth* of a
+    /// single save (#39): `workspace_store::mutate` already has the post-write
+    /// workspace and its caller already has it in hand, so asking the disk
+    /// again bought nothing but a window in which a concurrent writer's file
+    /// could land in the snapshot as if this save had produced it.
+    ///
+    /// **All five lists are published, not the one the caller edited.** They
+    /// came from one parse of one file, so publishing the lot is strictly more
+    /// truthful than publishing one and leaving four to drift — and it is what
+    /// keeps this off the block-kind trait, which deliberately does not know
+    /// which `Vec` of `StoredWorkspace` a kind lives in (#36). `reason` is the
+    /// per-kind event string, which `BlockKind::EFFECTS` declares.
+    pub fn publish_workspace_defs(
+        &self,
+        id: &str,
+        stored: &crate::workspace_store::StoredWorkspace,
+        reason: &'static str,
+    ) {
         {
             let mut s = self.state.lock().unwrap();
             let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
                 return;
             };
-            ws.repos = repos;
+            ws.repos = stored.repos.clone();
+            ws.packages = stored.packages.clone();
+            ws.tests = stored.tests.clone();
+            ws.crons = stored.crons.clone();
+            ws.leaders = crate::workspace_store::leader_names(&stored.agents);
         }
-        self.emit_state_changed("repos_changed");
-    }
-
-    /// Re-read the workspace's package declarations from workspace.wcl into
-    /// the snapshot and notify clients. Called after every package mutation.
-    pub fn refresh_workspace_packages(&self, id: &str) {
-        let Some(root) = self.workspace_root(id) else {
-            return;
-        };
-        let packages = if root.join("workspace.wcl").is_file() {
-            match crate::workspace_store::read(&root) {
-                Ok(ws) => ws.packages,
-                Err(e) => {
-                    tracing::warn!(workspace = %id, "refresh packages: {e:#}");
-                    return;
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        {
-            let mut s = self.state.lock().unwrap();
-            let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
-                return;
-            };
-            ws.packages = packages;
-        }
-        self.emit_state_changed("packages_changed");
-    }
-
-    /// Re-read the workspace's test definitions from workspace.wcl into the
-    /// snapshot and notify clients. Called after every test-def mutation.
-    pub fn refresh_workspace_tests(&self, id: &str) {
-        let Some(root) = self.workspace_root(id) else {
-            return;
-        };
-        let tests = if root.join("workspace.wcl").is_file() {
-            match crate::workspace_store::read(&root) {
-                Ok(ws) => ws.tests,
-                Err(e) => {
-                    tracing::warn!(workspace = %id, "refresh tests: {e:#}");
-                    return;
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        {
-            let mut s = self.state.lock().unwrap();
-            let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
-                return;
-            };
-            ws.tests = tests;
-        }
-        self.emit_state_changed("tests_changed");
-    }
-
-    /// Re-read the workspace's cron job definitions from workspace.wcl into
-    /// the snapshot and notify clients. Called after every cron-def mutation.
-    pub fn refresh_workspace_crons(&self, id: &str) {
-        let Some(root) = self.workspace_root(id) else {
-            return;
-        };
-        let crons = if root.join("workspace.wcl").is_file() {
-            match crate::workspace_store::read(&root) {
-                Ok(ws) => ws.crons,
-                Err(e) => {
-                    tracing::warn!(workspace = %id, "refresh crons: {e:#}");
-                    return;
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        {
-            let mut s = self.state.lock().unwrap();
-            let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
-                return;
-            };
-            ws.crons = crons;
-        }
-        self.emit_state_changed("crons_changed");
+        self.emit_state_changed(reason);
     }
 
     /// Record a cron job's last-run outcome (live state shown in the
@@ -874,33 +812,6 @@ impl Sessions {
             }
         }
         self.emit_state_changed("cron_run");
-    }
-
-    /// Re-read the workspace's leader agent names from workspace.wcl into
-    /// the snapshot and notify clients. Called after agent-def mutations.
-    pub fn refresh_workspace_agents(&self, id: &str) {
-        let Some(root) = self.workspace_root(id) else {
-            return;
-        };
-        let leaders = if root.join("workspace.wcl").is_file() {
-            match crate::workspace_store::read(&root) {
-                Ok(ws) => crate::workspace_store::leader_names(&ws.agents),
-                Err(e) => {
-                    tracing::warn!(workspace = %id, "refresh agents: {e:#}");
-                    return;
-                }
-            }
-        } else {
-            Vec::new()
-        };
-        {
-            let mut s = self.state.lock().unwrap();
-            let Some(ws) = s.workspaces.iter_mut().find(|w| w.id == id) else {
-                return;
-            };
-            ws.leaders = leaders;
-        }
-        self.emit_state_changed("agents_changed");
     }
 
     /// Record the workspace's last package-sync outcome (live state shown in

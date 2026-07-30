@@ -393,11 +393,13 @@ pub struct StoredWorkspace {
 impl StoredWorkspace {
     /// An identity with no definitions of any kind.
     ///
-    /// Two callers construct one — [`create`], for a workspace that has no
-    /// declarations yet, and [`write_identity`], as the fallback for a
-    /// `workspace.wcl` it could not parse. Both used to spell out all eight
-    /// empty `Vec`s, which is one of the copies-per-kind #16 counted: a ninth
-    /// kind meant remembering to add a field in three places and got no help
+    /// [`create`] is the only caller left, for a workspace that has no
+    /// declarations yet. [`write_identity`] used to construct one too, as the
+    /// fallback for a `workspace.wcl` it could not parse — which is precisely
+    /// how a transient read failure came to blank every definition in the
+    /// file, and #39 refused the write instead. Both used to spell out all
+    /// eight empty `Vec`s, which is one of the copies-per-kind #16 counted: a
+    /// ninth kind meant remembering to add a field in three places and got no help
     /// from the compiler in two of them, because `Vec::new()` type-infers.
     /// With one constructor the struct literal exists once and a missing
     /// field is a hard error there (#36).
@@ -451,7 +453,51 @@ pub fn discover(base: &Path) -> Result<Vec<StoredWorkspace>> {
     Ok(out)
 }
 
+/// How many times each workspace root has been parsed, for the tests that
+/// assert a *cost* rather than a result (#39).
+///
+/// Inspection cannot witness this property: every wrapper in this file looked
+/// like one read, and the fourth parse of a save lived in `Sessions`, two
+/// modules away. The counter is keyed by root — the suite runs its tests in
+/// parallel in one process, so a single global would count whatever else
+/// happened to be running.
+#[cfg(test)]
+static PARSES: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, usize>>> =
+    std::sync::Mutex::new(None);
+
+/// Parses of `<root>/workspace.wcl` since [`reset_parse_count`].
+#[cfg(test)]
+pub(crate) fn parse_count(root: &Path) -> usize {
+    PARSES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|counts| counts.get(root).copied())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_parse_count(root: &Path) {
+    if let Some(counts) = PARSES.lock().unwrap().as_mut() {
+        counts.remove(root);
+    }
+}
+
+#[cfg(test)]
+fn count_parse(root: &Path) {
+    *PARSES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .entry(root.to_path_buf())
+        .or_default() += 1;
+}
+
+#[cfg(not(test))]
+fn count_parse(_root: &Path) {}
+
 pub fn read(root: &Path) -> Result<StoredWorkspace> {
+    count_parse(root);
     let config = root.join("workspace.wcl");
     let doc = Document::from_file(&config)
         .map_err(|e| anyhow::anyhow!("{e:?}"))
@@ -581,25 +627,32 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
 /// The read-modify-write every mutation in this file is, and **the only one
 /// there is** (#39).
 ///
-/// `read(root)` → mutate → `write(&ws)` was copied into each of the fifteen
-/// wrappers below, and two things about the copies were wrong:
+/// Three things were copied into each of the fifteen wrappers below, and the
+/// copies were the point of the ticket:
 ///
-/// 1. **Nothing serialised them.** Not against each other, and not against
-///    [`write_identity`] — and every one of them rewrites the *whole file*
-///    from the snapshot its own `read` took, so two overlapping writers lose
-///    whichever blocks the loser's parse predates. `gitrepo::GitLocks::wcl`
-///    covered three of the eight handlers; a lock three of eight writers hold
-///    is not one. The lock here is per workspace root and is held for the
-///    whole read-modify-write, so there is no way to write this file without
-///    holding it.
-/// 2. **[`write_identity`] absorbed its read failure** instead of refusing —
-///    see there.
+/// 1. **The parse.** Each wrapper opened with `read(root)` and closed with
+///    `write(&ws)`, and every caller then re-read the file to answer with the
+///    resulting list — a `Sessions::refresh_workspace_*` made it four parses
+///    of one save, each covering all eight kinds to pull one. `mutate` parses
+///    once and *hands the result back*, so the caller has the post-save
+///    workspace without asking the disk for it again.
+/// 2. **The lock.** Nothing serialised these against each other or against
+///    [`write_identity`], and every one of them rewrites the whole file from a
+///    snapshot taken at its own `read`. Two overlapping saves therefore lose
+///    whichever blocks the loser's parse predates. Held for the whole
+///    read-modify-write, per root.
+/// 3. **Where the failure goes.** A read that fails aborts the write. That
+///    was true of every wrapper and *false* of `write_identity`, which is the
+///    defect item 3 of #39 folded in — see there.
 ///
-/// The returned [`StoredWorkspace`] is the mutated one, not a re-read. Nothing
-/// depends on that yet; the parse count is the next commit's subject.
+/// The returned [`StoredWorkspace`] is the mutated one, not a re-read. They
+/// agree because `write` emits exactly what `read` admits, which is what #36's
+/// per-kind goldens pin; `mutate_returns_what_a_reread_would` asserts the
+/// equivalence directly rather than leaving it to inference.
 ///
-/// `edit`'s own value rides back alongside, for callers that need something
-/// from the *pre*-edit state.
+/// `edit`'s own value rides back alongside, for the one caller that needs
+/// something from the *pre*-edit state (`routes::agents::save_agent_def` wants
+/// the definition it replaced, to decide which capabilities the save revoked).
 pub fn mutate<T>(
     root: &Path,
     edit: impl FnOnce(&mut StoredWorkspace) -> Result<T>,
@@ -694,23 +747,20 @@ pub fn write_identity(root: &Path, id: &str, name: &str) -> Result<()> {
 /// [`revoke_vault_grants`]) and the daemon's sqlite path
 /// `.aciddog/vaults/<name>.sqlite3`. Renaming the declaration alone would
 /// strand the store and silently revoke every grant naming it.
-pub fn add_vault(root: &Path, name: &str) -> Result<()> {
+pub fn add_vault(ws: &mut StoredWorkspace, name: &str) -> Result<()> {
     if !valid_slug(name) {
         bail!("vault name must be a kebab-case slug");
     }
-    mutate(root, |ws| {
-        if ws.vaults.iter().any(|v| v.name == name) {
-            bail!("vault already exists");
-        }
-        blockkind::upsert_block(
-            &mut ws.vaults,
-            VaultDef {
-                name: name.to_string(),
-            },
-            None,
-        )
-    })
-    .map(|_| ())
+    if ws.vaults.iter().any(|v| v.name == name) {
+        bail!("vault already exists");
+    }
+    blockkind::upsert_block(
+        &mut ws.vaults,
+        VaultDef {
+            name: name.to_string(),
+        },
+        None,
+    )
 }
 
 /// Delete a vault declaration **and revoke the grants that named it**.
@@ -739,13 +789,10 @@ pub fn add_vault(root: &Path, name: &str) -> Result<()> {
 /// The error text is now the seam's uniform `no vault named "x"` rather than
 /// `vault not found`; it reaches an operator as an `ApiError::internal`
 /// string.
-pub fn delete_vault(root: &Path, name: &str) -> Result<()> {
-    mutate(root, |ws| {
-        blockkind::delete_block(&mut ws.vaults, name)?;
-        revoke_vault_grants(&mut ws.agents, &format!("workspace/{name}"));
-        Ok(())
-    })
-    .map(|_| ())
+pub fn delete_vault(ws: &mut StoredWorkspace, name: &str) -> Result<()> {
+    blockkind::delete_block(&mut ws.vaults, name)?;
+    revoke_vault_grants(&mut ws.agents, &format!("workspace/{name}"));
+    Ok(())
 }
 
 /// Revoke the grants naming a vault that is gone — the cascade on its own,
@@ -755,12 +802,8 @@ pub fn delete_vault(root: &Path, name: &str) -> Result<()> {
 ///
 /// That is the sharpest argument for keeping revocation outside the trait:
 /// this call has no block, no kind and no list of its own to operate on.
-pub fn remove_vault_grants(root: &Path, selector: &str) -> Result<()> {
-    mutate(root, |ws| {
-        revoke_vault_grants(&mut ws.agents, selector);
-        Ok(())
-    })
-    .map(|_| ())
+pub fn remove_vault_grants(ws: &mut StoredWorkspace, selector: &str) {
+    revoke_vault_grants(&mut ws.agents, selector);
 }
 
 /// Drop every `vault "<selector>" {}` grant from every agent definition.
@@ -783,18 +826,30 @@ fn valid_vault_selector(value: &str) -> bool {
 /// Insert or replace an agent definition. `prev_name` is the definition being
 /// replaced (rename support); defaults to `def.name`.
 ///
-/// The read-modify-write of the whole file stays here (#16): the generic
-/// mutator takes the list alone, so it has no way to reach `StoredWorkspace`
-/// — which is what keeps a kind testable against a bare vector.
-pub fn upsert_agent(root: &Path, def: AgentDef, prev_name: Option<&str>) -> Result<()> {
-    mutate(root, |ws| {
-        blockkind::upsert_block(&mut ws.agents, def, prev_name)
-    })
-    .map(|_| ())
+/// **These take the parsed workspace, not a root path** (#39).
+///
+/// The read-modify-write of the whole file used to live in each of them —
+/// `read(root)`, mutate, `write(&ws)` — and so a save parsed the file twice
+/// before the caller's own read-back made it three and a snapshot refresh made
+/// it four. It is [`mutate`]'s now, and each of these is what actually differs
+/// per kind: **which `Vec` of [`StoredWorkspace`] the list operation runs on**,
+/// and the one or two cross-kind rules that go with it.
+///
+/// That is deliberately the *only* thing left here, and it is deliberately not
+/// on the block-kind trait either: the generic mutators take the list alone, so
+/// the trait has no way to reach `StoredWorkspace` — which is what keeps a kind
+/// testable against a bare vector (#16, #36). These wrappers are where the two
+/// meet, one line each.
+pub fn upsert_agent(
+    ws: &mut StoredWorkspace,
+    def: AgentDef,
+    prev_name: Option<&str>,
+) -> Result<()> {
+    blockkind::upsert_block(&mut ws.agents, def, prev_name)
 }
 
-pub fn delete_agent(root: &Path, name: &str) -> Result<()> {
-    mutate(root, |ws| blockkind::delete_block(&mut ws.agents, name)).map(|_| ())
+pub fn delete_agent(ws: &mut StoredWorkspace, name: &str) -> Result<()> {
+    blockkind::delete_block(&mut ws.agents, name)
 }
 
 /// Insert or replace a script definition, renaming the entry called
@@ -804,37 +859,32 @@ pub fn delete_agent(root: &Path, name: &str) -> Result<()> {
 /// clash/rename/push the generic op is modelled on — `upsert_block`'s
 /// `ByPrevName` arm was written by copying this — so the wording of both
 /// refusals is unchanged and no caller can tell the difference.
-pub fn upsert_script(root: &Path, def: ScriptDef, prev_name: Option<&str>) -> Result<()> {
-    mutate(root, |ws| {
-        blockkind::upsert_block(&mut ws.scripts, def, prev_name)
-    })
-    .map(|_| ())
+pub fn upsert_script(
+    ws: &mut StoredWorkspace,
+    def: ScriptDef,
+    prev_name: Option<&str>,
+) -> Result<()> {
+    blockkind::upsert_block(&mut ws.scripts, def, prev_name)
 }
 
-pub fn delete_script(root: &Path, name: &str) -> Result<()> {
-    mutate(root, |ws| blockkind::delete_block(&mut ws.scripts, name)).map(|_| ())
+pub fn delete_script(ws: &mut StoredWorkspace, name: &str) -> Result<()> {
+    blockkind::delete_block(&mut ws.scripts, name)
 }
 
-pub fn upsert_test(root: &Path, def: TestDef, prev_name: Option<&str>) -> Result<()> {
-    mutate(root, |ws| {
-        blockkind::upsert_block(&mut ws.tests, def, prev_name)
-    })
-    .map(|_| ())
+pub fn upsert_test(ws: &mut StoredWorkspace, def: TestDef, prev_name: Option<&str>) -> Result<()> {
+    blockkind::upsert_block(&mut ws.tests, def, prev_name)
 }
 
-pub fn delete_test(root: &Path, name: &str) -> Result<()> {
-    mutate(root, |ws| blockkind::delete_block(&mut ws.tests, name)).map(|_| ())
+pub fn delete_test(ws: &mut StoredWorkspace, name: &str) -> Result<()> {
+    blockkind::delete_block(&mut ws.tests, name)
 }
 
-pub fn upsert_cron(root: &Path, def: CronDef, prev_name: Option<&str>) -> Result<()> {
-    mutate(root, |ws| {
-        blockkind::upsert_block(&mut ws.crons, def, prev_name)
-    })
-    .map(|_| ())
+pub fn upsert_cron(ws: &mut StoredWorkspace, def: CronDef, prev_name: Option<&str>) -> Result<()> {
+    blockkind::upsert_block(&mut ws.crons, def, prev_name)
 }
 
-pub fn delete_cron(root: &Path, name: &str) -> Result<()> {
-    mutate(root, |ws| blockkind::delete_block(&mut ws.crons, name)).map(|_| ())
+pub fn delete_cron(ws: &mut StoredWorkspace, name: &str) -> Result<()> {
+    blockkind::delete_block(&mut ws.crons, name)
 }
 
 /// Insert or replace a repo definition (keyed by name).
@@ -867,12 +917,12 @@ pub fn delete_cron(root: &Path, name: &str) -> Result<()> {
 /// rebuilt from the current repo list on every spawn, so its
 /// `Host aciddog-<ws>-<repo>` aliases follow too. Nothing keyed on the old
 /// name survives anywhere in the credential path.
-pub fn upsert_repo(root: &Path, def: RepoDef) -> Result<()> {
-    mutate(root, |ws| blockkind::upsert_block(&mut ws.repos, def, None)).map(|_| ())
+pub fn upsert_repo(ws: &mut StoredWorkspace, def: RepoDef) -> Result<()> {
+    blockkind::upsert_block(&mut ws.repos, def, None)
 }
 
-pub fn delete_repo(root: &Path, name: &str) -> Result<()> {
-    mutate(root, |ws| blockkind::delete_block(&mut ws.repos, name)).map(|_| ())
+pub fn delete_repo(ws: &mut StoredWorkspace, name: &str) -> Result<()> {
+    blockkind::delete_block(&mut ws.repos, name)
 }
 
 /// `into` must name a declared workspace repo.
@@ -889,7 +939,7 @@ pub fn delete_repo(root: &Path, name: &str) -> Result<()> {
 /// block naming a repo that does not exist is perfectly *readable*, and
 /// `read_packages` has always accepted one — only *writing* a new one is
 /// refused, because that is where the operator can still be told.
-fn validate_package_into(ws: &StoredWorkspace, decl: &PackageDecl) -> Result<()> {
+pub(crate) fn validate_package_into(ws: &StoredWorkspace, decl: &PackageDecl) -> Result<()> {
     if let Some(into) = &decl.into {
         if !ws.repos.iter().any(|r| &r.name == into) {
             bail!("no repo named \"{into}\" in this workspace");
@@ -899,12 +949,9 @@ fn validate_package_into(ws: &StoredWorkspace, decl: &PackageDecl) -> Result<()>
 }
 
 /// Insert or replace a package declaration (keyed by name).
-pub fn upsert_package(root: &Path, decl: PackageDecl) -> Result<()> {
-    mutate(root, |ws| {
-        validate_package_into(ws, &decl)?;
-        blockkind::upsert_block(&mut ws.packages, decl, None)
-    })
-    .map(|_| ())
+pub fn upsert_package(ws: &mut StoredWorkspace, decl: PackageDecl) -> Result<()> {
+    validate_package_into(ws, &decl)?;
+    blockkind::upsert_block(&mut ws.packages, decl, None)
 }
 
 /// Rename a package declaration: replace the entry called `prev_name`.
@@ -929,16 +976,13 @@ pub fn upsert_package(root: &Path, decl: PackageDecl) -> Result<()> {
 /// scoped ticket produces on purpose. It comes off when the caller lands, and
 /// it is the only thing that will notice if that never happens.
 #[allow(dead_code)]
-pub fn rename_package(root: &Path, prev_name: &str, decl: PackageDecl) -> Result<()> {
-    mutate(root, |ws| {
-        validate_package_into(ws, &decl)?;
-        blockkind::upsert_block(&mut ws.packages, decl, Some(prev_name))
-    })
-    .map(|_| ())
+pub fn rename_package(ws: &mut StoredWorkspace, prev_name: &str, decl: PackageDecl) -> Result<()> {
+    validate_package_into(ws, &decl)?;
+    blockkind::upsert_block(&mut ws.packages, decl, Some(prev_name))
 }
 
-pub fn delete_package(root: &Path, name: &str) -> Result<()> {
-    mutate(root, |ws| blockkind::delete_block(&mut ws.packages, name)).map(|_| ())
+pub fn delete_package(ws: &mut StoredWorkspace, name: &str) -> Result<()> {
+    blockkind::delete_block(&mut ws.packages, name)
 }
 
 /// Insert or replace a webhook definition, renaming the entry called
@@ -962,17 +1006,18 @@ pub fn delete_package(root: &Path, name: &str) -> Result<()> {
 /// store work. Only the tests reach it today — see [`rename_package`] for why
 /// the `allow` here is a different claim from the one #36 deleted.
 #[allow(dead_code)]
-pub fn upsert_webhook(root: &Path, def: WebhookDef, prev_name: Option<&str>) -> Result<()> {
-    mutate(root, |ws| {
-        blockkind::upsert_block(&mut ws.webhooks, def, prev_name)
-    })
-    .map(|_| ())
+pub fn upsert_webhook(
+    ws: &mut StoredWorkspace,
+    def: WebhookDef,
+    prev_name: Option<&str>,
+) -> Result<()> {
+    blockkind::upsert_block(&mut ws.webhooks, def, prev_name)
 }
 
 /// Remove a webhook definition. See [`upsert_webhook`] — no route yet.
 #[allow(dead_code)]
-pub fn delete_webhook(root: &Path, name: &str) -> Result<()> {
-    mutate(root, |ws| blockkind::delete_block(&mut ws.webhooks, name)).map(|_| ())
+pub fn delete_webhook(ws: &mut StoredWorkspace, name: &str) -> Result<()> {
+    blockkind::delete_block(&mut ws.webhooks, name)
 }
 
 /// A WCL double-quoted string literal (escapes: `\\ \" \n \t \r`).
@@ -2311,52 +2356,74 @@ pub(crate) mod blockkind {
 mod tests {
     use super::*;
 
+    /// Apply one list operation to a workspace **on disk**, answering with the
+    /// workspace as written.
+    ///
+    /// This is what the `&Path`-taking wrappers used to be, and it lives here
+    /// rather than in the store because the asymmetry is the point of #39:
+    /// production callers already hold a parse and must not pay for another,
+    /// while an assertion about the *file* has to start from one. Every
+    /// round-trip test below therefore still goes through a real read and a
+    /// real write, exactly as it did.
+    fn save(
+        root: &Path,
+        op: impl FnOnce(&mut StoredWorkspace) -> Result<()>,
+    ) -> Result<StoredWorkspace> {
+        mutate(root, op).map(|(ws, ())| ws)
+    }
+
     /// A workspace with one block of every kind that has one, so a test about
     /// *cost* or *loss* has something to lose.
     fn stocked(temp: &tempfile::TempDir) -> StoredWorkspace {
         let ws = create(temp.path(), "Stocked").unwrap();
-        upsert_repo(
-            &ws.root,
-            RepoDef {
-                name: "core".into(),
-                url: "https://example.com/core.git".into(),
-                credential: None,
-            },
-        )
+        save(&ws.root, |ws| {
+            upsert_repo(
+                ws,
+                RepoDef {
+                    name: "core".into(),
+                    url: "https://example.com/core.git".into(),
+                    credential: None,
+                },
+            )
+        })
         .unwrap();
-        upsert_agent(
-            &ws.root,
-            AgentDef {
-                name: "keeper".into(),
-                harness: "claude".into(),
-                model: None,
-                prompt: None,
-                system_prompt: None,
-                system_prompt_mode: None,
-                subscription: None,
-                vaults: Vec::new(),
-                disabled_tools: Vec::new(),
-                remotes: Vec::new(),
-                api: None,
-                pinned: false,
-                task_worktree: true,
-                mailbox: true,
-                leader: false,
-            },
-            None,
-        )
+        save(&ws.root, |ws| {
+            upsert_agent(
+                ws,
+                AgentDef {
+                    name: "keeper".into(),
+                    harness: "claude".into(),
+                    model: None,
+                    prompt: None,
+                    system_prompt: None,
+                    system_prompt_mode: None,
+                    subscription: None,
+                    vaults: Vec::new(),
+                    disabled_tools: Vec::new(),
+                    remotes: Vec::new(),
+                    api: None,
+                    pinned: false,
+                    task_worktree: true,
+                    mailbox: true,
+                    leader: false,
+                },
+                None,
+            )
+        })
         .unwrap();
-        upsert_package(
-            &ws.root,
-            PackageDecl {
-                name: "rust-dev".into(),
-                repo: None,
-                version: None,
-                into: None,
-                worktrees: true,
-                git_exclude: true,
-            },
-        )
+        save(&ws.root, |ws| {
+            upsert_package(
+                ws,
+                PackageDecl {
+                    name: "rust-dev".into(),
+                    repo: None,
+                    version: None,
+                    into: None,
+                    worktrees: true,
+                    git_exclude: true,
+                },
+            )
+        })
         .unwrap();
         read(&ws.root).unwrap()
     }
@@ -2371,6 +2438,82 @@ mod tests {
             ticket: None,
             enabled: true,
         }
+    }
+
+    /// **One parse per save** (#39), asserted as a count rather than by
+    /// reading the code — which is the only honest witness, because every
+    /// wrapper here read like a single `read` and the extra parses lived in
+    /// the caller and in `Sessions`, two modules away.
+    #[test]
+    fn a_store_mutation_parses_the_file_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = stocked(&temp);
+        for (label, save) in [
+            (
+                "upsert",
+                Box::new(|root: &Path| {
+                    save(root, |ws| upsert_cron(ws, a_cron("nightly"), None)).map(|_| ())
+                }) as Box<dyn Fn(&Path) -> Result<()>>,
+            ),
+            (
+                "rename",
+                Box::new(|root: &Path| {
+                    save(root, |ws| {
+                        upsert_cron(ws, a_cron("morning"), Some("nightly"))
+                    })
+                    .map(|_| ())
+                }),
+            ),
+            (
+                "delete",
+                Box::new(|root: &Path| save(root, |ws| delete_cron(ws, "morning")).map(|_| ())),
+            ),
+            (
+                "identity rewrite",
+                Box::new(|root: &Path| write_identity(root, "stocked", "Renamed")),
+            ),
+        ] {
+            reset_parse_count(&ws.root);
+            save(&ws.root).unwrap();
+            assert_eq!(parse_count(&ws.root), 1, "{label} parsed more than once");
+        }
+    }
+
+    /// The workspace a mutation hands back is the one a re-read would give.
+    ///
+    /// This is what lets every caller answer from the return value instead of
+    /// going back to the disk, and it is not free: `read` is lenient (it drops
+    /// blocks it cannot parse) and normalizing (heredoc bodies lose their
+    /// trailing newline, `disabled_tools` is deduped), so a `write` that
+    /// emitted something the reader would alter would make the two disagree
+    /// and the response would describe a file that does not exist.
+    #[test]
+    fn a_mutation_returns_what_a_reread_would() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = stocked(&temp);
+        let returned = save(&ws.root, |ws| {
+            upsert_script(
+                ws,
+                ScriptDef {
+                    name: "lint".into(),
+                    command: "just check".into(),
+                    timeout_secs: 600,
+                    mailbox: true,
+                },
+                None,
+            )
+        })
+        .unwrap();
+        let reread = read(&ws.root).unwrap();
+        assert_eq!(returned.agents, reread.agents);
+        assert_eq!(returned.scripts, reread.scripts);
+        assert_eq!(returned.repos, reread.repos);
+        assert_eq!(returned.packages, reread.packages);
+        assert_eq!(returned.tests, reread.tests);
+        assert_eq!(returned.crons, reread.crons);
+        assert_eq!(returned.vaults, reread.vaults);
+        assert_eq!(returned.webhooks, reread.webhooks);
+        assert_eq!((returned.id, returned.name), (reread.id, reread.name));
     }
 
     /// **An identity rewrite whose read fails refuses** (#39).
@@ -2429,7 +2572,10 @@ mod tests {
             });
             let saver = scope.spawn(|| {
                 for round in 0..40 {
-                    upsert_cron(&ws.root, a_cron(&format!("job-{round}")), None).unwrap();
+                    save(&ws.root, |ws| {
+                        upsert_cron(ws, a_cron(&format!("job-{round}")), None)
+                    })
+                    .unwrap();
                 }
                 40
             });
@@ -2569,37 +2715,40 @@ mod tests {
             mailbox: true,
             leader: false,
         };
-        upsert_agent(&ws.root, def.clone(), None).unwrap();
+        save(&ws.root, |ws| upsert_agent(ws, def.clone(), None)).unwrap();
         // Update in place.
         let updated = AgentDef {
             model: Some("claude-sonnet-5".into()),
             ..def.clone()
         };
-        upsert_agent(&ws.root, updated.clone(), None).unwrap();
+        save(&ws.root, |ws| upsert_agent(ws, updated.clone(), None)).unwrap();
         assert_eq!(read(&ws.root).unwrap().agents, vec![updated.clone()]);
         // Rename.
         let renamed = AgentDef {
             name: "helper".into(),
             ..updated
         };
-        upsert_agent(&ws.root, renamed.clone(), Some("testbot")).unwrap();
+        save(&ws.root, |ws| {
+            upsert_agent(ws, renamed.clone(), Some("testbot"))
+        })
+        .unwrap();
         assert_eq!(read(&ws.root).unwrap().agents, vec![renamed.clone()]);
         // Renaming onto an existing name fails.
-        upsert_agent(&ws.root, def.clone(), None).unwrap();
+        save(&ws.root, |ws| upsert_agent(ws, def.clone(), None)).unwrap();
         let clash = AgentDef {
             name: "helper".into(),
             ..def
         };
-        assert!(upsert_agent(&ws.root, clash, Some("testbot")).is_err());
+        assert!(save(&ws.root, |ws| upsert_agent(ws, clash, Some("testbot"))).is_err());
         // Workspace rename keeps the definitions.
         write_identity(&ws.root, &ws.id, "Renamed").unwrap();
         let loaded = read(&ws.root).unwrap();
         assert_eq!(loaded.name, "Renamed");
         assert_eq!(loaded.agents.len(), 2);
         // Delete.
-        delete_agent(&ws.root, "helper").unwrap();
+        save(&ws.root, |ws| delete_agent(ws, "helper")).unwrap();
         assert_eq!(read(&ws.root).unwrap().agents.len(), 1);
-        assert!(delete_agent(&ws.root, "helper").is_err());
+        assert!(save(&ws.root, |ws| delete_agent(ws, "helper")).is_err());
     }
 
     #[test]
@@ -2623,13 +2772,16 @@ mod tests {
             timeout_secs: DEFAULT_SCRIPT_TIMEOUT_SECS,
             mailbox: false,
         };
-        upsert_script(&ws.root, renamed.clone(), Some("lint")).unwrap();
+        save(&ws.root, |ws| {
+            upsert_script(ws, renamed.clone(), Some("lint"))
+        })
+        .unwrap();
         assert_eq!(read(&ws.root).unwrap().scripts, vec![renamed]);
         write_identity(&ws.root, &ws.id, "Renamed").unwrap();
         assert_eq!(read(&ws.root).unwrap().scripts.len(), 1);
-        delete_script(&ws.root, "check").unwrap();
+        save(&ws.root, |ws| delete_script(ws, "check")).unwrap();
         assert!(read(&ws.root).unwrap().scripts.is_empty());
-        assert!(delete_script(&ws.root, "check").is_err());
+        assert!(save(&ws.root, |ws| delete_script(ws, "check")).is_err());
     }
 
     #[test]
@@ -2690,17 +2842,20 @@ mod tests {
             name: "smoke-fast".into(),
             ..ws.tests[1].clone()
         };
-        upsert_test(&ws.root, renamed.clone(), Some("smoke")).unwrap();
+        save(&ws.root, |ws| {
+            upsert_test(ws, renamed.clone(), Some("smoke"))
+        })
+        .unwrap();
         assert_eq!(read(&ws.root).unwrap().tests[1], renamed);
         let clash = TestDef {
             name: "e2e-ui".into(),
             ..renamed
         };
-        assert!(upsert_test(&ws.root, clash, Some("smoke-fast")).is_err());
+        assert!(save(&ws.root, |ws| upsert_test(ws, clash, Some("smoke-fast"))).is_err());
 
-        delete_test(&ws.root, "smoke-fast").unwrap();
+        save(&ws.root, |ws| delete_test(ws, "smoke-fast")).unwrap();
         assert_eq!(read(&ws.root).unwrap().tests.len(), 1);
-        assert!(delete_test(&ws.root, "smoke-fast").is_err());
+        assert!(save(&ws.root, |ws| delete_test(ws, "smoke-fast")).is_err());
     }
 
     #[test]
@@ -2763,17 +2918,17 @@ mod tests {
             url: "https://example.com/a.git".into(),
             credential: None,
         };
-        upsert_repo(&ws.root, def.clone()).unwrap();
+        save(&ws.root, |ws| upsert_repo(ws, def.clone())).unwrap();
         // Replace in place.
         let updated = RepoDef {
             credential: Some("gh-work".into()),
             ..def
         };
-        upsert_repo(&ws.root, updated.clone()).unwrap();
+        save(&ws.root, |ws| upsert_repo(ws, updated.clone())).unwrap();
         assert_eq!(read(&ws.root).unwrap().repos, vec![updated]);
-        delete_repo(&ws.root, "aciddog").unwrap();
+        save(&ws.root, |ws| delete_repo(ws, "aciddog")).unwrap();
         assert!(read(&ws.root).unwrap().repos.is_empty());
-        assert!(delete_repo(&ws.root, "aciddog").is_err());
+        assert!(save(&ws.root, |ws| delete_repo(ws, "aciddog")).is_err());
     }
 
     #[test]
@@ -2912,23 +3067,23 @@ mod tests {
             worktrees: true,
             git_exclude: true,
         };
-        upsert_package(&ws.root, decl.clone()).unwrap();
+        save(&ws.root, |ws| upsert_package(ws, decl.clone())).unwrap();
         // into must reference a declared repo.
         let bad = PackageDecl {
             into: Some("nope".into()),
             ..decl.clone()
         };
-        assert!(upsert_package(&ws.root, bad).is_err());
+        assert!(save(&ws.root, |ws| upsert_package(ws, bad)).is_err());
         // Replace in place.
         let updated = PackageDecl {
             version: Some("2.0.0".into()),
             ..decl
         };
-        upsert_package(&ws.root, updated.clone()).unwrap();
+        save(&ws.root, |ws| upsert_package(ws, updated.clone())).unwrap();
         assert_eq!(read(&ws.root).unwrap().packages, vec![updated]);
-        delete_package(&ws.root, "rust-dev").unwrap();
+        save(&ws.root, |ws| delete_package(ws, "rust-dev")).unwrap();
         assert!(read(&ws.root).unwrap().packages.is_empty());
-        assert!(delete_package(&ws.root, "rust-dev").is_err());
+        assert!(save(&ws.root, |ws| delete_package(ws, "rust-dev")).is_err());
     }
 
     #[test]
@@ -3058,22 +3213,25 @@ mod tests {
         // Rename via upsert; a clash with an existing name errors.
         let mut renamed = ws.crons[1].clone();
         renamed.name = "interval-pong".into();
-        upsert_cron(&ws.root, renamed.clone(), Some("interval-ping")).unwrap();
+        save(&ws.root, |ws| {
+            upsert_cron(ws, renamed.clone(), Some("interval-ping"))
+        })
+        .unwrap();
         let loaded = read(&ws.root).unwrap();
         assert!(loaded.crons.contains(&renamed));
         assert!(!loaded.crons.iter().any(|c| c.name == "interval-ping"));
         let mut clash = renamed.clone();
         clash.name = "weekly-triage".into();
-        assert!(upsert_cron(&ws.root, clash, Some("interval-pong")).is_err());
-        assert!(upsert_cron(&ws.root, renamed, Some("nope")).is_err());
+        assert!(save(&ws.root, |ws| upsert_cron(ws, clash, Some("interval-pong"))).is_err());
+        assert!(save(&ws.root, |ws| upsert_cron(ws, renamed, Some("nope"))).is_err());
 
-        delete_cron(&ws.root, "interval-pong").unwrap();
+        save(&ws.root, |ws| delete_cron(ws, "interval-pong")).unwrap();
         assert!(!read(&ws.root)
             .unwrap()
             .crons
             .iter()
             .any(|c| c.name == "interval-pong"));
-        assert!(delete_cron(&ws.root, "interval-pong").is_err());
+        assert!(save(&ws.root, |ws| delete_cron(ws, "interval-pong")).is_err());
     }
 
     #[test]
@@ -3958,14 +4116,16 @@ package "dangling-into" {
     fn rename_package_keeps_the_cross_kind_into_check() {
         let temp = tempfile::tempdir().unwrap();
         let ws = create(temp.path(), "Pkgs").unwrap();
-        upsert_repo(
-            &ws.root,
-            RepoDef {
-                name: "myrepo".into(),
-                url: "https://example.com/a.git".into(),
-                credential: None,
-            },
-        )
+        save(&ws.root, |ws| {
+            upsert_repo(
+                ws,
+                RepoDef {
+                    name: "myrepo".into(),
+                    url: "https://example.com/a.git".into(),
+                    credential: None,
+                },
+            )
+        })
         .unwrap();
         let decl = PackageDecl {
             name: "rust-dev".into(),
@@ -3975,7 +4135,7 @@ package "dangling-into" {
             worktrees: false,
             git_exclude: true,
         };
-        upsert_package(&ws.root, decl.clone()).unwrap();
+        save(&ws.root, |ws| upsert_package(ws, decl.clone())).unwrap();
 
         // The rename path runs the same validation as the upsert path — a
         // wrapper that forgot it would let a rename smuggle in an `into` the
@@ -3985,21 +4145,24 @@ package "dangling-into" {
             into: Some("no-such-repo".into()),
             ..decl.clone()
         };
-        assert!(rename_package(&ws.root, "rust-dev", dangling).is_err());
+        assert!(save(&ws.root, |ws| rename_package(ws, "rust-dev", dangling)).is_err());
         assert_eq!(read(&ws.root).unwrap().packages, vec![decl.clone()]);
 
         let renamed = PackageDecl {
             name: "python-dev".into(),
             ..decl
         };
-        rename_package(&ws.root, "rust-dev", renamed.clone()).unwrap();
+        save(&ws.root, |ws| {
+            rename_package(ws, "rust-dev", renamed.clone())
+        })
+        .unwrap();
         let loaded = read(&ws.root).unwrap();
         assert_eq!(loaded.packages, vec![renamed.clone()]);
         // Through the file, not just the list: the default-true flag the
         // declaration set to false is still false after a rename round trip.
         assert!(!loaded.packages[0].worktrees);
         // Renaming something that is gone refuses rather than creating it.
-        assert!(rename_package(&ws.root, "rust-dev", renamed).is_err());
+        assert!(save(&ws.root, |ws| rename_package(ws, "rust-dev", renamed)).is_err());
         assert_eq!(read(&ws.root).unwrap().packages.len(), 1);
     }
 
@@ -4381,7 +4544,7 @@ cron "ping" {
             filters: vec!["action=completed".into()],
             enabled: false,
         };
-        upsert_webhook(&ws.root, def.clone(), None).unwrap();
+        save(&ws.root, |ws| upsert_webhook(ws, def.clone(), None)).unwrap();
         assert_eq!(read(&ws.root).unwrap().webhooks, vec![def.clone()]);
 
         // A second create appends rather than replacing.
@@ -4390,7 +4553,7 @@ cron "ping" {
             to: "user".into(),
             ..def.clone()
         };
-        upsert_webhook(&ws.root, other.clone(), None).unwrap();
+        save(&ws.root, |ws| upsert_webhook(ws, other.clone(), None)).unwrap();
         assert_eq!(read(&ws.root).unwrap().webhooks.len(), 2);
 
         // A rename replaces in place, carrying every field with it.
@@ -4398,7 +4561,10 @@ cron "ping" {
             name: "gh-ci".into(),
             ..def
         };
-        upsert_webhook(&ws.root, renamed.clone(), Some("gh-actions")).unwrap();
+        save(&ws.root, |ws| {
+            upsert_webhook(ws, renamed.clone(), Some("gh-actions"))
+        })
+        .unwrap();
         let loaded = read(&ws.root).unwrap();
         assert_eq!(loaded.webhooks, vec![renamed.clone(), other]);
         assert_eq!(loaded.webhooks[0].secret_file, "/etc/hook.secret");
@@ -4410,14 +4576,19 @@ cron "ping" {
             name: "generic".into(),
             ..renamed
         };
-        assert!(upsert_webhook(&ws.root, clash.clone(), Some("gh-ci")).is_err());
-        assert!(upsert_webhook(&ws.root, clash, Some("vanished")).is_err());
+        assert!(save(&ws.root, |ws| upsert_webhook(
+            ws,
+            clash.clone(),
+            Some("gh-ci")
+        ))
+        .is_err());
+        assert!(save(&ws.root, |ws| upsert_webhook(ws, clash, Some("vanished"))).is_err());
         assert_eq!(read(&ws.root).unwrap().webhooks.len(), 2);
 
-        delete_webhook(&ws.root, "gh-ci").unwrap();
+        save(&ws.root, |ws| delete_webhook(ws, "gh-ci")).unwrap();
         assert_eq!(read(&ws.root).unwrap().webhooks.len(), 1);
         // Deleting something that is not there is an error for every kind.
-        assert!(delete_webhook(&ws.root, "gh-ci").is_err());
+        assert!(save(&ws.root, |ws| delete_webhook(ws, "gh-ci")).is_err());
     }
 
     #[test]
@@ -4427,11 +4598,11 @@ cron "ping" {
         // wrapper is where the behaviour that matters lives.
         let temp = tempfile::tempdir().unwrap();
         let ws = create(temp.path(), "Vaults").unwrap();
-        add_vault(&ws.root, "project-memory").unwrap();
-        add_vault(&ws.root, "notes").unwrap();
+        save(&ws.root, |ws| add_vault(ws, "project-memory")).unwrap();
+        save(&ws.root, |ws| add_vault(ws, "notes")).unwrap();
         // Create-only, and slug-checked: the label is written unescaped.
-        assert!(add_vault(&ws.root, "project-memory").is_err());
-        assert!(add_vault(&ws.root, "Not A Slug").is_err());
+        assert!(save(&ws.root, |ws| add_vault(ws, "project-memory")).is_err());
+        assert!(save(&ws.root, |ws| add_vault(ws, "Not A Slug")).is_err());
         assert_eq!(read(&ws.root).unwrap().vaults.len(), 2);
 
         let agent = AgentDef {
@@ -4464,11 +4635,11 @@ cron "ping" {
             mailbox: true,
             leader: false,
         };
-        upsert_agent(&ws.root, agent.clone(), None).unwrap();
+        save(&ws.root, |ws| upsert_agent(ws, agent.clone(), None)).unwrap();
 
         // The selector is scoped: deleting the *workspace* vault must not
         // touch a same-named global one, and must not touch a sibling.
-        delete_vault(&ws.root, "project-memory").unwrap();
+        save(&ws.root, |ws| delete_vault(ws, "project-memory")).unwrap();
         let loaded = read(&ws.root).unwrap();
         assert_eq!(
             loaded
@@ -4489,14 +4660,18 @@ cron "ping" {
 
         // Deleting one that is gone refuses — and refuses *before* the
         // cascade, so a stale caller cannot strip grants as a side effect.
-        assert!(delete_vault(&ws.root, "project-memory").is_err());
+        assert!(save(&ws.root, |ws| delete_vault(ws, "project-memory")).is_err());
         assert_eq!(read(&ws.root).unwrap().agents[0].vaults.len(), 2);
 
         // Revocation on its own: what a *global* vault's deletion runs, in
         // every workspace. There is no block to remove — the workspace.wcl
         // never declared `global/shared` — which is the sharpest reason this
         // is not a trait hook.
-        remove_vault_grants(&ws.root, "global/shared").unwrap();
+        save(&ws.root, |ws| {
+            remove_vault_grants(ws, "global/shared");
+            Ok(())
+        })
+        .unwrap();
         let loaded = read(&ws.root).unwrap();
         assert_eq!(
             loaded.agents[0]
@@ -4508,7 +4683,11 @@ cron "ping" {
         );
         assert_eq!(loaded.vaults.len(), 1);
         // A selector nothing holds is a no-op, not an error.
-        remove_vault_grants(&ws.root, "workspace/no-such-vault").unwrap();
+        save(&ws.root, |ws| {
+            remove_vault_grants(ws, "workspace/no-such-vault");
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(read(&ws.root).unwrap().agents[0].vaults.len(), 1);
     }
 
@@ -4570,12 +4749,12 @@ cron "ping" {
             timeout_secs: DEFAULT_SCRIPT_TIMEOUT_SECS,
             mailbox: false,
         };
-        upsert_script(&ws.root, def.clone(), None).unwrap();
+        save(&ws.root, |ws| upsert_script(ws, def.clone(), None)).unwrap();
         let fmt = ScriptDef {
             name: "fmt".into(),
             ..def.clone()
         };
-        upsert_script(&ws.root, fmt.clone(), None).unwrap();
+        save(&ws.root, |ws| upsert_script(ws, fmt.clone(), None)).unwrap();
         assert_eq!(read(&ws.root).unwrap().scripts, vec![def, fmt.clone()]);
 
         let clash = ScriptDef {
@@ -4583,7 +4762,7 @@ cron "ping" {
             ..fmt
         };
         assert_eq!(
-            upsert_script(&ws.root, clash.clone(), Some("fmt"))
+            save(&ws.root, |ws| upsert_script(ws, clash.clone(), Some("fmt")))
                 .unwrap_err()
                 .to_string(),
             "a script named \"lint\" already exists"
@@ -4596,19 +4775,21 @@ cron "ping" {
             ..clash.clone()
         };
         assert_eq!(
-            upsert_script(&ws.root, orphan, Some("vanished"))
+            save(&ws.root, |ws| upsert_script(ws, orphan, Some("vanished")))
                 .unwrap_err()
                 .to_string(),
             "no script named \"vanished\""
         );
         assert_eq!(
-            delete_script(&ws.root, "vanished").unwrap_err().to_string(),
+            save(&ws.root, |ws| delete_script(ws, "vanished"))
+                .unwrap_err()
+                .to_string(),
             "no script named \"vanished\""
         );
         // A refused mutation leaves the file alone: the guard runs on the
         // in-memory list, before `write`.
         assert_eq!(read(&ws.root).unwrap().scripts.len(), 2);
-        delete_script(&ws.root, "lint").unwrap();
+        save(&ws.root, |ws| delete_script(ws, "lint")).unwrap();
         assert_eq!(read(&ws.root).unwrap().scripts.len(), 1);
     }
 

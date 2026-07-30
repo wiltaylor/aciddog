@@ -583,20 +583,16 @@ pub async fn def_save_handler(
     Json(req): Json<CronDefSaveReq>,
 ) -> Result<Json<Value>, ApiError> {
     let def = validate_def(req.def).map_err(ApiError::bad_request)?;
-    let root = state
-        .sessions
-        .workspace_root(&req.workspace_id)
-        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
     let prev_name = req.prev_name;
-    let crons = tokio::task::spawn_blocking(move || {
-        workspace_store::upsert_cron(&root, def, prev_name.as_deref())?;
-        Ok::<_, anyhow::Error>(workspace_store::read(&root)?.crons)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("save cron: {e}")))?
-    .map_err(|e| ApiError::bad_request(format!("save cron: {e:#}")))?;
-    state.sessions.refresh_workspace_crons(&req.workspace_id);
-    Ok(Json(json!({ "crons": crons })))
+    let (stored, ()) =
+        crate::routes::save_defs(&state, &req.workspace_id, "save cron", move |ws| {
+            workspace_store::upsert_cron(ws, def, prev_name.as_deref())
+        })
+        .await?;
+    state
+        .sessions
+        .publish_workspace_defs(&req.workspace_id, &stored, "crons_changed");
+    Ok(Json(json!({ "crons": stored.crons })))
 }
 
 #[derive(Deserialize)]
@@ -619,20 +615,16 @@ pub async fn def_delete_handler(
             return Err(ApiError::conflict("cron job is currently running"));
         }
     }
-    let root = state
-        .sessions
-        .workspace_root(&req.workspace_id)
-        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
     let name = req.name;
-    let crons = tokio::task::spawn_blocking(move || {
-        workspace_store::delete_cron(&root, &name)?;
-        Ok::<_, anyhow::Error>(workspace_store::read(&root)?.crons)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("delete cron: {e}")))?
-    .map_err(|e| ApiError::bad_request(format!("delete cron: {e:#}")))?;
-    state.sessions.refresh_workspace_crons(&req.workspace_id);
-    Ok(Json(json!({ "crons": crons })))
+    let (stored, ()) =
+        crate::routes::save_defs(&state, &req.workspace_id, "delete cron", move |ws| {
+            workspace_store::delete_cron(ws, &name)
+        })
+        .await?;
+    state
+        .sessions
+        .publish_workspace_defs(&req.workspace_id, &stored, "crons_changed");
+    Ok(Json(json!({ "crons": stored.crons })))
 }
 
 #[derive(Deserialize)]
@@ -690,6 +682,16 @@ mod tests {
 
     fn expr(s: &str) -> CronExpr {
         CronExpr::parse(s).unwrap()
+    }
+
+    /// Write one definition to a workspace on disk. The store's mutators take
+    /// the parse their caller already holds (#39); a fixture has none, so it
+    /// goes through `mutate` like the handlers do.
+    fn save_ws(
+        root: &Path,
+        op: impl FnOnce(&mut workspace_store::StoredWorkspace) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        workspace_store::mutate(root, op).map(|_| ())
     }
 
     /// `workspace_spawn`'s AppState-free constructor is the seam every script
@@ -952,16 +954,18 @@ mod tests {
             ("fail-loudly", "echo boom >&2; exit 3"),
             ("sleep-forever", "sleep 30"),
         ] {
-            workspace_store::upsert_script(
-                &ws.root,
-                workspace_store::ScriptDef {
-                    name: name.into(),
-                    command: command.into(),
-                    timeout_secs: 1,
-                    mailbox: false,
-                },
-                None,
-            )
+            save_ws(&ws.root, |ws| {
+                workspace_store::upsert_script(
+                    ws,
+                    workspace_store::ScriptDef {
+                        name: name.into(),
+                        command: command.into(),
+                        timeout_secs: 1,
+                        mailbox: false,
+                    },
+                    None,
+                )
+            })
             .unwrap();
         }
         let sock = temp.path().join("taskd.sock");
@@ -1015,7 +1019,10 @@ mod tests {
             timeout_secs: 5,
             mailbox: false,
         };
-        workspace_store::upsert_script(&ws.root, script.clone(), None).unwrap();
+        save_ws(&ws.root, |ws| {
+            workspace_store::upsert_script(ws, script.clone(), None)
+        })
+        .unwrap();
         let sock = temp.path().join("taskd.sock");
         // A *well-formed* set, because the injection is now guarded: a count
         // with no pairs behind it is exactly what the guard takes away
@@ -1095,7 +1102,10 @@ mod tests {
             timeout_secs: 20,
             mailbox: false,
         };
-        workspace_store::upsert_script(&ws.root, script.clone(), None).unwrap();
+        save_ws(&ws.root, |ws| {
+            workspace_store::upsert_script(ws, script.clone(), None)
+        })
+        .unwrap();
         let sock = temp.path().join("taskd.sock");
         // Over-count with no pairs of its own: fatal to git as it stands.
         let git_env = vec![("GIT_CONFIG_COUNT".to_string(), "20".to_string())];

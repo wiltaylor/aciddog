@@ -75,8 +75,11 @@ pub(super) async fn memory_vault_create(
             let value =
                 crate::memory::create_workspace(&state.cfg, workspace, &root, &req.name).await;
             if value.is_ok() {
-                crate::workspace_store::add_vault(&root, &req.name)
-                    .map_err(|e| ApiError::internal(format!("save workspace vault: {e:#}")))?;
+                let name = req.name.clone();
+                super::save_defs(&state, workspace, "save workspace vault", move |ws| {
+                    crate::workspace_store::add_vault(ws, &name)
+                })
+                .await?;
             }
             value
         }
@@ -97,12 +100,24 @@ pub(super) async fn memory_vault_delete(
             if value.is_ok() {
                 let selector = format!("global/{}", req.name);
                 for workspace in state.sessions.snapshot().workspaces {
-                    if let Err(error) = crate::workspace_store::remove_vault_grants(
-                        std::path::Path::new(&workspace.root),
-                        &selector,
-                    ) {
-                        tracing::warn!(workspace = %workspace.id, vault = %selector, error = ?error,
-                            "remove vault grants after global vault delete failed; workspace.wcl keeps a dangling grant");
+                    // The cascade edits *agent* blocks, in every workspace —
+                    // there is no global `VaultDef` in any file.
+                    let selector = selector.clone();
+                    match super::save_defs(&state, &workspace.id, "remove vault grants", move |ws| {
+                        crate::workspace_store::remove_vault_grants(ws, &selector);
+                        Ok(())
+                    })
+                    .await
+                    {
+                        Ok((stored, ())) => state.sessions.publish_workspace_defs(
+                            &workspace.id,
+                            &stored,
+                            "agents_changed",
+                        ),
+                        Err(error) => {
+                            tracing::warn!(workspace = %workspace.id, error = ?error,
+                                "remove vault grants after global vault delete failed; workspace.wcl keeps a dangling grant");
+                        }
                     }
                 }
             }
@@ -113,14 +128,19 @@ pub(super) async fn memory_vault_delete(
                 .workspace_id
                 .as_deref()
                 .ok_or_else(|| ApiError::bad_request("workspace_id is required"))?;
-            let root = state
-                .sessions
-                .workspace_root(workspace)
-                .ok_or_else(|| ApiError::not_found(format!("workspace {workspace}")))?;
             let value = crate::memory::remove_workspace(&state.cfg, workspace, &req.name).await;
             if value.is_ok() {
-                crate::workspace_store::delete_vault(&root, &req.name)
-                    .map_err(|e| ApiError::internal(format!("save workspace vault: {e:#}")))?;
+                // `delete_vault` cascades into the agent blocks too, so the
+                // agent list is republished as well as the vault removed.
+                let name = req.name.clone();
+                let (stored, ()) =
+                    super::save_defs(&state, workspace, "save workspace vault", move |ws| {
+                        crate::workspace_store::delete_vault(ws, &name)
+                    })
+                    .await?;
+                state
+                    .sessions
+                    .publish_workspace_defs(workspace, &stored, "agents_changed");
             }
             value
         }

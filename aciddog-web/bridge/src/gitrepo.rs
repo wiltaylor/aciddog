@@ -43,12 +43,17 @@ use crate::workspace_store::{self, RepoDef};
 
 const MAX_URL_LEN: usize = 2048;
 
-/// Per-repo mutation locks, keyed by canonical repo dir, plus one global
-/// mutex for workspace.wcl rewrites (`write()` regenerates the file).
+/// Per-repo mutation locks, keyed by canonical repo dir.
+///
+/// There used to be a second one here — a global `wcl` mutex three handlers in
+/// this file took around their `workspace.wcl` rewrites, and the five
+/// definition-save handlers in other modules did not. #39 moved that
+/// serialization into `workspace_store::mutate`, where it is per-root and
+/// covers **every** writer including `write_identity`; a lock only three of
+/// eight writers hold is not one.
 #[derive(Clone, Default)]
 pub struct GitLocks {
     repos: Arc<std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
-    pub wcl: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GitLocks {
@@ -762,51 +767,63 @@ pub async fn add_handler(
         .filter(|c| !c.is_empty());
     let cred = cred_env(&state.cfg, credential.as_deref())?;
 
-    // Allocate the name and write the wcl block under the global lock; the
-    // clone itself runs outside it (long) holding only the per-repo lock.
-    let name = {
-        let _wcl = state.git_locks.wcl.lock().await;
-        let existing = read_repos(&root)?;
-        let name = match &req.name {
-            Some(n) => {
-                let n = validate_name(n.trim())
-                    .map_err(|_| ApiError::bad_request("invalid repo name"))?
-                    .to_string();
-                if existing.iter().any(|r| r.name == n) {
-                    return Err(ApiError::bad_request(format!(
-                        "a repo named \"{n}\" already exists"
-                    )));
-                }
-                if root.join(&n).exists() {
-                    return Err(ApiError::bad_request(format!(
-                        "directory \"{n}\" already exists in the workspace"
-                    )));
-                }
-                n
-            }
-            None => {
-                let stem = derive_name(&url);
-                let mut name = stem.clone();
-                let mut suffix = 2;
-                while existing.iter().any(|r| r.name == name) || root.join(&name).exists() {
-                    name = format!("{stem}-{suffix}");
-                    suffix += 1;
-                }
-                name
-            }
-        };
-        let def = RepoDef {
-            name: name.clone(),
-            url: url.clone(),
-            credential: credential.clone(),
-        };
-        let root = root.clone();
-        tokio::task::spawn_blocking(move || workspace_store::upsert_repo(&root, def))
-            .await
-            .map_err(|e| ApiError::internal(format!("save repo: {e}")))?
-            .map_err(|e| ApiError::bad_request(format!("save repo: {e:#}")))?;
-        name
+    // Name allocation and the block write are one unit: the name is chosen by
+    // reading the repo list, so choosing it outside the write's parse means a
+    // concurrent add can take the name in between. Both now happen inside the
+    // one `mutate` — which is also why the requested/derived split moved in
+    // here rather than staying above (#39). The clone itself runs afterwards
+    // (long) holding only the per-repo lock.
+    let requested = match &req.name {
+        Some(n) => Some(
+            validate_name(n.trim())
+                .map_err(|_| ApiError::bad_request("invalid repo name"))?
+                .to_string(),
+        ),
+        None => None,
     };
+    let (stored, name) = {
+        let root = root.clone();
+        let url = url.clone();
+        let credential = credential.clone();
+        crate::routes::save_defs(&state, &req.workspace_id, "save repo", move |ws| {
+            let name = match requested {
+                Some(n) => {
+                    if ws.repos.iter().any(|r| r.name == n) {
+                        anyhow::bail!("a repo named \"{n}\" already exists");
+                    }
+                    if root.join(&n).exists() {
+                        anyhow::bail!("directory \"{n}\" already exists in the workspace");
+                    }
+                    n
+                }
+                None => {
+                    let stem = derive_name(&url);
+                    let mut name = stem.clone();
+                    let mut suffix = 2;
+                    while ws.repos.iter().any(|r| r.name == name) || root.join(&name).exists() {
+                        name = format!("{stem}-{suffix}");
+                        suffix += 1;
+                    }
+                    name
+                }
+            };
+            workspace_store::upsert_repo(
+                ws,
+                RepoDef {
+                    name: name.clone(),
+                    url,
+                    credential,
+                },
+            )?;
+            Ok(name)
+        })
+        .await?
+    };
+    // The snapshot republish is deliberately deferred to the end of the
+    // handler: the block is written but the checkout does not exist yet, and a
+    // failed clone below rolls the block back. Publishing a repo the sidebar
+    // would offer and `workspace_git_env` would name, only to withdraw it a
+    // second later, is worse than publishing once, when it is real.
 
     let dir = root.join(&name);
     let _repo = state.git_locks.repo(&dir);
@@ -822,13 +839,15 @@ pub async fn add_handler(
         })
         .await;
     if let Err(e) = cloned {
-        // Roll back: drop the wcl block and any partial checkout.
+        // Roll back: drop the wcl block and any partial checkout. Nothing was
+        // published, so there is nothing to un-publish.
         let _ = std::fs::remove_dir_all(&dir);
-        let _wcl = state.git_locks.wcl.lock().await;
         let root = root.clone();
         let name = name.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || workspace_store::delete_repo(&root, &name)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            workspace_store::mutate(&root, |ws| workspace_store::delete_repo(ws, &name))
+        })
+        .await;
         return Err(GitError::from(e).into());
     }
     // Best-effort: make origin/HEAD exist (default-branch detection) and hide
@@ -842,7 +861,9 @@ pub async fn add_handler(
     if let Err(e) = ensure_tree_excluded(&dir).await {
         tracing::warn!(repo = %name, "failed to write .tree exclude: {e:?}");
     }
-    state.sessions.refresh_workspace_repos(&req.workspace_id);
+    state
+        .sessions
+        .publish_workspace_defs(&req.workspace_id, &stored, "repos_changed");
     Ok(Json(json!({
         "repo": { "name": name, "url": url, "credential": credential, "cloned": true }
     })))
@@ -862,6 +883,11 @@ pub async fn remove_handler(
     Json(req): Json<RemoveReq>,
 ) -> Result<Json<Value>, ApiError> {
     let root = workspace_root(&state, &req.workspace_id)?;
+    // The one parse this handler makes that `save_defs` does not, and it is
+    // kept deliberately: removing a repo that was never declared is a **404**,
+    // and the store's own "no repo named …" reaches a caller as the seam's
+    // uniform 400. It also has to be answered before the running-sessions
+    // guard below, which is the check that must not be skipped.
     find_repo(&root, &req.name)?;
     let dir = root.join(&req.name);
     if dir.exists() {
@@ -879,15 +905,12 @@ pub async fn remove_handler(
     }
     let _repo = state.git_locks.repo(&dir);
     let _repo = _repo.lock().await;
-    {
-        let _wcl = state.git_locks.wcl.lock().await;
-        let root = root.clone();
-        let name = req.name.clone();
-        tokio::task::spawn_blocking(move || workspace_store::delete_repo(&root, &name))
-            .await
-            .map_err(|e| ApiError::internal(format!("remove repo: {e}")))?
-            .map_err(|e| ApiError::bad_request(format!("remove repo: {e:#}")))?;
-    }
+    let name = req.name.clone();
+    let (stored, ()) =
+        crate::routes::save_defs(&state, &req.workspace_id, "remove repo", move |ws| {
+            workspace_store::delete_repo(ws, &name)
+        })
+        .await?;
     if req.delete_files && dir.exists() {
         // Same guards as workspace delete: never follow a symlink, never
         // reach outside the workspace.
@@ -904,15 +927,10 @@ pub async fn remove_handler(
             .map_err(|e| ApiError::internal(format!("delete repo files: {e}")))?
             .map_err(|e| ApiError::internal(format!("delete repo files: {e}")))?;
     }
-    state.sessions.refresh_workspace_repos(&req.workspace_id);
-    let repositories: Vec<String> = state
+    state
         .sessions
-        .snapshot()
-        .workspaces
-        .iter()
-        .find(|w| w.id == req.workspace_id)
-        .map(|w| w.repos.iter().map(|r| r.name.clone()).collect())
-        .unwrap_or_default();
+        .publish_workspace_defs(&req.workspace_id, &stored, "repos_changed");
+    let repositories: Vec<String> = stored.repos.iter().map(|r| r.name.clone()).collect();
     let _ = crate::taskman::call(
         &state.cfg.taskd_sock,
         "repository.reconcile",
@@ -3254,16 +3272,22 @@ mod tests {
         let repo = ws_root.join("r");
         fixture_repo(&repo).await;
         create_worktree(&repo, ORPHAN).await.unwrap();
-        workspace_store::upsert_repo(
-            &ws_root,
-            RepoDef {
-                name: "r".into(),
-                url: "https://example.com/r.git".into(),
-                credential: None,
-            },
-        )
+        workspace_store::mutate(&ws_root, |ws| {
+            workspace_store::upsert_repo(
+                ws,
+                RepoDef {
+                    name: "r".into(),
+                    url: "https://example.com/r.git".into(),
+                    credential: None,
+                },
+            )
+        })
         .unwrap();
-        sessions.refresh_workspace_repos(&workspace_id);
+        sessions.publish_workspace_defs(
+            &workspace_id,
+            &workspace_store::read(&ws_root).unwrap(),
+            "repos_changed",
+        );
         let (taskd_tx, taskd_available) = tokio::sync::watch::channel(false);
         let state = AppState {
             cfg: cfg.clone(),

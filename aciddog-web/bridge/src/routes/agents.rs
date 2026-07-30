@@ -460,29 +460,28 @@ fn save_target<'a>(previous_name: Option<&'a str>, name: &'a str) -> (&'a str, b
     }
 }
 
-/// Write `def`, returning the definition it replaced **and** the resulting
-/// list. The read has to happen before the write or it reads back what was
+/// Apply `def`, handing back the definition it replaced.
+///
+/// The old definition has to be taken **before** the upsert or it is what was
 /// just written: the old grants are what decide which capabilities the save may
 /// take away, and comparing a definition against itself would say "nothing
-/// changed" for every save and revoke nothing, ever.
+/// changed" for every save and revoke nothing, ever. That used to mean a `read`
+/// of its own, a second inside `upsert_agent` and a third for the response —
+/// three parses before `refresh_workspace_agents` made it four. The whole thing
+/// is now one `mutate` closure, which sees the pre-edit list and the post-edit
+/// list in the same parse (#39).
 ///
 /// `prev_name` is the name to look the old definition up under, since a rename
 /// files it under one name and stores it under another.
-fn save_agent_def(
-    root: &std::path::Path,
+fn take_previous_agent(
+    ws: &mut crate::workspace_store::StoredWorkspace,
     def: crate::workspace_store::AgentDef,
     prev_name: Option<&str>,
-) -> anyhow::Result<(
-    Option<crate::workspace_store::AgentDef>,
-    Vec<crate::workspace_store::AgentDef>,
-)> {
+) -> anyhow::Result<Option<crate::workspace_store::AgentDef>> {
     let lookup = prev_name.unwrap_or(&def.name).to_string();
-    let previous = crate::workspace_store::read(root)?
-        .agents
-        .into_iter()
-        .find(|agent| agent.name == lookup);
-    crate::workspace_store::upsert_agent(root, def, prev_name)?;
-    Ok((previous, crate::workspace_store::read(root)?.agents))
+    let previous = ws.agents.iter().find(|a| a.name == lookup).cloned();
+    crate::workspace_store::upsert_agent(ws, def, prev_name)?;
+    Ok(previous)
 }
 
 /// Drop the credential families `families` names, saying in the log what a
@@ -679,10 +678,6 @@ pub(super) async fn agent_def_save(
             }
         }
     }
-    let root = state
-        .sessions
-        .workspace_root(&req.workspace_id)
-        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
     let agent_name = req.name.clone();
     let workspace_id = req.workspace_id.clone();
     let previous_name = req.prev_name.clone();
@@ -726,11 +721,10 @@ pub(super) async fn agent_def_save(
         leader: req.leader,
     };
     let saved = def.clone();
-    let (previous, defs) =
-        tokio::task::spawn_blocking(move || save_agent_def(&root, def, prev_for_write.as_deref()))
-            .await
-            .map_err(|e| ApiError::internal(format!("save agent: {e}")))?
-            .map_err(|e| ApiError::bad_request(format!("save agent: {e:#}")))?;
+    let (stored, previous) = super::save_defs(&state, &workspace_id, "save agent", move |ws| {
+        take_previous_agent(ws, def, prev_for_write.as_deref())
+    })
+    .await?;
     // Only what the save actually changed is revoked: an unchanged grant is
     // left alone, so a live instance keeps working. A *widened* grant is not
     // delivered to a running instance either — credentials are env vars fixed
@@ -747,9 +741,14 @@ pub(super) async fn agent_def_save(
         Revocations::for_save(previous.as_ref(), &saved, renamed),
     )
     .await;
-    state.sessions.refresh_workspace_agents(&workspace_id);
+    // Notify last: it wakes the supervisor, which may spawn a pinned instance
+    // of the definition just saved — and a revocation running after that would
+    // take the fresh instance's token away with the stale ones.
+    state
+        .sessions
+        .publish_workspace_defs(&workspace_id, &stored, "agents_changed");
     state.agent_supervisor_notify.notify_one();
-    Ok(Json(json!({"defs": defs})))
+    Ok(Json(json!({"defs": stored.agents})))
 }
 
 /// Drop API capabilities whose instance is gone. Unlike the memory and
@@ -1367,17 +1366,10 @@ pub(super) async fn agent_def_delete(
     let agent_name = req.name.clone();
     let delete_name = agent_name.clone();
     let workspace_id = req.workspace_id.clone();
-    let root = state
-        .sessions
-        .workspace_root(&req.workspace_id)
-        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
-    let defs = tokio::task::spawn_blocking(move || {
-        crate::workspace_store::delete_agent(&root, &delete_name)?;
-        Ok::<_, anyhow::Error>(crate::workspace_store::read(&root)?.agents)
+    let (stored, ()) = super::save_defs(&state, &workspace_id, "delete agent", move |ws| {
+        crate::workspace_store::delete_agent(ws, &delete_name)
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("delete agent: {e}")))?
-    .map_err(|e| ApiError::bad_request(format!("delete agent: {e:#}")))?;
+    .await?;
     // The definition is gone, so every capability held under its name is
     // stale — there is nothing left to compare against and nothing to protect.
     revoke_agent_credentials(
@@ -1388,9 +1380,12 @@ pub(super) async fn agent_def_delete(
         Revocations::all(),
     )
     .await;
-    state.sessions.refresh_workspace_agents(&workspace_id);
+    // Revoke before notify — see `agent_def_save`.
+    state
+        .sessions
+        .publish_workspace_defs(&workspace_id, &stored, "agents_changed");
     state.agent_supervisor_notify.notify_one();
-    Ok(Json(json!({"defs": defs})))
+    Ok(Json(json!({"defs": stored.agents})))
 }
 
 #[derive(Deserialize)]
@@ -1430,10 +1425,6 @@ pub(super) async fn script_def_save(
             "script timeout_secs must be between 1 and 86400",
         ));
     }
-    let root = state
-        .sessions
-        .workspace_root(&req.workspace_id)
-        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
     let def = crate::workspace_store::ScriptDef {
         name: req.name,
         command: req.command.trim_end().to_string(),
@@ -1441,15 +1432,12 @@ pub(super) async fn script_def_save(
         mailbox: req.mailbox,
     };
     let prev_name = req.prev_name;
-    let scripts = tokio::task::spawn_blocking(move || {
-        crate::workspace_store::upsert_script(&root, def, prev_name.as_deref())?;
-        Ok::<_, anyhow::Error>(crate::workspace_store::read(&root)?.scripts)
+    let (stored, ()) = super::save_defs(&state, &req.workspace_id, "save script", move |ws| {
+        crate::workspace_store::upsert_script(ws, def, prev_name.as_deref())
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("save script: {e}")))?
-    .map_err(|e| ApiError::bad_request(format!("save script: {e:#}")))?;
+    .await?;
     state.agent_supervisor_notify.notify_one();
-    Ok(Json(json!({"scripts": scripts})))
+    Ok(Json(json!({"scripts": stored.scripts})))
 }
 
 #[derive(Deserialize)]
@@ -1463,20 +1451,13 @@ pub(super) async fn script_def_delete(
     State(state): State<AppState>,
     Json(req): Json<ScriptDefDeleteReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let root = state
-        .sessions
-        .workspace_root(&req.workspace_id)
-        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
     let name = req.name;
-    let scripts = tokio::task::spawn_blocking(move || {
-        crate::workspace_store::delete_script(&root, &name)?;
-        Ok::<_, anyhow::Error>(crate::workspace_store::read(&root)?.scripts)
+    let (stored, ()) = super::save_defs(&state, &req.workspace_id, "delete script", move |ws| {
+        crate::workspace_store::delete_script(ws, &name)
     })
-    .await
-    .map_err(|e| ApiError::internal(format!("delete script: {e}")))?
-    .map_err(|e| ApiError::bad_request(format!("delete script: {e:#}")))?;
+    .await?;
     state.agent_supervisor_notify.notify_one();
-    Ok(Json(json!({"scripts": scripts})))
+    Ok(Json(json!({"scripts": stored.scripts})))
 }
 
 #[derive(Deserialize)]
@@ -2453,6 +2434,20 @@ mod tests {
     /// concludes nothing changed, and revokes nothing at all — the removed
     /// grant that `Revocations` exists to catch would sail straight through.
     /// The grant-comparison tests above cannot see that; only this can.
+    /// What `agent_def_save` does to the file, without the handler: one
+    /// `mutate` whose closure is `take_previous_agent`, answering with the
+    /// definition it replaced and the resulting list — the two things the
+    /// handler needs and the only two this test is about.
+    fn save_agent_def(
+        root: &std::path::Path,
+        def: AgentDef,
+        prev_name: Option<&str>,
+    ) -> anyhow::Result<(Option<AgentDef>, Vec<AgentDef>)> {
+        let (stored, previous) =
+            crate::workspace_store::mutate(root, |ws| take_previous_agent(ws, def, prev_name))?;
+        Ok((previous, stored.agents))
+    }
+
     #[test]
     fn the_previous_definition_is_the_one_from_before_the_write() {
         let temp = tempfile::tempdir().unwrap();

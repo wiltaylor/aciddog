@@ -66,6 +66,49 @@ pub struct AppState {
     pub cpu_sampler: crate::overview::CpuTracker,
 }
 
+/// **The definition-save shape, once** (#39).
+///
+/// Six modules held a copy of it — `routes::agents` twice over, `cron`,
+/// `testrunner`, `gitrepo` and `pkg_sync` — and each copy was: resolve the
+/// workspace root, `spawn_blocking` the store call, map the join failure to a
+/// 500 and the store failure to a 400, then re-read the whole file to answer
+/// with the resulting list.
+///
+/// `edit` runs on the blocking pool with the workspace already parsed and the
+/// file locked, so a save costs **one** parse: the returned
+/// [`crate::workspace_store::StoredWorkspace`] is what the handler answers with
+/// and what `Sessions::publish_workspace_defs` puts on the snapshot.
+///
+/// `what` is the operator-facing verb phrase both error arms are prefixed with
+/// — "save cron", "delete repo" — kept as a parameter because it is the one
+/// thing in here that is genuinely the handler's.
+///
+/// **What a save has to wake is deliberately still the handler's choice
+/// here**, and it should not be: `script` notifies the supervisor and does not
+/// refresh the snapshot, `cron` and `test` refresh and do not notify, and
+/// nothing says which is right for a kind. That is the next commit.
+pub(crate) async fn save_defs<T>(
+    state: &AppState,
+    workspace_id: &str,
+    what: &'static str,
+    edit: impl FnOnce(&mut crate::workspace_store::StoredWorkspace) -> anyhow::Result<T>
+        + Send
+        + 'static,
+) -> Result<(crate::workspace_store::StoredWorkspace, T), crate::error::ApiError>
+where
+    T: Send + 'static,
+{
+    use crate::error::ApiError;
+    let root = state
+        .sessions
+        .workspace_root(workspace_id)
+        .ok_or_else(|| ApiError::not_found(format!("workspace {workspace_id}")))?;
+    tokio::task::spawn_blocking(move || crate::workspace_store::mutate(&root, edit))
+        .await
+        .map_err(|e| ApiError::internal(format!("{what}: {e}")))?
+        .map_err(|e| ApiError::bad_request(format!("{what}: {e:#}")))
+}
+
 #[derive(Default)]
 pub struct AgentSupervisorState {
     mail_retries: HashMap<String, MailRetry>,
@@ -841,5 +884,115 @@ pub(crate) mod testkit {
                 .unwrap();
             (status, String::from_utf8_lossy(&bytes).into_owned())
         }
+    }
+}
+
+/// The definition-save shape, through the real router (#39).
+///
+/// These are cost assertions, not store assertions: their subject is what a
+/// *handler* does around the one store call, which is where three of a save's
+/// four parses lived and what `workspace_store`'s own suite cannot see.
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    use super::testkit::{harness, Harness};
+
+    fn root(h: &Harness) -> std::path::PathBuf {
+        h.state.sessions.workspace_root(&h.workspaces[0]).unwrap()
+    }
+
+    /// **A save parses `workspace.wcl` once**, counted end to end from the
+    /// wire — which is the only place the count was ever four. The store's own
+    /// `a_store_mutation_parses_the_file_once` covers one wrapper; this covers
+    /// the wrapper *plus* the handler's read-back for the response *plus* the
+    /// snapshot refresh, which is where the other three lived.
+    #[tokio::test]
+    async fn a_definition_save_parses_the_file_once() {
+        let h = harness();
+        let workspace = h.workspaces[0].clone();
+        let dir = root(&h);
+        for (label, uri, body) in [
+            (
+                "script save",
+                "/api/workspace/script_def/save",
+                json!({"workspace_id": workspace, "name": "report",
+                       "command": "just report"}),
+            ),
+            (
+                "cron save",
+                "/api/workspace/cron_def/save",
+                json!({"workspace_id": workspace, "name": "nightly",
+                       "schedule": "0 9 * * *", "script": "report"}),
+            ),
+            (
+                "test save",
+                "/api/workspace/test_def/save",
+                json!({"workspace_id": workspace, "name": "e2e", "command": "just e2e"}),
+            ),
+            (
+                "agent save",
+                "/api/workspace/agent_def/save",
+                json!({"workspace_id": workspace, "name": "bot", "harness": "claude"}),
+            ),
+            (
+                "cron delete",
+                "/api/workspace/cron_def/delete",
+                json!({"workspace_id": workspace, "name": "nightly"}),
+            ),
+            (
+                "script delete",
+                "/api/workspace/script_def/delete",
+                json!({"workspace_id": workspace, "name": "report"}),
+            ),
+        ] {
+            crate::workspace_store::reset_parse_count(&dir);
+            let (status, response) = h.user_post(uri, body).await;
+            assert_eq!(status, StatusCode::OK, "{label}: {response}");
+            assert_eq!(
+                crate::workspace_store::parse_count(&dir),
+                1,
+                "{label} parsed workspace.wcl more than once"
+            );
+        }
+    }
+
+    /// The snapshot republish still happens, and still off the one parse —
+    /// `publish_workspace_defs` takes the workspace the save wrote instead of
+    /// re-reading the file for it.
+    #[tokio::test]
+    async fn a_save_republishes_the_snapshot_lists_the_kind_carries() {
+        let h = harness();
+        let workspace = h.workspaces[0].clone();
+        let (status, response) = h
+            .user_post(
+                "/api/workspace/cron_def/save",
+                json!({"workspace_id": workspace, "name": "nightly",
+                       "schedule": "0 9 * * *", "script": "report"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let (status, response) = h
+            .user_post(
+                "/api/workspace/agent_def/save",
+                json!({"workspace_id": workspace, "name": "chief",
+                       "harness": "claude", "leader": true}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+
+        // Read off `GET /api/state`, the way the browser sees it — not off the
+        // store, which would pass even if nothing was ever published.
+        let snapshot = h.snapshot().await;
+        let ws = snapshot["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == workspace.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(ws["crons"][0]["name"], "nightly");
+        assert_eq!(ws["leaders"][0], "chief");
     }
 }

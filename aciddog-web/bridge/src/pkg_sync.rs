@@ -162,10 +162,25 @@ pub async fn sync_workspace(state: &AppState, workspace_id: &str) -> Result<Stri
             .map_err(|e| PkgError::Internal(format!("read workspace.wcl: {e}")))?
             .map_err(|e| PkgError::InvalidInput(format!("{e:#}")))?
     };
+    converge(state, workspace_id, &root, &ws).await
+}
+
+/// Converge to an **already-parsed** declaration list.
+///
+/// The add/remove handlers have just written the file and hold its parse, so
+/// re-reading it here was the second parse of one edit (#39) — and a racy one:
+/// it converges to whatever is on disk *now*, which after a concurrent save is
+/// not what this request was answered about.
+async fn converge(
+    state: &AppState,
+    workspace_id: &str,
+    root: &Path,
+    ws: &workspace_store::StoredWorkspace,
+) -> Result<String, PkgError> {
     state
         .sessions
         .set_pkg_sync(workspace_id, PkgSyncStatus::now("syncing", None));
-    let groups = sync_groups(&root, &ws.repos, &ws.packages);
+    let groups = sync_groups(root, &ws.repos, &ws.packages);
     let result = run_groups(state, &groups).await;
     match &result {
         Ok(_) => state
@@ -306,16 +321,15 @@ pub async fn package_add_handler(
         worktrees: req.worktrees,
         git_exclude: req.git_exclude,
     };
-    {
-        let _wcl = state.git_locks.wcl.lock().await;
-        let root = root.clone();
-        tokio::task::spawn_blocking(move || workspace_store::upsert_package(&root, decl))
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
-            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    }
-    state.sessions.refresh_workspace_packages(&req.workspace_id);
-    let output = sync_workspace(&state, &req.workspace_id).await?;
+    let (stored, ()) =
+        crate::routes::save_defs(&state, &req.workspace_id, "add package", move |ws| {
+            workspace_store::upsert_package(ws, decl)
+        })
+        .await?;
+    state
+        .sessions
+        .publish_workspace_defs(&req.workspace_id, &stored, "packages_changed");
+    let output = converge(&state, &req.workspace_id, &root, &stored).await?;
     Ok(Json(json!({ "output": output })))
 }
 
@@ -334,17 +348,16 @@ pub async fn package_remove_handler(
 ) -> Result<Json<Value>, ApiError> {
     pkg::validate_name(&req.name)?;
     let root = require_ws_root(&state, &req.workspace_id)?;
-    {
-        let _wcl = state.git_locks.wcl.lock().await;
-        let root = root.clone();
-        let name = req.name.clone();
-        tokio::task::spawn_blocking(move || workspace_store::delete_package(&root, &name))
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
-            .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
-    }
-    state.sessions.refresh_workspace_packages(&req.workspace_id);
-    let output = sync_workspace(&state, &req.workspace_id).await?;
+    let name = req.name.clone();
+    let (stored, ()) =
+        crate::routes::save_defs(&state, &req.workspace_id, "remove package", move |ws| {
+            workspace_store::delete_package(ws, &name)
+        })
+        .await?;
+    state
+        .sessions
+        .publish_workspace_defs(&req.workspace_id, &stored, "packages_changed");
+    let output = converge(&state, &req.workspace_id, &root, &stored).await?;
     Ok(Json(json!({ "output": output })))
 }
 

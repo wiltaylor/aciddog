@@ -749,33 +749,25 @@ pub async fn def_save_handler(
             ));
         }
     }
-    let root = state
-        .sessions
-        .workspace_root(&req.workspace_id)
-        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
-    if let Some(repo) = &def.repo {
-        let ws = crate::workspace_store::read(&root)
-            .map_err(|e| ApiError::internal(format!("read workspace: {e:#}")))?;
-        if !ws.repos.iter().any(|r| &r.name == repo) {
-            return Err(ApiError::bad_request(format!(
-                "no repo named \"{repo}\" in this workspace"
-            )));
-        }
-    }
     let prev_name = req.prev_name;
-    let workspace_id = req.workspace_id.clone();
-    let tests = {
-        let root = root.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::workspace_store::upsert_test(&root, def, prev_name.as_deref())?;
-            Ok::<_, anyhow::Error>(crate::workspace_store::read(&root)?.tests)
+    // The `repo` cross-check reads `ws.repos` and used to cost a parse of its
+    // own before the upsert's; it is now made against the same parse the write
+    // is made from, which also closes the window in which the repo it named
+    // could be deleted between the two (#39).
+    let (stored, ()) =
+        crate::routes::save_defs(&state, &req.workspace_id, "save test", move |ws| {
+            if let Some(repo) = &def.repo {
+                if !ws.repos.iter().any(|r| &r.name == repo) {
+                    anyhow::bail!("no repo named \"{repo}\" in this workspace");
+                }
+            }
+            crate::workspace_store::upsert_test(ws, def, prev_name.as_deref())
         })
-        .await
-        .map_err(|e| ApiError::internal(format!("save test: {e}")))?
-        .map_err(|e| ApiError::bad_request(format!("save test: {e:#}")))?
-    };
-    state.sessions.refresh_workspace_tests(&workspace_id);
-    Ok(Json(json!({ "tests": tests })))
+        .await?;
+    state
+        .sessions
+        .publish_workspace_defs(&req.workspace_id, &stored, "tests_changed");
+    Ok(Json(json!({ "tests": stored.tests })))
 }
 
 #[derive(Deserialize)]
@@ -794,20 +786,16 @@ pub async fn def_delete_handler(
             "test has an active run — cancel it first",
         ));
     }
-    let root = state
-        .sessions
-        .workspace_root(&req.workspace_id)
-        .ok_or_else(|| ApiError::not_found(format!("workspace {}", req.workspace_id)))?;
     let name = req.name;
-    let tests = tokio::task::spawn_blocking(move || {
-        crate::workspace_store::delete_test(&root, &name)?;
-        Ok::<_, anyhow::Error>(crate::workspace_store::read(&root)?.tests)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("delete test: {e}")))?
-    .map_err(|e| ApiError::bad_request(format!("delete test: {e:#}")))?;
-    state.sessions.refresh_workspace_tests(&req.workspace_id);
-    Ok(Json(json!({ "tests": tests })))
+    let (stored, ()) =
+        crate::routes::save_defs(&state, &req.workspace_id, "delete test", move |ws| {
+            crate::workspace_store::delete_test(ws, &name)
+        })
+        .await?;
+    state
+        .sessions
+        .publish_workspace_defs(&req.workspace_id, &stored, "tests_changed");
+    Ok(Json(json!({ "tests": stored.tests })))
 }
 
 #[cfg(test)]

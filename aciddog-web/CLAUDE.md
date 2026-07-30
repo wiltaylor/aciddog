@@ -514,9 +514,13 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   the git common-dir's `info/exclude`, branched off the detected default
   branch). `bridge/src/gitrepo.rs` → `/api/repo/*` (list/add/remove/info/
   fetch/pull/worktree create+delete/worktree sweep): git shelled out with
-  per-repo async
-  locks + one wcl-rewrite lock; deletes refuse while agent sessions run
-  inside (cwd-prefix check).
+  per-repo async locks; deletes refuse while agent sessions run
+  inside (cwd-prefix check). The wcl-rewrite lock that used to live beside
+  them is gone — #39 moved that serialization into
+  `workspace_store::mutate`, where it is per workspace root and covers
+  **every** writer of `workspace.wcl` (all eight kinds' saves *and*
+  `write_identity`) instead of the three handlers in this file that
+  remembered to take it.
   **The orphan sweep** (`gitrepo::sweep_orphan_worktrees`, exposed as
   `POST /api/repo/worktree/sweep` + `aciddog repo worktree sweep --repo <n>
   [--dry-run]`, and converged automatically by `spawn_orphan_sweeper` every
