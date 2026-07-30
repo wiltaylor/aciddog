@@ -43,6 +43,16 @@
 //! The set a child actually reads is (inherited ∪ applied), so the guard runs
 //! over the **effective** env at the last hop before spawn, never over the
 //! vector a builder returned in isolation.
+//!
+//! Two layers, and the second is the one to reach for. The primitives —
+//! [`inspect`], [`Repair`], [`protocol_vars`] — decide *what* a child's env
+//! needs and leave the applying to the caller, which is how the same six lines
+//! ended up hand-copied into three crates. [`seal`] and [`Sealed`] are those
+//! six lines written once, over the [`CommandEnv`] trait so that the tokio and
+//! the two portable-pty builders can all pass through them, and they make the
+//! ordering rule — guard *last* — a property of the type rather than a comment
+//! at the call site. The primitives stay public because the three existing
+//! entry points are still built on them.
 
 use std::collections::BTreeMap;
 
@@ -249,6 +259,180 @@ pub fn log_injection(child: &str, applied: &[(String, String)]) {
     }
 }
 
+/* -------------------------- the sealed command --------------------------- */
+
+/// A command builder the guard can read and rewrite: the three operations it
+/// needs of a child, and nothing else.
+///
+/// It is a trait because there is no single command type to be generic over.
+/// Three unrelated builders spawn git-capable children in this tree —
+/// `tokio::process::Command` for the bridge's async spawns, and
+/// `portable_pty::CommandBuilder` on **two different majors**, one for the
+/// bridge's PTY sessions and one for aciddog-run's harness, which cannot agree
+/// on a version. That split is precisely why the six guard lines were copied
+/// into three crates instead of shared: there was no type to name. A trait
+/// over "a thing whose environment can be read and written" is the shape that
+/// lets the rule be written once and the copies converge on it.
+///
+/// aciddog-common depends on neither tokio nor portable-pty and must not, so
+/// the implementations live in the crates that own those builders.
+pub trait CommandEnv {
+    /// Every protocol variable the child would **actually read**: the
+    /// environment it inherits, overlaid with whatever this builder sets or
+    /// removes.
+    ///
+    /// The overlay is the whole point, and it is the implementer's job because
+    /// only the implementer knows the builder's semantics — `CommandBuilder`
+    /// seeds itself from `environ` and re-applies the lot, so
+    /// `iter_full_env_as_str` *is* the effective set, while a tokio `Command`
+    /// carries only the deltas and has to be overlaid on `std::env::vars`.
+    /// Returning the vector the caller applied instead would prove nothing:
+    /// that vector is atomic by construction, and it was an *inherited*
+    /// fragment that cost one session every git command it ran
+    /// (t-51e53d5a3f64).
+    ///
+    /// [`protocol_vars`] does the filtering; an implementation is expected to
+    /// hand its env through it rather than re-deriving which names matter.
+    fn effective_git_config(&self) -> BTreeMap<String, String>;
+
+    /// `env(key, value)` in the builder's own vocabulary.
+    fn set_env(&mut self, key: &str, value: &str);
+
+    /// `env_remove(key)` in the builder's own vocabulary.
+    fn remove_env(&mut self, key: &str);
+}
+
+/// A command whose `GIT_CONFIG_*` set has been guarded, and which therefore
+/// can no longer be given an environment pair: `Sealed` exposes no `set_env`,
+/// hands out no `&mut`, and can only be built by [`seal`].
+///
+/// The ordering rule is what this type exists to hold. The guard has to run
+/// *last*, after every pair is on the command, because it decides over the
+/// effective set and an over-declared `GIT_CONFIG_COUNT` makes git refuse
+/// every invocation before doing any work. A guard that runs before a final
+/// `env` call is worse than no guard at all: the fatal set survives and the
+/// site reads as protected. That rule is currently a comment at each of twelve
+/// call sites, and the comment has already been broken once in production.
+/// Making the guard *consume* the command turns it into a type error — a
+/// spawner that takes `Sealed<C>` cannot be handed an unguarded command, and a
+/// guarded one has no `env` left to call:
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use aciddog_common::gitconfig::{self, CommandEnv};
+///
+/// #[derive(Default)]
+/// struct Cmd(BTreeMap<String, String>);
+/// impl CommandEnv for Cmd {
+///     fn effective_git_config(&self) -> BTreeMap<String, String> {
+///         gitconfig::protocol_vars(self.0.clone())
+///     }
+///     fn set_env(&mut self, key: &str, value: &str) {
+///         self.0.insert(key.to_string(), value.to_string());
+///     }
+///     fn remove_env(&mut self, key: &str) {
+///         self.0.remove(key);
+///     }
+/// }
+///
+/// let mut cmd = Cmd::default();
+/// cmd.set_env(gitconfig::COUNT, "2"); // a count with no pairs: fatal to git
+/// let sealed = gitconfig::seal(cmd, "example child", &[]);
+/// assert_eq!(sealed.repair().map(|r| r.kept), Some(0));
+/// ```
+///
+/// The same code with one more pair applied *after* the seal does not compile,
+/// which is the guarantee — not a lint, not a review note (verified: the
+/// rejection is `E0599: no method named set_env found for struct Sealed`, so
+/// the case is failing on the seal and not on a typo elsewhere in it):
+///
+/// ```compile_fail
+/// use std::collections::BTreeMap;
+/// use aciddog_common::gitconfig::{self, CommandEnv};
+///
+/// #[derive(Default)]
+/// struct Cmd(BTreeMap<String, String>);
+/// impl CommandEnv for Cmd {
+///     fn effective_git_config(&self) -> BTreeMap<String, String> {
+///         gitconfig::protocol_vars(self.0.clone())
+///     }
+///     fn set_env(&mut self, key: &str, value: &str) {
+///         self.0.insert(key.to_string(), value.to_string());
+///     }
+///     fn remove_env(&mut self, key: &str) {
+///         self.0.remove(key);
+///     }
+/// }
+///
+/// let mut sealed = gitconfig::seal(Cmd::default(), "example child", &[]);
+/// sealed.set_env(gitconfig::COUNT, "2"); // no such method on a sealed command
+/// ```
+#[derive(Debug)]
+#[must_use = "a sealed command that is never spawned is a child that never ran"]
+pub struct Sealed<C> {
+    cmd: C,
+    repair: Option<Repair>,
+}
+
+impl<C> Sealed<C> {
+    /// What the guard had to change, or `None` when git would have accepted
+    /// the set as it stood. Already logged by [`seal`]; this is for callers
+    /// that want to assert on it or report it further.
+    pub fn repair(&self) -> Option<&Repair> {
+        self.repair.as_ref()
+    }
+
+    /// The guarded command, read-only — for a spawner that needs to log the
+    /// program name, and for tests that assert on the env a child would get.
+    pub fn command(&self) -> &C {
+        &self.cmd
+    }
+
+    /// Hand the guarded command to the spawn call. Consuming, and the only way
+    /// back to a bare builder: the closure is written at the spawn site and the
+    /// command dies with it, so there is no guarded-but-still-mutable value
+    /// left lying around for a later `env` call to find.
+    /// `|mut cmd| cmd.spawn()` for a tokio command (whose `spawn` wants a
+    /// `&mut`, which the closure can make of its own copy),
+    /// `|cmd| slave.spawn_command(cmd)` for a PTY.
+    pub fn spawn_with<R>(self, spawn: impl FnOnce(C) -> R) -> R {
+        spawn(self.cmd)
+    }
+}
+
+/// Guard `cmd`'s `GIT_CONFIG_*` set and seal it: log what is being injected,
+/// inspect the **effective** set, clamp or wipe it if git would refuse it, and
+/// give back a command nothing further can be applied to.
+///
+/// This is exactly what the three hand-written entry points do — the whole of
+/// the difference is that the ordering rule they document in a comment is here
+/// expressed by consuming the command. Call it after every pair is on the
+/// builder, including a definition's own `env`, which can set these variables
+/// too.
+///
+/// `child` names the target in the log lines (`"cron job (workspace ws-1)"`).
+/// `applied` is the pair vector this site injected; it feeds the debug line and
+/// the collision warning only, and never the repair decision, which is always
+/// taken over the effective env.
+///
+/// Deliberately a free function rather than a provided method on [`CommandEnv`]:
+/// an implementer must not be able to override the guard, only to describe its
+/// own environment.
+pub fn seal<C: CommandEnv>(mut cmd: C, child: &str, applied: &[(String, String)]) -> Sealed<C> {
+    log_injection(child, applied);
+    let repair = inspect(&cmd.effective_git_config());
+    if let Some(repair) = &repair {
+        repair.log(child);
+        for (key, value) in &repair.set {
+            cmd.set_env(key, value);
+        }
+        for key in &repair.remove {
+            cmd.remove_env(key);
+        }
+    }
+    Sealed { cmd, repair }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,6 +457,45 @@ mod tests {
         pairs.iter().cloned().collect()
     }
 
+    /// The guard's whole view of a command — and the proof that [`CommandEnv`]
+    /// asks for nothing a command *type* has to supply. Three unrelated
+    /// builders have to satisfy it in the tree, none of which aciddog-common
+    /// may depend on, so a bare env map standing in for all three is not a
+    /// weaker test than the real thing: it is the same surface.
+    #[derive(Debug, Default)]
+    struct FakeCommand {
+        env: BTreeMap<String, String>,
+    }
+
+    impl FakeCommand {
+        fn new(env: BTreeMap<String, String>) -> Self {
+            Self { env }
+        }
+
+        /// The protocol set the child would be left with.
+        fn git_config(&self) -> BTreeMap<String, String> {
+            protocol_vars(self.env.clone())
+        }
+    }
+
+    impl CommandEnv for FakeCommand {
+        fn effective_git_config(&self) -> BTreeMap<String, String> {
+            self.git_config()
+        }
+
+        fn set_env(&mut self, key: &str, value: &str) {
+            self.env.insert(key.to_string(), value.to_string());
+        }
+
+        fn remove_env(&mut self, key: &str) {
+            self.env.remove(key);
+        }
+    }
+
+    fn sealed(pairs: &[(&str, &str)]) -> Sealed<FakeCommand> {
+        seal(FakeCommand::new(env(pairs)), "test child", &[])
+    }
+
     #[test]
     fn protocol_vars_are_the_count_and_its_indexed_pairs_only() {
         assert!(is_protocol_var(COUNT));
@@ -294,77 +517,97 @@ mod tests {
     /// The §2 matrix of the spec, which is where the fix's whole design comes
     /// from: every env git rejects is repaired, every env git accepts is left
     /// exactly as it is.
+    ///
+    /// Driven through [`seal`], because the matrix is a claim about the env a
+    /// *child* ends up with, and [`inspect`] only computes the delta — the
+    /// applying was six copied lines at each call site and therefore the part
+    /// no test in this crate could see. Sealing puts both halves under one
+    /// assertion, so the env asserted here is the env git would parse.
     #[test]
     fn the_measured_git_matrix_decides_every_case() {
         // Truncated tail — the reported failure, verbatim.
-        let repair = inspect(&env(&[
+        let s = sealed(&[
             (COUNT, "2"),
             ("GIT_CONFIG_KEY_0", "credential.https://h/.helper"),
             ("GIT_CONFIG_VALUE_0", ""),
-        ]))
-        .expect("a count of 2 with one pair is fatal to git");
+        ]);
+        let repair = s
+            .repair()
+            .expect("a count of 2 with one pair is fatal to git");
         assert_eq!(repair.kept, 1);
         assert_eq!(repair.declared, "2");
-        assert_eq!(repair.set, vec![(COUNT.to_string(), "1".to_string())]);
-        assert!(repair.remove.is_empty());
         assert_eq!(repair.keys, vec!["credential.https://h/.helper"]);
+        assert_eq!(
+            s.command().git_config(),
+            env(&[
+                (COUNT, "1"),
+                ("GIT_CONFIG_KEY_0", "credential.https://h/.helper"),
+                ("GIT_CONFIG_VALUE_0", ""),
+            ]),
+            "the count clamps to the pairs that are there, which are themselves untouched"
+        );
 
         // KEY_1 present, VALUE_1 missing: a pair is both halves or neither.
-        let repair = inspect(&env(&[
+        let s = sealed(&[
             (COUNT, "2"),
             ("GIT_CONFIG_KEY_0", "a"),
             ("GIT_CONFIG_VALUE_0", ""),
             ("GIT_CONFIG_KEY_1", "b"),
-        ]))
-        .expect("a half pair is fatal to git");
-        assert_eq!(repair.kept, 1);
+        ]);
+        assert_eq!(s.repair().expect("a half pair is fatal to git").kept, 1);
+        assert_eq!(s.command().env[COUNT], "1");
 
         // A count with no pairs at all wipes the set: no stray count, and the
         // child falls back to ambient auth, which still works.
-        let repair = inspect(&env(&[(COUNT, "2"), ("GIT_CONFIG_KEY_1", "b")]))
-            .expect("a count with no index 0 is fatal to git");
+        let s = sealed(&[(COUNT, "2"), ("GIT_CONFIG_KEY_1", "b")]);
+        let repair = s.repair().expect("a count with no index 0 is fatal to git");
         assert_eq!(repair.kept, 0);
-        assert!(repair.set.is_empty());
-        assert_eq!(repair.remove, vec![COUNT, "GIT_CONFIG_KEY_1"]);
         assert!(repair.keys.is_empty());
+        assert!(
+            s.command().git_config().is_empty(),
+            "a set with nothing behind it leaves no protocol var at all"
+        );
 
         // Non-numeric and empty counts are zero pairs, so they wipe too.
         for bogus in ["abc", "", "-1", "2 pairs"] {
-            let repair = inspect(&env(&[
+            let s = sealed(&[
                 (COUNT, bogus),
                 ("GIT_CONFIG_KEY_0", "a"),
                 ("GIT_CONFIG_VALUE_0", ""),
-            ]))
-            .unwrap_or_else(|| panic!("count {bogus:?} must not reach a child"));
+            ]);
+            let repair = s
+                .repair()
+                .unwrap_or_else(|| panic!("count {bogus:?} must not reach a child"));
             assert_eq!(repair.kept, 0, "count {bogus:?}");
-            assert_eq!(
-                repair.remove,
-                vec![COUNT, "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"],
-                "count {bogus:?}"
+            assert!(
+                s.command().git_config().is_empty(),
+                "count {bogus:?} must take its pairs with it"
             );
         }
 
         // Well formed: passed through byte for byte.
-        assert_eq!(inspect(&map(&well_formed(2))), None);
-        assert_eq!(inspect(&map(&well_formed(1))), None);
+        for n in [1, 2] {
+            let before = map(&well_formed(n));
+            let s = seal(FakeCommand::new(before.clone()), "test child", &[]);
+            assert!(s.repair().is_none(), "well-formed count of {n}");
+            assert_eq!(s.command().env, before, "well-formed count of {n}");
+        }
 
         // An over-long tail is what git already ignores. Clamping is licence
         // to repair a fatal set, not to rewrite a valid one.
         let mut tail = map(&well_formed(1));
         tail.insert("GIT_CONFIG_KEY_1".into(), "stale".into());
         tail.insert("GIT_CONFIG_VALUE_1".into(), "stale".into());
-        assert_eq!(inspect(&tail), None);
+        let s = seal(FakeCommand::new(tail.clone()), "test child", &[]);
+        assert!(s.repair().is_none());
+        assert_eq!(s.command().env, tail);
 
         // No count: pairs alone are inert, git never reads them.
-        assert_eq!(
-            inspect(&env(&[
-                ("GIT_CONFIG_KEY_0", "a"),
-                ("GIT_CONFIG_VALUE_0", "")
-            ])),
-            None
-        );
+        let s = sealed(&[("GIT_CONFIG_KEY_0", "a"), ("GIT_CONFIG_VALUE_0", "")]);
+        assert!(s.repair().is_none());
+        assert_eq!(s.command().git_config().len(), 2);
         // Nothing at all.
-        assert_eq!(inspect(&env(&[])), None);
+        assert!(sealed(&[]).repair().is_none());
     }
 
     /// `COUNT=0` is inert to git, but it is still a stray count with no pairs
@@ -372,25 +615,41 @@ mod tests {
     /// usable set or none at all.
     #[test]
     fn a_zero_count_leaves_no_git_config_var_behind() {
-        let repair = inspect(&env(&[(COUNT, "0"), ("GIT_CONFIG_GLOBAL", "/etc/gc")]))
-            .expect("a bare count is not a set");
-        assert_eq!(repair.kept, 0);
-        // The file-scope var is not part of the protocol and survives.
-        assert_eq!(repair.remove, vec![COUNT]);
+        let s = sealed(&[(COUNT, "0"), ("GIT_CONFIG_GLOBAL", "/etc/gc")]);
+        assert_eq!(s.repair().expect("a bare count is not a set").kept, 0);
+        // The file-scope var is not part of the protocol and survives the wipe.
+        assert_eq!(s.command().env, env(&[("GIT_CONFIG_GLOBAL", "/etc/gc")]));
     }
 
     /// A count only a lenient parser accepts is normalised rather than
     /// trusted: git parses it itself and we cannot promise it agrees.
     #[test]
     fn a_non_canonical_count_is_rewritten() {
-        let repair = inspect(&env(&[
+        let s = sealed(&[
             (COUNT, " 1"),
             ("GIT_CONFIG_KEY_0", "credential.helper"),
             ("GIT_CONFIG_VALUE_0", ""),
-        ]))
-        .expect("' 1' is not a count we can hand to git as is");
-        assert_eq!(repair.kept, 1);
-        assert_eq!(repair.set, vec![(COUNT.to_string(), "1".to_string())]);
+        ]);
+        assert_eq!(
+            s.repair()
+                .expect("' 1' is not a count we can hand to git as is")
+                .kept,
+            1
+        );
+        assert_eq!(s.command().env[COUNT], "1");
+    }
+
+    /// The seal's only exit: the guarded builder, by value, at the spawn call.
+    /// A spawner that took the command any other way would be back to trusting
+    /// a comment about ordering.
+    #[test]
+    fn spawning_hands_over_the_guarded_command() {
+        let s = sealed(&[(COUNT, "3"), ("GIT_CONFIG_KEY_0", "a")]);
+        let spawned = s.spawn_with(|cmd| cmd.git_config());
+        assert!(
+            spawned.is_empty(),
+            "the repair must be on the command the spawn call receives, not only in the Repair"
+        );
     }
 
     #[test]
