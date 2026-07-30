@@ -1503,7 +1503,7 @@ pub(crate) async fn sweep_repo<B: SweepBoard>(
                     }
                     Ok(_) => match git_check(dir, &["merge-base", "--is-ancestor", branch, &default_ref]).await {
                         Err(e) => Some(format!("whether it is merged could not be established ({e:?})")),
-                        Ok(false) => None,
+                        Ok(false) => Some(format!("commits on '{branch}' that are not in '{default}'")),
                         Ok(true) => None,
                     },
                 },
