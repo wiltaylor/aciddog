@@ -30,6 +30,16 @@ install:
 # The mtime half catches a worktree rebased onto a main that bumped a dependency.
 # It does NOT detect a partial or interrupted install (the TS2688 shape) — the
 # state file is present and new, so the answer there is `just aciddog-web::install`.
+#
+# WHAT DECIDES WHETHER A RECIPE GETS THIS DEPENDENCY is whether its tooling READS
+# `node_modules` at run time — NOT what that tooling imports. `scripts/
+# loaded-sheets.mjs` imports only `node:` builtins and is still a module
+# RESOLVER: it walks `node_modules` (`packageDirOf`) to resolve the eight bare
+# specifiers `src/index.tsx` imports, so `web-css-check` fails without an install
+# ("devicon/devicon.min.css is imported by … but devicon is not installed") and
+# does get the dependency. `web-favicon-check` reads only files in the repo, and
+# is the genuine exclusion. "It imports only node: builtins" is the wrong test to
+# apply and got this wrong once (review of t-04934dfc7a06).
 [private]
 web-ensure-deps:
 	#!/usr/bin/env bash
@@ -143,7 +153,7 @@ web-lint: web-ensure-deps
 # whole failure mode is "passed every gate", so it has to be on both sides.
 # See scripts/css-orphan-check.mjs for what it does NOT catch.
 [group('check')]
-web-css-check:
+web-css-check: web-ensure-deps
 	@node "{{ source_directory() }}/scripts/css-orphan-check.mjs"
 
 # Test the CSS orphan check itself (throwaway fixtures, no network)

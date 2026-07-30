@@ -17,6 +17,16 @@
 # `pnpm install` nor `node_modules`), while an install that CANNOT succeed must
 # fail naming `just aciddog-web::install` instead of falling through and
 # reproducing that same confusing error.
+#
+# WHAT THE STUBS CANNOT TELL YOU, and it bit this file once. A stub `node` means
+# the scripts a recipe invokes never actually execute, so this suite can prove
+# which recipes DEPEND on the preflight but never that a recipe rightly does
+# not. `web-css-check` was excluded here on the strength of `loaded-sheets.mjs`
+# importing only `node:` builtins, and the stub happily agreed — while the real
+# script resolves bare specifiers by walking `node_modules` and cannot run
+# without one. When classifying a recipe, run it for real against a tree with no
+# `node_modules`; the one case below that skips the stub (`loaded-sheets.mjs
+# resolves through node_modules`) is what keeps that particular answer honest.
 set -uo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -71,7 +81,15 @@ fixture() {
 			printf '$tool %s\n' "\$*" >>"$web/tools.log"
 		EOF
 	done
-	chmod +x "$web/bin/pnpm" "$web/bin/cargo" "$web/bin/node"
+	# The recipes that call a script of their own by path rather than through
+	# PATH get a stub in place, so a case can assert they reach it without an
+	# install.
+	mkdir -p "$web/scripts"
+	cat >"$web/scripts/favicon-check.sh" <<-EOF
+		#!/usr/bin/env bash
+		printf 'favicon-check.sh %s\n' "\$*" >>"$web/tools.log"
+	EOF
+	chmod +x "$web/bin/pnpm" "$web/bin/cargo" "$web/bin/node" "$web/scripts/favicon-check.sh"
 	: >"$web/tools.log"
 	stub_pnpm_fail=
 }
@@ -206,7 +224,7 @@ expect_installs 1
 
 # --- every affected recipe gets the preflight -------------------------------
 
-for recipe in web-typecheck web-lint web-fmt-check web-fmt web-test build dev preview dev-all; do
+for recipe in web-typecheck web-lint web-fmt-check web-fmt web-test build dev preview dev-all web-css-check; do
 	start "$recipe triggers the preflight in a tree that has never installed"
 	fixture
 	run "$recipe"
@@ -214,14 +232,35 @@ for recipe in web-typecheck web-lint web-fmt-check web-fmt web-test build dev pr
 	expect_installs 1
 done
 
+# --- the classification web-css-check belongs to, proven with the REAL script --
+#
+# This is the case that would have caught the original misclassification, and it
+# is deliberately the one case that does NOT go through the fixture's stub
+# `node`. `loaded-sheets.mjs` imports only `node:` builtins, so "what does it
+# import" scored it as needing nothing — but it RESOLVES the bare specifiers
+# `src/index.tsx` imports by walking `node_modules`, which is a run-time read.
+# Point it at a directory with no `node_modules` above it and it must say so.
+
+start 'loaded-sheets.mjs resolves through node_modules — it is why web-css-check needs the preflight'
+fixture
+mkdir -p "$web/src"
+cp "$real_web/src/index.tsx" "$web/src/index.tsx"
+last_output=$(node --input-type=module -e "
+import { loadedSheets } from '$real_web/scripts/loaded-sheets.mjs';
+loadedSheets('$web');
+" 2>&1)
+last_status=$?
+expect_fail
+expect_output 'is not installed'
+
 # --- and the recipes that do not touch node_modules do not ------------------
 
-start 'web-css-check does not install (it imports only node: builtins)'
+start 'web-favicon-check does not install (it reads only files in the repo)'
 fixture
-run web-css-check
+run web-favicon-check
 expect_ok
 expect_no_pnpm
-expect_tool 'css-orphan-check.mjs'
+expect_tool 'favicon-check.sh'
 
 start 'bridge-test does not install (the Rust half needs no node_modules)'
 fixture

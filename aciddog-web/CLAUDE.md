@@ -1324,10 +1324,18 @@ failure is not even fast: the failing `pnpm exec` was measured at ~11 minutes.
 
 - Every recipe that needs the installed tree depends on the private
   `web-ensure-deps`: `web-typecheck`, `web-lint`, `web-fmt-check`, `web-fmt`,
-  `web-test`, `build`, `dev`, `preview` and `dev-all`. `web-css-check` and
-  `web-favicon-check` (and both their `-test` recipes) deliberately do **not** —
-  their scripts import only `node:` builtins and shell out to nothing in
-  `node_modules`.
+  `web-test`, `build`, `dev`, `preview`, `dev-all` and `web-css-check`.
+  `web-favicon-check` and the three `-test` recipes (`web-css-check-test`,
+  `web-favicon-check-test`, `web-deps-test`) deliberately do **not**.
+- **The discriminator is whether the tooling READS `node_modules` at run time,
+  not what it imports.** That distinction is not academic: `web-css-check` was
+  first excluded because `scripts/loaded-sheets.mjs` imports only `node:`
+  builtins — which is true, and irrelevant, because it is a module *resolver*.
+  `packageDirOf` walks `node_modules` to resolve the eight bare specifiers
+  `src/index.tsx` imports, so with no install the gate dies as
+  `"devicon/devicon.min.css" is imported by … but devicon is not installed` —
+  the very failure shape this section exists to eliminate. `web-favicon-check`
+  reads only files in the repo and is the genuine exclusion.
 - **The sentinel never shells into pnpm.** It is two `test` calls on
   `node_modules/.modules.yaml`, pnpm's own install-state file: reinstall only if
   it is missing *or older than `pnpm-lock.yaml`*. `pnpm -v` alone was measured at
