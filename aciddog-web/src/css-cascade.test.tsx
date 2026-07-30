@@ -4,7 +4,7 @@
  *
  *   1. COVERAGE IS THE FIXTURE LIST AND NOTHING ELSE. This is the headline
  *      limitation, and it is the one to read before quoting this suite. It
- *      witnesses the 19 elements in FIXTURES below. custom.css holds ~53
+ *      witnesses the 22 elements in FIXTURES below. custom.css holds ~53
  *      override-shaped rules and the forge sheets another ~36; all but the 9
  *      named in TARGET_OVERRIDES are uncovered. A green run means "the
  *      witnessed elements still cascade as recorded" — it does NOT mean "CSS
@@ -389,6 +389,17 @@ const MOBILE = 500;
  * alone records a value with nothing to compare it to.
  */
 const COMPACT_MAX = 1024;
+/**
+ * The medium tier's edge (t-39aca3f1ff06): at 1201 the topbar keeps the tunnel
+ * host text and the usage pill's digits, at 1200 it sheds both. Witnessed as a
+ * pair because the assertion is the flip, and happy-dom evaluates the boundary
+ * correctly — at width N `(max-width: N)` matches and `(max-width: N-1)` does
+ * not. What the flip buys is measured in a browser, not here: happy-dom has no
+ * layout, so nothing in this file can see the 150px of document h-scroll the
+ * rule removes at 1025px.
+ */
+const MEDIUM_ABOVE = 1201;
+const MEDIUM = 1200;
 
 const FIXTURES: Fixture[] = [
   {
@@ -549,6 +560,42 @@ const FIXTURES: Fixture[] = [
     },
   },
   {
+    // The medium tier's two shed labels (t-39aca3f1ff06). Hand-authored: the
+    // tunnel link is written literally in App.tsx and UsagePill.tsx's markup is
+    // aciddog's own too, while mounting the real pill would start its polling
+    // interval and need the subman store faked — there is no component → class
+    // mapping to discover here, unlike the forge-emitted fixtures above.
+    //
+    // The pill carries `is-danger` because the near-cap tone is the half of
+    // this fix that is easy to lose: hiding .usage-pill-seg hides the only
+    // colour signal an account is nearly capped, so the tone moves onto the
+    // pill (and with the digits gone, onto the Gauge icon) inside the band.
+    // The snapshot therefore has to show BOTH flips at 1200 — the two labels
+    // going `display: none`, and the pill's `color` becoming var(--danger-fg)
+    // rather than staying the inherited .conn-status grey.
+    name: 'topbar medium-tier labels',
+    widths: [MEDIUM_ABOVE, MEDIUM],
+    mount: () => (
+      <header class="ftopbar app-topbar">
+        <a
+          class="conn-status tunnel-link"
+          href="https://example.trycloudflare.com"
+          title="Public URL"
+        >
+          <span class="tunnel-host">worried-turtle-drives-slowly.trycloudflare.com</span>
+        </a>
+        <button class="conn-status usage-pill is-danger" title="claude/work: 5h 94% used">
+          <span class="usage-pill-seg col-mono is-danger">claude 94%</span>
+        </button>
+      </header>
+    ),
+    witnesses: {
+      'tunnel host': 'span.tunnel-host',
+      'usage pill, near cap': 'button.usage-pill',
+      'usage segment': 'span.usage-pill-seg',
+    },
+  },
+  {
     name: 'agent chat',
     widths: [DESKTOP, MOBILE],
     mount: () => (
@@ -664,6 +711,32 @@ describe('the loaded cascade is what it was', () => {
       it(`witnesses ${fixture.name} at ${width}px`, () => {
         expect(witness(fixture, width)).toMatchSnapshot();
       });
+
+  /**
+   * Asserted outside the snapshot on purpose, the same reasoning as
+   * `still lets every targeted override win something`: a snapshot only fails
+   * until somebody runs `-u`, and reverting the medium tier has to stay a
+   * failure until the rule comes back. TARGET_OVERRIDES cannot carry these —
+   * it is forge-emitted classes only, and both of these are aciddog's own.
+   */
+  it('sheds the topbar informational labels at the medium tier edge', () => {
+    const fixture = FIXTURES.find((f) => f.name === 'topbar medium-tier labels')!;
+    const above = witness(fixture, MEDIUM_ABOVE);
+    const inside = witness(fixture, MEDIUM);
+
+    // At 1201 nothing declares `display` for either label, so the property is
+    // absent from the witness entirely — which is itself the flip's other half.
+    expect(above['tunnel host'].display?.value).toBeUndefined();
+    expect(above['usage segment'].display?.value).toBeUndefined();
+    expect(inside['tunnel host'].display.value).toBe('none');
+    expect(inside['usage segment'].display.value).toBe('none');
+
+    // §6.2 of the spec: the near-cap tone has to survive the collapse on the
+    // pill (hence the Gauge icon), and must not leak above the band, where the
+    // visible segments tint themselves and the pill must stay neutral.
+    expect(above['usage pill, near cap'].color.value).toBe('var(--fg-2)');
+    expect(inside['usage pill, near cap'].color.value).toBe('var(--danger-fg)');
+  });
 
   it('leaves no selector unparseable', () => {
     // Populated by the witness runs above; vitest runs a file's tests in

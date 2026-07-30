@@ -19,6 +19,14 @@ export default function UsagePill(props: { onOpen: () => void }) {
       }),
   );
 
+  // Below 1200px the segments are hidden so the topbar fits the viewport
+  // (t-39aca3f1ff06), so the tightest segment's tone rides on the pill itself
+  // and colours the Gauge icon — without it the collapse would drop the only
+  // near-cap signal, not just the digits. Same thresholds as the segments.
+  const tightest = createMemo(() =>
+    segments().reduce((worst, s) => Math.max(worst, s.window.used_pct), 0),
+  );
+
   const title = createMemo(() =>
     usageReports()
       .filter((r) => r.active)
@@ -34,7 +42,15 @@ export default function UsagePill(props: { onOpen: () => void }) {
 
   return (
     <Show when={usageAvailable() && segments().length > 0}>
-      <button class="conn-status usage-pill" title={title()} onClick={() => props.onOpen()}>
+      <button
+        class="conn-status usage-pill"
+        classList={{
+          'is-warning': tightest() >= 70 && tightest() < 90,
+          'is-danger': tightest() >= 90,
+        }}
+        title={title()}
+        onClick={() => props.onOpen()}
+      >
         <Gauge size={16} strokeWidth={1.5} />
         <For each={segments()}>
           {(s) => (

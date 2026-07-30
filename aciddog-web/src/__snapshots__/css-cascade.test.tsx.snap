@@ -2232,6 +2232,420 @@ exports[`the loaded cascade is what it was > witnesses topbar breadcrumb trail a
 }
 `;
 
+exports[`the loaded cascade is what it was > witnesses topbar medium-tier labels at 1200px 1`] = `
+{
+  "tunnel host": {
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "display": {
+      "by": ".tunnel-host @media (max-width: 1200px)",
+      "value": "none",
+    },
+  },
+  "usage pill, near cap": {
+    "align-items": {
+      "by": ".conn-status",
+      "value": "center",
+    },
+    "background-attachment": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "background-clip": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "background-color": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "background-image": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "background-origin": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "background-position-x": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "background-position-y": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "background-repeat": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "background-size": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-bottom-color": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-bottom-style": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-bottom-width": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-image-outset": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-image-repeat": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-image-slice": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-image-source": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-image-width": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-left-color": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-left-style": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-left-width": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-right-color": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-right-style": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-right-width": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-top-color": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-top-style": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-top-width": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".usage-pill.is-danger @media (max-width: 1200px)",
+      "value": "var(--danger-fg)",
+    },
+    "cursor": {
+      "by": ".usage-pill",
+      "value": "pointer",
+    },
+    "display": {
+      "by": ".conn-status",
+      "value": "inline-flex",
+    },
+    "font-family": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "font-size": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "font-stretch": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "font-style": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "font-variant": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "font-weight": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "gap": {
+      "by": ".conn-status",
+      "value": "6px",
+    },
+    "line-height": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "padding-bottom": {
+      "by": ".usage-pill",
+      "value": "0px",
+    },
+    "padding-left": {
+      "by": ".usage-pill",
+      "value": "0px",
+    },
+    "padding-right": {
+      "by": ".usage-pill",
+      "value": "0px",
+    },
+    "padding-top": {
+      "by": ".usage-pill",
+      "value": "0px",
+    },
+  },
+  "usage segment": {
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".usage-pill-seg.is-danger",
+      "value": "var(--danger-fg)",
+    },
+    "display": {
+      "by": ".usage-pill-seg @media (max-width: 1200px)",
+      "value": "none",
+    },
+    "font-size": {
+      "by": ".usage-pill-seg",
+      "value": "12px",
+    },
+    "white-space": {
+      "by": ".usage-pill-seg",
+      "value": "nowrap",
+    },
+  },
+}
+`;
+
+exports[`the loaded cascade is what it was > witnesses topbar medium-tier labels at 1201px 1`] = `
+{
+  "tunnel host": {
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+  },
+  "usage pill, near cap": {
+    "align-items": {
+      "by": ".conn-status",
+      "value": "center",
+    },
+    "background-attachment": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "background-clip": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "background-color": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "background-image": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "background-origin": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "background-position-x": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "background-position-y": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "background-repeat": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "background-size": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-bottom-color": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-bottom-style": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-bottom-width": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-image-outset": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-image-repeat": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-image-slice": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-image-source": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-image-width": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-left-color": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-left-style": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-left-width": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-right-color": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-right-style": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-right-width": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "border-top-color": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-top-style": {
+      "by": ".usage-pill",
+      "value": "none",
+    },
+    "border-top-width": {
+      "by": ".usage-pill",
+      "value": "initial",
+    },
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".conn-status",
+      "value": "var(--fg-2)",
+    },
+    "cursor": {
+      "by": ".usage-pill",
+      "value": "pointer",
+    },
+    "display": {
+      "by": ".conn-status",
+      "value": "inline-flex",
+    },
+    "font-family": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "font-size": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "font-stretch": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "font-style": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "font-variant": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "font-weight": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "gap": {
+      "by": ".conn-status",
+      "value": "6px",
+    },
+    "line-height": {
+      "by": ".usage-pill",
+      "value": "inherit",
+    },
+    "padding-bottom": {
+      "by": ".usage-pill",
+      "value": "0px",
+    },
+    "padding-left": {
+      "by": ".usage-pill",
+      "value": "0px",
+    },
+    "padding-right": {
+      "by": ".usage-pill",
+      "value": "0px",
+    },
+    "padding-top": {
+      "by": ".usage-pill",
+      "value": "0px",
+    },
+  },
+  "usage segment": {
+    "box-sizing": {
+      "by": "*",
+      "value": "border-box",
+    },
+    "color": {
+      "by": ".usage-pill-seg.is-danger",
+      "value": "var(--danger-fg)",
+    },
+    "font-size": {
+      "by": ".usage-pill-seg",
+      "value": "12px",
+    },
+    "white-space": {
+      "by": ".usage-pill-seg",
+      "value": "nowrap",
+    },
+  },
+}
+`;
+
 exports[`the loaded cascade is what it was > witnesses topbar notification bell at 500px 1`] = `
 {
   "bell button": {

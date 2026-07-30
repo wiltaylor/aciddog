@@ -859,6 +859,19 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   rules in the 1024 block and the phone-only rules in the 768 one; a second
   `(min-width: 769px)` copy of the drawer is the shape to avoid, because two
   definitions drift.
+  **A third, CSS-only tier sits above both — medium,
+  `@media (max-width: 1200px)`:** the topbar sheds `.tunnel-host` and
+  `.usage-pill-seg`, because with a tunnel link, the usage pill and two capped
+  crumb names the bar's content minimum is 1191px and the *document*
+  horizontally scrolled from 1025px to 1174px (t-39aca3f1ff06). It has **no JS
+  query** — nothing renders differently, two labels are hidden — so do not add
+  one, and do not fold the block into the 1024 or 768 ones. Both labels keep
+  their text in a `title`; because `.usage-pill-seg` carried the only near-cap
+  colour signal, `UsagePill.tsx` puts that tone on the pill (`is-warning` /
+  `is-danger` from the tightest segment) and the band's CSS paints the
+  surviving Gauge icon with it. Container clamps (`.ftopbar { min-width: 0 }`,
+  grid-track knobs) are measured dead ends here — only the bar's *content*
+  minimum moves the number.
 
 ## The forge revision pin (`.forge-rev`)
 
@@ -1166,15 +1179,20 @@ so no static scan of this repo can see `.remote-machine-row .fbadge` at all.
   **value flip across widths** (`.ftopbar-hamburger` `none` → `inline-flex`),
   not `TARGET_OVERRIDES` — that rule's base and reveal share one selector text.
   Widths are **per-fixture**, so a rule whose defect is one pixel wide can be
-  witnessed at its own edge instead: the breadcrumb-trail fixture takes the
-  pair `1025 / 1024` (t-e4951133548b), where the three tier widths all record
-  the same value either side of the bug and only the flip between the pair
-  distinguishes them.
+  witnessed at its own edge instead, without churning any existing snapshot:
+  the breadcrumb-trail fixture takes the pair `1025 / 1024` (t-e4951133548b),
+  where the three tier widths all record the same value either side of the bug
+  and only the flip between the pair distinguishes them. The medium-tier
+  fixture takes `1201 / 1200` for the same reason (t-39aca3f1ff06):
+  `.tunnel-host` and `.usage-pill-seg` flip to `display: none` and the usage
+  pill picks up the near-cap tone the hidden digits used to carry. Its flip is
+  asserted **outside the snapshot** as well (`sheds the topbar informational
+  labels at the medium tier edge`), so `-u` cannot rubber-stamp a revert.
 - `pnpm test -u` updates the snapshot. The guard against rubber-stamping a
   regression that way is `still lets every targeted override win something`,
   which asserts each selector in `TARGET_OVERRIDES` still wins **some**
   property somewhere. `-u` cannot silence it; only restoring the rule can.
-- **Coverage is the fixture list and nothing else** — 19 elements, 9 rules. Read
+- **Coverage is the fixture list and nothing else** — 22 elements, 9 rules. Read
   the file header before quoting a green run as "CSS regressions are caught":
   ~53 override-shaped rules in custom.css and ~36 in the forge sheets are
   witnessed by neither gate.

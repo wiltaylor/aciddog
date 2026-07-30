@@ -1496,9 +1496,13 @@ body.pane-dragging .pane-frame-head {
   z-index: 45;
 }
 
-/* ----- compact + phone layout -----------------------------------------------
-   TWO tiers, not one (t-c5a6a6a215f9):
+/* ----- medium + compact + phone layout ---------------------------------------
+   THREE tiers, not one (t-c5a6a6a215f9, t-39aca3f1ff06):
 
+   - medium, <=1200px: the topbar sheds its two purely informational labels —
+     the tunnel host text and the usage pill's digits — because the bar's own
+     content minimum otherwise exceeds the viewport (see the block below).
+     Layout is desktop in every other respect.
    - compact, <=1024px: the workspaces/agents sidebar is an off-canvas drawer
      opened by the hamburger. Everything else keeps its desktop behaviour —
      panes side by side, dividers draggable, topbar keeps its own buttons.
@@ -1520,6 +1524,36 @@ body.pane-dragging .pane-frame-head {
    widths (src/css-cascade.test.tsx). */
 .ftopbar-hamburger { display: none; }
 .app-backdrop { display: none; }
+
+/* Medium tier: with a tunnel link, the usage pill and two capped crumb names
+   the bar's content minimum is ~1191-1216px, so from 1025px up to that ceiling
+   the bar cannot fit the viewport (t-39aca3f1ff06). Two symptoms, both
+   measured: the app clips the spill at #root and the rightmost buttons leave
+   the screen (action group right edge 1200 at a 1025 viewport), and anywhere
+   the clip is absent the DOCUMENT h-scrolls instead — 190px at 1025, 41px at
+   1174, shrinking a pixel per pixel. Only lowering the bar's content minimum
+   moves it: every container clamp measured either does nothing or relocates
+   the overflow inside this sticky, non-scrollable row.
+
+   So shed the two labels that are purely informational — both keep their full
+   text in a title attribute, and hiding .tunnel-host is already the phone
+   behaviour, so this widens that rule rather than adding a second one. Takes
+   the minimum to 939px, i.e. ~86px of headroom at 1025, and the action group
+   back inside the viewport (1009 at 1025, 1184 at 1200).
+
+   The ceiling is INPUT-DEPENDENT, so re-measure rather than trusting 1200: a
+   third account segment in the pill raises it, and so does a tunnel host whose
+   longest unbreakable run is long — that last case overflows ABOVE this band
+   and is carded separately as t-0f9d8e7c9f2a.
+
+   Hiding the pill's digits also hides the only colour signal that an account
+   is near its cap; that tone moves onto the surviving Gauge icon, declared
+   next to the pill's own rules (search .usage-pill.is-danger) because it has
+   to come after .usage-pill:hover to beat it. */
+@media (max-width: 1200px) {
+  .tunnel-host { display: none; }
+  .usage-pill-seg { display: none; }
+}
 
 /* Secondary per-pane tab row (only rendered on mobile). */
 .pane-tabs {
@@ -1619,8 +1653,9 @@ body.pane-dragging .pane-frame-head {
 
   .ftopbar-crumbs { display: none; }
   .conn-label { display: none; }
-  /* Tunnel link collapses to the tappable globe icon. */
-  .tunnel-host { display: none; }
+  /* The tunnel link already collapsed to its tappable globe icon 432px ago —
+     .tunnel-host is hidden by the medium tier above, from 1200px down. One
+     declaration on purpose: two would drift. */
   /* One pane at a time on mobile — no split-ratio dragging. */
   .grid-divider { display: none; }
 
@@ -3149,6 +3184,22 @@ body.pane-dragging .pane-frame-head {
 }
 .usage-pill-seg.is-danger {
   color: var(--danger-fg);
+}
+/* Below 1200px the segments are hidden to keep the bar inside the viewport
+   (t-39aca3f1ff06, the medium tier around custom.css:1530), which would take
+   the near-cap colour with them — so the tightest segment's tone lands on the
+   pill itself, and with only the Gauge icon left visible that is what carries
+   it. Scoped to the band: above 1200 the segments are shown and tint
+   themselves, and tinting the pill there would recolour every segment.
+   Deliberately after .usage-pill:hover — equal specificity, so the later rule
+   wins and a hover cannot brighten the signal away. */
+@media (max-width: 1200px) {
+  .usage-pill.is-warning {
+    color: var(--warning-fg);
+  }
+  .usage-pill.is-danger {
+    color: var(--danger-fg);
+  }
 }
 
 /* External-open banner: same shape as .main-error, info-toned. Shown only
