@@ -384,9 +384,12 @@ jobs:
           workspaces: aciddog
       - run: cargo fmt -p aciddog-memory --check
       - run: cargo clippy -p aciddog-memory --all-targets -- -D warnings
-      # sqlite-vec pulls in libstdc++, and the test target is the only one of
-      # the three that links, so this step needs the C++ toolchain libs that
-      # fmt and clippy do not. ubuntu-latest ships them.
+      # `aciddog-memory` -> `fastembed` -> `ort` links a prebuilt ONNX Runtime,
+      # and `ort-sys` asks for `-lstdc++` to do it. The test target is the only
+      # one of the three that links, so this step needs the C++ toolchain libs
+      # that fmt and clippy do not. ubuntu-latest ships them. Not `sqlite-vec`,
+      # which is plain C (`static=sqlite_vec0`) — same flag and same cause as
+      # the `gcc-c++` in aciddog-web/Dockerfile, see t-17c69955ac1d.
       - run: cargo test -p aciddog-memory
 
   aciddog-updater:
