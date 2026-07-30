@@ -1081,6 +1081,42 @@ only on push to `main`. Discovery is therefore always post-merge, with `latest`
 already unpublishable (this is `t-6436e27f00fc`). When a test file grows an
 import that leaves `src/`, add the `COPY` in the same commit.
 
+## `dist/` is a compile-time dependency of the Rust bridge
+
+`bridge/src/main.rs` embeds the SPA with `#[derive(rust_embed::RustEmbed)]`
+`#[folder = "../dist"]`, and rust-embed resolves that folder **when the crate is
+compiled**, refusing a missing one. `dist/` is gitignored `pnpm build` output,
+so in a fresh checkout or a new `.tree/` worktree the bridge does not compile at
+all: `cargo test` dies before a single test runs, and the error an agent reads
+first is "the trait bound `Assets: Embed` is not satisfied", which names neither
+`dist` nor a frontend build and reads exactly like forge/rust-embed version
+skew. That misread cost two sessions on t-305eb9ef3cfb before t-5df8457c0a47
+closed it.
+
+- Every recipe that **compiles** the bridge depends on the private
+  `bridge-ensure-dist` (a `mkdir -p` and nothing else): `bridge-test`,
+  `bridge-lint`, `bridge` and `dev-all`. `bridge-fmt-check`/`bridge-fmt` do
+  not — rustfmt is syntactic and never compiles.
+- **An empty directory is enough**, and it is what CI already does
+  (`.github/workflows/ci.yml`, the `bridge` job's `mkdir -p ../dist`, same
+  reasoning — the local gate was simply missing the step). No Rust test asserts
+  on the embedded SPA: `Assets` is referenced only at its declaration and its
+  `frontend_embedded::<Assets>()` registration, so the stub cannot weaken the
+  suite.
+- **`bridge-build` deliberately does NOT get the stub.** A release build embeds
+  the folder for real, so stubbing it would trade a loud compile error for a
+  binary that serves a blank page. It guards on `dist/index.html` instead and
+  fails naming `just aciddog-web::build`. The shipped image is unaffected
+  either way — the Dockerfile builds the SPA in its own `web` stage and copies
+  that `dist/` in, so a local stub can never reach a release image.
+- Tested by `scripts/bridge-dist.test.sh` (`just aciddog-web bridge-dist-test`):
+  throwaway fixtures over the **real** justfile with stub `cargo`/`pnpm` on
+  PATH, so no build runs and a case can assert that cargo was never reached.
+
+The frontend half of the same "a fresh worktree cannot run the gate" family —
+`web-typecheck` and the other pnpm-backed recipes, which need `pnpm install` —
+is **not** fixed by this and is carded separately (t-04934dfc7a06).
+
 ## Extending the API surface
 
 Add a `Sessions` method (`bridge/src/sessions/mod.rs`) publishing

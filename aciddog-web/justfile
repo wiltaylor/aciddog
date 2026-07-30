@@ -16,17 +16,31 @@ install:
 dev:
 	pnpm dev
 
+# Create `dist/` if it is missing, so the bridge can be COMPILED in a tree that
+# has never run `pnpm build`. rust-embed resolves `bridge/../dist` at compile
+# time and refuses a missing folder, so a fresh checkout or worktree cannot
+# build the bridge's tests at all — and the error it raises ("the trait bound
+# `Assets: Embed` is not satisfied") names neither `dist` nor a frontend build,
+# so it reads as forge/rust-embed version skew. The Rust suite asserts nothing
+# about the embedded SPA (`Assets` appears only at main.rs:53 and :82), so the
+# bare directory is enough. Same step, same reason, as the `bridge` job in
+# .github/workflows/ci.yml. NOT a dependency of `bridge-build`, which embeds
+# the SPA for real — see the guard there.
+[private]
+bridge-ensure-dist:
+	@mkdir -p "{{ source_directory() }}/dist"
+
 # Run the Rust bridge only (http://127.0.0.1:8787), reading .env. Also builds
 # aciddog-run + aciddog-pkg into the same target dir — the bridge resolves
 # them as siblings of its own binary (agent panes, Settings → Packages).
 [group('dev')]
-bridge:
+bridge: bridge-ensure-dist
 	cargo build -p aciddog-run --bin aciddog-run -p aciddog-pkg --bin aciddog-pkg
 	cd bridge && cargo run
 
 # Run the bridge and frontend together (Ctrl-C stops both)
 [group('dev')]
-dev-all:
+dev-all: bridge-ensure-dist
 	#!/usr/bin/env bash
 	set -euo pipefail
 	cargo build -p aciddog-run --bin aciddog-run -p aciddog-pkg --bin aciddog-pkg
@@ -47,9 +61,14 @@ hash password:
 build:
 	pnpm build
 
-# Build the bridge in release mode
+# Build the bridge in release mode. Deliberately does NOT depend on
+# `bridge-ensure-dist`: a release bridge embeds the SPA for real, so an empty
+# `dist/` would trade the compile error for a binary that serves a blank page.
+# Fail with the fix in the message instead — which is the whole point of the
+# stub elsewhere (t-5df8457c0a47).
 [group('build')]
 bridge-build:
+	@test -f "{{ source_directory() }}/dist/index.html" || { echo 'error: aciddog-web/dist/index.html is missing — a release bridge embeds the SPA. Run `just aciddog-web::build` first.' >&2; exit 1; }
 	cd bridge && cargo build --release
 
 # Preview the production build
@@ -128,7 +147,7 @@ web-typecheck:
 
 # Run the bridge tests (cargo test)
 [group('check')]
-bridge-test:
+bridge-test: bridge-ensure-dist
 	cd bridge && cargo test
 
 # Test the self-update restart/rollback helper (stubbed supervisorctl + curl).
@@ -138,9 +157,14 @@ bridge-test:
 helper-test:
 	@"{{ source_directory() }}/docker/selfupdate-helper.test.sh"
 
+# Test the dist stub and the bridge-build guard (stub cargo/pnpm, no build)
+[group('check')]
+bridge-dist-test:
+	@"{{ source_directory() }}/scripts/bridge-dist.test.sh"
+
 # Lint the bridge (clippy, warnings are errors)
 [group('check')]
-bridge-lint:
+bridge-lint: bridge-ensure-dist
 	cd bridge && cargo clippy --all-targets -- -D warnings
 
 # Check bridge formatting (rustfmt)
@@ -155,7 +179,7 @@ bridge-fmt:
 
 # Run all tests
 [group('check')]
-test: web-css-check-test web-favicon-check-test web-test bridge-test helper-test
+test: web-css-check-test web-favicon-check-test web-test bridge-dist-test bridge-test helper-test
 
 # Lint everything
 [group('check')]
@@ -167,7 +191,7 @@ fmt: web-fmt bridge-fmt
 
 # Everything CI runs: types, lint, format, tests (both halves)
 [group('check')]
-check: forge-check web-typecheck web-lint web-css-check web-css-check-test web-favicon-check web-favicon-check-test web-fmt-check web-test bridge-fmt-check bridge-lint bridge-test helper-test
+check: forge-check web-typecheck web-lint web-css-check web-css-check-test web-favicon-check web-favicon-check-test web-fmt-check web-test bridge-fmt-check bridge-dist-test bridge-lint bridge-test helper-test
 
 # --- demo container ---------------------------------------------------------
 
