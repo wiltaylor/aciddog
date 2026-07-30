@@ -2,6 +2,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { SubmanUsageReport } from '../api/types';
 
+// Load-bearing, not a stray import: this pays the cold transform of the graph
+// (subman -> api/client -> @forge/client -> solid-js) here, at file scope,
+// where no testTimeout applies. Inside a test body a starved worker turns that
+// transform into a timeout, and vitest does NOT stop an abandoned test — its
+// body keeps running and its later fetch lands on the NEXT test's mock, which
+// then fails on a count it never made (t-ea12003ef322). freshSubman() below
+// still gets a genuinely fresh module; it just re-executes an already
+// transformed one.
+await import('./subman');
+
 // subman.ts is a module singleton — the signals, the fetchedAt cache stamp
 // and the polling interval all live at module scope — so every test imports
 // a fresh copy.

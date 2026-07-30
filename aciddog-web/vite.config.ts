@@ -16,6 +16,17 @@ export default defineConfig({
     css: true,
     include: ['src/**/*.test.{ts,tsx}'],
     setupFiles: ['src/test-setup.ts'],
+    // Well above vitest's 5s default, because a timeout here is not a local
+    // failure: vitest fails the slow test but never stops it, so the abandoned
+    // body keeps running and whatever it does to a global (a stubbed `fetch`,
+    // a fake timer) lands on the NEXT test's stubs — which then fails on a
+    // call it never made. A too-tight timeout on a loaded machine therefore
+    // turns one slow test into a false failure somewhere else entirely
+    // (t-ea12003ef322: a cold-cache dynamic import inside a test body blew 5s
+    // under load and broke the following test's fetch count). The cost is
+    // slower detection of a genuinely hung test; the suite runs in ~40s idle,
+    // so this ceiling is not what bounds the run.
+    testTimeout: 20_000,
   },
   build: { target: 'esnext' },
   optimizeDeps: { esbuildOptions: { target: 'esnext' } },

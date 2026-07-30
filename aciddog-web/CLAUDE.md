@@ -1136,6 +1136,47 @@ The frontend half of the same "a fresh worktree cannot run the gate" family —
 `web-typecheck` and the other pnpm-backed recipes, which need `pnpm install` —
 is **not** fixed by this and is carded separately (t-04934dfc7a06).
 
+## Abandoned tests corrupt the *next* test (`src/vitest-abandonment.test.ts`)
+
+When a test exceeds `testTimeout`, vitest fails it and moves on but does **not
+stop it** — the body is a promise and keeps running, so its later statements
+execute *while the next test runs* and anything it does to a global lands on
+that test's stubs. One slow test on a loaded machine therefore surfaces as a
+false failure **somewhere else**, with a stack frame pointing at innocent code.
+That is what made `src/state/subman.test.ts` report `expected "vi.fn()" to be
+called 2 times, but got 3 times` on CI-shaped hardware while passing every time
+on demand (`t-ea12003ef322`).
+
+Two things defend against it, and `src/vitest-abandonment.test.ts` asserts both
+over the files' source text, because each is a single line that reads like
+something removable and neither has any *local* symptom when deleted:
+
+- **Never pay a cold dynamic import inside a test body.** `subman.test.ts`
+  warms its graph with a top-level `await import('./subman')` at file scope,
+  where no `testTimeout` applies; `freshSubman()` then only re-*executes* an
+  already-transformed module, so `vi.resetModules()` still does its job. Cold,
+  that moved the first test from 39 ms to ~6 ms against 1 ms siblings — it was
+  the only test paying the `subman → api/client → @forge/client → solid-js`
+  transform.
+- **`testTimeout: 20_000` in `vite.config.ts`**, far above vitest's 5 s default,
+  as the guard for the other 38 files with the same exposure. A tight timeout is
+  not a cheap safety margin here; it is what converts one slow test into a
+  wrong-file failure.
+
+**A green single-file run is not evidence** — that file passes on demand both
+before and after. The regression witness is
+`pnpm vitest run src/state/subman.test.ts --testTimeout=20`, which stands
+`testTimeout` in for worker starvation (it is the *ratio* of import cost to
+budget that matters, which is what a starved worker moves). It failed before the
+fix and passes after; the lowest passing value went 40 → 10. The loaded
+whole-suite recipe on the ticket is the natural repro, but it is
+machine-calibrated and did not reproduce on a 32-core box at all — too light and
+nothing fails, heavy enough and the forks pool times out terminating workers
+before any per-test data appears. Diagnosing this class is in the
+`aciddog-knowledge` vault as `vitest-timeout-abandonment-leaks-into-next-test`,
+including that `console.log` inside a test is invisible under happy-dom (buffered
+virtual console — instrument with `appendFileSync` to an env-supplied path).
+
 ## Extending the API surface
 
 Add a `Sessions` method (`bridge/src/sessions/mod.rs`) publishing
