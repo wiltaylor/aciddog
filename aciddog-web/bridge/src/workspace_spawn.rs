@@ -21,7 +21,7 @@
 //!
 //! 1. [`WorkspaceEnv::child`] applies the workspace's own environment and
 //!    hands back a [`Child`]. Applying **first** is deliberate — whatever the
-//!    caller sets afterwards wins, which is the rule `testrunner::host_command`
+//!    caller sets afterwards wins, which is the rule `testrunner::host_child`
 //!    already documents for a test definition's own `env` pairs.
 //! 2. [`Child::finish`] seals it, and that is where the git-config guard goes
 //!    on. A caller cannot get the built command out any other way, so it
@@ -201,6 +201,14 @@ impl WorkspaceEnv {
     /// string, so that everything downstream agrees on one spelling.
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The workspace id. `ACIDDOG_TASK_WORKSPACE` is set from it here, but a
+    /// caller with a variable of its own naming the same workspace — the test
+    /// runner's `ACIDDOG_TEST_WORKSPACE` — should read it back off the
+    /// resolved value rather than carry a second copy alongside it.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
     }
 
     /// Start a child in `cwd`, with the workspace's environment already on it.

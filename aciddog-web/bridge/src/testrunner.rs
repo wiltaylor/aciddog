@@ -25,6 +25,7 @@ use crate::auth::AuthUser;
 use crate::config::Config;
 use crate::error::ApiError;
 use crate::routes::AppState;
+use crate::workspace_spawn::{Child, Purpose, WorkspaceEnv};
 use crate::workspace_store::TestDef;
 
 /// Live output ring kept per active run (tail wins).
@@ -434,25 +435,23 @@ impl TestRuns {
         run_id: &str,
         cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> RunOutcome {
-        let cwd = match host_cwd(state, workspace_id, def.repo.as_deref(), def.dir.as_deref()).await
-        {
+        // Everything the workspace contributes — the PATH prepend, the display
+        // (started here if it is not up), the repo credentials so the suite's
+        // own `git fetch/pull/push` authenticate — read off `AppState` once.
+        let workspace = match WorkspaceEnv::resolve(state, workspace_id).await {
+            Ok(workspace) => workspace,
+            Err(error) => return RunOutcome::error(error.message().to_string()),
+        };
+        let cwd = match host_cwd(state, &workspace, def.repo.as_deref(), def.dir.as_deref()).await {
             Ok(cwd) => cwd,
             Err(message) => return RunOutcome::error(message),
         };
-
-        // The workspace's repo credentials, so the suite's own `git fetch/
-        // pull/push` authenticate (the bridge's clone/fetch already do). Built
-        // from the cached repo blocks; a repo with no credential contributes
-        // nothing.
-        let command = host_command(
-            def,
-            &cwd,
-            workspace_id,
-            run_id,
-            crate::taskman::script_path(state),
-            state.sessions.display_number(workspace_id),
-            &state.sessions.workspace_git_env(workspace_id),
-        );
+        let command = match host_child(&workspace, def, &cwd, run_id) {
+            // Sealing applies the git-config guard, and is the only way to get
+            // a `Command` out — so the streamed execution below cannot skip it.
+            Ok(child) => child.finish(),
+            Err(message) => return RunOutcome::error(message),
+        };
 
         let end = run_host_process(
             command,
@@ -470,48 +469,43 @@ impl TestRuns {
     }
 }
 
-/// Assemble a host run's child command. Split out of `run_host` — and taking
-/// discrete params rather than `&AppState`, the `cron::run_script` seam — so
-/// the env layering is unit-testable. The bridge-owned pairs go on first so a
-/// definition's own `env` entry always wins.
-fn host_command(
+/// Assemble a host run's child on top of [`WorkspaceEnv::child`], which owns
+/// the whole workspace half of the environment. Returned still-unsealed (the
+/// shape `routes::agents::spawn_command` has) so the git-config guard stays
+/// where the module puts it — on the way out — and a test asserting over the
+/// built command necessarily goes through the same seal a spawn does. Taking
+/// the resolved `WorkspaceEnv` rather than an `&AppState` is what keeps the
+/// layering unit-testable now that the hand-rolled seam is gone.
+///
+/// Ordering is the whole point of the two-step build: the workspace pairs went
+/// on first, so the definition's own `env` block — applied last here — always
+/// wins, and the guard still runs after it, because a definition can name
+/// `GIT_CONFIG_*` too and a count that outruns its pairs costs the suite every
+/// git command it runs (t-51e53d5a3f64).
+fn host_child(
+    workspace: &WorkspaceEnv,
     def: &TestDef,
     cwd: &Path,
-    workspace_id: &str,
     run_id: &str,
-    path_env: String,
-    display: Option<u32>,
-    git_env: &[(String, String)],
-) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("/bin/sh");
-    command
+) -> Result<Child<tokio::process::Command>, String> {
+    let mut child = workspace.child(
+        tokio::process::Command::new("/bin/sh"),
+        cwd,
+        Purpose::new("test", Some(&def.name)),
+    )?;
+    child
+        .command()
         .arg("-c")
         .arg(&def.command)
-        .current_dir(cwd)
-        .env("ACIDDOG_TEST_WORKSPACE", workspace_id)
+        .env("ACIDDOG_TEST_WORKSPACE", workspace.id())
         .env("ACIDDOG_TEST_NAME", &def.name)
-        .env("ACIDDOG_TEST_RUN", run_id)
-        .env("PATH", path_env);
-    if let Some(n) = display {
-        command.env("DISPLAY", format!(":{n}"));
-    }
-    for (k, v) in git_env {
-        command.env(k, v);
-    }
+        .env("ACIDDOG_TEST_RUN", run_id);
     for pair in &def.env {
         if let Some((key, value)) = pair.split_once('=') {
-            command.env(key, value);
+            child.command().env(key, value);
         }
     }
-    // After the definition's own env, which can name GIT_CONFIG_* too: a count
-    // that outruns its pairs costs the suite every git command it runs
-    // (t-51e53d5a3f64).
-    crate::gitcred::guard_command_env(
-        &mut command,
-        &format!("test '{}' (workspace {workspace_id})", def.name),
-        git_env,
-    );
-    command
+    Ok(child)
 }
 
 /* ------------------------ execution machinery ---------------------------- */
@@ -624,19 +618,21 @@ pub(crate) async fn run_host_process(
 
 /// Resolve a host run's working directory: the repo's main checkout (or the
 /// workspace root), with `dir` joined and confined below it.
+///
+/// This confinement is **not** the one `workspace_spawn::confine` performs and
+/// does not become redundant when the child goes through the module: the
+/// module asks only whether a directory is under the workspace *root*, while a
+/// `test` block's `dir` is confined below its repo *checkout*, which is
+/// strictly tighter. Widening it to the module's check would let a definition
+/// reach a sibling repo. Both run — this one first, then the module's, on the
+/// way into the child.
 pub(crate) async fn host_cwd(
     state: &AppState,
-    workspace_id: &str,
+    workspace: &WorkspaceEnv,
     repo: Option<&str>,
     dir: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let root = state
-        .sessions
-        .workspace_root(workspace_id)
-        .ok_or_else(|| format!("workspace {workspace_id} has no directory"))?;
-    let root =
-        std::fs::canonicalize(&root).map_err(|e| format!("could not resolve workspace: {e}"))?;
-    let base = crate::gitrepo::resolve_spawn_dir(state, &root, repo, None, None)
+    let base = crate::gitrepo::resolve_spawn_dir(state, workspace.root(), repo, None, None)
         .await
         .map_err(|e| format!("could not resolve repo checkout: {e:?}"))?;
     let Some(dir) = dir else {
@@ -941,21 +937,36 @@ mod tests {
         assert_eq!(RunOutcome::exit(None).status, RunStatus::Failed);
     }
 
-    /// The workspace's repo credentials reach the run, but a definition's own
-    /// `env` pair still wins over an injected key of the same name.
-    #[test]
-    fn host_command_injects_git_env_below_the_definitions_own_pairs() {
-        let def = TestDef {
+    /// `workspace_spawn`'s AppState-free constructor is the seam these tests
+    /// run through: no bridge, no sessions store, just a tempdir standing in
+    /// for the workspace root (which is also the cwd, since `child` confines
+    /// the directory it is handed).
+    fn workspace_env(root: &Path, git_env: Vec<(String, String)>) -> WorkspaceEnv {
+        WorkspaceEnv::new("ws-1", root.to_path_buf(), None, git_env, "/usr/bin")
+    }
+
+    fn e2e_def(env: Vec<String>) -> TestDef {
+        TestDef {
             name: "e2e".into(),
             command: "just e2e".into(),
             repo: None,
             dir: None,
             timeout_secs: 60,
-            env: vec!["ACIDDOG_WS_GIT_USER_0=from-def".into()],
-        };
+            env,
+        }
+    }
+
+    /// The workspace's repo credentials reach the run, but a definition's own
+    /// `env` pair still wins over an injected key of the same name — which is
+    /// exactly why the module applies the workspace half first.
+    #[test]
+    fn host_child_injects_git_env_below_the_definitions_own_pairs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let def = e2e_def(vec!["ACIDDOG_WS_GIT_USER_0=from-def".into()]);
         // A *well-formed* set, because the injection is now guarded: a count
         // with no pairs behind it is exactly what the guard takes away.
-        let git_env = [
+        let git_env = vec![
             ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
             (
                 "GIT_CONFIG_KEY_0".to_string(),
@@ -967,15 +978,9 @@ mod tests {
                 "from-workspace".to_string(),
             ),
         ];
-        let command = host_command(
-            &def,
-            Path::new("/tmp"),
-            "ws-1",
-            "r-1",
-            "/usr/bin".to_string(),
-            None,
-            &git_env,
-        );
+        let command = host_child(&workspace_env(root, git_env), &def, root, "r-1")
+            .unwrap()
+            .finish();
         let env: HashMap<String, String> = command
             .as_std()
             .get_envs()
@@ -986,21 +991,27 @@ mod tests {
             env.get("ACIDDOG_WS_GIT_USER_0").map(String::as_str),
             Some("from-def")
         );
+        // The run's own three variables sit alongside them, and the workspace
+        // id reaches the suite as its own name for it.
+        assert_eq!(
+            env.get("ACIDDOG_TEST_WORKSPACE").map(String::as_str),
+            Some("ws-1")
+        );
+        assert_eq!(env.get("ACIDDOG_TEST_RUN").map(String::as_str), Some("r-1"));
 
         // A workspace with no credentialed repos yields an empty vec, which
         // must leave the child's env untouched — with one lawful exception:
         // if the *ambient* env is itself malformed, the guard repairs it here,
         // and that is the whole point of the guard. Assert the exception
         // rather than assuming this test's own environment is clean.
-        let plain = host_command(
-            &def,
-            Path::new("/tmp"),
-            "ws-1",
+        let plain = host_child(
+            &workspace_env(root, Vec::new()),
+            &e2e_def(Vec::new()),
+            root,
             "r-1",
-            "/usr/bin".to_string(),
-            None,
-            &[],
-        );
+        )
+        .unwrap()
+        .finish();
         let ambient_needs_repair =
             gitconfig::inspect(&gitconfig::protocol_vars(std::env::vars())).is_some();
         if ambient_needs_repair {
@@ -1022,24 +1033,13 @@ mod tests {
     /// one — from the workspace env or from the definition's own `env`, which
     /// is applied after it (t-51e53d5a3f64).
     #[test]
-    fn host_command_repairs_a_truncated_git_config_set() {
-        let def = TestDef {
-            name: "e2e".into(),
-            command: "just e2e".into(),
-            repo: None,
-            dir: None,
-            timeout_secs: 60,
-            env: vec!["GIT_CONFIG_COUNT=20".into()],
-        };
-        let command = host_command(
-            &def,
-            Path::new("/tmp"),
-            "ws-1",
-            "r-1",
-            "/usr/bin".to_string(),
-            None,
-            &[],
-        );
+    fn host_child_repairs_a_truncated_git_config_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let def = e2e_def(vec!["GIT_CONFIG_COUNT=20".into()]);
+        let command = host_child(&workspace_env(root, Vec::new()), &def, root, "r-1")
+            .unwrap()
+            .finish();
         let effective = crate::gitcred::effective_git_config(&command);
         assert_ne!(
             effective.get(gitconfig::COUNT).map(String::as_str),

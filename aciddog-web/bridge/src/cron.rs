@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::routes::AppState;
+use crate::workspace_spawn::{Child, Purpose, WorkspaceEnv};
 use crate::workspace_store::{self, CronDef};
 
 /* ------------------------------ expressions ------------------------------ */
@@ -289,7 +290,7 @@ async fn tick(state: &AppState, now: DateTime<Local>) {
             if !def.enabled || !claim_if_due(&state.crons, key, &def, &now, minute).await {
                 continue;
             }
-            spawn_job(state.clone(), workspace_id.clone(), root.clone(), def);
+            spawn_job(state.clone(), workspace_id.clone(), def);
         }
     }
     // Deleted/renamed jobs start fresh; in-flight runs keep their claim so
@@ -339,9 +340,9 @@ async fn claim_if_due(
     due
 }
 
-fn spawn_job(state: AppState, workspace_id: String, root: PathBuf, def: CronDef) {
+fn spawn_job(state: AppState, workspace_id: String, def: CronDef) {
     tokio::spawn(async move {
-        let result = execute(&state, &workspace_id, &root, &def).await;
+        let result = execute(&state, &workspace_id, &def).await;
         let status = CronRunStatus::from_result(&def.name, result);
         match status.status.as_str() {
             "ok" => {
@@ -365,29 +366,19 @@ fn spawn_job(state: AppState, workspace_id: String, root: PathBuf, def: CronDef)
 /* --------------------------------- actions -------------------------------- */
 
 /// Run one cron job's action; the outcome becomes its last-run status.
-async fn execute(
-    state: &AppState,
-    workspace_id: &str,
-    root: &Path,
-    def: &CronDef,
-) -> Result<String, String> {
+async fn execute(state: &AppState, workspace_id: &str, def: &CronDef) -> Result<String, String> {
     let sock = &state.cfg.taskd_sock;
     if let Some(script) = &def.script {
-        run_script(
-            sock,
-            crate::taskman::script_path(state),
-            state.sessions.display_number(workspace_id),
-            // The workspace's repo credentials, so the script's own `git
-            // fetch/pull/push` authenticate (the bridge's clone/fetch already
-            // do). Built here rather than inside run_script, which takes
-            // discrete params instead of AppState so its tests can call it.
-            &state.sessions.workspace_git_env(workspace_id),
-            workspace_id,
-            root,
-            &def.name,
-            script,
-        )
-        .await
+        // Resolved in the one branch that spawns a child: `resolve` also
+        // starts the workspace's desktop, which a mail or ticket action has no
+        // use for. It is the AppState-reading half of `workspace_spawn`'s
+        // seam, and `run_script` takes the resolved value — so this module's
+        // scheduling tests still build a workspace with `WorkspaceEnv::new`
+        // and never touch an `AppState`.
+        let workspace = WorkspaceEnv::resolve(state, workspace_id)
+            .await
+            .map_err(|e| e.message().to_string())?;
+        run_script(sock, &workspace, &def.name, script).await
     } else if let Some(mail) = &def.mail {
         crate::webhook::send_system_mail(sock, workspace_id, &mail.to, &mail.body)
             .await
@@ -426,47 +417,30 @@ async fn create_ticket(
 /// Run a workspace script definition standalone (the mailbox-script model,
 /// not the task-bound column-script one): `/bin/sh -c` in the workspace root,
 /// success = exit 0.
-#[allow(clippy::too_many_arguments)]
+///
+/// Takes the resolved [`WorkspaceEnv`] rather than an `&AppState` — that is
+/// `workspace_spawn`'s seam, and it is what keeps this callable from a test
+/// with nothing but a tempdir.
 async fn run_script(
     sock: &Path,
-    path_env: String,
-    display: Option<u32>,
-    git_env: &[(String, String)],
-    workspace_id: &str,
-    root: &Path,
+    workspace: &WorkspaceEnv,
     cron_name: &str,
     script_name: &str,
 ) -> Result<String, String> {
-    let stored = workspace_store::read(root).map_err(|e| format!("read workspace.wcl: {e:#}"))?;
+    let stored = workspace_store::read(workspace.root())
+        .map_err(|e| format!("read workspace.wcl: {e:#}"))?;
     let Some(script) = stored.scripts.into_iter().find(|s| s.name == script_name) else {
         return Err(format!(
             "script '{script_name}' is not defined in workspace.wcl"
         ));
     };
-    let child = script_command(
-        sock,
-        path_env,
-        display,
-        git_env,
-        workspace_id,
-        root,
-        cron_name,
-        &script,
-    )
-    .spawn()
-    .map_err(|e| format!("script '{script_name}' could not start: {e}"))?;
-    let output = tokio::time::timeout(
-        Duration::from_secs(script.timeout_secs),
-        child.wait_with_output(),
-    )
-    .await
-    .map_err(|_| {
-        format!(
-            "script '{script_name}' timed out after {}s",
-            script.timeout_secs
-        )
-    })?
-    .map_err(|e| format!("script '{script_name}' failed: {e}"))?;
+    // `RunError` renders as `could not start: …` / `timed out after Ns`, so
+    // the definition's name prefixes it and the sentence still reads.
+    let output = script_child(workspace, sock, cron_name, &script)
+        .map_err(|e| format!("script '{script_name}' could not start: {e}"))?
+        .output(Duration::from_secs(script.timeout_secs))
+        .await
+        .map_err(|e| format!("script '{script_name}' {e}"))?;
     if output.status.success() {
         return Ok(format!("script '{script_name}' completed (exit 0)"));
     }
@@ -483,53 +457,45 @@ async fn run_script(
     Err(format!("script '{script_name}' {detail}"))
 }
 
-/// The child `run_script` spawns. Split out as a builder (the shape
-/// `testrunner::host_command` already has) so a test can assert over the env
-/// pairs it sets *without* spawning: the child inherits the test process's own
-/// environment, and every test running inside an agent session inherits that
-/// session's workspace git credentials — so "an empty pair list leaves the
-/// child's git env alone" is unobservable from inside the child.
-#[allow(clippy::too_many_arguments)]
-fn script_command(
+/// The child `run_script` spawns, returned still-unsealed (the shape
+/// `routes::agents::spawn_command` already has) so the git-config guard stays
+/// where `workspace_spawn` puts it — on the way out — and a test asserting over
+/// the built command necessarily goes through the same seal a spawn does. That
+/// matters here because the interesting case is unobservable from *inside* a
+/// child: it inherits the test process's own environment, and every test
+/// running inside an agent session inherits that session's workspace git
+/// credentials, so "an empty pair list leaves the child's git env alone"
+/// cannot be asserted by reading a marker file (t-305eb9ef3cfb).
+///
+/// The workspace's own environment — PATH, DISPLAY, the repo credentials, the
+/// workspace registration, the confined cwd — is all `WorkspaceEnv::child`'s;
+/// only the two variables cron alone knows about are added here.
+fn script_child(
+    workspace: &WorkspaceEnv,
     sock: &Path,
-    path_env: String,
-    display: Option<u32>,
-    git_env: &[(String, String)],
-    workspace_id: &str,
-    root: &Path,
     cron_name: &str,
     script: &workspace_store::ScriptDef,
-) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("/bin/sh");
-    command
+) -> Result<Child<tokio::process::Command>, String> {
+    // The **workspace root**, not a repo checkout: a cron script runs
+    // standalone (the mailbox-script model). The checkouts are below it and
+    // env is inherited, so `cd <repo> && git push` is still covered.
+    let mut child = workspace.child(
+        tokio::process::Command::new("/bin/sh"),
+        workspace.root(),
+        Purpose::new("cron job", Some(cron_name)),
+    )?;
+    child
+        .command()
         .arg("-c")
         .arg(&script.command)
-        .current_dir(root)
-        .env("ACIDDOG_TASK_WORKSPACE", workspace_id)
         .env("ACIDDOG_TASK_SOCKET", sock)
         .env("ACIDDOG_CRON_NAME", cron_name)
-        .env("PATH", path_env)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        // `Child::output` pipes stdout/stderr and nulls stdin itself. This is
+        // the one stdio setting it does not make, and it is what makes the
+        // timeout — which works by dropping that future — actually kill the
+        // script rather than orphan it.
         .kill_on_drop(true);
-    if let Some(n) = display {
-        command.env("DISPLAY", format!(":{n}"));
-    }
-    // cwd is the workspace root, but the checkouts are below it and env is
-    // inherited, so a script that does `cd <repo> && git push` is covered.
-    for (k, v) in git_env {
-        command.env(k, v);
-    }
-    // Inheritance is also how a malformed GIT_CONFIG_* set reaches a child that
-    // never built one, and such a set costs it every git command
-    // (t-51e53d5a3f64). Guarded last, over the effective env.
-    crate::gitcred::guard_command_env(
-        &mut command,
-        &format!("cron job '{cron_name}' (workspace {workspace_id})"),
-        git_env,
-    );
-    command
+    Ok(child)
 }
 
 /* -------------------------------- handlers -------------------------------- */
@@ -703,7 +669,7 @@ pub async fn run_handler(
         }
         job.running = true;
     }
-    let result = execute(&state, &req.workspace_id, &root, &def).await;
+    let result = execute(&state, &req.workspace_id, &def).await;
     {
         let mut jobs = state.crons.jobs.lock().await;
         if let Some(job) = jobs.get_mut(&key) {
@@ -726,6 +692,20 @@ mod tests {
 
     fn expr(s: &str) -> CronExpr {
         CronExpr::parse(s).unwrap()
+    }
+
+    /// `workspace_spawn`'s AppState-free constructor is the seam every script
+    /// test below runs through — no bridge, no sessions store, nothing on disk
+    /// but the tempdir workspace. PATH is the process's own so `/bin/sh` and
+    /// `git` are findable; no display, as outside the container.
+    fn workspace_env(root: &Path, git_env: Vec<(String, String)>) -> WorkspaceEnv {
+        WorkspaceEnv::new(
+            "demo",
+            root.to_path_buf(),
+            None,
+            git_env,
+            std::env::var("PATH").unwrap_or_default(),
+        )
     }
 
     #[test]
@@ -987,67 +967,31 @@ mod tests {
             .unwrap();
         }
         let sock = temp.path().join("taskd.sock");
-        let path_env = std::env::var("PATH").unwrap_or_default();
+        let workspace = workspace_env(&ws.root, Vec::new());
 
-        let summary = run_script(
-            &sock,
-            path_env.clone(),
-            None,
-            &[],
-            "demo",
-            &ws.root,
-            "job",
-            "touch-marker",
-        )
-        .await
-        .unwrap();
+        let summary = run_script(&sock, &workspace, "job", "touch-marker")
+            .await
+            .unwrap();
         assert_eq!(summary, "script 'touch-marker' completed (exit 0)");
         let marker = std::fs::read_to_string(ws.root.join("marker")).unwrap();
         assert_eq!(marker.trim(), "job:demo");
 
-        let error = run_script(
-            &sock,
-            path_env.clone(),
-            None,
-            &[],
-            "demo",
-            &ws.root,
-            "job",
-            "fail-loudly",
-        )
-        .await
-        .unwrap_err();
+        let error = run_script(&sock, &workspace, "job", "fail-loudly")
+            .await
+            .unwrap_err();
         assert!(
             error.contains("exit 3") && error.contains("boom"),
             "{error}"
         );
 
-        let error = run_script(
-            &sock,
-            path_env.clone(),
-            None,
-            &[],
-            "demo",
-            &ws.root,
-            "job",
-            "sleep-forever",
-        )
-        .await
-        .unwrap_err();
+        let error = run_script(&sock, &workspace, "job", "sleep-forever")
+            .await
+            .unwrap_err();
         assert!(error.contains("timed out after 1s"), "{error}");
 
-        let error = run_script(
-            &sock,
-            path_env,
-            None,
-            &[],
-            "demo",
-            &ws.root,
-            "job",
-            "missing",
-        )
-        .await
-        .unwrap_err();
+        let error = run_script(&sock, &workspace, "job", "missing")
+            .await
+            .unwrap_err();
         assert!(error.contains("not defined"), "{error}");
     }
 
@@ -1075,11 +1019,10 @@ mod tests {
         };
         workspace_store::upsert_script(&ws.root, script.clone(), None).unwrap();
         let sock = temp.path().join("taskd.sock");
-        let path_env = std::env::var("PATH").unwrap_or_default();
         // A *well-formed* set, because the injection is now guarded: a count
         // with no pairs behind it is exactly what the guard takes away
         // (t-51e53d5a3f64).
-        let git_env = [
+        let git_env = vec![
             ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
             (
                 "GIT_CONFIG_KEY_0".to_string(),
@@ -1088,32 +1031,19 @@ mod tests {
             ("GIT_CONFIG_VALUE_0".to_string(), String::new()),
             ("ACIDDOG_WS_GIT_USER_0".to_string(), "x-token".to_string()),
         ];
+        let workspace = workspace_env(&ws.root, git_env);
 
-        run_script(
-            &sock,
-            path_env.clone(),
-            None,
-            &git_env,
-            "demo",
-            &ws.root,
-            "job",
-            "dump-git-env",
-        )
-        .await
-        .unwrap();
+        run_script(&sock, &workspace, "job", "dump-git-env")
+            .await
+            .unwrap();
         let marker = std::fs::read_to_string(ws.root.join("git-marker")).unwrap();
         assert_eq!(marker.trim(), "1:x-token");
 
-        let env = command_env(&script_command(
-            &sock,
-            path_env.clone(),
-            None,
-            &git_env,
-            "demo",
-            &ws.root,
-            "job",
-            &script,
-        ));
+        let env = command_env(
+            &script_child(&workspace, &sock, "job", &script)
+                .unwrap()
+                .finish(),
+        );
         assert_eq!(
             env.get("GIT_CONFIG_COUNT").and_then(Option::as_deref),
             Some("1")
@@ -1133,7 +1063,9 @@ mod tests {
         // if the *ambient* env is itself malformed, the guard repairs it here,
         // and that is the whole point of the guard. Assert the exception
         // rather than assuming this test's own environment is clean.
-        let command = script_command(&sock, path_env, None, &[], "demo", &ws.root, "job", &script);
+        let command = script_child(&workspace_env(&ws.root, Vec::new()), &sock, "job", &script)
+            .unwrap()
+            .finish();
         let ambient_needs_repair =
             gitconfig::inspect(&gitconfig::protocol_vars(std::env::vars())).is_some();
         let plain = command_env(&command);
@@ -1167,17 +1099,12 @@ mod tests {
         };
         workspace_store::upsert_script(&ws.root, script.clone(), None).unwrap();
         let sock = temp.path().join("taskd.sock");
-        let path_env = std::env::var("PATH").unwrap_or_default();
         // Over-count with no pairs of its own: fatal to git as it stands.
-        let git_env = [("GIT_CONFIG_COUNT".to_string(), "20".to_string())];
+        let git_env = vec![("GIT_CONFIG_COUNT".to_string(), "20".to_string())];
 
         run_script(
             &sock,
-            path_env,
-            None,
-            &git_env,
-            "demo",
-            &ws.root,
+            &workspace_env(&ws.root, git_env),
             "job",
             "dump-git-env",
         )
