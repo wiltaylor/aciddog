@@ -272,16 +272,20 @@ function Shell() {
           <SquareTerminal size={18} strokeWidth={1.5} />
           <span>aciddog</span>
         </div>
-        <div class="ftopbar-crumbs">
+        <div class="ftopbar-crumbs app-crumbs">
           <span>aciddog</span>
           {/* The dashboard is app-global: no workspace/tab crumbs there. */}
           <Show when={appView() === 'workspace' && activeWorkspace()}>
             <span class="sep">/</span>
-            <span>{activeWorkspace()!.name}</span>
+            <span class="crumb-name" title={activeWorkspace()!.name}>
+              {activeWorkspace()!.name}
+            </span>
           </Show>
           <Show when={crumbTail()}>
             <span class="sep">/</span>
-            <span>{crumbTail()}</span>
+            <span class="crumb-name" title={crumbTail()}>
+              {crumbTail()}
+            </span>
           </Show>
         </div>
         <div

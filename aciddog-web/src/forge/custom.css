@@ -611,6 +611,16 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Cap the crumb names the way .tab-label caps the tab name: .ftopbar-crumbs is
+   an uncapped flex row, and a hyphenated 63-char tab name wraps it onto 2-11
+   lines and out of the 48px bar. Same 180px, because the crumb tail and the
+   tab label render the same string at the same 13px. */
+.crumb-name {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .tab-x {
   display: inline-flex;
   align-items: center;
@@ -1469,6 +1479,13 @@ body.pane-dragging .pane-frame-head {
 /* Hidden on desktop; revealed inside the media query. */
 .ftopbar-hamburger { display: none; }
 .app-backdrop { display: none; }
+
+/* Forge hides .ftopbar-crumbs at 768px; aciddog's trail carries two
+   user-controlled names, so its capped min-content keeps the topbar 997px wide
+   and scrolls the app horizontally below that. Drop it 256px earlier. */
+@media (max-width: 1023px) {
+  .app-crumbs { display: none; }
+}
 
 /* Secondary per-pane tab row (only rendered on mobile). */
 .pane-tabs {
