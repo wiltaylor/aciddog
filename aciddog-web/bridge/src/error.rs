@@ -96,13 +96,12 @@ impl From<PkgError> for ApiError {
             // 500, not 502: a failed subprocess is this server's failure to
             // report — 502 reads as a proxy/tunnel outage and sends people
             // debugging the wrong layer.
+            // Rendering shared with the job view — see `pkg::cli_failed_text`
+            // for why it names no binary.
             PkgError::CliFailed { status, stderr } => Self {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "pkg_cli_failed".into(),
-                message: match status {
-                    Some(s) => format!("aciddog-pkg exited with status {s}: {stderr}"),
-                    None => format!("aciddog-pkg was killed: {stderr}"),
-                },
+                message: crate::pkg::cli_failed_text(status, &stderr),
             },
             PkgError::Timeout(m) => Self {
                 status: StatusCode::GATEWAY_TIMEOUT,
@@ -194,5 +193,66 @@ impl IntoResponse for ApiError {
             Json(json!({ "ok": false, "error": format!("{}: {}", self.code, self.message) })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `PkgError` is the error type for aciddog-pkg, aciddog-subman,
+    /// playwright, npm *and* the package-draft `git` — and for ~40 plain
+    /// filesystem failures besides, which reach `CliFailed` with no status.
+    /// So the rendering must not claim a binary it cannot know: a refused
+    /// `git push` reported as "aciddog-pkg exited with status 128" sends the
+    /// reader to the wrong tool, and a failed `read package.wcl` reported as
+    /// "aciddog-pkg was killed" describes an event that never happened.
+    #[test]
+    fn a_cli_failure_does_not_claim_a_binary_it_cannot_know() {
+        let exited: ApiError = PkgError::CliFailed {
+            status: Some(128),
+            stderr: "Permission denied (publickey)".into(),
+        }
+        .into();
+        assert!(
+            !exited.message.contains("aciddog-pkg"),
+            "named a binary it cannot know: {}",
+            exited.message
+        );
+        assert!(exited.message.contains("128"));
+        assert!(exited.message.contains("Permission denied (publickey)"));
+
+        let fs_shaped: ApiError = PkgError::CliFailed {
+            status: None,
+            stderr: "read /w/package.wcl: No such file or directory".into(),
+        }
+        .into();
+        assert!(
+            !fs_shaped.message.contains("aciddog-pkg"),
+            "named a binary it cannot know: {}",
+            fs_shaped.message
+        );
+        assert!(
+            !fs_shaped.message.contains("killed"),
+            "a filesystem failure is not a killed process: {}",
+            fs_shaped.message
+        );
+        assert!(fs_shaped
+            .message
+            .contains("read /w/package.wcl: No such file or directory"));
+    }
+
+    /// The job view renders the same variant. It agrees by construction —
+    /// both go through `pkg::cli_failed_text` — so this pins that the HTTP
+    /// mapping still routes through it rather than growing a second copy.
+    #[test]
+    fn the_job_rendering_agrees_with_the_http_one() {
+        let e = PkgError::CliFailed {
+            status: None,
+            stderr: "write /w/x: No space left on device".into(),
+        };
+        let job = crate::pkg::pkg_error_text(&e);
+        let http: ApiError = e.into();
+        assert_eq!(job, http.message);
     }
 }

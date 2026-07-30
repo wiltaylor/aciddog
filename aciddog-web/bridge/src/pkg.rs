@@ -583,19 +583,29 @@ pub struct PkgJob {
 static PKG_JOBS: std::sync::Mutex<Vec<PkgJob>> = std::sync::Mutex::new(Vec::new());
 const FINISHED_JOBS_KEPT: usize = 16;
 
+/// The one rendering of a failed [`PkgError::CliFailed`], shared by the job
+/// view and the HTTP mapping in `error.rs` so the two cannot drift.
+///
+/// Deliberately names no binary. `PkgError` carries failures from
+/// aciddog-pkg, aciddog-subman, playwright, npm and the package-draft `git`,
+/// plus ~40 plain filesystem failures that reach this variant with no status
+/// at all — so neither arm can know which binary ran, or whether one ran.
+/// Naming one sends the reader to the wrong tool, and "killed" describes an
+/// event that never happened for the filesystem cases. The child's identity
+/// is not carried by this type and cannot be recovered here.
+pub(crate) fn cli_failed_text(status: Option<i32>, stderr: &str) -> String {
+    match status {
+        Some(s) => format!("command exited with status {s}: {stderr}"),
+        None => format!("command failed: {stderr}"),
+    }
+}
+
 /// The job-facing rendering of a PkgError (mirrors the ApiError mapping).
 pub(crate) fn pkg_error_text(e: &PkgError) -> String {
     match e {
         PkgError::InvalidInput(m) | PkgError::Timeout(m) => m.clone(),
         PkgError::NotInstalled(b) => format!("'{b}' is not installed"),
-        PkgError::CliFailed {
-            status: Some(s),
-            stderr,
-        } => format!("command exited with status {s}: {stderr}"),
-        PkgError::CliFailed {
-            status: None,
-            stderr,
-        } => format!("command was killed: {stderr}"),
+        PkgError::CliFailed { status, stderr } => cli_failed_text(*status, stderr),
         PkgError::Fs(_) => "filesystem error".into(),
     }
 }
