@@ -4,7 +4,7 @@
  *
  *   1. COVERAGE IS THE FIXTURE LIST AND NOTHING ELSE. This is the headline
  *      limitation, and it is the one to read before quoting this suite. It
- *      witnesses the 17 elements in FIXTURES below. custom.css holds ~53
+ *      witnesses the 19 elements in FIXTURES below. custom.css holds ~53
  *      override-shaped rules and the forge sheets another ~36; all but the 9
  *      named in TARGET_OVERRIDES are uncovered. A green run means "the
  *      witnessed elements still cascade as recorded" — it does NOT mean "CSS
@@ -382,6 +382,13 @@ const DESKTOP = 1400;
 const COMPACT = 900;
 /** Below the repo's 768px breakpoint (`useIsMobile`, src/state/mobile.ts). */
 const MOBILE = 500;
+/**
+ * The compact tier's own edge — forge's `console.css:811`, mirrored by
+ * `COMPACT_QUERY`. Used as the PAIR `COMPACT_MAX + 1` / `COMPACT_MAX`, because
+ * a boundary is only witnessed by the value flipping across it; either width
+ * alone records a value with nothing to compare it to.
+ */
+const COMPACT_MAX = 1024;
 
 const FIXTURES: Fixture[] = [
   {
@@ -447,13 +454,14 @@ const FIXTURES: Fixture[] = [
   },
   {
     // The breadcrumb trail, witnessed ACROSS its breakpoint rather than at the
-    // two standard widths: the assertion is the value FLIP between 1025 and
+    // three per-tier widths: the assertion is the value FLIP between 1025 and
     // 1024, where forge's `.ftopbar-crumbs { display: flex }` stops winning and
     // aciddog's compact-tier `.app-crumbs { display: none }` takes over. 1024 is
     // the compact boundary forge sets for the sidebar (console.css:811) and the
     // width where this rule used to disagree with it by one pixel
-    // (t-e4951133548b) — nothing else in the suite observes it, so a witness at
-    // 1400/500 would have been green either way.
+    // (t-e4951133548b). DESKTOP/COMPACT/MOBILE cannot see that: 1400 is above
+    // both candidate rules and 900 and 500 are below both, so all three record
+    // the same value whether the rule says 1023 or 1024. Only the pair does.
     //
     // `by` is meaningful here because the two rules name DIFFERENT classes
     // (forge's `.ftopbar-crumbs`, aciddog's `.app-crumbs`), unlike the
@@ -461,7 +469,7 @@ const FIXTURES: Fixture[] = [
     // selector text and `by` cannot tell them apart. Mounted inside the real
     // header because `.ftopbar-crumbs` is a child rule.
     name: 'topbar breadcrumb trail',
-    widths: [1025, 1024],
+    widths: [COMPACT_MAX + 1, COMPACT_MAX],
     mount: () => (
       <header class="ftopbar app-topbar">
         <div class="ftopbar-crumbs app-crumbs">

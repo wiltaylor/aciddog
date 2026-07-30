@@ -1521,19 +1521,6 @@ body.pane-dragging .pane-frame-head {
 .ftopbar-hamburger { display: none; }
 .app-backdrop { display: none; }
 
-/* Forge hides .ftopbar-crumbs at 768px; aciddog's trail carries two
-   user-controlled names, so its capped min-content keeps the topbar 997px wide
-   and scrolls the app horizontally below that. Hiding it therefore belongs to
-   the COMPACT tier, whose boundary forge sets at 1024 (console.css:811 — the
-   rule that takes .fsidebar out of the .app-shell grid and makes it an
-   off-canvas drawer), not to the 768px phone tier. The number is that
-   boundary, not arithmetic off forge's 768: at 1023 the trail was still
-   rendered at exactly 1024, the one width where the sidebar had already left
-   the grid and the topbar still overflowed (t-e4951133548b). */
-@media (max-width: 1024px) {
-  .app-crumbs { display: none; }
-}
-
 /* Secondary per-pane tab row (only rendered on mobile). */
 .pane-tabs {
   display: flex;
@@ -1610,6 +1597,17 @@ body.pane-dragging .pane-frame-head {
     align-items: center;
     justify-content: center;
   }
+
+  /* Forge hides its own .ftopbar-crumbs at 768px, but aciddog's trail carries
+     two user-controlled names, so its capped min-content keeps the topbar
+     997px wide and scrolls the whole app horizontally below that — a whole
+     tier earlier than forge needs to care. Hence this block and not the 768
+     one, and hence the pixel: while the rule said 1023 it disagreed with its
+     own tier at exactly 1024, where the sidebar had already left the grid and
+     the trail was still rendered over an overflowing topbar (t-e4951133548b).
+     The 768 block below still hides .ftopbar-crumbs; that is forge's class,
+     redundant under this rule and left where it was. */
+  .app-crumbs { display: none; }
 }
 
 /* Phone tier: everything the compact tier deliberately leaves at desktop. */

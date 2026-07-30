@@ -1165,11 +1165,16 @@ so no static scan of this repo can see `.remote-machine-row .fbadge` at all.
   app-shell drawer fixture is the one that reads it, and its assertion is the
   **value flip across widths** (`.ftopbar-hamburger` `none` → `inline-flex`),
   not `TARGET_OVERRIDES` — that rule's base and reveal share one selector text.
+  Widths are **per-fixture**, so a rule whose defect is one pixel wide can be
+  witnessed at its own edge instead: the breadcrumb-trail fixture takes the
+  pair `1025 / 1024` (t-e4951133548b), where the three tier widths all record
+  the same value either side of the bug and only the flip between the pair
+  distinguishes them.
 - `pnpm test -u` updates the snapshot. The guard against rubber-stamping a
   regression that way is `still lets every targeted override win something`,
   which asserts each selector in `TARGET_OVERRIDES` still wins **some**
   property somewhere. `-u` cannot silence it; only restoring the rule can.
-- **Coverage is the fixture list and nothing else** — 17 elements, 9 rules. Read
+- **Coverage is the fixture list and nothing else** — 19 elements, 9 rules. Read
   the file header before quoting a green run as "CSS regressions are caught":
   ~53 override-shaped rules in custom.css and ~36 in the forge sheets are
   witnessed by neither gate.
