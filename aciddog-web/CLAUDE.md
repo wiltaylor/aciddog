@@ -840,8 +840,9 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
 - Icons: `lucide-solid` (16px, 1.5px stroke, `currentColor`).
 - Solid rules: never destructure props; `class`/`classList`; `<Show>`/`<For>`;
   inputs fire `onInput`. Dark by default; honor `prefers-color-scheme`.
-- **Responsive — two tiers, not one** (`src/state/mobile.ts`, whose header is
-  the long version). **Compact, `useIsCompact()` / `@media (max-width: 1024px)`:
+- **Responsive — three tiers, not one**, two of them with a JS query
+  (`src/state/mobile.ts`, whose header is the long version) and the widest
+  CSS-only. **Compact, `useIsCompact()` / `@media (max-width: 1024px)`:
   a hamburger drawer replaces the `.fsidebar`, over an `.app-backdrop` that is
   what dismisses it on a tap outside.** That width is not aciddog's choice —
   forge's `console.css:811` takes `.fsidebar` out of the `.app-shell` grid
@@ -859,7 +860,7 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   rules in the 1024 block and the phone-only rules in the 768 one; a second
   `(min-width: 769px)` copy of the drawer is the shape to avoid, because two
   definitions drift.
-  **A third, CSS-only tier sits above both — medium,
+  **The third tier sits above both and is CSS-only — medium,
   `@media (max-width: 1200px)`:** the topbar sheds `.tunnel-host` and
   `.usage-pill-seg`, because with a tunnel link, the usage pill and two capped
   crumb names the bar's content minimum is 1191px and the *document*

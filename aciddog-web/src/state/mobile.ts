@@ -13,6 +13,12 @@
 //     which is the product's whole point.
 //
 // So a 900px viewport is compact but NOT mobile.
+//
+// There is a THIRD tier, medium (<=1200px), and it deliberately has no query
+// here: it only hides two topbar labels in CSS (.tunnel-host and
+// .usage-pill-seg, t-39aca3f1ff06) so the bar's content minimum fits the
+// viewport. Nothing renders differently, so a signal for it would be a third
+// source of truth for a width only custom.css needs to know.
 import { createSignal, onCleanup } from 'solid-js';
 
 export const MOBILE_QUERY = '(max-width: 768px)';
