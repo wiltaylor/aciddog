@@ -450,18 +450,22 @@ pub fn read(root: &Path) -> Result<StoredWorkspace> {
     if id != dir || !valid_slug(&id) {
         bail!("workspace.id must match its directory slug")
     }
+    // Migrated kinds (#30) take one line each through the block-kind seam;
+    // `read` itself stays hand-written until the last kind crosses, because
+    // it builds all eight lists in one expression and there is no dispatch
+    // point until then (#16).
     Ok(StoredWorkspace {
         id,
         name,
         root: root.to_path_buf(),
-        agents: read_agents(&doc, &config),
+        agents: blockkind::read_blocks(&doc, &config),
         scripts: read_scripts(&doc, &config),
-        tests: read_tests(&doc, &config),
+        tests: blockkind::read_blocks(&doc, &config),
         vaults: read_vaults(&doc, &config),
         repos: read_repos(&doc, &config),
         packages: read_packages(&doc, &config),
         webhooks: read_webhooks(&doc, &config),
-        crons: read_crons(&doc, &config),
+        crons: blockkind::read_blocks(&doc, &config),
     })
 }
 
@@ -543,6 +547,12 @@ fn read_scripts(doc: &Document, config: &Path) -> Vec<ScriptDef> {
 
 /// Parse the top-level `test "<name>" { … }` blocks. Same leniency contract
 /// as `read_scripts`: an invalid block warns and is skipped.
+///
+/// **Superseded by `impl BlockKind for TestDef` (#30) and kept only as its
+/// equivalence witness** — `read` no longer calls this, the tests do, and
+/// they assert the two readers agree on the rejections as well as the
+/// accepted values. #36 deletes it with the other seven.
+#[allow(dead_code)]
 fn read_tests(doc: &Document, config: &Path) -> Vec<TestDef> {
     let mut tests: Vec<TestDef> = Vec::new();
     for block in doc.blocks().filter(|b| b.kind() == "test") {
@@ -617,6 +627,9 @@ fn read_tests(doc: &Document, config: &Path) -> Vec<TestDef> {
 /// Parse the top-level `agent "<name>" { … }` blocks. An invalid block warns
 /// and is skipped — it must never make the whole workspace unreadable (that
 /// would hide it from `discover`).
+///
+/// Superseded by `impl BlockKind for AgentDef` (#30); see [`read_tests`].
+#[allow(dead_code)]
 fn read_agents(doc: &Document, config: &Path) -> Vec<AgentDef> {
     let mut agents: Vec<AgentDef> = Vec::new();
     for block in doc.blocks().filter(|b| b.kind() == "agent") {
@@ -1002,6 +1015,9 @@ fn read_webhooks(doc: &Document, config: &Path) -> Vec<WebhookDef> {
 /// Parse the top-level `cron "<name>" { … }` blocks. Same leniency contract
 /// as `read_webhooks`: an invalid block warns and is skipped. Trigger
 /// expressions are validated here so the scheduler never re-warns per tick.
+///
+/// Superseded by `impl BlockKind for CronDef` (#30); see [`read_tests`].
+#[allow(dead_code)]
 fn read_crons(doc: &Document, config: &Path) -> Vec<CronDef> {
     let mut crons: Vec<CronDef> = Vec::new();
     for block in doc.blocks().filter(|b| b.kind() == "cron") {
@@ -1199,7 +1215,64 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
     for vault in &ws.vaults {
         content.push_str(&format!("\nvault \"{}\" {{}}\n", vault.name));
     }
-    for agent in &ws.agents {
+    blockkind::write_blocks(&ws.agents, &mut content);
+    for script in &ws.scripts {
+        content.push_str(&format!(
+            "\nscript \"{}\" {{\n  command = {}\n",
+            script.name,
+            quote(&script.command)
+        ));
+        if script.timeout_secs != DEFAULT_SCRIPT_TIMEOUT_SECS {
+            content.push_str(&format!("  timeout = {}\n", script.timeout_secs));
+        }
+        if script.mailbox {
+            content.push_str("  mailbox = true\n");
+        }
+        content.push_str("}\n");
+    }
+    blockkind::write_blocks(&ws.tests, &mut content);
+    for hook in &ws.webhooks {
+        content.push_str(&format!(
+            "\nwebhook \"{}\" {{\n  to = {}\n  secret_file = {}\n",
+            hook.name,
+            quote(&hook.to),
+            quote(&hook.secret_file)
+        ));
+        if let Some(event) = &hook.event {
+            content.push_str(&format!("  event = {}\n", quote(event)));
+        }
+        if !hook.filters.is_empty() {
+            content.push_str(&format!(
+                "  filters = [{}]\n",
+                hook.filters
+                    .iter()
+                    .map(|f| quote(f))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if !hook.enabled {
+            content.push_str("  enabled = false\n");
+        }
+        content.push_str("}\n");
+    }
+    blockkind::write_blocks(&ws.crons, &mut content);
+    let path = ws.root.join("workspace.wcl");
+    let tmp = ws.root.join(".workspace.wcl.tmp");
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// The hand-written `agent` stanza `write` used to emit inline.
+///
+/// **Superseded by `impl BlockKind for AgentDef` (#30) and kept only as its
+/// equivalence witness**: the migration's proof is that the trait renders
+/// these bytes exactly, and an assertion against a literal typed into the
+/// test would agree with a formatting drift just as happily. #36 deletes it.
+#[allow(dead_code)]
+fn write_agents(agents: &[AgentDef], content: &mut String) {
+    for agent in agents {
         content.push_str(&format!(
             "\nagent \"{}\" {{\n  harness = \"{}\"\n",
             agent.name, agent.harness
@@ -1280,21 +1353,13 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         content.push_str("}\n");
     }
-    for script in &ws.scripts {
-        content.push_str(&format!(
-            "\nscript \"{}\" {{\n  command = {}\n",
-            script.name,
-            quote(&script.command)
-        ));
-        if script.timeout_secs != DEFAULT_SCRIPT_TIMEOUT_SECS {
-            content.push_str(&format!("  timeout = {}\n", script.timeout_secs));
-        }
-        if script.mailbox {
-            content.push_str("  mailbox = true\n");
-        }
-        content.push_str("}\n");
-    }
-    for test in &ws.tests {
+}
+
+/// The hand-written `test` stanza. Superseded by `impl BlockKind for TestDef`
+/// (#30); see [`write_agents`].
+#[allow(dead_code)]
+fn write_tests(tests: &[TestDef], content: &mut String) {
+    for test in tests {
         content.push_str(&format!(
             "\ntest \"{}\" {{\n  command = {}\n",
             test.name,
@@ -1321,32 +1386,13 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         content.push_str("}\n");
     }
-    for hook in &ws.webhooks {
-        content.push_str(&format!(
-            "\nwebhook \"{}\" {{\n  to = {}\n  secret_file = {}\n",
-            hook.name,
-            quote(&hook.to),
-            quote(&hook.secret_file)
-        ));
-        if let Some(event) = &hook.event {
-            content.push_str(&format!("  event = {}\n", quote(event)));
-        }
-        if !hook.filters.is_empty() {
-            content.push_str(&format!(
-                "  filters = [{}]\n",
-                hook.filters
-                    .iter()
-                    .map(|f| quote(f))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        if !hook.enabled {
-            content.push_str("  enabled = false\n");
-        }
-        content.push_str("}\n");
-    }
-    for cron in &ws.crons {
+}
+
+/// The hand-written `cron` stanza. Superseded by `impl BlockKind for CronDef`
+/// (#30); see [`write_agents`].
+#[allow(dead_code)]
+fn write_crons(crons: &[CronDef], content: &mut String) {
+    for cron in crons {
         content.push_str(&format!("\ncron \"{}\" {{\n", cron.name));
         if let Some(schedule) = &cron.schedule {
             content.push_str(&format!("  schedule = {}\n", quote(schedule)));
@@ -1385,11 +1431,6 @@ pub fn write(ws: &StoredWorkspace) -> Result<()> {
         }
         content.push_str("}\n");
     }
-    let path = ws.root.join("workspace.wcl");
-    let tmp = ws.root.join(".workspace.wcl.tmp");
-    std::fs::write(&tmp, content)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
 }
 
 /// Rewrite only the identity, preserving the agent, repo and package
@@ -1458,27 +1499,19 @@ fn valid_vault_selector(value: &str) -> bool {
 
 /// Insert or replace an agent definition. `prev_name` is the definition being
 /// replaced (rename support); defaults to `def.name`.
+///
+/// The read-modify-write of the whole file stays here (#16): the generic
+/// mutator takes the list alone, so it has no way to reach `StoredWorkspace`
+/// — which is what keeps a kind testable against a bare vector.
 pub fn upsert_agent(root: &Path, def: AgentDef, prev_name: Option<&str>) -> Result<()> {
     let mut ws = read(root)?;
-    let prev = prev_name.unwrap_or(&def.name);
-    if def.name != prev && ws.agents.iter().any(|a| a.name == def.name) {
-        bail!("an agent named \"{}\" already exists", def.name);
-    }
-    match ws.agents.iter_mut().find(|a| a.name == prev) {
-        Some(slot) => *slot = def,
-        None if prev_name.is_some() => bail!("no agent named \"{prev}\""),
-        None => ws.agents.push(def),
-    }
+    blockkind::upsert_block(&mut ws.agents, def, prev_name)?;
     write(&ws)
 }
 
 pub fn delete_agent(root: &Path, name: &str) -> Result<()> {
     let mut ws = read(root)?;
-    let before = ws.agents.len();
-    ws.agents.retain(|a| a.name != name);
-    if ws.agents.len() == before {
-        bail!("no agent named \"{name}\"");
-    }
+    blockkind::delete_block(&mut ws.agents, name)?;
     write(&ws)
 }
 
@@ -1508,49 +1541,25 @@ pub fn delete_script(root: &Path, name: &str) -> Result<()> {
 
 pub fn upsert_test(root: &Path, def: TestDef, prev_name: Option<&str>) -> Result<()> {
     let mut ws = read(root)?;
-    let prev = prev_name.unwrap_or(&def.name);
-    if def.name != prev && ws.tests.iter().any(|test| test.name == def.name) {
-        bail!("a test named \"{}\" already exists", def.name);
-    }
-    match ws.tests.iter_mut().find(|test| test.name == prev) {
-        Some(slot) => *slot = def,
-        None if prev_name.is_some() => bail!("no test named \"{prev}\""),
-        None => ws.tests.push(def),
-    }
+    blockkind::upsert_block(&mut ws.tests, def, prev_name)?;
     write(&ws)
 }
 
 pub fn delete_test(root: &Path, name: &str) -> Result<()> {
     let mut ws = read(root)?;
-    let before = ws.tests.len();
-    ws.tests.retain(|test| test.name != name);
-    if ws.tests.len() == before {
-        bail!("no test named \"{name}\"");
-    }
+    blockkind::delete_block(&mut ws.tests, name)?;
     write(&ws)
 }
 
 pub fn upsert_cron(root: &Path, def: CronDef, prev_name: Option<&str>) -> Result<()> {
     let mut ws = read(root)?;
-    let prev = prev_name.unwrap_or(&def.name);
-    if def.name != prev && ws.crons.iter().any(|cron| cron.name == def.name) {
-        bail!("a cron job named \"{}\" already exists", def.name);
-    }
-    match ws.crons.iter_mut().find(|cron| cron.name == prev) {
-        Some(slot) => *slot = def,
-        None if prev_name.is_some() => bail!("no cron job named \"{prev}\""),
-        None => ws.crons.push(def),
-    }
+    blockkind::upsert_block(&mut ws.crons, def, prev_name)?;
     write(&ws)
 }
 
 pub fn delete_cron(root: &Path, name: &str) -> Result<()> {
     let mut ws = read(root)?;
-    let before = ws.crons.len();
-    ws.crons.retain(|cron| cron.name != name);
-    if ws.crons.len() == before {
-        bail!("no cron job named \"{name}\"");
-    }
+    blockkind::delete_block(&mut ws.crons, name)?;
     write(&ws)
 }
 
@@ -1709,13 +1718,14 @@ pub(crate) fn slugify(name: &str) -> String {
 /// a duplicate, then per field decide a default on read and an omission on
 /// write.
 ///
-/// This module makes the kind a parameter of that frame. **It replaces
-/// nothing yet.** Every hand-written reader, writer, upsert and delete is
-/// still in this file and still the one its callers reach; only `script`
-/// implements [`BlockKind`] so far, and the equivalence proof that it must
-/// keep agreeing with the hand-written path byte for byte lives in this
-/// file's test module. The migration tickets move kinds across one at a
-/// time, and both forms coexist until the last one lands.
+/// This module makes the kind a parameter of that frame. `agent`, `test` and
+/// `cron` now go through it end to end (issue #30) — read, write, upsert and
+/// delete — while `script` implements [`BlockKind`] without its call sites
+/// having moved yet, and the remaining four kinds are hand-written
+/// throughout. **Both forms coexist on purpose**: every hand-written reader
+/// and writer a migrated kind used to reach is still in this file, kept as
+/// the equivalence witness its tests compare against byte for byte, and #36
+/// is what deletes them once the last kind has crossed.
 ///
 /// Deliberately **not** in the trait: which `Vec` of [`StoredWorkspace`] a
 /// kind lives in. The generic mutators take `&mut Vec<K>`, so the trait has
@@ -1723,14 +1733,19 @@ pub(crate) fn slugify(name: &str) -> String {
 /// bare vector, which is what lets the test module witness the repo/package
 /// rename drift (below) without inventing a ninth field on the snapshot.
 ///
-/// `#[allow(dead_code)]` is expand-phase scaffolding, not an oversight: the
-/// trait and its generic ops are reachable only from tests until the first
-/// kind actually migrates, so the warnings would say nothing except "the
-/// contract half of expand-contract has not happened yet". Delete the
-/// attribute with the last hand-written leg.
+/// `#[allow(dead_code)]` is expand-phase scaffolding, not an oversight: parts
+/// of the vocabulary are declared for kinds that have not crossed yet
+/// (`Rename::KeyedOnly` is repo's and package's, in #31), so the warnings
+/// would say nothing except "the contract half of expand-contract has not
+/// happened yet". Delete the attribute with the last hand-written leg.
 #[allow(dead_code)]
 pub(crate) mod blockkind {
-    use super::{as_string, as_u64, quote, valid_slug, ScriptDef, DEFAULT_SCRIPT_TIMEOUT_SECS};
+    use super::{
+        as_string, as_u64, prompt_literal, quote, valid_env_pair, valid_slug, valid_vault_selector,
+        AgentDef, ApiGrant, ApiScope, CronDef, CronMail, CronTicket, RemoteGrant, ScriptDef,
+        TestDef, VaultGrant, DEFAULT_SCRIPT_TIMEOUT_SECS, DEFAULT_TEST_TIMEOUT_SECS,
+    };
+    use crate::sessions::HARNESSES;
     use anyhow::{bail, Result};
     use std::path::Path;
     use wcl_lang::{Block, Document, Value};
@@ -1883,6 +1898,290 @@ pub(crate) mod blockkind {
         }
     }
 
+    /// When a *present* string counts as "not said". The three readers this
+    /// covers disagree, and the disagreement is load-bearing rather than
+    /// sloppy, so it is declared per field instead of averaged.
+    enum Absent {
+        /// Only a missing field. An empty value is a **wrong** value and has
+        /// to reach the per-kind check: `vault`'s `access = ""` warns about
+        /// an invalid grant, and `agent`'s `harness = ""` reports an unknown
+        /// harness — neither may quietly become "unset" and pick up a
+        /// default.
+        Missing,
+        /// Missing, or the empty string. The common case: `model = ""` and no
+        /// `model` line mean the same thing.
+        Empty,
+        /// …or whitespace only. `cron`'s `schedule`/`every`, whose
+        /// exactly-one-trigger check must read `schedule = "   "` as unset —
+        /// with it counted as set, that block is rejected for having two
+        /// triggers instead of running on its `every`.
+        Blank,
+    }
+
+    /// How a string value is rendered back out.
+    enum Render {
+        /// A WCL double-quoted literal.
+        Quoted,
+        /// A prompt body: a heredoc when the lexer would return it unchanged.
+        /// Implies trimming trailing newlines on **read**, because a heredoc
+        /// body carries one and re-quoting it would move the file under the
+        /// operator on the next save.
+        Prompt,
+    }
+
+    /// An optional string field — the same read-default/write-omission
+    /// pairing [`BoolField`] owns for flags, for the `Option<String>` half of
+    /// nearly every kind. Absent reads as `None`; `None` writes nothing.
+    ///
+    /// Splitting the two halves is how `write` came to have thirteen
+    /// `if let Some(..)` arms that each have to remember which emptiness rule
+    /// their reader used, ~700 lines away.
+    pub(crate) struct OptTextField {
+        key: &'static str,
+        absent: Absent,
+        render: Render,
+    }
+
+    impl OptTextField {
+        /// Absent when missing or empty; written quoted.
+        pub(crate) const fn new(key: &'static str) -> Self {
+            Self {
+                key,
+                absent: Absent::Empty,
+                render: Render::Quoted,
+            }
+        }
+
+        /// Absent only when missing — see [`Absent::Missing`].
+        pub(crate) const fn verbatim(key: &'static str) -> Self {
+            Self {
+                key,
+                absent: Absent::Missing,
+                render: Render::Quoted,
+            }
+        }
+
+        /// Absent when missing, empty or whitespace-only — see
+        /// [`Absent::Blank`].
+        pub(crate) const fn blank_absent(key: &'static str) -> Self {
+            Self {
+                key,
+                absent: Absent::Blank,
+                render: Render::Quoted,
+            }
+        }
+
+        /// A prompt body — see [`Render::Prompt`].
+        pub(crate) const fn prompt(key: &'static str) -> Self {
+            Self {
+                key,
+                absent: Absent::Empty,
+                render: Render::Prompt,
+            }
+        }
+
+        pub(crate) fn read(&self, block: &Block<'_>) -> Option<String> {
+            block
+                .field(self.key)
+                .and_then(|field| field.value().ok())
+                .and_then(as_string)
+                .map(|value| match self.render {
+                    Render::Prompt => value.trim_end_matches('\n').to_string(),
+                    Render::Quoted => value,
+                })
+                .filter(|value| match self.absent {
+                    Absent::Missing => true,
+                    Absent::Empty => !value.is_empty(),
+                    Absent::Blank => !value.trim().is_empty(),
+                })
+        }
+
+        pub(crate) fn write(&self, value: Option<&str>, out: &mut String) {
+            let Some(value) = value else { return };
+            let literal = match self.render {
+                Render::Prompt => prompt_literal(value),
+                Render::Quoted => quote(value),
+            };
+            out.push_str(&format!("  {} = {literal}\n", self.key));
+        }
+    }
+
+    /// A list-of-strings field: `agent`'s `disabled_tools`, its `remote`
+    /// grants' `blocked_commands`, `test`'s `env` and `webhook`'s `filters`.
+    ///
+    /// The pairing here is **omit when empty**, and it is the one that bites
+    /// hardest: an empty list and an absent field are the same state, so
+    /// emitting `env = []` would be legal, round-trip clean, and still churn
+    /// every workspace file on its next save. A field that is not a list at
+    /// all reads as empty rather than rejecting the block — the hand-written
+    /// readers' leniency, kept.
+    ///
+    /// Per-entry validation rides here too, because a bad entry rejects the
+    /// **whole block** and that decision belongs next to the entries it
+    /// judges, not 200 lines away in a reader loop.
+    /// A rule every entry of a [`ListField`] must satisfy, paired with the
+    /// operator-facing reason a block is skipped when one does not — phrased
+    /// to follow "skipping <kind>: ".
+    type EntryRule = (fn(&str) -> bool, &'static str);
+
+    pub(crate) struct ListField {
+        key: &'static str,
+        valid: Option<EntryRule>,
+        /// Drop empty entries and later duplicates, keeping first-seen order.
+        /// `disabled_tools` alone: repeating a tool id is harmless and
+        /// dropping the repeat keeps the written file canonical.
+        unique: bool,
+    }
+
+    impl ListField {
+        pub(crate) const fn new(key: &'static str) -> Self {
+            Self {
+                key,
+                valid: None,
+                unique: false,
+            }
+        }
+
+        pub(crate) const fn unique(key: &'static str) -> Self {
+            Self {
+                key,
+                valid: None,
+                unique: true,
+            }
+        }
+
+        pub(crate) const fn validated(
+            key: &'static str,
+            valid: fn(&str) -> bool,
+            reason: &'static str,
+        ) -> Self {
+            Self {
+                key,
+                valid: Some((valid, reason)),
+                unique: false,
+            }
+        }
+
+        pub(crate) fn read(&self, block: &Block<'_>) -> Result<Vec<String>, String> {
+            let mut items: Vec<String> = block
+                .field(self.key)
+                .and_then(|field| field.value().ok())
+                .map(|value| match value {
+                    Value::List(items) => items.iter().filter_map(as_string).collect(),
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default();
+            if self.unique {
+                items.retain(|item| !item.is_empty());
+                let mut seen = std::collections::HashSet::new();
+                items.retain(|item| seen.insert(item.clone()));
+            }
+            if let Some((valid, reason)) = self.valid {
+                if let Some(bad) = items.iter().find(|item| !valid(item)) {
+                    // The offending entry rides in the message rather than as
+                    // a tracing field: `read_blocks` logs the reason string,
+                    // and a list rejection nobody can locate is a bug report
+                    // waiting to happen.
+                    return Err(format!("{reason} (got {})", quote(bad)));
+                }
+            }
+            Ok(items)
+        }
+
+        pub(crate) fn write(&self, items: &[String], out: &mut String) {
+            if items.is_empty() {
+                return;
+            }
+            out.push_str(&format!(
+                "  {} = [{}]\n",
+                self.key,
+                items
+                    .iter()
+                    .map(|item| quote(item))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+
+    /// A child block — `agent`'s `vault`/`remote`/`api`, `cron`'s
+    /// `mail`/`ticket`. The same read-default/write-omission pairing one
+    /// level down, plus the two things the hand-written nesting gets wrong by
+    /// hand: the indent of the body and the pairing of `{` with `}`.
+    ///
+    /// The body is rendered by the ordinary field helpers at their usual one
+    /// indent and then **shifted**, so a field declaration reads the same
+    /// wherever it is used and nothing has to thread a depth parameter
+    /// through. That is also what makes the one-line form free: the same body,
+    /// squashed onto the header line.
+    pub(crate) struct ChildBlock {
+        kind: &'static str,
+        inline: bool,
+    }
+
+    impl ChildBlock {
+        /// `remote "build-host" {` … `}` over several lines.
+        pub(crate) const fn new(kind: &'static str) -> Self {
+            Self {
+                kind,
+                inline: false,
+            }
+        }
+
+        /// `api { scope = "workspace" }` on one line — what the hand-written
+        /// writer emits for the two single-field children.
+        pub(crate) const fn inline(kind: &'static str) -> Self {
+            Self { kind, inline: true }
+        }
+
+        /// The first child of this kind. `api`, `mail` and `ticket` are
+        /// at-most-one, and a second one is ignored rather than rejected.
+        pub(crate) fn first<'a>(&self, block: &Block<'a>) -> Option<Block<'a>> {
+            let kind = self.kind;
+            block.blocks().find(|child| child.kind() == kind)
+        }
+
+        /// Every child of this kind, in file order — `vault` and `remote`
+        /// grants, which are lists.
+        pub(crate) fn all<'a>(&self, block: &Block<'a>) -> Vec<Block<'a>> {
+            let kind = self.kind;
+            block
+                .blocks()
+                .filter(|child| child.kind() == kind)
+                .collect()
+        }
+
+        pub(crate) fn write(
+            &self,
+            label: Option<&str>,
+            out: &mut String,
+            body: impl FnOnce(&mut String),
+        ) {
+            let mut inner = String::new();
+            body(&mut inner);
+            match label {
+                Some(label) => out.push_str(&format!("  {} {} {{", self.kind, quote(label))),
+                None => out.push_str(&format!("  {} {{", self.kind)),
+            }
+            if self.inline {
+                let squashed = inner.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+                if squashed.is_empty() {
+                    out.push_str("}\n");
+                } else {
+                    out.push_str(&format!(" {squashed} }}\n"));
+                }
+                return;
+            }
+            out.push('\n');
+            for line in inner.lines() {
+                out.push_str("  ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str("  }\n");
+        }
+    }
+
     /// How a kind's upsert treats a rename.
     ///
     /// The variants are a description of what is on disk today, not a
@@ -1931,7 +2230,14 @@ pub(crate) mod blockkind {
         /// Parse the body of a block whose label has already been extracted,
         /// slug-checked and deduped. `Err` is the operator-facing reason this
         /// block is skipped, phrased to follow "skipping <kind>: ".
-        fn parse_body(block: &Block<'_>, name: String) -> Result<Self, String>;
+        ///
+        /// `config` is the file being read, and is here for one reason: a
+        /// kind whose **child** blocks can be individually invalid warns
+        /// about them without failing the parent (`agent` drops a malformed
+        /// vault, remote or api grant and keeps the definition). Those warns
+        /// name the file, and an operator with several workspaces cannot act
+        /// on one that does not.
+        fn parse_body(block: &Block<'_>, name: String, config: &Path) -> Result<Self, String>;
 
         /// Render the lines between `<kind> "<name>" {` and `}` — and nothing
         /// else, so [`write_blocks`] owns the frame for every kind.
@@ -1961,7 +2267,7 @@ pub(crate) mod blockkind {
                     "skipping invalid or duplicate {} definition", K::KIND);
                 continue;
             }
-            match K::parse_body(&block, name.clone()) {
+            match K::parse_body(&block, name.clone(), config) {
                 Ok(def) => out.push(def),
                 Err(reason) => {
                     tracing::warn!(path = %config.display(), kind = K::KIND, name = %name,
@@ -2054,7 +2360,7 @@ pub(crate) mod blockkind {
             &self.name
         }
 
-        fn parse_body(block: &Block<'_>, name: String) -> Result<Self, String> {
+        fn parse_body(block: &Block<'_>, name: String, _config: &Path) -> Result<Self, String> {
             Ok(ScriptDef {
                 name,
                 command: SCRIPT_COMMAND.read(block)?,
@@ -2067,6 +2373,359 @@ pub(crate) mod blockkind {
             SCRIPT_COMMAND.write(&self.command, out);
             SCRIPT_TIMEOUT.write(self.timeout_secs, out);
             SCRIPT_MAILBOX.write(self.mailbox, out);
+        }
+    }
+
+    const TEST_COMMAND: TextField = TextField::new("command", true);
+    const TEST_REPO: OptTextField = OptTextField::new("repo");
+    const TEST_DIR: OptTextField = OptTextField::new("dir");
+    const TEST_TIMEOUT: IntField = IntField::new("timeout", DEFAULT_TEST_TIMEOUT_SECS, 1, 86_400);
+    const TEST_ENV: ListField =
+        ListField::validated("env", valid_env_pair, "env entries must be \"KEY=VALUE\"");
+
+    /// `test` is `script` plus two optional strings and a list — the kind
+    /// that shows the vocabulary is enough on its own, with no per-kind prose
+    /// beyond `repo`'s slug rule.
+    impl BlockKind for TestDef {
+        const KIND: &'static str = "test";
+
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn parse_body(block: &Block<'_>, name: String, _config: &Path) -> Result<Self, String> {
+            // Check order decides which reason a block failing twice is
+            // reported with, and this is `read_tests`'s order.
+            let command = TEST_COMMAND.read(block)?;
+            let timeout_secs = TEST_TIMEOUT.read(block)?;
+            let repo = TEST_REPO.read(block);
+            if repo.as_deref().is_some_and(|repo| !valid_slug(repo)) {
+                return Err("repo must be a kebab-case slug".into());
+            }
+            let env = TEST_ENV.read(block)?;
+            Ok(TestDef {
+                name,
+                command,
+                repo,
+                // `dir` is deliberately unvalidated here, as it always has
+                // been: it is confined below the checkout at run time
+                // (`gitrepo::resolve_spawn_dir`), where the checkout exists.
+                dir: TEST_DIR.read(block),
+                timeout_secs,
+                env,
+            })
+        }
+
+        fn write_body(&self, out: &mut String) {
+            TEST_COMMAND.write(&self.command, out);
+            TEST_REPO.write(self.repo.as_deref(), out);
+            TEST_DIR.write(self.dir.as_deref(), out);
+            TEST_TIMEOUT.write(self.timeout_secs, out);
+            TEST_ENV.write(&self.env, out);
+        }
+    }
+
+    // `harness` is read verbatim rather than as a `TextField`: an empty value
+    // must reach the allowlist check below and be reported as an unknown
+    // harness, not as a missing one.
+    const AGENT_HARNESS: OptTextField = OptTextField::verbatim("harness");
+    const AGENT_MODEL: OptTextField = OptTextField::new("model");
+    const AGENT_SUBSCRIPTION: OptTextField = OptTextField::new("subscription");
+    const AGENT_PROMPT: OptTextField = OptTextField::prompt("prompt");
+    const AGENT_SYSTEM_PROMPT: OptTextField = OptTextField::prompt("system_prompt");
+    // Same reason as `harness`: `system_prompt_mode = ""` is a typo, and it
+    // must not read as absent and quietly become "append".
+    const AGENT_SYSTEM_PROMPT_MODE: OptTextField = OptTextField::verbatim("system_prompt_mode");
+    const AGENT_DISABLED_TOOLS: ListField = ListField::unique("disabled_tools");
+    const AGENT_PINNED: BoolField = BoolField::new("pinned", false);
+    const AGENT_TASK_WORKTREE: BoolField = BoolField::new("task_worktree", true);
+    const AGENT_MAILBOX: BoolField = BoolField::new("mailbox", true);
+    const AGENT_LEADER: BoolField = BoolField::new("leader", false);
+    const AGENT_VAULT: ChildBlock = ChildBlock::inline("vault");
+    const VAULT_ACCESS: OptTextField = OptTextField::verbatim("access");
+    const AGENT_REMOTE: ChildBlock = ChildBlock::new("remote");
+    const REMOTE_ELEVATION: BoolField = BoolField::new("elevation", false);
+    const REMOTE_INTERACTIVE: BoolField = BoolField::new("interactive", false);
+    const REMOTE_BLOCKED_COMMANDS: ListField = ListField::new("blocked_commands");
+    const AGENT_API: ChildBlock = ChildBlock::inline("api");
+    const API_SCOPE: OptTextField = OptTextField::verbatim("scope");
+
+    /// The kind with the most surface: three capability child blocks, a
+    /// coupled prompt/mode pair, and an allowlist.
+    ///
+    /// The three grant lists share a rule the field helpers cannot express
+    /// and that is deliberate — **a bad grant drops the grant, not the
+    /// definition**. Failing the whole block would take an agent offline over
+    /// a typo in a capability it may not even use, while dropping the grant
+    /// fails closed on exactly the capability that was mistyped.
+    impl BlockKind for AgentDef {
+        const KIND: &'static str = "agent";
+        const ARTICLE: &'static str = "an";
+
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn parse_body(block: &Block<'_>, name: String, config: &Path) -> Result<Self, String> {
+            let harness = AGENT_HARNESS.read(block).ok_or("missing harness")?;
+            // Whole-block invariant, not a field declaration (#16): the value
+            // has to name a harness this build can actually spawn.
+            if !HARNESSES.contains(&harness.as_str()) {
+                return Err(format!(
+                    "unknown harness (expected one of {})",
+                    HARNESSES.join(", ")
+                ));
+            }
+            let system_prompt = AGENT_SYSTEM_PROMPT.read(block);
+            // The mode is meaningless without a body, so it is read only when
+            // there is one — and an unreadable mode rejects the block rather
+            // than falling back to "append", which would silently *append* a
+            // system prompt the operator meant to replace with.
+            let system_prompt_mode = match &system_prompt {
+                None => None,
+                Some(_) => match AGENT_SYSTEM_PROMPT_MODE
+                    .read(block)
+                    .as_deref()
+                    .unwrap_or("append")
+                {
+                    "append" => Some(crate::runner_defaults::SystemPromptMode::Append),
+                    "replace" => Some(crate::runner_defaults::SystemPromptMode::Replace),
+                    _ => return Err("invalid system_prompt_mode".into()),
+                },
+            };
+            Ok(AgentDef {
+                harness,
+                model: AGENT_MODEL.read(block),
+                prompt: AGENT_PROMPT.read(block),
+                system_prompt,
+                system_prompt_mode,
+                subscription: AGENT_SUBSCRIPTION.read(block),
+                vaults: AGENT_VAULT
+                    .all(block)
+                    .into_iter()
+                    .filter_map(|grant| {
+                        let selector = grant
+                            .labels()
+                            .ok()?
+                            .into_iter()
+                            .next()
+                            .as_ref()
+                            .and_then(as_string)?;
+                        let access = VAULT_ACCESS.read(&grant)?;
+                        if !valid_vault_selector(&selector)
+                            || !matches!(access.as_str(), "read" | "write")
+                        {
+                            tracing::warn!(path = %config.display(), agent = %name, vault = %selector, "skipping invalid vault grant");
+                            return None;
+                        }
+                        Some(VaultGrant {
+                            vault: selector,
+                            access,
+                        })
+                    })
+                    .collect(),
+                disabled_tools: AGENT_DISABLED_TOOLS.read(block)?,
+                remotes: AGENT_REMOTE
+                    .all(block)
+                    .into_iter()
+                    .filter_map(|grant| {
+                        let machine = grant
+                            .labels()
+                            .ok()?
+                            .into_iter()
+                            .next()
+                            .as_ref()
+                            .and_then(as_string)?;
+                        if !valid_slug(&machine) {
+                            tracing::warn!(path = %config.display(), agent = %name, remote = %machine, "skipping invalid remote grant");
+                            return None;
+                        }
+                        Some(RemoteGrant {
+                            machine,
+                            elevation: REMOTE_ELEVATION.read(&grant),
+                            interactive: REMOTE_INTERACTIVE.read(&grant),
+                            // Infallible: the list carries no validator, so
+                            // the `?` can only be the block's own rejection.
+                            blocked_commands: REMOTE_BLOCKED_COMMANDS.read(&grant).ok()?,
+                        })
+                    })
+                    .collect(),
+                // Fail closed: an `api` block with an unknown or missing
+                // scope grants nothing rather than defaulting to the narrower
+                // value — a typo must never look like a working grant.
+                api: AGENT_API.first(block).and_then(|grant| {
+                    let scope = API_SCOPE.read(&grant).as_deref().and_then(ApiScope::parse);
+                    if scope.is_none() {
+                        tracing::warn!(path = %config.display(), agent = %name,
+                            "skipping api grant: scope must be \"workspace\" or \"global\"");
+                    }
+                    scope.map(|scope| ApiGrant { scope })
+                }),
+                pinned: AGENT_PINNED.read(block),
+                task_worktree: AGENT_TASK_WORKTREE.read(block),
+                mailbox: AGENT_MAILBOX.read(block),
+                leader: AGENT_LEADER.read(block),
+                name,
+            })
+        }
+
+        fn write_body(&self, out: &mut String) {
+            AGENT_HARNESS.write(Some(&self.harness), out);
+            AGENT_MODEL.write(self.model.as_deref(), out);
+            AGENT_SUBSCRIPTION.write(self.subscription.as_deref(), out);
+            AGENT_PROMPT.write(self.prompt.as_deref(), out);
+            // The mode rides with the body it modifies — writing it alone
+            // would produce a line the reader ignores, and losing it while
+            // keeping the body would silently change what the agent does.
+            if let Some(prompt) = &self.system_prompt {
+                let mode = self.system_prompt_mode.unwrap_or_default();
+                AGENT_SYSTEM_PROMPT_MODE.write(Some(mode.as_str()), out);
+                AGENT_SYSTEM_PROMPT.write(Some(prompt), out);
+            }
+            AGENT_DISABLED_TOOLS.write(&self.disabled_tools, out);
+            for grant in &self.remotes {
+                AGENT_REMOTE.write(Some(&grant.machine), out, |body| {
+                    REMOTE_ELEVATION.write(grant.elevation, body);
+                    REMOTE_INTERACTIVE.write(grant.interactive, body);
+                    REMOTE_BLOCKED_COMMANDS.write(&grant.blocked_commands, body);
+                });
+            }
+            AGENT_PINNED.write(self.pinned, out);
+            AGENT_TASK_WORKTREE.write(self.task_worktree, out);
+            AGENT_MAILBOX.write(self.mailbox, out);
+            AGENT_LEADER.write(self.leader, out);
+            for grant in &self.vaults {
+                AGENT_VAULT.write(Some(&grant.vault), out, |body| {
+                    VAULT_ACCESS.write(Some(&grant.access), body);
+                });
+            }
+            if let Some(grant) = &self.api {
+                AGENT_API.write(None, out, |body| {
+                    API_SCOPE.write(Some(grant.scope.as_str()), body);
+                });
+            }
+        }
+    }
+
+    const CRON_SCHEDULE: OptTextField = OptTextField::blank_absent("schedule");
+    const CRON_EVERY: OptTextField = OptTextField::blank_absent("every");
+    const CRON_SCRIPT: OptTextField = OptTextField::new("script");
+    const CRON_ENABLED: BoolField = BoolField::new("enabled", true);
+    const CRON_MAIL: ChildBlock = ChildBlock::new("mail");
+    const CRON_MAIL_TO: TextField = TextField::new("to", false);
+    const CRON_MAIL_BODY: TextField = TextField::new("body", false);
+    const CRON_TICKET: ChildBlock = ChildBlock::new("ticket");
+    const CRON_TICKET_TITLE: TextField = TextField::new("title", false);
+    const CRON_TICKET_DESCRIPTION: OptTextField = OptTextField::new("description");
+    const CRON_TICKET_COLUMN: OptTextField = OptTextField::new("column");
+    const CRON_TICKET_BOARD: OptTextField = OptTextField::new("board");
+
+    /// The kind with the most *invariants*: exactly one trigger and exactly
+    /// one action, neither of which is a property of any single field. Both
+    /// stay prose here (#16), and both are why the trigger fields are
+    /// [`Absent::Blank`] — a whitespace-only `schedule` counted as set would
+    /// reject a block whose real trigger is its `every`.
+    ///
+    /// Trigger expressions are validated on read so the scheduler, which
+    /// re-reads every `workspace.wcl` once a minute, never re-warns per tick.
+    impl BlockKind for CronDef {
+        const KIND: &'static str = "cron";
+        const NOUN: &'static str = "cron job";
+
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn parse_body(block: &Block<'_>, name: String, _config: &Path) -> Result<Self, String> {
+            let schedule = CRON_SCHEDULE.read(block);
+            let every = CRON_EVERY.read(block);
+            match (&schedule, &every) {
+                (Some(expr), None) => {
+                    if let Err(e) = crate::cron::CronExpr::parse(expr) {
+                        return Err(format!("invalid schedule: {e}"));
+                    }
+                }
+                (None, Some(expr)) => {
+                    if let Err(e) = crate::cron::parse_every(expr) {
+                        return Err(format!("invalid every: {e}"));
+                    }
+                }
+                _ => return Err("exactly one of schedule or every is required".into()),
+            }
+            let script = CRON_SCRIPT.read(block);
+            if script.as_deref().is_some_and(|script| !valid_slug(script)) {
+                return Err("script must be a kebab-case definition name".into());
+            }
+            // The child readers report in the parent's vocabulary
+            // ("mail.body is required"), so a missing field inside a child is
+            // not confused with the same key at the top level.
+            let mail = CRON_MAIL
+                .first(block)
+                .map(|mail| {
+                    const TO: &str = "mail.to must be \"user\" or a kebab-case definition name";
+                    let to = CRON_MAIL_TO.read(&mail).map_err(|_| TO.to_string())?;
+                    if to != "user" && !valid_slug(&to) {
+                        return Err(TO.to_string());
+                    }
+                    let body = CRON_MAIL_BODY
+                        .read(&mail)
+                        .map_err(|_| "mail.body is required".to_string())?;
+                    Ok(CronMail { to, body })
+                })
+                .transpose()?;
+            let ticket = CRON_TICKET
+                .first(block)
+                .map(|ticket| -> Result<CronTicket, String> {
+                    let title = CRON_TICKET_TITLE
+                        .read(&ticket)
+                        .map_err(|_| "ticket.title is required".to_string())?;
+                    Ok(CronTicket {
+                        title,
+                        description: CRON_TICKET_DESCRIPTION.read(&ticket).unwrap_or_default(),
+                        column: CRON_TICKET_COLUMN.read(&ticket),
+                        board: CRON_TICKET_BOARD.read(&ticket),
+                    })
+                })
+                .transpose()?;
+            let actions = usize::from(script.is_some())
+                + usize::from(mail.is_some())
+                + usize::from(ticket.is_some());
+            if actions != 1 {
+                return Err("exactly one of script, mail or ticket is required".into());
+            }
+            Ok(CronDef {
+                name,
+                schedule,
+                every,
+                script,
+                mail,
+                ticket,
+                enabled: CRON_ENABLED.read(block),
+            })
+        }
+
+        fn write_body(&self, out: &mut String) {
+            CRON_SCHEDULE.write(self.schedule.as_deref(), out);
+            CRON_EVERY.write(self.every.as_deref(), out);
+            CRON_SCRIPT.write(self.script.as_deref(), out);
+            if let Some(mail) = &self.mail {
+                CRON_MAIL.write(None, out, |body| {
+                    CRON_MAIL_TO.write(&mail.to, body);
+                    CRON_MAIL_BODY.write(&mail.body, body);
+                });
+            }
+            if let Some(ticket) = &self.ticket {
+                CRON_TICKET.write(None, out, |body| {
+                    CRON_TICKET_TITLE.write(&ticket.title, body);
+                    CRON_TICKET_DESCRIPTION.write(
+                        Some(ticket.description.as_str()).filter(|d| !d.is_empty()),
+                        body,
+                    );
+                    CRON_TICKET_COLUMN.write(ticket.column.as_deref(), body);
+                    CRON_TICKET_BOARD.write(ticket.board.as_deref(), body);
+                });
+            }
+            CRON_ENABLED.write(self.enabled, out);
         }
     }
 }
@@ -2845,6 +3504,283 @@ mod tests {
         assert_eq!(read(&ws.root).unwrap().scripts, vec![bare]);
     }
 
+    // ── The first migration batch (issue #30) ───────────────────────────
+    //
+    // agent, test and cron now go through the seam for real: `read`, `write`,
+    // `upsert_*` and `delete_*` all dispatch through `BlockKind`. Each kind
+    // gets the same three-legged proof the `script` expand used, against the
+    // hand-written path it replaced — which is exactly why `read_agents` /
+    // `write_agents` and their siblings are still in this file. The
+    // difference from `script` is that these tests are the *only* remaining
+    // caller of those functions, so the two forms cannot drift apart
+    // unnoticed between here and #36.
+    //
+    // Byte-for-byte on the write leg, not "parses back the same": a
+    // formatting drift round-trips perfectly well and would still rewrite
+    // every operator's workspace.wcl on its next unrelated save.
+
+    /// Every `agent` shape `read_agents` distinguishes. The three capability
+    /// child blocks each appear valid *and* invalid, because their rule is
+    /// the one no field declaration carries: a bad grant drops the grant, not
+    /// the definition, and a reader that failed the block instead would still
+    /// pass a happy-path round-trip test.
+    const AGENT_FIXTURE: &str = r#"
+agent "full" {
+  harness = "claude"
+  model = "claude-sonnet-5"
+  subscription = "work-account"
+  prompt = "You are testbot.\nReply \"briefly\" — with ${care}."
+  system_prompt_mode = "replace"
+  system_prompt = "You are the senior reviewer.\nBe exact."
+  disabled_tools = ["WebSearch", "", "Bash", "WebSearch"]
+  pinned = true
+  task_worktree = false
+  mailbox = false
+  leader = true
+  remote "build-host" {
+    elevation = true
+    blocked_commands = ["rm\\s+-rf"]
+  }
+  remote "quiet-host" {}
+  remote "Bad Machine" {}
+  vault "global/shared" { access = "read" }
+  vault "workspace/notes" { access = "write" }
+  vault "global/sideways" { access = "sideways" }
+  vault "bogus-selector" { access = "read" }
+  vault "workspace/no-access" {}
+  api { scope = "workspace" }
+}
+agent "defaults" { harness = "codex" }
+agent "defaults" { harness = "claude" }
+agent "Bad Name" { harness = "claude" }
+agent "no-harness" {}
+agent "empty-harness" { harness = "" }
+agent "unknown-harness" { harness = "nonsense" }
+agent "bad-mode" { harness = "claude" system_prompt = "x" system_prompt_mode = "sideways" }
+agent "mode-without-body" { harness = "claude" system_prompt_mode = "sideways" }
+agent "lenient" { harness = "claude" pinned = "yes" model = "" api {} }
+"#;
+
+    #[test]
+    fn agent_blocks_read_and_write_identically_through_the_trait() {
+        use blockkind::{read_blocks, write_blocks};
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Agents").unwrap();
+        let path = ws.root.join("workspace.wcl");
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(AGENT_FIXTURE);
+        std::fs::write(&path, source).unwrap();
+
+        let doc = Document::from_file(&path).unwrap();
+        let hand_written = read_agents(&doc, &path);
+        let via_trait: Vec<AgentDef> = read_blocks(&doc, &path);
+        assert_eq!(via_trait, hand_written);
+        // Non-vacuous: the fixture rejects nine blocks and keeps four.
+        assert_eq!(
+            via_trait
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            ["full", "defaults", "mode-without-body", "lenient"]
+        );
+        // The grant lists survive with exactly the bad entries dropped.
+        assert_eq!(via_trait[0].vaults.len(), 2);
+        assert_eq!(via_trait[0].remotes.len(), 2);
+        assert_eq!(via_trait[0].disabled_tools, ["WebSearch", "Bash"]);
+        assert!(via_trait[0].api.is_some());
+        // A mode with no body to modify is dropped, not rejected.
+        assert_eq!(via_trait[2].system_prompt_mode, None);
+        // Per-field leniency, not a rejection.
+        assert!(!via_trait[3].pinned);
+        assert_eq!(via_trait[3].model, None);
+        assert_eq!(via_trait[3].api, None);
+        // Defaults fill in from silence.
+        assert!(via_trait[1].task_worktree && via_trait[1].mailbox);
+
+        let mut rendered = String::new();
+        write_blocks(&via_trait, &mut rendered);
+        let mut hand_rendered = String::new();
+        write_agents(&via_trait, &mut hand_rendered);
+        assert_eq!(rendered, hand_rendered);
+        // Nesting is what the hand-written writer indents by hand, so pin the
+        // shapes the helper is responsible for.
+        assert!(rendered.contains("  remote \"build-host\" {\n    elevation = true\n"));
+        assert!(rendered.contains("  remote \"quiet-host\" {\n  }\n"));
+        assert!(rendered.contains("  vault \"global/shared\" { access = \"read\" }\n"));
+        assert!(rendered.contains("  api { scope = \"workspace\" }\n"));
+
+        // And the round trip closes through the real `write`, which now
+        // dispatches through the trait.
+        let mut ws = read(&ws.root).unwrap();
+        ws.agents = via_trait.clone();
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().agents, via_trait);
+    }
+
+    /// Every `test` shape `read_tests` distinguishes.
+    const TEST_FIXTURE: &str = r#"
+test "full" {
+  command = "just e2e"
+  repo = "myapp"
+  dir = "web"
+  timeout = 5400
+  env = ["HEADLESS=1", "BASE_URL=http://localhost:3000"]
+}
+test "defaults" { command = "true" }
+test "defaults" { command = "duplicate" }
+test "Bad Name" { command = "true" }
+test "no-command" {}
+test "empty-command" { command = "   " }
+test "zero-timeout" { command = "true" timeout = 0 }
+test "huge-timeout" { command = "true" timeout = 86401 }
+test "typed-wrong" { command = "true" timeout = "fast" }
+test "bad-repo" { command = "true" repo = "Not A Slug" }
+test "empty-strings" { command = "true" repo = "" dir = "" }
+test "bad-env" { command = "true" env = ["-inject"] }
+test "typed-env" { command = "true" env = "HEADLESS=1" }
+test "legacy-env" { command = "true" environment { template = "tpl" } }
+"#;
+
+    #[test]
+    fn test_blocks_read_and_write_identically_through_the_trait() {
+        use blockkind::{read_blocks, write_blocks};
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Tests").unwrap();
+        let path = ws.root.join("workspace.wcl");
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(TEST_FIXTURE);
+        std::fs::write(&path, source).unwrap();
+
+        let doc = Document::from_file(&path).unwrap();
+        let hand_written = read_tests(&doc, &path);
+        let via_trait: Vec<TestDef> = read_blocks(&doc, &path);
+        assert_eq!(via_trait, hand_written);
+        assert_eq!(
+            via_trait
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "full",
+                "defaults",
+                "empty-strings",
+                "typed-env",
+                "legacy-env"
+            ]
+        );
+        assert_eq!(via_trait[1].timeout_secs, DEFAULT_TEST_TIMEOUT_SECS);
+        // An empty optional string is the same state as an absent one.
+        assert_eq!(via_trait[2].repo, None);
+        assert_eq!(via_trait[2].dir, None);
+        // A field that is not a list reads as no entries, not a rejection.
+        assert!(via_trait[3].env.is_empty());
+
+        let mut rendered = String::new();
+        write_blocks(&via_trait, &mut rendered);
+        let mut hand_rendered = String::new();
+        write_tests(&via_trait, &mut hand_rendered);
+        assert_eq!(rendered, hand_rendered);
+
+        let mut ws = read(&ws.root).unwrap();
+        ws.tests = via_trait.clone();
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().tests, via_trait);
+    }
+
+    /// Every `cron` shape `read_crons` distinguishes, including the two
+    /// whole-block invariants (exactly one trigger, exactly one action) and
+    /// the blank trigger that is why they are declared `Absent::Blank`.
+    const CRON_FIXTURE: &str = r#"
+cron "scripted" { schedule = "0 9 * * 1-5" script = "gen-report" enabled = false }
+cron "mailer" {
+  every = "15m"
+  mail {
+    to = "user"
+    body = "Check the dashboards.\nLine \"two\"."
+  }
+}
+cron "ticketer" {
+  schedule = "0 9 * * 1"
+  ticket {
+    title = "Weekly triage"
+    description = "Sweep the backlog."
+    column = "c-123"
+    board = "b-456"
+  }
+}
+cron "bare-ticket" { every = "1h" ticket { title = "Just a title" } }
+cron "blank-trigger" { schedule = "   " every = "15m" script = "lint" }
+cron "lenient" { every = "5m" script = "lint" enabled = "no" }
+cron "scripted" { every = "30m" script = "dup" }
+cron "Bad Name" { every = "15m" script = "lint" }
+cron "both-triggers" { schedule = "* * * * *" every = "15m" script = "lint" }
+cron "no-trigger" { script = "lint" }
+cron "bad-schedule" { schedule = "61 * * * *" script = "lint" }
+cron "bad-every" { every = "15x" script = "lint" }
+cron "no-action" { every = "15m" }
+cron "two-actions" { every = "15m" script = "lint" mail { to = "user" body = "x" } }
+cron "bad-script" { every = "15m" script = "Not A Slug" }
+cron "no-mail-to" { every = "15m" mail { body = "x" } }
+cron "bad-mail-to" { every = "15m" mail { to = "Not A Slug" body = "x" } }
+cron "empty-mail-body" { every = "15m" mail { to = "user" } }
+cron "empty-ticket-title" { every = "15m" ticket { description = "x" } }
+"#;
+
+    #[test]
+    fn cron_blocks_read_and_write_identically_through_the_trait() {
+        use blockkind::{read_blocks, write_blocks};
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Crons").unwrap();
+        let path = ws.root.join("workspace.wcl");
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(CRON_FIXTURE);
+        std::fs::write(&path, source).unwrap();
+
+        let doc = Document::from_file(&path).unwrap();
+        let hand_written = read_crons(&doc, &path);
+        let via_trait: Vec<CronDef> = read_blocks(&doc, &path);
+        assert_eq!(via_trait, hand_written);
+        assert_eq!(
+            via_trait
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "scripted",
+                "mailer",
+                "ticketer",
+                "bare-ticket",
+                "blank-trigger",
+                "lenient"
+            ]
+        );
+        // A whitespace-only trigger is "not said": the block runs on its
+        // `every` rather than being rejected for declaring two triggers.
+        assert_eq!(via_trait[4].schedule, None);
+        assert_eq!(via_trait[4].every.as_deref(), Some("15m"));
+        // Defaults hold, including the lenient non-boolean `enabled`.
+        assert!(via_trait[5].enabled);
+        assert!(!via_trait[0].enabled);
+        assert_eq!(via_trait[3].ticket.as_ref().unwrap().description, "");
+
+        let mut rendered = String::new();
+        write_blocks(&via_trait, &mut rendered);
+        let mut hand_rendered = String::new();
+        write_crons(&via_trait, &mut hand_rendered);
+        assert_eq!(rendered, hand_rendered);
+        assert!(rendered.contains("  mail {\n    to = \"user\"\n    body = "));
+        // An empty description is omitted, and the child block still closes.
+        assert!(rendered.contains("  ticket {\n    title = \"Just a title\"\n  }\n"));
+
+        let mut ws = read(&ws.root).unwrap();
+        ws.crons = via_trait.clone();
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().crons, via_trait);
+    }
+
     /// A kind whose upsert is keyed on the name alone — the shape `repo` and
     /// `package` have today. It lives here rather than as a real impl because
     /// this ticket migrates one kind; what it witnesses is that the trait can
@@ -2863,7 +3799,11 @@ mod tests {
             &self.name
         }
 
-        fn parse_body(_block: &wcl_lang::Block<'_>, name: String) -> Result<Self, String> {
+        fn parse_body(
+            _block: &wcl_lang::Block<'_>,
+            name: String,
+            _config: &Path,
+        ) -> Result<Self, String> {
             Ok(KeyedDef { name })
         }
 
