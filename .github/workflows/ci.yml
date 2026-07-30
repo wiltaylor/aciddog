@@ -15,11 +15,32 @@ name: CI
 # The Rust toolchain is pinned the same way, to the version in `.rust-rev` (via
 # the `rust-rev` job), so CI lints on the compiler the agent image ships rather
 # than on whatever `@stable` resolves to today.
+#
+# This workflow also PUBLISHES the container images (`build-push` and
+# `build-push-updater` at the bottom). They used to live in their own
+# `docker-image.yml`, triggered by the same push and depending on nothing here,
+# so a commit whose CI run was red still pushed `latest` and its sha tag — which
+# happened for 11 of the last 97 pushes to `main` before t-35aafb2f7366 merged
+# the two files. `needs:` is now the entire gate; see `scripts/publish-gate.sh`.
 
 on:
   push:
     branches: [main]
+    # Tag releases go through the same gate. Before t-35aafb2f7366 a `v*` push
+    # matched only docker-image.yml, and `branches:` does not match tags, so the
+    # semver tag was published with no CI run of any kind behind it.
+    tags: ['v*']
   pull_request:
+  # The manual escape hatch, and deliberately the ONE ungated way to publish —
+  # see the `if:` on the publish jobs. With a red `main` blocking the automatic
+  # path completely, this is the only way to get an image out while main is red,
+  # which is exactly when someone needs one to roll forward.
+  workflow_dispatch:
+
+# NO workflow-level `concurrency:` block. The image builds want
+# `cancel-in-progress` and carry it per job; hoisting it here would start
+# cancelling CI runs on back-to-back pushes, which is a different regression in
+# the same file. `publish-gate.sh` fails if it ever moves up here.
 
 jobs:
   # Which forge commit every job below builds against. Read from `.forge-rev`
@@ -49,11 +70,21 @@ jobs:
         run: scripts/forge-rev.test.sh
       # The pin is only worth as much as its weakest checkout: this fails the
       # PR if any job in any workflow checks forge out without it. It lives
-      # here rather than in a job of its own so docker-image.yml is covered by
-      # the same run — and so the failure lands before the merge, not after.
+      # here rather than in a job of its own so every workflow file is covered
+      # by the same run — and so the failure lands before the merge, not after.
       - name: Every forge checkout carries the pin
         working-directory: aciddog
         run: scripts/forge-rev.sh audit-workflows
+      # Third audit of the same class, and the one that keeps the publish gate
+      # from rotting: a gate job added below without being added to the publish
+      # jobs' `needs:` would leave the image publishable over its failure, and
+      # git sees no conflict in that. Tested by scripts/publish-gate.test.sh.
+      - name: The publish jobs wait for every gate job
+        working-directory: aciddog
+        run: scripts/publish-gate.sh check-workflows
+      - name: Test the publish-gate tooling
+        working-directory: aciddog
+        run: scripts/publish-gate.test.sh
 
   # Which Rust toolchain every Rust job below installs — the version in
   # `.rust-rev`, which is the one the agent image ships. Read in one place and
@@ -478,3 +509,206 @@ jobs:
       - run: cargo fmt -p aciddog-common --check
       - run: cargo clippy -p aciddog-common --all-targets -- -D warnings
       - run: cargo test -p aciddog-common
+
+  # --- publish --------------------------------------------------------------
+  #
+  # Build the aciddog-web container and push it to GHCR so machines can install
+  # from the prebuilt image alone (see aciddog-web/deploy/). The Dockerfile
+  # needs the forge framework as a second BuildKit context — the same sibling
+  # layout the dev compose uses (`additional_contexts: forge: ../../forge`).
+  #
+  # These two jobs live HERE, in the same workflow as the gates, rather than in
+  # a `docker-image.yml` of their own: the `needs:` list below is the whole
+  # publish gate, and it can only name jobs in this file. The rejected
+  # alternative was a `workflow_run` trigger on a second file, which cannot be
+  # exercised on a PR and whose `github.sha` points at the default-branch head
+  # rather than the commit that ran CI — so `type=sha` would have tagged the
+  # wrong tree, making the rollback handle lie. See t-35aafb2f7366.
+  #
+  # The policy the `needs:` list implements: a red gate publishes NOTHING. No
+  # `latest`, no sha tag, no semver tag — not even a sha tag "for bisecting",
+  # which was considered and rejected. Do not add an `if: always()` or a
+  # conditional tag list to salvage a partial publish.
+  #
+  # Accepted cost: the image build now waits for the slowest gate (the
+  # remote-control Windows leg and the musl cross-build) before starting a build
+  # that is itself long, and `:buildcache` stops refreshing while main is red.
+  # Both are inherent to gating and are not to be worked around.
+
+  build-push:
+    name: Build and push aciddog-web
+    runs-on: ubuntu-latest
+    # Every other job in this file. Not a curated subset: `publish-gate.sh`
+    # fails the PR if any job here is missing from this list, because the
+    # curated subset is what rots — a gate job added six months from now would
+    # otherwise sit outside the gate with git seeing nothing wrong.
+    needs:
+      - forge-rev
+      - rust-rev
+      - web
+      - bridge
+      - aciddog-run
+      - remote-control
+      - aciddog-pkg
+      - aciddog-cli
+      - aciddog-subman
+      - aciddog-task
+      - aciddog-memory
+      - aciddog-updater
+      - aciddog-merge
+      - aciddog-common
+    # Two separate jobs, so two conditions:
+    #   - `pull_request` never publishes. PRs run every gate above and stop
+    #     there; nothing on a fork's branch may push to GHCR.
+    #   - `workflow_dispatch` publishes regardless of the gates. That exemption
+    #     is load-bearing rather than a convenience: with the automatic path
+    #     fully blocked on red, a manual run is the only way to ship an image
+    #     while main is red. `!cancelled()` is what lets the condition be
+    #     evaluated at all after a failed `needs:` — without a status function
+    #     GitHub implies `success()` and skips the job before reading this.
+    if: >-
+      ${{ !cancelled()
+      && github.event_name != 'pull_request'
+      && (github.event_name == 'workflow_dispatch'
+      || (!contains(needs.*.result, 'failure')
+      && !contains(needs.*.result, 'cancelled')
+      && !contains(needs.*.result, 'skipped'))) }}
+    permissions:
+      contents: read
+      packages: write
+    # Job level, never workflow level (see the note by `on:`). A distinct group
+    # per image: one shared group with `cancel-in-progress` would have the
+    # updater build cancel the web build inside the same run.
+    concurrency:
+      group: docker-image-web-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      # forge is public today, so the default token works; FORGE_REPO_TOKEN
+      # (a PAT with read access to wiltaylor/forge) takes over automatically
+      # if the repo ever goes private. The Dockerfile needs no pin of its own:
+      # it takes forge as the `forge` build context, so this checkout is what
+      # lands in the image.
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          ref: ${{ needs.forge-rev.outputs.rev }}
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
+      # The build is heavy (full Rust release workspace + zigbuild cross
+      # targets + two node builds); reclaim ~25GB from the runner first.
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/wiltaylor/aciddog-web
+          # latest tracks main; the bare short sha is the pin/rollback handle
+          # (ACIDDOG_IMAGE_TAG in the deploy .env); v* tags publish semver.
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=
+            type=semver,pattern={{version}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: aciddog
+          file: aciddog/aciddog-web/Dockerfile
+          target: runtime
+          build-contexts: |
+            forge=forge
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Registry layer cache: the GHA cache's 10GB cap is too small for
+          # this image; a registry ref survives and keeps rebuilds incremental.
+          cache-from: type=registry,ref=ghcr.io/wiltaylor/aciddog-web:buildcache
+          cache-to: type=registry,ref=ghcr.io/wiltaylor/aciddog-web:buildcache,mode=max
+
+  # The self-update sidecar (aciddog-updater/). A separate image because it
+  # holds the HOST docker socket and recreates the aciddog container — it
+  # cannot live inside the thing it replaces. It shares the `bridge` build
+  # stage (and therefore the registry layer cache) but ships as a ~20MB alpine
+  # image with nothing but the static binary and the docker CLI.
+  #
+  # Deliberately tagged the same way and pinned SEPARATELY in the deploy .env
+  # (ACIDDOG_UPDATER_IMAGE_TAG), so updating aciddog never requires updating
+  # the thing that updates it.
+  build-push-updater:
+    name: Build and push aciddog-updater
+    runs-on: ubuntu-latest
+    needs:
+      - forge-rev
+      - rust-rev
+      - web
+      - bridge
+      - aciddog-run
+      - remote-control
+      - aciddog-pkg
+      - aciddog-cli
+      - aciddog-subman
+      - aciddog-task
+      - aciddog-memory
+      - aciddog-updater
+      - aciddog-merge
+      - aciddog-common
+    if: >-
+      ${{ !cancelled()
+      && github.event_name != 'pull_request'
+      && (github.event_name == 'workflow_dispatch'
+      || (!contains(needs.*.result, 'failure')
+      && !contains(needs.*.result, 'cancelled')
+      && !contains(needs.*.result, 'skipped'))) }}
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: docker-image-updater-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: aciddog
+      - uses: actions/checkout@v4
+        with:
+          repository: wiltaylor/forge
+          ref: ${{ needs.forge-rev.outputs.rev }}
+          token: ${{ secrets.FORGE_REPO_TOKEN || github.token }}
+          path: forge
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/wiltaylor/aciddog-updater
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=
+            type=semver,pattern={{version}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: aciddog
+          file: aciddog/aciddog-web/Dockerfile
+          target: updater
+          build-contexts: |
+            forge=forge
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=ghcr.io/wiltaylor/aciddog-web:buildcache
+          cache-to: type=registry,ref=ghcr.io/wiltaylor/aciddog-updater:buildcache,mode=max

@@ -129,6 +129,28 @@ rust-pin-audit:
 rust-rev-test:
 	@{{ rust_rev_test_sh }}
 
+# --- container publish gate -----------------------------------------------
+# The image build used to be its own workflow, triggered by the same push as CI
+# and depending on nothing in it, so a red commit still published `latest` — the
+# tag the deploy path takes by default. Both publish jobs now live in ci.yml
+# behind `needs:` on every gate job there, which makes the gate exactly as
+# complete as that list. `publish-gate-audit` is what keeps the list honest: a
+# job added later and not added to `needs:` sits outside the gate, and git sees
+# no conflict in that.
+
+publish_gate_sh := justfile_directory() / "scripts/publish-gate.sh"
+publish_gate_test_sh := justfile_directory() / "scripts/publish-gate.test.sh"
+
+# Fail if any job that pushes an image is not gated on every job in ci.yml
+[group('ci')]
+publish-gate-audit:
+	@{{ publish_gate_sh }} check-workflows
+
+# Test the publish-gate tooling (synthetic workflows, no network)
+[group('ci')]
+publish-gate-test:
+	@{{ publish_gate_test_sh }}
+
 # --- workspace-wide aggregates -------------------------------------------
 
 # `rust-check` sits at the front of the gate deliberately: every project's
@@ -138,8 +160,8 @@ rust-rev-test:
 
 # Run every project's full check gate
 [group('quality')]
-check: forge-rev-test forge-pin-audit rust-rev-test rust-pin-audit rust-check aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-updater::check aciddog-web::check aciddog-cli::check
+check: forge-rev-test forge-pin-audit rust-rev-test rust-pin-audit publish-gate-test publish-gate-audit rust-check aciddog-run::check aciddog-pkg::check aciddog-subman::check aciddog-task::check aciddog-memory::check aciddog-merge::check aciddog-common::check aciddog-remote-control::check aciddog-updater::check aciddog-web::check aciddog-cli::check
 
 # Run every project's tests
 [group('test')]
-test: forge-rev-test forge-pin-audit rust-rev-test rust-pin-audit aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-updater::test aciddog-web::test aciddog-cli::test
+test: forge-rev-test forge-pin-audit rust-rev-test rust-pin-audit publish-gate-test publish-gate-audit aciddog-run::test aciddog-pkg::test aciddog-subman::test aciddog-task::test aciddog-memory::test aciddog-merge::test aciddog-common::test aciddog-remote-control::test aciddog-updater::test aciddog-web::test aciddog-cli::test

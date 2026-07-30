@@ -295,8 +295,10 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   the socket gid in the entrypoint. Compose-level bits can't be flipped by
   env — match the commented compose stanza to `DOCKER_MODE`.
 - **Production deploy** (`deploy/`, justfile `deploy-*` recipes): prebuilt
-  image from GHCR (`.github/workflows/docker-image.yml` at the repo root —
-  checks out forge as a second build context) run from an install dir
+  image from GHCR (the `build-push` jobs at the bottom of
+  `.github/workflows/ci.yml` — they check forge out as a second build context
+  and only run once every gate job in that file is green) run from an install
+  dir
   (default `~/.local/share/aciddog/deploy`) holding the prod compose +
   secrets `.env` + a standalone justfile; `deploy/deploy.py` (uv, stdlib)
   does scaffold/validate/compose and, on the host machine,
@@ -944,7 +946,7 @@ will move rust inside fedora:42 on its own. `rust-check` catches it on an
 agent's own machine; the Dockerfile repeats the same comparison at build time
 (next to the rustfmt/clippy smoke test) so the image build fails with the new
 version in the message rather than silently reopening the gap. The Dockerfile
-one alone would be too late — docker-image.yml only runs on push to main.
+one alone would be too late — the image build only runs on push to main.
 
 **Accepted trade-off, recorded rather than absorbed.** Pinning to 1.95.0 gives
 up the 9 lints that are warn/deny-by-default in 1.97.1 and did not exist in
@@ -965,6 +967,67 @@ Implementation: `scripts/rust-rev.sh`, tested by `scripts/rust-rev.test.sh`
 stands in a fake `rustc`). The workflow audit is the same `bash`+`awk` scanner
 shape as the forge one, and refuses to report a workflow clean once it stops
 recognising its shape.
+
+## The container publish gate (`scripts/publish-gate.sh`)
+
+The two images (`ghcr.io/wiltaylor/aciddog-web` and `…/aciddog-updater`) used to
+be built by a `docker-image.yml` of their own, triggered by the same push as
+`ci.yml` and depending on nothing in it. So a commit whose CI run was **red**
+still published `latest` and its sha tag — which happened for **11 of the last
+97 pushes to `main`** before t-35aafb2f7366. That is not a bad tag someone might
+pin by hand: `latest` is the *default* in `deploy/env.template`,
+`deploy/docker-compose.yml` and `deploy/deploy.py`, so a fresh install took it.
+
+Both publish jobs now live at the bottom of **`ci.yml`**, with `needs:` on
+**every other job in that file**. `needs:` is the entire gate, and the policy it
+implements is the strict one: a red gate publishes **nothing** — no `latest`, no
+sha tag, no semver tag. Publishing the sha tag while withholding `latest` (to
+keep bisect material) was considered and rejected, so do not "refine" it back
+in with an `if: always()` or a conditional `docker/metadata-action` tag list.
+
+- **`workflow_dispatch` is deliberately exempt**, and that exemption is
+  load-bearing rather than a convenience: with the automatic path fully blocked
+  on red, a manual run is the only way to get an image out while `main` is red
+  — which is exactly when someone needs one to roll forward. The publish jobs'
+  `if:` says so directly; `!cancelled()` is there only so the condition is
+  evaluated at all after a failed `needs:` (without a status function GitHub
+  implies `success()` and skips the job before reading it). Do not close this.
+- **`v*` tag pushes go through the same gate.** `ci.yml` gained `tags: ['v*']`
+  in the same change. Before it, `branches:` did not match tags, so CI never ran
+  on a tag while docker-image.yml happily published the semver one.
+- **`pull_request` never publishes** — the other half of the same `if:`. PRs run
+  every gate and stop there.
+- **`concurrency`/`cancel-in-progress` is on the two publish jobs, never on the
+  workflow.** Up top it would start cancelling the *gate* jobs on back-to-back
+  pushes, so a run could end without having judged the commit at all. The two
+  jobs use *different* groups (`docker-image-web-*`, `docker-image-updater-*`):
+  one shared group would have the updater build cancel the web build.
+- `just publish-gate-audit` — fails if any job that pushes an image is outside
+  `ci.yml`, is missing any of that file's jobs from its `needs:`, has no
+  `github.event_name != 'pull_request'` guard, or if a workflow-level
+  `concurrency:` has appeared. Same rebase hazard as the two pin audits above: a
+  gate job added six months from now would otherwise sit outside the gate with
+  git seeing no conflict. It runs in `just check`/`just test` and in ci.yml's
+  `forge-rev` job.
+
+Accepted costs, recorded rather than worked around: the image build now waits
+for the slowest gate (the `remote-control` Windows leg and the musl
+cross-build), `:buildcache` stops refreshing while `main` is red so the first
+green build after a red streak is slower, and a red commit has no published
+image to bisect against. None of the three is to be solved with a partial or
+cache-only publish path.
+
+Note what the gate does **not** claim. `just check` is stronger than `ci.yml` —
+`web-css-check`, `web-favicon-check` and `docker/selfupdate-helper.test.sh` are
+not all enumerated there — so "CI green" is a real gate, not the same thing as
+"the local gate passed". Closing that asymmetry is a separate ticket.
+
+Implementation: `scripts/publish-gate.sh`, tested by
+`scripts/publish-gate.test.sh` (`just publish-gate-test`, no network — synthetic
+workflow files, because pointing the cases at the real ones would pass
+vacuously). Third of the same `bash`+`awk` scanner shape as the two pin audits,
+for the same reason: it has to run on a bare runner, and it refuses to report a
+workflow clean once it stops recognising its shape.
 
 ## The CSS orphan check (`scripts/css-orphan-check.mjs`)
 
@@ -1095,8 +1158,8 @@ TS2307 (plus a knock-on TS7006) having bundled nothing.
 the whole tree, so they cannot see the gap; `.github/workflows/ci.yml`'s `web`
 job also runs typecheck and build as two separate steps and never invokes
 `pnpm run build`. The image build is the only place that conflates the two, and
-the only one that does so against a partial tree — and `docker-image.yml` runs
-only on push to `main`. Discovery is therefore always post-merge, with `latest`
+the only one that does so against a partial tree — and it runs only on push to
+`main`. Discovery is therefore always post-merge, with `latest`
 already unpublishable (this is `t-6436e27f00fc`). When a test file grows an
 import that leaves `src/`, add the `COPY` in the same commit.
 

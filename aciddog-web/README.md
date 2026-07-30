@@ -303,7 +303,8 @@ independent.
 
 `just demo` builds from source and needs the sibling forge checkout. The
 `deploy-*` recipes instead run the **prebuilt image** from GHCR (published by
-`.github/workflows/docker-image.yml`) out of an install dir that holds
+the `build-push` jobs in `.github/workflows/ci.yml`, and only from a commit
+whose CI run is green) out of an install dir that holds
 everything: the production compose file, a `.env` with all secrets (0600), and
 a standalone justfile — so the dir keeps working on machines without any
 source checkout.
