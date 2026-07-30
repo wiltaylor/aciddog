@@ -380,7 +380,8 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   and does **not** change `activeWorkspaceId`; `session.ts`'s
   default-workspace selection is untouched, the dashboard just renders over it.
   Cards: **Agents** (live `aciddog-run` sessions, not daemon-registered agents:
-  registration misses chat/mail-worker/unregistered ones), **Tasks** and one
+  registration misses chat/mail-worker/unregistered ones), **Tasks**,
+  **Resources** (below) and one
   per subscription usage report. The kanban model has no status enum, so
   "running tasks" is modelled as *active* = not in the board's done column,
   with mutually exclusive blocked/queued/working/waiting chips (that priority
@@ -402,6 +403,45 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   the topbar pill). Agent-state → badge tone lives in `src/state/agentBadge.ts`,
   shared by session.ts, taskman.ts and the dashboard (it can't live in either
   store — session.ts imports taskman.ts).
+  - **Machine resources** (`bridge/src/overview/resources.rs`, the `resources`
+    block of the same `/api/overview` — deliberately not a new route, which
+    would force a fresh fail-closed classification in `routes/policy.rs` for
+    the same data). CPU / memory / one bar per **filesystem**, instantaneous
+    only (there is no metrics store, so no history and no sparklines). Four
+    things make the numbers wrong and each is load-bearing:
+    - **A CPU percentage is a delta.** `/proc/stat` and cgroup `cpu.stat` are
+      monotonic counters, so the predecessor sample is cached in `AppState`
+      (`CpuTracker`, `Arc<Mutex<…>>`) rather than slept for in the handler or
+      taken by a background sampler — a sampler would poll for users sitting
+      in a workspace, which is exactly the discipline `start()`/`stop()`
+      buys. First poll reports CPU **unavailable**, never 0 % (an idle machine
+      and an unmeasured one are different claims); a predecessor older than
+      10 min re-baselines, one younger than 1 s replays the last percentage.
+    - **The basis is chosen and published.** No cgroup limit (`memory.max` /
+      `cpu.max` = `max`, this deployment) → the host figures, `MemTotal -
+      MemAvailable` over `MemTotal`; limit set → the cgroup's own
+      `memory.current - inactive_file` over the limit. The two differ ~3x
+      here, so `scope: "host" | "container"` rides on the wire and is rendered
+      per bar. `memory.current / MemTotal` is the plausible wrong answer this
+      avoids.
+    - **Mount points are not filesystems.** `/proc/self/mountinfo` +
+      `statvfs(2)` directly (no `df` shell-out — GNU df's kept representative
+      here is the bind-mounted *file* `/usr/bin/docker-init`). Dedupe on the
+      statvfs fingerprint `(f_blocks, f_frsize, f_files)`, **not** the device
+      id: `/` is an overlay with a device id of its own whose upperdir sits on
+      the same btrfs as `/home/overseer`, so a device-id dedupe still emits
+      `/` as a second full-size row. Label preference is the mount that
+      *contains* `cfg.workspaces_dir` (most specific ancestor — the config
+      path is itself almost never a mount point) > `/` > shortest path.
+    - **No `?` on any resource read.** Every read degrades to that one metric
+      absent with a reason string; an unreadable `/proc`, cgroup v1 or a
+      non-Linux host must not 500 the route or blank the Agents and Tasks
+      cards. Parsers and the delta maths take text/numbers as parameters and
+      are unit-tested without touching the real filesystem.
+    Frontend derivations (`resourceBars`/`resourceScopeBadge`/`resourceHints`,
+    byte and core formatting) live in `src/state/overview.ts` with the others;
+    the card has no `Stat` headline because the obvious candidate is already
+    its first bar.
 - **Settings** (`src/components/Settings.tsx`, topbar gear → full-screen
   `.view-layer` over the workspace view, which stays mounted): the package
   manager, backed by `aciddog-pkg` (`bridge/src/pkg.rs` → `/api/pkg/*`; read
