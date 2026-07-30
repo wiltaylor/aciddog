@@ -2,7 +2,7 @@
 //! script definitions.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::auth::AuthUser;
 use crate::error::ApiError;
+use crate::pkg::{self, PkgError};
 use crate::sessions::{OpenPane, PaneKind};
 
 use super::{AppState, MailRetry};
@@ -87,24 +88,95 @@ fn has_pinned_instance(sessions: &[RunnerSession], name: &str) -> bool {
         .any(|session| session.pinned && session.agent_name.as_deref() == Some(name))
 }
 
+/* ---------------------------- the agent runner ---------------------------- */
+
+/// The session list is on the path of `GET /api/overview`, the dashboard's
+/// cross-workspace snapshot — the one page explicitly required to render when
+/// things are down (taskd being off answers 200 with `available: false`). A
+/// runner that never returns therefore stalls exactly the page you open to
+/// find out what is wrong, and before #19 this call had no timeout at all. Ten
+/// seconds is well inside the dashboard's own 30 s poll: `sessions` reads a
+/// runtime-dir registry and answers in milliseconds, so anything near this is
+/// already a wedged machine rather than a slow one.
+const SESSIONS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `stop` waits out aciddog-run's own SIGTERM grace before it answers, so it
+/// keeps the 30 s the hand-rolled inline timeout gave it (#19 moved the clock,
+/// not the budget).
+const STOP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Resolve the agent runner. The counterpart of `pkg::pkg_bin` and
+/// `subman::subman_bin`, and it exists for the same reason they do: a binary
+/// that is not there is *not installed* (404), not an internal error. Before
+/// #19 a missing `aciddog-run` reached `Command::spawn`, came back as an
+/// `ENOENT` io error and was rendered as a 500 — so an aciddog-web installed
+/// without the runner reported itself as broken rather than incomplete.
+///
+/// `cfg.aciddog_run_bin` is a `String`, not the `Option<PathBuf>` its two
+/// siblings carry: `Config` resolves it eagerly and falls back to the bare
+/// name `aciddog-run` when it finds nothing, so both shapes are live here. A
+/// configured path is judged with the same `is_file()` `locate_helper` used to
+/// pick it; a bare name goes through the shared PATH + `~/.local/bin` lookup.
+fn runner_bin(cfg: &crate::config::Config) -> Result<PathBuf, PkgError> {
+    let configured = cfg.aciddog_run_bin.as_str();
+    let found = if configured.contains('/') {
+        Some(PathBuf::from(configured)).filter(|p| p.is_file())
+    } else {
+        pkg::find_binary(configured)
+    };
+    // The configured value, not a fixed "aciddog-run": when a path was named
+    // and is wrong, the path is the whole of the diagnosis.
+    found.ok_or_else(|| PkgError::NotInstalled(configured.to_string()))
+}
+
+/// Run `aciddog-run` through the bridge's one CLI runner, exactly as
+/// `subman::run_subman` does: resolve the binary, hand the rest to
+/// `pkg::run_bin_env`. The runner is named for the module it grew up in, not
+/// for aciddog-pkg — nothing in it is pkg-specific — and routing these two
+/// calls through it is what buys them `kill_on_drop`, the timeout, the
+/// `~/.local/bin` PATH shim and `gitcred::guard_command_env` in one move
+/// (#19). The guard matters here for the same reason it does for the package
+/// CLIs: `aciddog-run` runs git of its own, and an inherited `GIT_CONFIG_COUNT`
+/// outrunning its pairs makes git refuse every command it would run
+/// (t-51e53d5a3f64).
+///
+/// Both the timeout and the args are parameters because this is also the seam
+/// the tests drive — a real child, a short budget, no ten-second sleep.
+async fn run_runner(
+    cfg: &crate::config::Config,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<pkg::CliRun, PkgError> {
+    // No cwd: `sessions` reads a global registry and `stop` takes a pid, so
+    // neither is relative to anything. `run_bin_env` therefore runs them in
+    // $HOME rather than wherever the bridge happens to have been started.
+    pkg::run_bin_env(&runner_bin(cfg)?, args, None, timeout, &[], None).await
+}
+
 /// Every live `aciddog-run` session on the machine, workspace or not. The
 /// command is global, so per-workspace views are a filter over this (and the
 /// dashboard's `/api/overview` takes the unfiltered list).
 pub(crate) async fn runner_sessions_all(state: &AppState) -> Result<Vec<RunnerSession>, ApiError> {
-    let output = tokio::process::Command::new(&state.cfg.aciddog_run_bin)
-        .args(["sessions", "--json"])
-        .output()
-        .await
-        .map_err(|e| ApiError::internal(format!("run aciddog-run sessions: {e}")))?;
-    if !output.status.success() {
-        return Err(ApiError::internal(format!(
-            "aciddog-run sessions failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    let parsed: RunnerSessionsOutput = serde_json::from_slice(&output.stdout)
-        .map_err(|e| ApiError::internal(format!("invalid aciddog-run session output: {e}")))?;
-    Ok(parsed.sessions)
+    runner_sessions_within(&state.cfg, SESSIONS_TIMEOUT).await
+}
+
+/// The list itself, over a `Config` and an explicit budget so the tests can
+/// spend milliseconds where the route spends `SESSIONS_TIMEOUT`.
+async fn runner_sessions_within(
+    cfg: &crate::config::Config,
+    timeout: Duration,
+) -> Result<Vec<RunnerSession>, ApiError> {
+    let run = run_runner(cfg, &["sessions", "--json"], timeout).await?;
+    // `json_result` is the package CLI's own `--json` read path: it checks the
+    // status and, on failure, renders the child's output through
+    // `sanitize_cli_output` (ANSI stripped, credentials redacted, tail only)
+    // under the child's own name. This call reported raw `stderr` before #19.
+    // The second hop through `from_value` is the shape check, which is the
+    // bridge's contract with the runner rather than the runner's own failure.
+    let value = pkg::json_result(run)?;
+    serde_json::from_value::<RunnerSessionsOutput>(value)
+        .map(|parsed| parsed.sessions)
+        .map_err(|e| ApiError::internal(format!("invalid aciddog-run session output: {e}")))
 }
 
 pub(crate) async fn runner_sessions(
@@ -1925,22 +1997,27 @@ async fn session_rpc(pid: u32, method: &str, params: Value) -> anyhow::Result<()
 }
 
 /// `aciddog-run stop --session <pid>`. Callers gate on workspace membership.
+///
+/// This used to hand-roll its own `tokio::time::timeout` around a bare
+/// `Command` and re-spell the same three error arms its sibling did — with no
+/// `kill_on_drop` behind the clock, so a timed-out stop left the child running
+/// anyway. Both calls now share one runner (#19).
 pub(crate) async fn stop_runner_session(state: &AppState, pid: u32) -> Result<(), ApiError> {
-    let output = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        tokio::process::Command::new(&state.cfg.aciddog_run_bin)
-            .args(["stop", "--session", &pid.to_string()])
-            .output(),
-    )
-    .await
-    .map_err(|_| ApiError::internal("agent stop timed out"))?
-    .map_err(|e| ApiError::internal(format!("run aciddog-run stop: {e}")))?;
-    if !output.status.success() {
-        return Err(ApiError::internal(format!(
-            "aciddog-run stop failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
+    stop_runner_session_within(&state.cfg, pid, STOP_TIMEOUT).await
+}
+
+/// The stop itself, over a `Config` and an explicit budget — same seam, same
+/// reason, as `runner_sessions_within`.
+async fn stop_runner_session_within(
+    cfg: &crate::config::Config,
+    pid: u32,
+    timeout: Duration,
+) -> Result<(), ApiError> {
+    let pid = pid.to_string();
+    let run = run_runner(cfg, &["stop", "--session", &pid], timeout).await?;
+    // The mutation counterpart of `json_result`: success discards the tail
+    // (nothing renders it), failure carries the sanitized output.
+    pkg::text_result(run)?;
     Ok(())
 }
 
@@ -2930,5 +3007,237 @@ mod tests {
             &[session("organizer", true)],
             "organizer"
         ));
+    }
+
+    /* ------------------- the agent-runner calls (#19) -------------------- */
+
+    /// A stand-in `aciddog-run` inside the test's own tempdir, running the
+    /// given `sh` body. The real binary answers about the *live machine* and
+    /// `stop` is a mutating call on it, so no test here may reach PATH —
+    /// `Config::for_tests` points at a nonexistent absolute path for exactly
+    /// that reason (t-baa63c101d9f), and this is `routes/policy.rs`'s
+    /// `recording_run_bin` seam with a scriptable body instead of a fixed one.
+    fn fake_runner(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("aciddog-run");
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    fn runner_cfg(root: &Path, bin: &Path) -> crate::config::Config {
+        let mut cfg = crate::config::Config::for_tests(root, None);
+        cfg.aciddog_run_bin = bin.to_string_lossy().into_owned();
+        cfg
+    }
+
+    /// `ApiError` keeps its status private, so read it the way a client does.
+    fn status_of(e: ApiError) -> StatusCode {
+        use axum::response::IntoResponse;
+        e.into_response().status()
+    }
+
+    /// The happy path first, so the failure tests below are known to be
+    /// failing for their own reason and not because the seam never worked.
+    #[tokio::test]
+    async fn the_session_list_parses_what_the_runner_prints() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = fake_runner(
+            temp.path(),
+            r#"echo '{"sessions":[{"pid":42,"harness":"claude","cwd":"/w","started_at":"now"}]}'"#,
+        );
+        let cfg = runner_cfg(temp.path(), &bin);
+        let sessions = runner_sessions_within(&cfg, Duration::from_secs(30))
+            .await
+            .expect("list sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].pid, 42);
+        assert_eq!(sessions[0].harness, "claude");
+    }
+
+    /// The classification #19 exists for. An aciddog-web installed without the
+    /// runner is *incomplete*, and saying so is a 404 — reporting it as a 500
+    /// (which is what a bare `Command::spawn` ENOENT came back as) tells the
+    /// operator the server is broken and sends them to the logs instead of to
+    /// the install.
+    #[tokio::test]
+    async fn a_missing_runner_is_not_installed_rather_than_an_internal_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("aciddog-run");
+        let cfg = runner_cfg(temp.path(), &missing);
+        assert!(!missing.exists());
+
+        for call in [
+            runner_sessions_within(&cfg, Duration::from_secs(30))
+                .await
+                .map(|_| ()),
+            stop_runner_session_within(&cfg, 4242, Duration::from_secs(30)).await,
+        ] {
+            let e = call.expect_err("a missing binary must not look like success");
+            assert!(
+                e.message().contains("aciddog-run") && e.message().contains("not installed"),
+                "did not say what is missing: {}",
+                e.message()
+            );
+            assert_eq!(status_of(e), StatusCode::NOT_FOUND);
+        }
+    }
+
+    /// The other half: a runner that never returns must not hold the request.
+    /// The session list is on the path of `GET /api/overview`, so before #19 —
+    /// no timeout at all — a wedged child stalled the one page that is
+    /// supposed to render when things are down. A timeout is a 504, not a 500:
+    /// nothing failed, the deadline did.
+    #[tokio::test]
+    async fn a_hung_runner_times_out_instead_of_holding_the_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = fake_runner(temp.path(), "sleep 60");
+        let cfg = runner_cfg(temp.path(), &bin);
+
+        for call in [
+            runner_sessions_within(&cfg, Duration::from_millis(150))
+                .await
+                .map(|_| ()),
+            stop_runner_session_within(&cfg, 4242, Duration::from_millis(150)).await,
+        ] {
+            let e = call.expect_err("a hung child must not look like success");
+            assert!(
+                e.message().contains("timed out"),
+                "a deadline miss did not read as one: {}",
+                e.message()
+            );
+            assert_eq!(status_of(e), StatusCode::GATEWAY_TIMEOUT);
+        }
+        // `run_bin_env` sets `kill_on_drop`, so the abandoned `sleep 60` goes
+        // with the timed-out future rather than outliving it. The hand-rolled
+        // timeout on `stop` had none, and that is the half a bare
+        // `tokio::time::timeout` cannot supply.
+    }
+
+    /// Output reaching a user-facing message goes through the package CLI's
+    /// own sanitiser: ANSI stripped and credentials redacted. These two calls
+    /// pasted raw `stderr` into the error before #19, and `aciddog-run`
+    /// forwards a harness's own coloured output and runs git of its own — so
+    /// both an escape sequence and a credentialled remote URL are things it
+    /// can genuinely print.
+    #[tokio::test]
+    async fn a_failing_runner_reports_sanitised_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = fake_runner(
+            temp.path(),
+            "printf '\\033[31mfatal\\033[0m: https://user:pw@example.com/x denied\\n' >&2\nexit 3",
+        );
+        let cfg = runner_cfg(temp.path(), &bin);
+
+        for call in [
+            runner_sessions_within(&cfg, Duration::from_secs(30))
+                .await
+                .map(|_| ()),
+            stop_runner_session_within(&cfg, 4242, Duration::from_secs(30)).await,
+        ] {
+            let e = call.expect_err("a nonzero exit must not look like success");
+            let message = e.message();
+            assert!(
+                !message.contains('\u{1b}'),
+                "raw ANSI reached the message: {message:?}"
+            );
+            assert!(
+                !message.contains("user:pw@"),
+                "a credential reached the message: {message:?}"
+            );
+            assert!(message.contains("://***@"), "{message:?}");
+            // The child's own name and status travel with its output.
+            assert!(message.starts_with("aciddog-run"), "{message:?}");
+            assert!(message.contains('3'), "{message:?}");
+        }
+    }
+
+    /// A runner that exits 0 and prints something that is not a session list
+    /// is the bridge's contract with it breaking, not the child failing —
+    /// there is no exit status to report and nothing an operator installs to
+    /// fix it, so it stays a 500.
+    #[tokio::test]
+    async fn output_that_is_not_a_session_list_is_the_bridges_own_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = runner_cfg(
+            temp.path(),
+            &fake_runner(temp.path(), "echo 'not json at all'"),
+        );
+        let e = runner_sessions_within(&cfg, Duration::from_secs(30))
+            .await
+            .expect_err("garbage must not parse");
+        assert_eq!(status_of(e), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Valid JSON of the wrong shape is the same event, one layer in.
+        let cfg = runner_cfg(
+            temp.path(),
+            &fake_runner(temp.path(), "echo '{\"other\":1}'"),
+        );
+        let e = runner_sessions_within(&cfg, Duration::from_secs(30))
+            .await
+            .expect_err("the wrong shape must not parse");
+        assert!(e.message().contains("aciddog-run"), "{}", e.message());
+    }
+
+    /// The runner runs git of its own, so it needs the same guard every
+    /// pkg/subman/playwright child gets: a `GIT_CONFIG_COUNT` naming pairs
+    /// that are not there makes git refuse *every* command, before doing any
+    /// work (t-51e53d5a3f64). These two calls never had it — they spawned a
+    /// bare `Command` — and routing them through `pkg::run_bin_env` is what
+    /// supplies it. This asserts it arrives through *this* entry point rather
+    /// than trusting the fold.
+    ///
+    /// The hazard can only be inherited here (`run_runner` injects no
+    /// `GIT_CONFIG_*` of its own, so there is no argument to stage it on), and
+    /// poisoning this process's env would redden every other test that spawns
+    /// git — so the check re-runs this one test as a child under a
+    /// deliberately truncated set. Same shape and same reasoning as
+    /// `subman::tests::subman_children_get_the_git_config_guard`.
+    ///
+    /// `aciddog_run_bin` points at `/bin/sh`: `run_runner` is a binary
+    /// resolution over the shared runner, and which binary it resolves is not
+    /// what is under test.
+    #[tokio::test]
+    async fn runner_children_get_the_git_config_guard() {
+        const MARKER: &str = "ACIDDOG_TEST_POISONED_GIT_CONFIG";
+        const DECLARED: &str = "20";
+
+        if std::env::var(MARKER).is_err() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "routes::agents::tests::runner_children_get_the_git_config_guard",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(MARKER, "1")
+                // Declares twenty pairs and supplies none: the shape git
+                // refuses, before doing any work.
+                .env(gitconfig::COUNT, DECLARED)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "an inherited truncated set reached an aciddog-run child unrepaired"
+            );
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let cfg = runner_cfg(&root, Path::new("/bin/sh"));
+
+        let out = run_runner(
+            &cfg,
+            &["-c", &crate::pkg::tests::git_config_probe(&root)],
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("run sh");
+        assert!(
+            out.output.status.success(),
+            "git failed in the child: {}",
+            String::from_utf8_lossy(&out.output.stderr)
+        );
+        crate::pkg::tests::assert_the_child_set_was_repaired(&root);
     }
 }
