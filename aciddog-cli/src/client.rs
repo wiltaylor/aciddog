@@ -69,6 +69,10 @@ pub struct Ctx {
 pub struct Client {
     pub base: String,
     pub token: Option<String>,
+    /// Where `base` came from, in the user's terms. A connect failure names it,
+    /// so "bridge not reachable at :8787" can't be read as a down bridge when
+    /// it is really an ignored config file.
+    url_hint: String,
     http: reqwest::Client,
     timeout: Duration,
 }
@@ -76,7 +80,14 @@ pub struct Client {
 impl Client {
     /// `token` precedence is resolved by the caller: --token > ACIDDOG_TOKEN >
     /// stored token.json (dropped on URL mismatch or past expiry) > none.
-    pub fn new(base: String, token: Option<String>, timeout_secs: u64) -> Result<Client> {
+    /// `url_hint` likewise comes from the caller, which is the only place that
+    /// knows which source won.
+    pub fn new(
+        base: String,
+        url_hint: String,
+        token: Option<String>,
+        timeout_secs: u64,
+    ) -> Result<Client> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -84,6 +95,7 @@ impl Client {
         Ok(Client {
             base: base.trim_end_matches('/').to_string(),
             token,
+            url_hint,
             http,
             timeout: Duration::from_secs(timeout_secs),
         })
@@ -121,7 +133,10 @@ impl Client {
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
-        let resp = req.send().await.map_err(map_transport(&self.base))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(map_transport(&self.base, &self.url_hint))?;
         unwrap_response(resp).await
     }
 
@@ -141,7 +156,10 @@ impl Client {
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
-        let resp = req.send().await.map_err(map_transport(&self.base))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(map_transport(&self.base, &self.url_hint))?;
         unwrap_response(resp).await
     }
 
@@ -163,7 +181,10 @@ impl Client {
         if let Some(b) = body {
             req = req.json(&b);
         }
-        let resp = req.send().await.map_err(map_transport(&self.base))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(map_transport(&self.base, &self.url_hint))?;
         let status = resp.status();
         let headers = resp.headers().clone();
         let text = resp.text().await.unwrap_or_default();
@@ -176,7 +197,10 @@ impl Client {
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
-        let resp = req.send().await.map_err(map_transport(&self.base))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(map_transport(&self.base, &self.url_hint))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -186,14 +210,15 @@ impl Client {
     }
 }
 
-fn map_transport(base: &str) -> impl Fn(reqwest::Error) -> anyhow::Error + '_ {
+fn map_transport<'a>(
+    base: &'a str,
+    url_hint: &'a str,
+) -> impl Fn(reqwest::Error) -> anyhow::Error + 'a {
     move |e: reqwest::Error| {
         if e.is_connect() || e.is_timeout() {
             coded(
                 EXIT_CONN,
-                format!(
-                    "bridge not reachable at {base}: {e} (is aciddog-web running? set --url or ACIDDOG_URL)"
-                ),
+                format!("bridge not reachable at {base}: {e} ({url_hint})"),
             )
         } else {
             anyhow::Error::new(e)
@@ -310,9 +335,9 @@ mod tests {
 
     #[test]
     fn ws_url_scheme_and_token() {
-        let c = Client::new("http://h:1".into(), Some("T".into()), 30).unwrap();
+        let c = Client::new("http://h:1".into(), String::new(), Some("T".into()), 30).unwrap();
         assert_eq!(c.ws_url("/api/ws"), "ws://h:1/api/ws?token=T");
-        let c = Client::new("https://h".into(), None, 30).unwrap();
+        let c = Client::new("https://h".into(), String::new(), None, 30).unwrap();
         assert_eq!(c.ws_url("/api/ws"), "wss://h/api/ws");
     }
 }

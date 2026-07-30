@@ -26,14 +26,43 @@ fn main() {
 async fn run() -> Result<()> {
     let cli = cli::Cli::parse();
     let dirs = dirs::Dirs::resolve();
-    let cfg = config::Config::load(&dirs.config_file())?;
+    let config_file = dirs.config_file();
+    let loaded = config::Config::load(&config_file)?;
+    let cfg = &loaded.cfg;
+
+    // Anything the config file said and we ignored, said out loud — on stderr,
+    // so it can never pollute a --json stdout.
+    for w in &loaded.warnings {
+        eprintln!("aciddog: warning: {w}");
+    }
 
     // URL precedence: --url / ACIDDOG_URL (clap env) > config.wcl > default.
-    let url = cli
-        .url
-        .clone()
-        .or(cfg.url.clone())
-        .unwrap_or_else(|| config::DEFAULT_URL.to_string());
+    // `url_hint` records which of the three won, so a connect failure blames
+    // the right thing — a config file that set nothing usable looks exactly
+    // like a bridge on the wrong port otherwise.
+    let p = config_file.display();
+    let (url, url_hint) = match (cli.url.clone(), cfg.url.clone()) {
+        (Some(u), _) => (
+            u,
+            "URL from --url/ACIDDOG_URL; is aciddog-web running?".to_string(),
+        ),
+        (None, Some(u)) => (
+            u,
+            format!("URL from cli.url in {p}; is aciddog-web running?"),
+        ),
+        (None, None) if loaded.present => (
+            config::DEFAULT_URL.to_string(),
+            format!(
+                "built-in default — {p} exists but sets no cli.url; \
+                 CLI settings must sit inside a `cli {{ }}` block. \
+                 is aciddog-web running? set --url or ACIDDOG_URL"
+            ),
+        ),
+        (None, None) => (
+            config::DEFAULT_URL.to_string(),
+            format!("is aciddog-web running? set --url, ACIDDOG_URL, or cli.url in {p}"),
+        ),
+    };
     let url = url.trim_end_matches('/').to_string();
 
     // Token precedence: --token / ACIDDOG_TOKEN (clap env) > stored login.
@@ -49,7 +78,7 @@ async fn run() -> Result<()> {
 
     let timeout = cli.timeout.unwrap_or(cfg.timeout_secs);
     let ctx = Ctx {
-        client: Client::new(url, token, timeout)?,
+        client: Client::new(url, url_hint, token, timeout)?,
         json: cli.json,
         dirs,
     };

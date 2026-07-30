@@ -54,6 +54,11 @@ cli {
 }
 ```
 
+Every key must sit inside the `cli { }` block — a bare `url = "…"` at document
+root is valid WCL but is not config, so it is ignored. Anything the loader
+ignores (root-level keys, unknown keys, unknown blocks, wrong-typed values) gets
+a non-fatal `aciddog: warning:` on stderr naming the file.
+
 Dir overrides for tests: `ACIDDOG_CLI_CONFIG_DIR`, `ACIDDOG_CLI_STATE_DIR`,
 `ACIDDOG_CLI_HOME_OVERRIDE`.
 

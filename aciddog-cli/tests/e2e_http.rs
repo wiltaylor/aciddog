@@ -274,6 +274,65 @@ fn connection_refused_maps_to_exit_4() {
     assert!(stderr.contains("not reachable"), "stderr: {stderr}");
 }
 
+/// Write `config.wcl` into the env's config dir and hand back a command that
+/// actually reads it: `ACIDDOG_URL` would otherwise win the precedence race.
+fn cmd_with_config(env: &Env, src: &str) -> Command {
+    let dir = env.tmp.path().join("config");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.wcl"), src).unwrap();
+    let mut c = cmd(env);
+    c.env_remove("ACIDDOG_URL");
+    c
+}
+
+#[test]
+fn root_level_url_warns_and_is_not_used() {
+    // The compiled-in default is where an ignored config lands us; if a real
+    // bridge is listening there the assertion below is meaningless.
+    if std::net::TcpStream::connect("127.0.0.1:8787").is_ok() {
+        eprintln!("skipping: something is listening on 127.0.0.1:8787");
+        return;
+    }
+    let env = setup(false);
+    let assert = cmd_with_config(&env, &format!("url = \"{}\"\n", env.url))
+        .arg("status")
+        .assert()
+        .code(4);
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    // The warning names the file and the shape the key should have had.
+    assert!(stderr.contains("config.wcl"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("ignoring top-level key(s) `url`"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("cli { }"), "stderr: {stderr}");
+    // …and the failure no longer blames the bridge without qualification.
+    assert!(
+        stderr.contains("exists but sets no cli.url"),
+        "stderr: {stderr}"
+    );
+    // The stub never heard from us — the configured URL really was dropped.
+    assert!(env.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn cli_block_url_is_honoured_and_stays_quiet() {
+    let env = setup(false);
+    let assert = cmd_with_config(&env, &format!("cli {{\n  url = \"{}\"\n}}\n", env.url))
+        .arg("status")
+        .assert()
+        .success();
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+    assert!(
+        env.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.path == "/api/health")
+    );
+}
+
 #[test]
 fn api_escape_hatch_round_trips_method_path_and_body() {
     let env = setup(false);
