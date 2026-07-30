@@ -370,6 +370,22 @@ fn api_keeps(
     }
 }
 
+/// The name a save's capabilities are filed under, and whether the save is a
+/// rename.
+///
+/// `prev_name` is **not** a rename marker: the web UI sends it on every edit of
+/// an existing definition (`AgentDefsSection.tsx` sets `prevName: def.name`),
+/// and only the CLI's `--rename-from` makes it differ. Reading "renamed" as
+/// "`prev_name` is present" would send `Revocations::all()` on every ordinary
+/// save from the UI — which is t-2da26a892357 exactly, comparison or no
+/// comparison.
+fn save_target<'a>(previous_name: Option<&'a str>, name: &'a str) -> (&'a str, bool) {
+    match previous_name {
+        Some(previous) => (previous, previous != name),
+        None => (name, false),
+    }
+}
+
 /// Write `def`, returning the definition it replaced **and** the resulting
 /// list. The read has to happen before the write or it reads back what was
 /// just written: the old grants are what decide which capabilities the save may
@@ -648,10 +664,7 @@ pub(super) async fn agent_def_save(
     // one up at its next spawn. A removed or narrowed grant still goes at once.
     // Capabilities live under the *previous* name: on a rename the old name's
     // are stale and all go, so the comparison is skipped for one.
-    let revoke_name = previous_name.as_deref().unwrap_or(&agent_name);
-    let renamed = previous_name
-        .as_deref()
-        .is_some_and(|prev| prev != agent_name);
+    let (revoke_name, renamed) = save_target(previous_name.as_deref(), &agent_name);
     revoke_agent_credentials(
         &state,
         &workspace_id,
@@ -2172,6 +2185,30 @@ mod tests {
         assert_eq!(
             Revocations::for_save(None, &leader(), false),
             Revocations::all()
+        );
+    }
+
+    /// …but only a name that actually changed is a rename. The UI sends
+    /// `prev_name` on every save of an existing definition, so deciding the
+    /// rename on `prev_name.is_some()` would hand `Revocations::all()` to the
+    /// ordinary edit this whole ticket is about, and the comparison above
+    /// would never be consulted at all.
+    #[test]
+    fn a_save_is_a_rename_only_when_the_name_changed() {
+        assert_eq!(
+            save_target(Some("aciddog-leader"), "aciddog-leader"),
+            ("aciddog-leader", false)
+        );
+        assert_eq!(
+            save_target(Some("aciddog-leader"), "aciddog-boss"),
+            ("aciddog-leader", true)
+        );
+        // No previous name at all: a create, or a save that does not claim to
+        // replace anything. Capabilities are filed under the only name there
+        // is, and `for_save` decides the rest from the absent previous def.
+        assert_eq!(
+            save_target(None, "aciddog-leader"),
+            ("aciddog-leader", false)
         );
     }
 
