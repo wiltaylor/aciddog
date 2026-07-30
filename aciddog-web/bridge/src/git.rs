@@ -663,13 +663,18 @@ fn build(
 }
 
 /// Fixture git for the suites that need a real repo to run operations
-/// against — this module's and `files`'.
+/// against — this module's, `files`', `gitrepo`'s and `selfupdate`'s.
 ///
 /// Setting a repo up is not a bridge operation: `init`, `checkout -b` and
 /// `stash` are things a *test* does, so this deliberately takes an argv rather
 /// than an [`Op`] and never grows one. It lives here, beside the runner,
 /// because two suites had written the identical helper and a second copy of a
 /// fixture is how it drifts from the thing it stands in for (#26).
+///
+/// That drift is not hypothetical, which is why the last copy is gone rather
+/// than merely noted: `gitrepo`'s went unguarded for months and only picked
+/// the `GIT_CONFIG_*` guard up in t-51e53d5a3f64, one commit at a time, while
+/// this text already claimed every fixture had it.
 ///
 /// The `GIT_CONFIG_*` guard is not belt and braces: these helpers are why a
 /// truncated set in the *test runner's own* environment reddened 18 suites and
@@ -680,7 +685,13 @@ fn build(
 pub(crate) mod fixture {
     use std::path::Path;
 
-    pub(crate) async fn sh_git(dir: &Path, args: &[&str]) {
+    /// Run it and hand back the whole [`Output`](std::process::Output): the
+    /// caller decides what a failure means. `gitrepo`'s sweep tests are why
+    /// this is the primitive and [`sh_git`] the wrapper — one reads a tip sha
+    /// off `rev-parse` stdout, another asserts a `cat-file -e` *fails* to
+    /// prove a reaped commit is unreachable — and an assert in here would take
+    /// both away.
+    pub(crate) async fn sh_git_out(dir: &Path, args: &[&str]) -> std::process::Output {
         let mut cmd = tokio::process::Command::new("git");
         cmd.arg("-C")
             .arg(dir)
@@ -689,10 +700,16 @@ pub(crate) mod fixture {
             .env("GIT_AUTHOR_EMAIL", "t@t")
             .env("GIT_COMMITTER_NAME", "t")
             .env("GIT_COMMITTER_EMAIL", "t@t");
-        let out = crate::gitcred::seal(cmd, "fixture git")
+        crate::gitcred::seal(cmd, "fixture git")
             .spawn_with(|mut cmd| async move { cmd.output().await })
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    /// The usual form: a fixture step that fails the test with git's own
+    /// stderr rather than leaving a later assertion to report the damage.
+    pub(crate) async fn sh_git(dir: &Path, args: &[&str]) {
+        let out = sh_git_out(dir, args).await;
         assert!(
             out.status.success(),
             "git {args:?}: {}",

@@ -2002,6 +2002,20 @@ mod tests {
 
     use super::*;
 
+    /// The shared real-git fixture, not this suite's own copy of it. `sh_git`,
+    /// `sh_git_out` and a `fixture_repo` identical but for two `-q` flags
+    /// lived here until now; three tickets in a row recorded them as the last
+    /// duplicate of [`crate::git::fixture`] and left them out of scope, and in
+    /// the meantime this copy had already drifted once — it spawned git with
+    /// no `GIT_CONFIG_*` guard until t-51e53d5a3f64 patched each copy by hand.
+    /// That per-copy repair is exactly what one definition makes impossible to
+    /// forget (#26).
+    ///
+    /// Reached as `fixture::…` rather than imported by name: the call sites
+    /// are where a reader checks which fixture a test is on, and `repo` is
+    /// already a [`RepoDef`] constructor in this same module.
+    use crate::git::fixture;
+
     /// A credential in the store, written directly (the store's own writer is
     /// private to gitcred).
     fn write_cred(base: &Path, name: &str, kind: &str, username: Option<&str>, secret: &str) {
@@ -2676,45 +2690,6 @@ mod tests {
 
     /* ----- fixture-repo integration tests (local git, no network) ----- */
 
-    /// Fixture git, through the same guard production git goes through. Not
-    /// belt and braces: these helpers are why a truncated `GIT_CONFIG_*` set
-    /// in the *test runner's own* environment reddened 18 suites and read as a
-    /// code regression, which is half of what sent t-51e53d5a3f64's triage the
-    /// wrong way. A test that fails because of the shell it was started from
-    /// is a test that lies.
-    async fn sh_git_out(dir: &Path, args: &[&str]) -> std::process::Output {
-        let mut cmd = tokio::process::Command::new("git");
-        cmd.arg("-C")
-            .arg(dir)
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@t")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@t");
-        crate::gitcred::seal(cmd, "fixture git")
-            .spawn_with(|mut cmd| async move { cmd.output().await })
-            .await
-            .unwrap()
-    }
-
-    async fn sh_git(dir: &Path, args: &[&str]) {
-        let out = sh_git_out(dir, args).await;
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    /// A local repo with one commit on `main`.
-    async fn fixture_repo(dir: &Path) {
-        std::fs::create_dir_all(dir).unwrap();
-        sh_git(dir, &["init", "-b", "main"]).await;
-        std::fs::write(dir.join("readme.md"), "hello\n").unwrap();
-        sh_git(dir, &["add", "."]).await;
-        sh_git(dir, &["commit", "-m", "init"]).await;
-    }
-
     /// The bridge's *own* git — every clone, fetch, pull, push, status and
     /// worktree op goes through [`crate::git`] — must survive a malformed
     /// `GIT_CONFIG_*` set as surely as an agent's does. This is the one
@@ -2727,7 +2702,7 @@ mod tests {
     async fn git_repo_repairs_a_truncated_git_config_set() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("r");
-        fixture_repo(&repo).await;
+        fixture::repo(&repo).await;
 
         // Over-declared count with no pairs behind it: fatal to git as it
         // stands, whatever else the environment holds.
@@ -2747,7 +2722,7 @@ mod tests {
     async fn default_branch_detection_falls_back() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("r");
-        fixture_repo(&repo).await;
+        fixture::repo(&repo).await;
         // No origin at all → local main.
         assert_eq!(default_branch(&repo).await.unwrap(), "main");
     }
@@ -2756,7 +2731,7 @@ mod tests {
     async fn worktree_create_list_delete_round_trip() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("r");
-        fixture_repo(&repo).await;
+        fixture::repo(&repo).await;
 
         let wt = create_worktree(&repo, "feat-x").await.unwrap();
         assert!(wt.join("readme.md").is_file());
@@ -2893,10 +2868,15 @@ mod tests {
     }
 
     /// A repo with `.tree/<name>` present, branched off main and clean.
+    ///
+    /// Stays local, and is not a fourth thing to fold into `git::fixture`:
+    /// it composes the shared repo with **this module's own**
+    /// [`create_worktree`], the code under test. Moving it would point the
+    /// runner's fixture at its caller.
     async fn fixture_with_worktree(temp: &Path, name: &str) -> PathBuf {
         let repo = temp.join("r");
         if !repo.exists() {
-            fixture_repo(&repo).await;
+            fixture::repo(&repo).await;
         }
         create_worktree(&repo, name).await.unwrap();
         repo
@@ -3015,15 +2995,19 @@ mod tests {
         let repo = fixture_with_worktree(temp.path(), ORPHAN).await;
         let wt = worktree_path(&repo, ORPHAN);
         std::fs::write(wt.join("feature.txt"), "shipped\n").unwrap();
-        sh_git(&wt, &["add", "."]).await;
-        sh_git(&wt, &["commit", "-m", "unmerged work"]).await;
+        fixture::sh_git(&wt, &["add", "."]).await;
+        fixture::sh_git(&wt, &["commit", "-m", "unmerged work"]).await;
         // Fixture git, not a bridge operation: reading a tip and asking
         // whether an object still exists are how this suite proves work
         // survived a refusal, and neither is something the bridge does — so
         // neither is an `Op`.
-        let tip = String::from_utf8_lossy(&sh_git_out(&wt, &["rev-parse", "HEAD"]).await.stdout)
-            .trim()
-            .to_string();
+        let tip = String::from_utf8_lossy(
+            &fixture::sh_git_out(&wt, &["rev-parse", "HEAD"])
+                .await
+                .stdout,
+        )
+        .trim()
+        .to_string();
         let board = FakeBoard::default();
 
         let report = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
@@ -3033,7 +3017,7 @@ mod tests {
         assert!(report.unsafe_[0].reason.contains("not in 'main'"));
         assert!(worktree_exists(&repo, ORPHAN));
         // The commit is still reachable.
-        assert!(sh_git_out(&repo, &["cat-file", "-e", &tip])
+        assert!(fixture::sh_git_out(&repo, &["cat-file", "-e", &tip])
             .await
             .status
             .success());
@@ -3044,7 +3028,7 @@ mod tests {
     async fn sweep_reports_a_stray_directory_instead_of_deleting_it() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("r");
-        fixture_repo(&repo).await;
+        fixture::repo(&repo).await;
         // A half-finished `worktree remove`: the directory outlived the
         // registration, so it has no branch and no status to prove it safe.
         let stray = worktree_path(&repo, ORPHAN);
@@ -3096,7 +3080,7 @@ mod tests {
         // `.tree/`, invisible to `git worktree list`. Walking the directory
         // finds it; only the `t-<12 hex>` name rule spares it.
         let forge = repo.join(".tree").join("forge");
-        fixture_repo(&forge).await;
+        fixture::repo(&forge).await;
         let board = FakeBoard::default();
 
         let report = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
@@ -3266,7 +3250,7 @@ mod tests {
             .unwrap();
         let ws_root = sessions.workspace_root(&workspace_id).unwrap();
         let repo = ws_root.join("r");
-        fixture_repo(&repo).await;
+        fixture::repo(&repo).await;
         create_worktree(&repo, ORPHAN).await.unwrap();
         workspace_store::mutate(&ws_root, |ws| {
             workspace_store::upsert_repo(
@@ -3403,7 +3387,7 @@ mod tests {
     async fn clone_from_local_origin_and_detect_default() {
         let temp = tempfile::tempdir().unwrap();
         let origin = temp.path().join("origin");
-        fixture_repo(&origin).await;
+        fixture::repo(&origin).await;
         let work = temp.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         let origin_str = origin.display().to_string();
