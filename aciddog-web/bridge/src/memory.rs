@@ -9,23 +9,91 @@
 //! refusal, which would have failed every call from a daemon that answers in
 //! that shape.
 //!
-//! **Failures are typed as far as the seam below, not yet above it.** The
-//! vault routes take `anyhow::Error` (`routes::vaults::daemon_error` sorts the
-//! daemon's *messages* into 404/409/400 by substring), so [`admin_call`] keeps
-//! that face and the `RpcError` rides inside it, recoverable by `downcast_ref`
-//! and readable in the message. Putting `ApiError::from_rpc` on the memory
-//! routes — which is what makes "the memory daemon is not installed" a 503
-//! instead of a 500 — means changing those handlers' own signatures and is the
-//! one step of #29 left over.
+//! **Failures are typed all the way to the HTTP status.** They were not until
+//! this change: `routes::vaults::daemon_error` took an `anyhow::Error` and
+//! sorted the daemon's *messages* into 404/409/400 by substring, so every
+//! wrapper here wore an `anyhow` face with the `RpcError` riding inside it —
+//! and every infrastructure failure (daemon not installed, not running, timed
+//! out) collapsed into a 500. #29's author flagged that as the half of its
+//! fourth criterion left undone; [`api_error`] is the other half.
+//!
+//! [`api_error`] lives *here* rather than in the routes for the reason
+//! `remote_control` keeps its own: two route modules (`routes::vaults` and
+//! `routes::agents`) map this daemon's failures, and neither of them should
+//! own its identity or its vocabulary.
 
 use std::path::Path;
 
-use anyhow::Result;
 use serde_json::{json, Value};
 
 use crate::config::Config;
+use crate::error::ApiError;
 use crate::jsonrpc::{Rpc, RpcError};
 use crate::workspace_store::{AgentDef, VaultDef};
+
+/// How this daemon names itself in an HTTP failure: the wire code prefix and
+/// the human name `ApiError::from_rpc` needs. One constant each so no caller
+/// can disagree about what it dialled. Two facts and not one, deliberately —
+/// the code prefix is a literal clients may match on and cannot be derived
+/// from prose (see `ApiError::from_rpc`).
+const DAEMON_CODE: &str = "memory";
+const DAEMON_NAME: &str = "memory daemon";
+
+/// One memory-daemon failure as the HTTP status a caller can act on.
+///
+/// **Three of the four modes are the shared taxonomy** and go straight
+/// through: not there (503 `memory_unavailable`), too slow (504
+/// `memory_timeout`), spoke badly (502 `memory_protocol`). Every one of them
+/// used to be a 500, so an installation that simply does not run a memory
+/// daemon told the browser the bridge was broken.
+///
+/// **The fourth mode still sorts on message text, and that is the daemon's
+/// doing rather than a shortcut.** `aciddog-memory/src/daemon.rs` answers
+/// *every* failed dispatch with the one code `-32000`: a missing vault, a
+/// duplicate name, an ambiguous selector and a failed sqlite write are
+/// indistinguishable on the wire and differ only in prose. `RpcError::Rpc`'s
+/// code is therefore not a discriminator here and cannot be made into one
+/// from this side, so the table below is the only thing keeping "vault not
+/// found" a 404 rather than a 500 — which the vault viewer relies on. **What
+/// would let it go:** the daemon assigning a distinct code per failure class
+/// (JSON-RPC reserves -32000..-32099 for exactly this), at which point this
+/// arm becomes a match on `code` and the prose stops being load-bearing.
+///
+/// The daemon's *other* code, `-32700` for a line it could not parse, is
+/// deliberately absent: it rides on `"id": null`, so the shared client's id
+/// matching skips it as a notification and the call times out instead. A
+/// branch for it would be unreachable.
+///
+/// An unrecognised refusal stays a **500** rather than the shared taxonomy's
+/// 400, for the same reason the table exists: -32000 also carries the
+/// daemon's own internal faults, and answering those 400 would blame the
+/// caller for the daemon's disk. `from_rpc` may assume a refusal is the
+/// caller's fault because the task daemon separates the two; this one does
+/// not.
+pub fn api_error(context: &str, error: RpcError) -> ApiError {
+    let RpcError::Rpc { message, .. } = &error else {
+        // No context prefix: `from_rpc`'s wording already names the daemon and
+        // the mode, and "memory graph: memory daemon is not running" only
+        // buries the sentence an operator needs to read.
+        return ApiError::from_rpc(error, DAEMON_CODE, DAEMON_NAME);
+    };
+    let detail = format!("{context}: {message}");
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("not found") {
+        ApiError::not_found(detail)
+    } else if lower.contains("already exists") || lower.contains("unique constraint") {
+        ApiError::conflict(detail)
+    } else if lower.contains("must be")
+        || lower.contains("must contain")
+        || lower.contains("ambiguous")
+        || lower.contains("is required")
+        || lower.contains("not accessible")
+    {
+        ApiError::bad_request(detail)
+    } else {
+        ApiError::internal(detail)
+    }
+}
 
 /// One authenticated call to the memory daemon, typed.
 ///
@@ -62,16 +130,13 @@ async fn admin_token(cfg: &Config) -> Result<String, RpcError> {
     }
 }
 
-/// The `anyhow` face of [`memory_rpc`], for the vault wrappers below — see the
-/// module header for why the boundary is here and not at the routes.
-async fn admin_call(cfg: &Config, method: &str, params: Value) -> Result<Value> {
-    Ok(memory_rpc(cfg, method, params).await?)
-}
-
-pub async fn list(cfg: &Config) -> Result<Vec<Value>> {
-    Ok(serde_json::from_value(
-        admin_call(cfg, "vault.list", json!({})).await?,
-    )?)
+pub async fn list(cfg: &Config) -> Result<Vec<Value>, RpcError> {
+    let value = memory_rpc(cfg, "vault.list", json!({})).await?;
+    // The one failure a wrapper adds of its own: a well-framed response whose
+    // *shape* is not what the method promises is the daemon speaking badly, so
+    // it earns `Protocol`'s 502 rather than being flattened into the 500 the
+    // `?` on `serde_json::Error` used to produce.
+    serde_json::from_value(value).map_err(|e| RpcError::Protocol(format!("vault.list: {e}")))
 }
 
 pub async fn create_workspace(
@@ -79,12 +144,16 @@ pub async fn create_workspace(
     workspace: &str,
     root: &Path,
     name: &str,
-) -> Result<Value> {
-    admin_call(cfg, "vault.create", json!({"name":name,"scope":"workspace","workspace":workspace,"path":root.join(".aciddog/vaults").join(format!("{name}.sqlite3"))})).await
+) -> Result<Value, RpcError> {
+    memory_rpc(cfg, "vault.create", json!({"name":name,"scope":"workspace","workspace":workspace,"path":root.join(".aciddog/vaults").join(format!("{name}.sqlite3"))})).await
 }
 
-pub async fn remove_workspace(cfg: &Config, workspace: &str, name: &str) -> Result<Value> {
-    admin_call(
+pub async fn remove_workspace(
+    cfg: &Config,
+    workspace: &str,
+    name: &str,
+) -> Result<Value, RpcError> {
+    memory_rpc(
         cfg,
         "vault.remove",
         json!({"vault":format!("workspace/{name}"),"workspace":workspace}),
@@ -92,12 +161,12 @@ pub async fn remove_workspace(cfg: &Config, workspace: &str, name: &str) -> Resu
     .await
 }
 
-pub async fn create_global(cfg: &Config, name: &str) -> Result<Value> {
-    admin_call(cfg, "vault.create", json!({"name":name,"scope":"global"})).await
+pub async fn create_global(cfg: &Config, name: &str) -> Result<Value, RpcError> {
+    memory_rpc(cfg, "vault.create", json!({"name":name,"scope":"global"})).await
 }
 
-pub async fn remove_global(cfg: &Config, name: &str) -> Result<Value> {
-    admin_call(
+pub async fn remove_global(cfg: &Config, name: &str) -> Result<Value, RpcError> {
+    memory_rpc(
         cfg,
         "vault.remove",
         json!({"vault":format!("global/{name}")}),
@@ -111,7 +180,7 @@ pub async fn remove_global(cfg: &Config, name: &str) -> Result<Value> {
  * agent methods (`memory.*`, `link.*`, `search`). The bridge holds only the
  * admin token, which used to be refused on the second half; the daemon now
  * accepts it there too, resolving the vault by selector + `workspace` the way
- * `vault.remove` does. So these are plain `admin_call`s — no capability is
+ * `vault.remove` does. So these are plain `memory_rpc`s — no capability is
  * minted, and nothing lands in the registry that `revoke_agent` walks.
  *
  * `workspace` narrows a `workspace/<name>` selector to one workspace; two
@@ -133,8 +202,8 @@ fn scoped(vault: &str, workspace: Option<&str>, extra: Value) -> Value {
 
 /// Every node and link in one vault — isolated nodes and disjoint components
 /// included, which is what a graph view has to draw.
-pub async fn graph(cfg: &Config, vault: &str, workspace: Option<&str>) -> Result<Value> {
-    admin_call(cfg, "memory.graph", scoped(vault, workspace, json!({}))).await
+pub async fn graph(cfg: &Config, vault: &str, workspace: Option<&str>) -> Result<Value, RpcError> {
+    memory_rpc(cfg, "memory.graph", scoped(vault, workspace, json!({}))).await
 }
 
 pub async fn node_get(
@@ -142,8 +211,8 @@ pub async fn node_get(
     vault: &str,
     workspace: Option<&str>,
     name: &str,
-) -> Result<Value> {
-    admin_call(
+) -> Result<Value, RpcError> {
+    memory_rpc(
         cfg,
         "memory.get",
         scoped(vault, workspace, json!({ "name": name })),
@@ -157,8 +226,8 @@ pub async fn node_add(
     workspace: Option<&str>,
     name: &str,
     content: &str,
-) -> Result<Value> {
-    admin_call(
+) -> Result<Value, RpcError> {
+    memory_rpc(
         cfg,
         "memory.add",
         scoped(vault, workspace, json!({"name": name, "content": content})),
@@ -173,12 +242,12 @@ pub async fn node_edit(
     name: &str,
     new_name: Option<&str>,
     content: &str,
-) -> Result<Value> {
+) -> Result<Value, RpcError> {
     let mut extra = json!({"name": name, "content": content});
     if let Some(new_name) = new_name {
         extra["new_name"] = json!(new_name);
     }
-    admin_call(cfg, "memory.edit", scoped(vault, workspace, extra)).await
+    memory_rpc(cfg, "memory.edit", scoped(vault, workspace, extra)).await
 }
 
 pub async fn node_remove(
@@ -186,8 +255,8 @@ pub async fn node_remove(
     vault: &str,
     workspace: Option<&str>,
     name: &str,
-) -> Result<Value> {
-    admin_call(
+) -> Result<Value, RpcError> {
+    memory_rpc(
         cfg,
         "memory.remove",
         scoped(vault, workspace, json!({ "name": name })),
@@ -202,8 +271,8 @@ pub async fn link_add(
     source: &str,
     relation: &str,
     target: &str,
-) -> Result<Value> {
-    admin_call(
+) -> Result<Value, RpcError> {
+    memory_rpc(
         cfg,
         "link.add",
         scoped(
@@ -222,8 +291,8 @@ pub async fn link_remove(
     source: &str,
     relation: &str,
     target: &str,
-) -> Result<Value> {
-    admin_call(
+) -> Result<Value, RpcError> {
+    memory_rpc(
         cfg,
         "link.remove",
         scoped(
@@ -242,8 +311,8 @@ pub async fn search(
     workspace: Option<&str>,
     query: &str,
     limit: usize,
-) -> Result<Value> {
-    admin_call(
+) -> Result<Value, RpcError> {
+    memory_rpc(
         cfg,
         "search",
         scoped(vault, workspace, json!({"query": query, "limit": limit})),
@@ -251,7 +320,11 @@ pub async fn search(
     .await
 }
 
-pub async fn issue(cfg: &Config, workspace: &str, def: &AgentDef) -> Result<Option<String>> {
+pub async fn issue(
+    cfg: &Config,
+    workspace: &str,
+    def: &AgentDef,
+) -> Result<Option<String>, RpcError> {
     if def.vaults.is_empty() {
         return Ok(None);
     }
@@ -260,7 +333,7 @@ pub async fn issue(cfg: &Config, workspace: &str, def: &AgentDef) -> Result<Opti
         .iter()
         .map(|grant| json!({"vault":grant.vault,"access":grant.access}))
         .collect::<Vec<_>>();
-    let value = admin_call(
+    let value = memory_rpc(
         cfg,
         "session.issue",
         json!({"agent":def.name,"workspace":workspace,"grants":grants,"ttl_secs":86400}),
@@ -271,8 +344,8 @@ pub async fn issue(cfg: &Config, workspace: &str, def: &AgentDef) -> Result<Opti
 
 /// Drop every capability held by one definition in one workspace, returning
 /// how many were dropped so the caller can say what a live instance just lost.
-pub async fn revoke_agent(cfg: &Config, workspace: &str, agent: &str) -> Result<u64> {
-    let result = admin_call(
+pub async fn revoke_agent(cfg: &Config, workspace: &str, agent: &str) -> Result<u64, RpcError> {
+    let result = memory_rpc(
         cfg,
         "session.revoke_agent",
         json!({"workspace":workspace,"agent":agent}),
@@ -286,7 +359,7 @@ pub async fn reconcile_workspace(
     workspace: &str,
     root: &Path,
     defs: &[VaultDef],
-) -> Result<()> {
+) -> Result<(), RpcError> {
     let existing = list(cfg).await?;
     for def in defs {
         let found = existing.iter().any(|vault| {
@@ -343,7 +416,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = fixture(&dir);
         serve_echo(&cfg.memory_sock);
-        let seen = admin_call(&cfg, "vault.list", json!({"scope": "global"}))
+        let seen = memory_rpc(&cfg, "vault.list", json!({"scope": "global"}))
             .await
             .unwrap();
         assert_eq!(seen["auth"], "adm1n-t0ken");
@@ -414,9 +487,8 @@ mod tests {
     }
 
     /// A real refusal still is one, and it keeps the daemon's own code and
-    /// words — that is what lets `routes::vaults::daemon_error` sort "vault
-    /// not found" into a 404 instead of a 500, and what a future
-    /// `ApiError::from_rpc` on those routes would turn into a 400.
+    /// words — the words being what [`api_error`] has to sort on, because the
+    /// code is `-32000` for every refusal this daemon issues.
     #[tokio::test]
     async fn a_refusal_keeps_the_daemons_code_and_message() {
         let dir = tempfile::tempdir().unwrap();
@@ -433,16 +505,15 @@ mod tests {
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
-        // …and it survives the `anyhow` face intact, so the route layer can
-        // still recover the type when it is ready to (see the module header).
-        let boxed = admin_call(&cfg, "memory.graph", json!({}))
+        // …and it reaches a route as the type, not as prose in an `anyhow`,
+        // so the whole chain from wire to status is one witness: the wrapper
+        // the viewer actually calls, refused by a real daemon, is a 404.
+        let refused = graph(&cfg, "workspace/notes", Some("ws-1"))
             .await
             .unwrap_err();
-        assert!(matches!(
-            boxed.downcast_ref::<RpcError>(),
-            Some(RpcError::Rpc { code: -32000, .. })
-        ));
-        assert!(format!("{boxed:#}").contains("vault not found"));
+        let rendered = format!("{:?}", api_error("memory graph", refused));
+        assert!(rendered.contains("404"), "{rendered}");
+        assert!(rendered.contains("vault not found"), "{rendered}");
     }
 
     /// The distinction the old client could not draw: a memory daemon that is
@@ -465,6 +536,117 @@ mod tests {
             Err(RpcError::Unavailable) => {}
             other => panic!("expected unavailable for a missing token, got {other:?}"),
         }
+    }
+
+    /* --------------------- the statuses (this ticket) -------------------- *
+     *
+     * #29 typed the exchange and stopped there: the wrappers kept an `anyhow`
+     * face because `routes::vaults::daemon_error` took one, so the four modes
+     * were re-flattened into a 500 one line above the browser. These pin the
+     * seam that replaced it, from a real socket where it can be driven.
+     */
+
+    /// **The witness this ticket exists for.** An installation with no memory
+    /// daemon is not a broken bridge, and 500 is the one answer that sends
+    /// its operator to read the bridge's log instead of starting the daemon.
+    /// Driven through a *wrapper* rather than [`api_error`] alone, because
+    /// "the wrapper still loses the type" is exactly the defect — and through
+    /// both halves of "not there", since a live socket with no token file
+    /// reads as a daemon that never started.
+    #[tokio::test]
+    async fn a_daemon_that_is_not_running_answers_503_not_500() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = fixture(&dir);
+
+        let rendered = format!(
+            "{:?}",
+            api_error("memory vaults", list(&cfg).await.unwrap_err())
+        );
+        assert!(rendered.contains("503"), "{rendered}");
+        assert!(!rendered.contains("500"), "{rendered}");
+        // The wire code is a fact of its own, not decoration: `from_rpc` takes
+        // a prefix precisely because clients may match one literally.
+        assert!(rendered.contains("memory_unavailable"), "{rendered}");
+        assert!(
+            rendered.contains("memory daemon is not running"),
+            "{rendered}"
+        );
+
+        serve_echo(&cfg.memory_sock);
+        std::fs::remove_file(&cfg.memory_admin_token).unwrap();
+        let rendered = format!(
+            "{:?}",
+            api_error("issue memory capability", list(&cfg).await.unwrap_err())
+        );
+        assert!(rendered.contains("503"), "{rendered}");
+    }
+
+    /// The other two infrastructure modes, which were 500s beside it: a daemon
+    /// that took the connection and then said nothing is a 504, and one that
+    /// hung up mid-exchange is a 502. Neither is a refusal, so neither is
+    /// prefixed with the caller's context — an operator reading "memory graph:
+    /// memory daemon did not respond in time" learns nothing from the prefix.
+    #[test]
+    fn the_infrastructure_modes_keep_the_shared_taxonomys_statuses() {
+        let rendered = |e: RpcError| format!("{:?}", api_error("memory graph", e));
+
+        let slow = rendered(RpcError::Timeout);
+        assert!(slow.contains("504"), "{slow}");
+        assert!(slow.contains("memory_timeout"), "{slow}");
+
+        let bad = rendered(RpcError::Protocol("daemon closed the connection".into()));
+        assert!(bad.contains("502"), "{bad}");
+        assert!(bad.contains("memory_protocol"), "{bad}");
+        assert!(!bad.contains("memory graph:"), "{bad}");
+
+        // And nothing borrowed the task daemon's identity on the way past.
+        for mode in [RpcError::Unavailable, RpcError::Timeout] {
+            assert!(!rendered(mode).contains("taskd"));
+        }
+    }
+
+    /// **The refusals must not move**, and this is the half of the sort that
+    /// survived: the daemon issues `-32000` for every one of these, so the
+    /// message text is the only discriminator there is (see [`api_error`]).
+    /// Operators read these statuses today — a vault the viewer asked for and
+    /// the daemon does not hold is a 404, a duplicate is a 409, a selector the
+    /// daemon will not guess at is a 400.
+    #[test]
+    fn a_refusal_still_answers_the_status_it_always_did() {
+        // The messages are `aciddog-memory`'s own, copied from `store.rs`.
+        let status = |message: &str| {
+            format!(
+                "{:?}",
+                api_error(
+                    "ctx",
+                    RpcError::Rpc {
+                        code: -32000,
+                        message: message.into(),
+                    },
+                )
+            )
+        };
+        assert!(status("memory node not found").contains("404"));
+        assert!(status("vault not found").contains("404"));
+        assert!(status("memory link not found").contains("404"));
+        assert!(status("vault already exists").contains("409"));
+        assert!(status("vault name is ambiguous; use a scoped selector").contains("400"));
+        assert!(
+            status("relation must contain letters, digits, dash, underscore, or dot")
+                .contains("400")
+        );
+        assert!(status("node name must be 1-200 characters on one line").contains("400"));
+        assert!(status("a vault selector is required").contains("400"));
+        assert!(status("vault is not accessible with this capability").contains("400"));
+        // An unrecognised refusal stays a 500 rather than taking `from_rpc`'s
+        // blanket 400: -32000 also carries the daemon's own faults, and a
+        // failing disk is not the caller's fault to be told about.
+        let unknown = status("disk I/O error");
+        assert!(unknown.contains("500"), "{unknown}");
+        assert!(!unknown.contains("memory_rejected"), "{unknown}");
+        // The caller's context still rides along on a refusal, where it says
+        // which operation the daemon turned down.
+        assert!(status("vault not found").contains("ctx: vault not found"));
     }
 
     /* ------------------------- the wrappers (#35) ------------------------ *

@@ -540,9 +540,13 @@ pub(super) async fn agent_def_save(
         }
     }
     if !req.vaults.is_empty() {
+        // A memory daemon that is not installed must not read as a broken
+        // bridge: this runs on every agent-definition save that names a vault,
+        // and 503 is what tells the operator to start the daemon rather than
+        // read the bridge's log.
         let vaults = crate::memory::list(&state.cfg)
             .await
-            .map_err(|e| ApiError::internal(format!("validate memory grants: {e:#}")))?;
+            .map_err(|e| crate::memory::api_error("validate memory grants", e))?;
         for grant in &req.vaults {
             let exists = vaults.iter().any(|vault| {
                 let selector = format!(
@@ -1725,7 +1729,7 @@ pub(crate) async fn spawn_agent_definition(
     let registration_name = registration_name(&def.name, ticket, nonce);
     let memory_token = crate::memory::issue(&state.cfg, workspace_id, def)
         .await
-        .map_err(|e| ApiError::internal(format!("issue memory capability: {e:#}")))?;
+        .map_err(|e| crate::memory::api_error("issue memory capability", e))?;
     let remote_token = crate::remote_control::issue(
         &state.cfg,
         workspace_id,

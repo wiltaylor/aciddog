@@ -18,7 +18,13 @@
 //! time (504), it answered with something that is not the protocol (502), or it
 //! answered properly and *refused the call* (400 — the caller's fault, and the
 //! rpc code says why). Collapsing them, which memory and remote control both
-//! do today, turns "the daemon is off" into "the bridge is broken".
+//! did before #29, turns "the daemon is off" into "the bridge is broken".
+//!
+//! All three siblings now carry that distinction the whole way to the status:
+//! `taskman` through `From<TaskdError>`, `remote_control` through its own
+//! `api_error`, and `memory` through `memory::api_error` — the last of which
+//! also has to sort *refusals* on message text, because that daemon issues one
+//! rpc code for all of them (its own header says why, and what would end it).
 //!
 //! **Framing.** One request per connection, newline-delimited JSON both ways.
 //! A fresh connection per call is deliberate: a unix connect is microseconds,
@@ -75,10 +81,11 @@ impl std::fmt::Display for RpcError {
 }
 
 // So an `RpcError` can travel *inside* an `anyhow::Error` and be recovered by
-// `downcast_ref`. #29 converted the clients bottom-up: `memory`'s vault
-// wrappers and `remote_control`'s grant helpers still hand `anyhow` upwards,
-// because their callers (`routes::vaults`, `routes::agents`) do, so the typed
-// error rides along rather than being flattened to a string at the seam.
+// `downcast_ref`. #29 converted the clients bottom-up and this is what let it
+// stop halfway; `memory`'s wrappers have since dropped the `anyhow` face
+// entirely (an `RpcError` that reached a route as prose could only ever be a
+// 500), leaving `remote_control`'s grant helpers as the last callers that lean
+// on it, because theirs still hand `anyhow` upwards.
 impl std::error::Error for RpcError {}
 
 /// Connect budget. Short on purpose: a unix connect either happens at once or

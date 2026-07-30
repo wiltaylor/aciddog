@@ -29,7 +29,7 @@ pub(super) async fn memory_vaults(
 ) -> Result<Json<Value>, ApiError> {
     let values = crate::memory::list(&state.cfg)
         .await
-        .map_err(|e| ApiError::internal(format!("memory vaults: {e:#}")))?;
+        .map_err(|e| crate::memory::api_error("memory vaults", e))?;
     let filtered = values
         .into_iter()
         .filter(|vault| {
@@ -93,7 +93,7 @@ pub(super) async fn memory_vault_create(
         }
         _ => return Err(ApiError::bad_request("scope must be global or workspace")),
     }
-    .map_err(|e| ApiError::internal(format!("create vault: {e:#}")))?;
+    .map_err(|e| crate::memory::api_error("create vault", e))?;
     Ok(Json(value))
 }
 
@@ -158,7 +158,7 @@ pub(super) async fn memory_vault_delete(
         }
         _ => return Err(ApiError::bad_request("scope must be global or workspace")),
     }
-    .map_err(|e| ApiError::internal(format!("delete vault: {e:#}")))?;
+    .map_err(|e| crate::memory::api_error("delete vault", e))?;
     Ok(Json(value))
 }
 
@@ -258,28 +258,6 @@ fn check_node_name(value: &str) -> Result<(), ApiError> {
     }
 }
 
-/// Turn a daemon error into the status the frontend can act on. The daemon
-/// speaks in messages, not codes, so this matches on the handful it produces —
-/// anything unrecognised stays a 500 rather than being guessed into a 4xx.
-fn daemon_error(context: &str, error: anyhow::Error) -> ApiError {
-    let message = format!("{error:#}");
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("not found") {
-        ApiError::not_found(format!("{context}: {message}"))
-    } else if lower.contains("already exists") || lower.contains("unique constraint") {
-        ApiError::conflict(format!("{context}: {message}"))
-    } else if lower.contains("must be")
-        || lower.contains("must contain")
-        || lower.contains("ambiguous")
-        || lower.contains("is required")
-        || lower.contains("not accessible")
-    {
-        ApiError::bad_request(format!("{context}: {message}"))
-    } else {
-        ApiError::internal(format!("{context}: {message}"))
-    }
-}
-
 /// `GET /api/memory/graph` — every node and every link in one vault.
 pub(super) async fn memory_graph(
     _auth: AuthUser,
@@ -289,7 +267,7 @@ pub(super) async fn memory_graph(
     let (vault, workspace) = query.resolve(&state)?;
     let value = crate::memory::graph(&state.cfg, vault, workspace)
         .await
-        .map_err(|e| daemon_error("memory graph", e))?;
+        .map_err(|e| crate::memory::api_error("memory graph", e))?;
     Ok(Json(value))
 }
 
@@ -311,7 +289,7 @@ pub(super) async fn memory_node(
     check_node_name(&query.name)?;
     let value = crate::memory::node_get(&state.cfg, vault, workspace, &query.name)
         .await
-        .map_err(|e| daemon_error("memory node", e))?;
+        .map_err(|e| crate::memory::api_error("memory node", e))?;
     Ok(Json(value))
 }
 
@@ -360,7 +338,7 @@ pub(super) async fn memory_node_save(
         let name = req.new_name.as_deref().unwrap_or(&req.name);
         crate::memory::node_add(&state.cfg, vault, workspace, name, &req.content).await
     }
-    .map_err(|e| daemon_error("save memory node", e))?;
+    .map_err(|e| crate::memory::api_error("save memory node", e))?;
     Ok(Json(json!({"node": node, "created": !exists})))
 }
 
@@ -382,7 +360,7 @@ pub(super) async fn memory_node_delete(
     check_node_name(&req.name)?;
     let value = crate::memory::node_remove(&state.cfg, vault, workspace, &req.name)
         .await
-        .map_err(|e| daemon_error("delete memory node", e))?;
+        .map_err(|e| crate::memory::api_error("delete memory node", e))?;
     Ok(Json(value))
 }
 
@@ -425,7 +403,7 @@ pub(super) async fn memory_link_add(
         &req.target,
     )
     .await
-    .map_err(|e| daemon_error("add memory link", e))?;
+    .map_err(|e| crate::memory::api_error("add memory link", e))?;
     Ok(Json(value))
 }
 
@@ -446,7 +424,7 @@ pub(super) async fn memory_link_delete(
         &req.target,
     )
     .await
-    .map_err(|e| daemon_error("delete memory link", e))?;
+    .map_err(|e| crate::memory::api_error("delete memory link", e))?;
     Ok(Json(value))
 }
 
@@ -474,7 +452,7 @@ pub(super) async fn memory_search(
     let limit = query.limit.unwrap_or(20).clamp(1, 100);
     let results = crate::memory::search(&state.cfg, vault, workspace, &query.q, limit)
         .await
-        .map_err(|e| daemon_error("memory search", e))?;
+        .map_err(|e| crate::memory::api_error("memory search", e))?;
     Ok(Json(json!({ "results": results })))
 }
 
@@ -528,16 +506,8 @@ mod tests {
         assert!(!valid_relation(&"a".repeat(65)));
     }
 
-    #[test]
-    fn daemon_errors_map_onto_statuses_the_ui_can_act_on() {
-        let status =
-            |message: &str| format!("{:?}", daemon_error("ctx", anyhow::anyhow!("{message}")));
-        assert!(status("memory node not found").contains("404"));
-        assert!(status("vault not found").contains("404"));
-        assert!(status("vault already exists").contains("409"));
-        assert!(status("vault name is ambiguous; use a scoped selector").contains("400"));
-        assert!(status("relation must contain letters").contains("400"));
-        // Nothing recognised stays a 500 rather than being guessed at.
-        assert!(status("disk on fire").contains("500"));
-    }
+    /* The daemon-error sort used to live here, as `daemon_error`, taking an
+     * `anyhow::Error`. It is `crate::memory::api_error` now, tested beside the
+     * fake daemon that can actually produce the four modes — this module's
+     * `?`s are one call each and had no way to reach `Unavailable` at all. */
 }
