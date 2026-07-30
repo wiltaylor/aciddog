@@ -415,6 +415,263 @@ impl Config {
     }
 }
 
+/// The fake sibling installation: every binary the bridge forks and every
+/// daemon it dials, standing in one throwaway root (#35).
+///
+/// **Why it lives beside [`Config`].** A sibling reaches the bridge through
+/// exactly one of two mechanisms — a subprocess ([`crate::pkg::run_bin_env`])
+/// or a unix socket ([`crate::jsonrpc::Rpc`]) — and in both cases the *handle*
+/// is a field of this struct. So "install a fake sibling" is, mechanically,
+/// "point a `Config` field at something the test owns", and there is no second
+/// place that could know both halves. The socket half delegates to
+/// [`crate::jsonrpc::testing`] rather than reimplementing the protocol, for the
+/// same reason #29 hoisted that there: three opinions about one wire format is
+/// the thing being avoided.
+///
+/// **Nothing here is a mock framework.** A fake binary is a real `#!/bin/sh`
+/// file, spawned as a real child through the real runner, and a fake daemon is
+/// a real listener on a real unix socket. What the fake buys is not "no fork"
+/// but *hermeticity*: before this, a test that reached a spawn path either
+/// drove the live machine or was written not to reach it at all — which is why
+/// `pkgdraft::publish` had 683 lines and no tests.
+///
+/// The one sibling family it cannot serve is the PATH-resolved one (playwright,
+/// npm — `pkg::find_binary`, no `Config` field): faking those means prepending
+/// to `PATH`, which is one process-global slot shared by every test in the
+/// binary. See [`Siblings::install`].
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+
+    use super::Config;
+
+    /// One scripted answer. The child's whole argv, space-joined, is matched
+    /// against `prefix` as a *prefix* — callers name the subcommand and let
+    /// the variable tail (a tempdir path, a package list) fall off the end.
+    pub(crate) struct Answer {
+        prefix: String,
+        stdout: String,
+        stderr: String,
+        code: i32,
+    }
+
+    impl Answer {
+        /// A successful call: this argv prefix prints `stdout` and exits 0.
+        pub(crate) fn ok(prefix: &str, stdout: impl Into<String>) -> Answer {
+            Answer {
+                prefix: prefix.to_string(),
+                stdout: stdout.into(),
+                stderr: String::new(),
+                code: 0,
+            }
+        }
+
+        /// A CLI that ran and refused — stderr and a non-zero status, which is
+        /// what `pkg::cli_failure` reads.
+        pub(crate) fn fail(prefix: &str, stderr: impl Into<String>, code: i32) -> Answer {
+            Answer {
+                prefix: prefix.to_string(),
+                stdout: String::new(),
+                stderr: stderr.into(),
+                code,
+            }
+        }
+    }
+
+    /// A fake sibling binary and the record of what the bridge asked it.
+    pub(crate) struct FakeBin {
+        pub(crate) path: PathBuf,
+        calls: PathBuf,
+        stdin: PathBuf,
+    }
+
+    impl FakeBin {
+        /// Every invocation's argv, space-joined, in order. The assertion
+        /// `pkgdraft::publish` needs is a *sequence* — the fan-out's whole
+        /// subject is which targets were visited and in what order.
+        pub(crate) fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.calls)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        /// Whatever was piped to the child — the one path a secret travels on
+        /// purpose (`subman login zai --api-key -`), so it must never be
+        /// asserted from argv.
+        pub(crate) fn stdin(&self) -> String {
+            std::fs::read_to_string(&self.stdin).unwrap_or_default()
+        }
+    }
+
+    /// Which socket sibling a fake daemon stands in for. Named rather than
+    /// taking a path so a test cannot serve the memory daemon on the
+    /// remote-control socket and still pass.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Daemon {
+        Memory,
+        RemoteControl,
+        #[allow(dead_code)] // no task-daemon test dials it through here yet
+        Task,
+    }
+
+    pub(crate) struct Siblings {
+        dir: PathBuf,
+    }
+
+    impl Siblings {
+        /// A fake installation rooted beside the config's own tempdir. Takes
+        /// `&Config` rather than the root path so a caller cannot point one at
+        /// a directory the config knows nothing about.
+        pub(crate) fn new(cfg: &Config) -> Siblings {
+            let dir = cfg.home.join("fake-siblings");
+            std::fs::create_dir_all(&dir).unwrap();
+            Siblings { dir }
+        }
+
+        /// Install a fake `name` and point `cfg`'s handle for it at the stub.
+        ///
+        /// The name→field mapping is exhaustive and panics on anything else,
+        /// because the alternative is silent: a test that "installed" a fake
+        /// nothing resolves to would run the *real* binary from `PATH` and
+        /// pass or fail on what happens to be on the host — the failure mode
+        /// this whole seam exists to remove. Two families have no field:
+        /// playwright and npm are `pkg::find_binary` lookups.
+        pub(crate) fn install(&self, cfg: &mut Config, name: &str, answers: &[Answer]) -> FakeBin {
+            let bin = self.write_stub(name, answers);
+            match name {
+                "aciddog-pkg" => cfg.pkg_bin = Some(bin.path.clone()),
+                "aciddog-subman" => cfg.subman_bin = Some(bin.path.clone()),
+                "aciddog-run" => cfg.aciddog_run_bin = bin.path.display().to_string(),
+                "aciddog-task" => cfg.aciddog_task_bin = bin.path.display().to_string(),
+                other => panic!(
+                    "no Config handle for sibling {other:?} — it is resolved through PATH, and \
+                     a fake that nothing points at leaves the real binary in play"
+                ),
+            }
+            bin
+        }
+
+        /// The stub itself. Private: a stub nothing points at is the exact
+        /// hazard [`Siblings::install`] exists to close, so the two steps do
+        /// not come apart.
+        fn write_stub(&self, name: &str, answers: &[Answer]) -> FakeBin {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.dir.join(name);
+            let calls = self.dir.join(format!("{name}.calls"));
+            let stdin = self.dir.join(format!("{name}.stdin"));
+            let mut script = format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> {calls}\n\
+                 # Drain stdin whatever the caller sent: null gives EOF at once,\n\
+                 # a pipe would otherwise leave the parent's write half hanging.\n\
+                 cat >> {stdin}\n\
+                 case \"$*\" in\n",
+                calls = sh_quote(&calls.display().to_string()),
+                stdin = sh_quote(&stdin.display().to_string()),
+            );
+            for answer in answers {
+                script.push_str(&format!(
+                    "  {pattern}*)\n    printf '%s' {stdout}\n    printf '%s' {stderr} >&2\n    exit {code};;\n",
+                    pattern = sh_quote(&answer.prefix),
+                    stdout = sh_quote(&answer.stdout),
+                    stderr = sh_quote(&answer.stderr),
+                    code = answer.code,
+                ));
+            }
+            // An unscripted call is a loud failure, never a silent success: a
+            // fan-out that visits a target the test did not expect is exactly
+            // the bug these tests are for.
+            script.push_str(&format!(
+                "  *)\n    echo \"{name}: unscripted call: $*\" >&2\n    exit 127;;\nesac\n"
+            ));
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            FakeBin { path, calls, stdin }
+        }
+
+        /// The admin credential a running daemon leaves behind, without the
+        /// daemon. On its own it is the "socket dead, token present" half of
+        /// unavailability; every `daemon*` call below writes it first, because
+        /// a listener with no token file reads to the bridge as a daemon that
+        /// never started (`memory::admin_token`).
+        pub(crate) fn credential(&self, cfg: &Config, which: Daemon) -> &'static str {
+            const TOKEN: &str = "adm1n-t0ken";
+            if let Some(path) = which.token(cfg) {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                // With the trailing newline the daemon's own `writeln!` leaves:
+                // the client trims it, and a fake that wrote none could not
+                // catch a client that stopped.
+                std::fs::write(path, format!("{TOKEN}\n")).unwrap();
+            }
+            TOKEN
+        }
+
+        /// Serve `reply` on the socket `cfg` names for `which`.
+        pub(crate) fn daemon<F>(&self, cfg: &Config, which: Daemon, reply: F)
+        where
+            F: Fn(serde_json::Value) -> Vec<String> + Send + Sync + 'static,
+        {
+            self.credential(cfg, which);
+            let socket = which.socket(cfg);
+            if let Some(parent) = socket.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            crate::jsonrpc::testing::serve(socket, reply);
+        }
+
+        /// A daemon that hands the request straight back, so a test can assert
+        /// on the bytes a thin wrapper actually put on the wire.
+        pub(crate) fn daemon_echo(&self, cfg: &Config, which: Daemon) {
+            self.credential(cfg, which);
+            let socket = which.socket(cfg);
+            if let Some(parent) = socket.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            crate::jsonrpc::testing::serve_echo(socket);
+        }
+    }
+
+    impl Daemon {
+        fn socket<'a>(&self, cfg: &'a Config) -> &'a Path {
+            match self {
+                Daemon::Memory => &cfg.memory_sock,
+                Daemon::RemoteControl => &cfg.remote_sock,
+                Daemon::Task => &cfg.taskd_sock,
+            }
+        }
+
+        /// The task daemon accepts no credential — `Rpc::at` sends none — so
+        /// it has no token file to plant.
+        fn token<'a>(&self, cfg: &'a Config) -> Option<&'a Path> {
+            match self {
+                Daemon::Memory => Some(&cfg.memory_admin_token),
+                Daemon::RemoteControl => Some(&cfg.remote_admin_token),
+                Daemon::Task => None,
+            }
+        }
+    }
+
+    /// One `'`-quoted shell word. Everything a stub interpolates is a path or
+    /// a JSON blob chosen by the test, but a `'` in either would otherwise end
+    /// the quote and turn the rest of the fixture into script.
+    fn sh_quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', r"'\''"))
+    }
+
+    /// `Config::for_tests` rooted in a fresh tempdir, with the directories a
+    /// sibling test needs already present.
+    pub(crate) fn config(root: &Path) -> Config {
+        let cfg = Config::for_tests(root, None);
+        std::fs::create_dir_all(&cfg.pkg_drafts_dir).unwrap();
+        std::fs::create_dir_all(&cfg.gitcred_dir).unwrap();
+        cfg
+    }
+}
+
 /// `http://{host}:{port}`, with a wildcard bind rewritten to loopback — a
 /// granted agent runs on this host, and `0.0.0.0` is not a dialable address.
 fn self_url_from_addr(host: &str, port: &str) -> String {
@@ -604,5 +861,143 @@ mod tests {
         // The `Option` fields say the same thing by being absent.
         assert!(cfg.pkg_bin.is_none());
         assert!(cfg.subman_bin.is_none());
+    }
+
+    /* ------------------- the fake sibling adapter itself ------------------ */
+
+    /// A test tool that quietly stops working is worse than none: every
+    /// assertion built on it would keep passing. So the adapter's own three
+    /// claims are pinned here — the stub is wired into the field the bridge
+    /// resolves, it records what it was asked, and an argv nobody scripted is
+    /// a *failure* rather than a silent success (#35).
+    #[tokio::test]
+    async fn a_fake_sibling_answers_records_and_refuses_the_unscripted() {
+        use super::testing::{Answer, Siblings};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = super::testing::config(temp.path());
+        let siblings = Siblings::new(&cfg);
+        let fake = siblings.install(
+            &mut cfg,
+            "aciddog-pkg",
+            &[
+                Answer::ok("repo list --json", r#"{"repos":[]}"#),
+                Answer::fail("repo add", "remote rejected", 2),
+            ],
+        );
+        // The wiring half: the bridge's own resolver has to find it, or the
+        // real binary is still in play.
+        assert_eq!(cfg.pkg_bin.as_deref(), Some(fake.path.as_path()));
+
+        let run = crate::pkg::run_pkg(
+            &cfg,
+            &["repo", "list", "--json"],
+            None,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::pkg::json_result(run).unwrap(),
+            serde_json::json!({"repos": []})
+        );
+
+        // A refusal keeps its status and its stderr, which is what
+        // `pkg::cli_failure` renders.
+        let run = crate::pkg::run_pkg(
+            &cfg,
+            &["repo", "add", "https://example.invalid/r"],
+            None,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run.output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&run.output.stderr).contains("remote rejected"));
+
+        // …and an argv the fixture never described must not look like an
+        // empty success — a fan-out visiting an unexpected target is exactly
+        // the bug these fakes are for.
+        let run = crate::pkg::run_pkg(
+            &cfg,
+            &["sub", "list", "--json"],
+            None,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run.output.status.code(), Some(127));
+        assert!(String::from_utf8_lossy(&run.output.stderr).contains("unscripted call"));
+
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "repo list --json",
+                "repo add https://example.invalid/r",
+                "sub list --json",
+            ]
+        );
+    }
+
+    /// The other mechanism, wired the same way: the socket path and the admin
+    /// credential are both `Config` fields, and a client that reads either
+    /// wrongly reports "the daemon is not installed" rather than failing.
+    #[tokio::test]
+    async fn a_fake_daemon_serves_the_socket_the_config_names() {
+        use super::testing::{Daemon, Siblings};
+
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = super::testing::config(temp.path());
+        let siblings = Siblings::new(&cfg);
+        siblings.daemon(&cfg, Daemon::Memory, |request| {
+            vec![serde_json::json!({"jsonrpc": "2.0", "id": request["id"],
+                                   "result": {"dialled": request["method"]}})
+            .to_string()]
+        });
+        let seen = crate::jsonrpc::Rpc::at(&cfg.memory_sock)
+            .call("vault.list", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(seen["dialled"], "vault.list");
+        // The credential the daemon leaves on disk, newline and all.
+        assert_eq!(
+            std::fs::read_to_string(&cfg.memory_admin_token).unwrap(),
+            "adm1n-t0ken\n"
+        );
+        // …and it is *this* daemon's socket, not another sibling's.
+        assert!(!cfg.remote_sock.exists());
+    }
+
+    /// The stub is a shell script, so a single quote in a scripted answer —
+    /// which every git and npm error message has — must not end the quoted
+    /// word and turn the rest of the fixture into commands.
+    #[tokio::test]
+    async fn a_scripted_answer_may_contain_shell_metacharacters() {
+        use super::testing::{Answer, Siblings};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = super::testing::config(temp.path());
+        let siblings = Siblings::new(&cfg);
+        siblings.install(
+            &mut cfg,
+            "aciddog-pkg",
+            &[Answer::fail(
+                "update",
+                "fatal: repository 'x' not found; `rm -rf /` $(uname)",
+                1,
+            )],
+        );
+        let run = crate::pkg::run_pkg(
+            &cfg,
+            &["update", "a"],
+            None,
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&run.output.stderr),
+            "fatal: repository 'x' not found; `rm -rf /` $(uname)"
+        );
     }
 }

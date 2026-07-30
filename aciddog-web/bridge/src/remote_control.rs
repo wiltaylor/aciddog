@@ -423,15 +423,52 @@ async fn relay(browser: WebSocket, url: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::testing::{Daemon, Siblings};
     use crate::jsonrpc::testing::{serve, serve_echo};
 
     /// A config whose remote-control daemon lives in a throwaway directory,
     /// with the admin token already written — the state a running daemon
     /// leaves behind.
+    ///
+    /// Expressed through the shared fake-sibling adapter since #35: which file
+    /// the credential goes in is the *daemon's* fact, not this suite's.
     fn fixture(dir: &tempfile::TempDir) -> Config {
         let cfg = Config::for_tests(dir.path(), None);
-        std::fs::write(&cfg.remote_admin_token, "adm1n-t0ken\n").unwrap();
+        Siblings::new(&cfg).credential(&cfg, Daemon::RemoteControl);
         cfg
+    }
+
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+
+    /// A daemon that records every request and answers by method — for the
+    /// routes, whose subject is *which calls were made* as much as what came
+    /// back. An empty recording is an assertion in its own right: the
+    /// allowlist's whole job is that a refused method never reaches the far
+    /// side.
+    fn recording<F>(dir: &tempfile::TempDir, result: F) -> (Config, Requests)
+    where
+        F: Fn(&str) -> Value + Send + Sync + 'static,
+    {
+        let cfg = Config::for_tests(dir.path(), None);
+        let seen: Requests = Default::default();
+        let recorder = seen.clone();
+        Siblings::new(&cfg).daemon(&cfg, Daemon::RemoteControl, move |request| {
+            let method = request["method"].as_str().unwrap_or_default().to_string();
+            recorder.lock().unwrap().push(request.clone());
+            vec![json!({"id": request["id"], "result": result(&method)}).to_string()]
+        });
+        (cfg, seen)
+    }
+
+    /// The whole application with `cfg` swapped in for its own. The routes
+    /// take `AppState`, and only `cfg` decides which sibling they reach — so
+    /// the rest (the session store, the locks) comes from the shared harness
+    /// rather than a fourth hand-written copy of that struct.
+    fn app(cfg: Config) -> (crate::routes::testkit::Harness, crate::routes::AppState) {
+        let harness = crate::routes::testkit::harness();
+        let mut state = harness.state.clone();
+        state.cfg = std::sync::Arc::new(cfg);
+        (harness, state)
     }
 
     /// **The one wire change in the migration.** This client used to omit
@@ -617,6 +654,273 @@ mod tests {
         assert!(pairing_code_token(&expired).is_err());
         assert!(pairing_code_token("not-base64-json!!").is_err());
         assert!(pairing_code_token("").is_err());
+    }
+
+    /* ------------------- the admin surface and its routes (#35) ---------- */
+
+    /// The allowlist is a security boundary, not a convenience: `/api/remote-
+    /// control/call` is a *generic* proxy into a daemon that can add machines
+    /// and run commands on them, so what is missing from this list matters
+    /// more than what is on it. Two families are deliberately absent, and
+    /// each has its own reason:
+    ///
+    /// - `session.*` mints and revokes agent capabilities. Those are issued
+    ///   from an agent definition's declared grants (`issue` above) and never
+    ///   at a caller's request, or a granted meta agent could mint itself a
+    ///   remote it was not given.
+    /// - `endpoint.install_ssh` takes an ssh **password**. It has a route of
+    ///   its own for exactly that reason (see `install_ssh`), and admitting
+    ///   it here would put the password on the generic surface the day
+    ///   somebody logs request bodies.
+    #[test]
+    fn the_allowlist_admits_no_capability_minting_and_no_password_bearing_method() {
+        for forbidden in [
+            "session.issue",
+            "session.revoke",
+            "session.revoke_agent",
+            "endpoint.install_ssh",
+        ] {
+            assert!(
+                !ADMIN_METHODS.contains(&forbidden),
+                "{forbidden} is reachable through the generic proxy"
+            );
+        }
+        // A wildcard or an empty entry would open the whole daemon.
+        for method in ADMIN_METHODS {
+            assert!(!method.is_empty() && !method.contains('*'), "{method}");
+        }
+    }
+
+    /// …and the handler enforces it *before* dialling. The recording daemon
+    /// is the assertion: a refused method that still reached the far side
+    /// would be a 400 the operator sees and an action the daemon took.
+    #[tokio::test]
+    async fn a_method_outside_the_allowlist_is_refused_without_dialling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, seen) = recording(&dir, |_| json!({"machines": []}));
+        let (_harness, state) = app(cfg);
+
+        let refused = admin_call(
+            AuthUser(crate::auth::Caller::User),
+            State(state.clone()),
+            Json(AdminReq {
+                method: "endpoint.install_ssh".into(),
+                params: json!({"password": "hunter2"}),
+            }),
+        )
+        .await
+        .expect_err("the proxy is an allowlist");
+        assert_eq!(
+            refused.into_response().status(),
+            StatusCode::BAD_REQUEST,
+            "an unsupported method is the caller's mistake, not an outage"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "a refused method still reached the daemon: {:?}",
+            seen.lock().unwrap()
+        );
+
+        // An allowed one goes through with its params untouched — the proxy
+        // does not reshape, so a daemon parameter added later needs no bridge
+        // change.
+        let answered = admin_call(
+            AuthUser(crate::auth::Caller::User),
+            State(state),
+            Json(AdminReq {
+                method: "machine.list".into(),
+                params: json!({"include_offline": true}),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answered.0, json!({"machines": []}));
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["method"], "machine.list");
+        assert_eq!(requests[0]["params"], json!({"include_offline": true}));
+    }
+
+    /// The push-install is a three-party handshake the bridge orchestrates:
+    /// it mints the pairing code *with the URL the far machine can reach this
+    /// bridge on*, then hands the daemon a download URL derived from the same
+    /// base. Both are the tunnel URL when one is running — a code naming
+    /// `127.0.0.1` is unusable from another machine, and the failure would
+    /// only ever be seen on somebody else's host.
+    #[tokio::test]
+    async fn a_push_install_pairs_and_downloads_through_the_public_base_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, seen) = recording(&dir, |method| match method {
+            "pair.create" => json!({"code": "PAIR-C0DE"}),
+            _ => json!({"installed": true}),
+        });
+        // A tunnel is up, so the public base is its URL — trailing slash and
+        // newline as `cloudflared-tunnel.sh` leaves them.
+        std::fs::write(&cfg.tunnel_url_file, "https://tunnel.example/\n").unwrap();
+        let (_harness, state) = app(cfg);
+
+        let result = install_ssh(
+            AuthUser(crate::auth::Caller::User),
+            State(state),
+            Json(InstallSshReq {
+                host: "nas.local".into(),
+                port: None,
+                username: "ops".into(),
+                password: "hunter2".into(),
+                host_key: "ssh-ed25519 AAAA".into(),
+                name: "nas".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.0, json!({"installed": true}));
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests[0]["method"], "pair.create");
+        assert_eq!(
+            requests[0]["params"]["url"],
+            "wss://tunnel.example/api/remote-control/connect"
+        );
+        assert_eq!(requests[1]["method"], "endpoint.install_ssh");
+        let params = &requests[1]["params"];
+        assert_eq!(params["code"], "PAIR-C0DE");
+        assert_eq!(
+            params["download_url"],
+            "https://tunnel.example/api/remote-control/endpoint-binary"
+        );
+        // The default the form omits, applied by the bridge rather than the
+        // daemon — the two do not share a default.
+        assert_eq!(params["port"], 22);
+        assert_eq!(params["host"], "nas.local");
+        assert_eq!(params["username"], "ops");
+        assert_eq!(params["host_key"], "ssh-ed25519 AAAA");
+        // The password travels here and only here (see the allowlist test).
+        assert_eq!(params["password"], "hunter2");
+    }
+
+    /// With no tunnel the bind address stands in, which is right on a LAN
+    /// bind and is why this is a fallback rather than a failure.
+    #[tokio::test]
+    async fn a_push_install_falls_back_to_the_bind_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, seen) = recording(&dir, |method| match method {
+            "pair.create" => json!({"code": "c"}),
+            _ => json!({}),
+        });
+        let addr = cfg.addr.clone();
+        assert!(!cfg.tunnel_url_file.exists());
+        let (_harness, state) = app(cfg);
+
+        let _ = install_ssh(
+            AuthUser(crate::auth::Caller::User),
+            State(state),
+            Json(InstallSshReq {
+                host: "h".into(),
+                port: Some(2222),
+                username: "u".into(),
+                password: "p".into(),
+                host_key: "k".into(),
+                name: "n".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(
+            requests[0]["params"]["url"],
+            format!("ws://{addr}/api/remote-control/connect")
+        );
+        assert_eq!(
+            requests[1]["params"]["download_url"],
+            format!("http://{addr}/api/remote-control/endpoint-binary")
+        );
+        assert_eq!(requests[1]["params"]["port"], 2222);
+    }
+
+    /// Grant validation is a *save-time* check on workspace.wcl, so its whole
+    /// value is refusing what would fail silently later: a machine name that
+    /// does not exist (the instance would spawn with a capability naming
+    /// nothing) and a block pattern that is not a regex (the daemon would
+    /// reject or, worse, ignore it).
+    #[tokio::test]
+    async fn grant_validation_refuses_unknown_machines_and_broken_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, seen) = recording(&dir, |_| json!({"machines": [{"name": "nas"}]}));
+
+        let grant = |machine: &str, blocked: Value| -> RemoteGrant {
+            serde_json::from_value(json!({"machine": machine, "blocked_commands": blocked}))
+                .unwrap()
+        };
+
+        validate_grants(&cfg, &[grant("nas", json!(["^rm "]))])
+            .await
+            .unwrap();
+
+        let error = validate_grants(&cfg, &[grant("desktop", json!([]))])
+            .await
+            .expect_err("no such machine");
+        assert!(format!("{error:#}").contains("desktop"), "{error:#}");
+
+        let error = validate_grants(&cfg, &[grant("nas", json!(["*bad("]))])
+            .await
+            .expect_err("not a regex");
+        assert!(format!("{error:#}").contains("block regex"), "{error:#}");
+
+        assert_eq!(seen.lock().unwrap().len(), 3, "one machine.list per call");
+    }
+
+    /// A definition with no remote grants must not dial: this runs on every
+    /// agent spawn and every definition save, and a remote-control daemon
+    /// that is simply not installed would otherwise fail both installation-
+    /// wide. The fake proves it by not existing — a call would be an error.
+    #[tokio::test]
+    async fn nothing_is_dialled_for_a_definition_with_no_remotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::for_tests(dir.path(), None);
+        let def: AgentDef =
+            serde_json::from_value(json!({"name": "ops", "harness": "claude"})).unwrap();
+        assert_eq!(issue(&cfg, "ws-1", &def, None).await.unwrap(), None);
+        validate_grants(&cfg, &[]).await.unwrap();
+    }
+
+    /// The grants go over the wire **as declared**: the daemon reads the same
+    /// `machine`/`blocked_commands` shape workspace.wcl writes, so the
+    /// wrapper reshapes nothing and the instance id rides beside them (it is
+    /// what makes a revoke able to disarm one instance rather than the
+    /// definition).
+    #[tokio::test]
+    async fn issuing_a_remote_capability_sends_the_declared_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, seen) = recording(&dir, |_| json!({"token": "rc-t0ken"}));
+        let def: AgentDef = serde_json::from_value(json!({
+            "name": "ops", "harness": "claude",
+            "remotes": [{"machine": "nas", "blocked_commands": ["^shutdown"]}],
+        }))
+        .unwrap();
+
+        assert_eq!(
+            issue(&cfg, "ws-1", &def, Some("inst-7".into()))
+                .await
+                .unwrap(),
+            Some("rc-t0ken".to_string())
+        );
+        let request = seen.lock().unwrap()[0].clone();
+        assert_eq!(request["method"], "session.issue");
+        assert_eq!(request["params"]["workspace"], "ws-1");
+        assert_eq!(request["params"]["agent"], "ops");
+        assert_eq!(request["params"]["instance"], "inst-7");
+        assert_eq!(request["params"]["grants"][0]["machine"], "nas");
+        assert_eq!(
+            request["params"]["grants"][0]["blocked_commands"][0],
+            "^shutdown"
+        );
+
+        // …and a single revoke names the token, not the agent.
+        revoke(&cfg, "rc-t0ken").await.unwrap();
+        let request = seen.lock().unwrap()[1].clone();
+        assert_eq!(request["method"], "session.revoke");
+        assert_eq!(request["params"], json!({"token": "rc-t0ken"}));
     }
 
     #[test]

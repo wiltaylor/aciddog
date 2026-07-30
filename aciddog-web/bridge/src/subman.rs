@@ -532,6 +532,76 @@ mod tests {
         crate::pkg::tests::assert_the_child_set_was_repaired(&root);
     }
 
+    /// The one path in the bridge that hands a child a secret, and the reason
+    /// `run_bin_env` grew a stdin pipe at all (#18). `--api-key -` is the
+    /// contract: the key travels on stdin, so it never reaches argv and
+    /// therefore never reaches `/proc/PID/cmdline`, which is world-readable
+    /// for one's own processes and is what a `ps` in a terminal pane shows.
+    ///
+    /// Only a fake sibling can witness this — the assertion is about what the
+    /// *child* received, and the real CLI would try to log into zai (#35).
+    #[tokio::test]
+    async fn the_zai_api_key_is_piped_to_the_child_rather_than_put_in_its_argv() {
+        use crate::config::testing::{Answer, Siblings};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let mut cfg = crate::config::testing::config(&root);
+        let fake = Siblings::new(&cfg).install(
+            &mut cfg,
+            "aciddog-subman",
+            &[Answer::ok("login zai", "logged in as work")],
+        );
+        let harness = crate::routes::testkit::harness();
+        let mut state = harness.state.clone();
+        state.cfg = std::sync::Arc::new(cfg);
+
+        let body = login_key_handler(
+            AuthUser(crate::auth::Caller::User),
+            State(state.clone()),
+            Json(LoginKeyBody {
+                name: "work".into(),
+                api_key: "  sk-not-a-real-key\n".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body.0["output"], "logged in as work");
+
+        assert_eq!(
+            fake.calls(),
+            vec!["login zai --name work --api-key -".to_string()]
+        );
+        // Trimmed, and delivered whole: a trailing newline pasted with the key
+        // would be part of the credential the CLI stores.
+        assert_eq!(fake.stdin(), "sk-not-a-real-key");
+        assert!(
+            !fake.calls()[0].contains("sk-"),
+            "the key reached argv: {:?}",
+            fake.calls()
+        );
+
+        // An unusable key is refused before the child runs at all — the CLI
+        // would otherwise store it and the account would fail later, at a
+        // point naming neither the key nor this route.
+        for (name, key) in [("work", ""), ("work", "sk-\u{7}bell"), ("-x", "sk-ok")] {
+            assert!(
+                login_key_handler(
+                    AuthUser(crate::auth::Caller::User),
+                    State(state.clone()),
+                    Json(LoginKeyBody {
+                        name: name.into(),
+                        api_key: key.into(),
+                    }),
+                )
+                .await
+                .is_err(),
+                "accepted {name:?}/{key:?}"
+            );
+        }
+        assert_eq!(fake.calls().len(), 1, "a refused login still ran the CLI");
+    }
+
     #[test]
     fn providers_are_allowlisted() {
         for p in PROVIDERS {

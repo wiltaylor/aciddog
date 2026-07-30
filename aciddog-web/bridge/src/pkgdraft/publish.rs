@@ -533,7 +533,7 @@ pub async fn push_handler(
 
         // Global (user) scope.
         update_target(
-            &state,
+            &state.cfg,
             &req.repo,
             &["--scope", "user"],
             None,
@@ -562,7 +562,7 @@ pub async fn push_handler(
                     .unwrap_or_default();
                 for (h, a) in pairs {
                     update_target(
-                        &state,
+                        &state.cfg,
                         &req.repo,
                         &["--scope", "sub", "--harness", &h, "--account", &a],
                         None,
@@ -600,7 +600,7 @@ pub async fn push_handler(
             }
             let _pkg = state.pkg_lock.lock().await;
             update_target(
-                &state,
+                &state.cfg,
                 &req.repo,
                 &["--scope", "project"],
                 Some(&d),
@@ -617,8 +617,14 @@ pub async fn push_handler(
 /// Update every package at one target whose lockfile attributes it to
 /// `repo`. Caller holds pkg_lock. Targets without matching packages are
 /// omitted from the report.
+///
+/// Takes the config rather than the whole `AppState` because that is all it
+/// ever read — and because the fan-out is the half of this module worth
+/// testing on its own (#35): every one of its four outcomes is a row the UI
+/// renders, and none of them was reachable from a test while the signature
+/// demanded an application.
 async fn update_target(
-    state: &AppState,
+    cfg: &crate::config::Config,
     repo: &str,
     scope_args: &[&str],
     cwd: Option<&Path>,
@@ -627,7 +633,7 @@ async fn update_target(
 ) {
     let mut list_args = vec!["list", "--json"];
     list_args.extend_from_slice(scope_args);
-    let names: Vec<String> = match pkg::run_pkg(&state.cfg, &list_args, cwd, FAST_TIMEOUT)
+    let names: Vec<String> = match pkg::run_pkg(cfg, &list_args, cwd, FAST_TIMEOUT)
         .await
         .and_then(pkg::json_result)
     {
@@ -655,8 +661,8 @@ async fn update_target(
     args.extend(names.iter().cloned());
     args.extend(scope_args.iter().map(|s| s.to_string()));
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let env = pkg::repo_cred_env(&state.cfg);
-    let result = pkg::run_pkg_env(&state.cfg, &arg_refs, cwd, pkg::slow(&state.cfg), &env)
+    let env = pkg::repo_cred_env(cfg);
+    let result = pkg::run_pkg_env(cfg, &arg_refs, cwd, pkg::slow(cfg), &env)
         .await
         .and_then(pkg::text_result);
     match result {
@@ -664,5 +670,498 @@ async fn update_target(
         Err(e) => updates.push(json!({
             "target": label, "status": "error", "detail": err_text(&e),
         })),
+    }
+}
+
+/* --------------------------------- tests --------------------------------- */
+
+/// This module's first tests (#35). 668 lines of publish → fan-out
+/// orchestration had none, because every path through it forks `aciddog-pkg`
+/// and runs git against a real remote — so a test either drove the host's own
+/// package installation or never got past the first call.
+///
+/// Both halves are fixtures now. The CLI is a scripted fake sibling
+/// (`config::testing`), and the "remote" is a bare git repo in the test's own
+/// tempdir — **real git, deliberately not a fake**: the draft's
+/// dirty/ahead/behind state is what decides which branch of the handler runs,
+/// so a fake git deciding it would leave the test asserting its own fixture.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::Caller;
+    use crate::config::testing::{Answer, FakeBin, Siblings};
+    use crate::config::Config;
+    use axum::response::IntoResponse;
+
+    /// Raw git for fixture setup — `crate::git` is under test here, not a tool
+    /// to build the world with.
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A bare repo standing in for the package repo's remote, with one commit
+    /// on `main` so `origin/HEAD` resolves — `status` reads the branch off it,
+    /// and every ahead/behind number is measured against it.
+    fn seed_origin(root: &Path) -> PathBuf {
+        let work = root.join("origin-work");
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "-q", "-b", "main"]);
+        std::fs::write(work.join("repo.wcl"), "repo \"demo\" {}\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "init"]);
+        let origin = root.join("origin.git");
+        git(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                &work.display().to_string(),
+                &origin.display().to_string(),
+            ],
+        );
+        origin
+    }
+
+    /// The draft checkout the handler would otherwise clone itself.
+    /// Pre-cloning is how a test gets to *dirty* it: `push_handler` refreshes
+    /// before it judges, and there is no seam between the two.
+    fn clone_draft(cfg: &Config, repo: &str, origin: &Path) -> PathBuf {
+        let dir = draft_dir(cfg, repo);
+        std::fs::create_dir_all(&cfg.pkg_drafts_dir).unwrap();
+        git(
+            &cfg.pkg_drafts_dir,
+            &[
+                "clone",
+                "-q",
+                &origin.display().to_string(),
+                &dir.display().to_string(),
+            ],
+        );
+        dir
+    }
+
+    /// One deployed target of each kind, which is the fan-out's whole subject:
+    /// user scope, one subscription pair, and a package list mixing this
+    /// repo's packages with another repo's — only ours may be touched, or a
+    /// push here silently changes somebody else's deployment.
+    fn cli_answers(origin: &Path) -> Vec<Answer> {
+        vec![
+            Answer::ok(
+                "repo list --json",
+                json!({"repos": [{"name": "demo", "url": origin.display().to_string()}]})
+                    .to_string(),
+            ),
+            Answer::ok(
+                "package publish --dir",
+                json!({"repo": "demo", "branch": "main", "sha": "abc1234",
+                       "tag": "v0.2.0", "packages": [{"name": "alpha", "version": "0.2.0"}],
+                       "repo_manifest_changed": false})
+                .to_string(),
+            ),
+            Answer::ok("repo refresh", "refreshed 1 repo"),
+            Answer::ok(
+                "list --json --scope user",
+                json!({"packages": [{"name": "alpha", "repo": "demo"},
+                                    {"name": "unrelated", "repo": "other"}]})
+                .to_string(),
+            ),
+            Answer::ok("update alpha --scope user", "alpha 0.1.0 -> 0.2.0"),
+            Answer::ok(
+                "sub list --json",
+                json!({"pairs": [{"harness": "claude", "account": "work"}]}).to_string(),
+            ),
+            // The pair holds none of this repo's packages: no row at all.
+            Answer::ok(
+                "list --json --scope sub",
+                json!({"packages": []}).to_string(),
+            ),
+        ]
+    }
+
+    struct Fixture {
+        state: AppState,
+        pkg: FakeBin,
+        origin: PathBuf,
+        draft: PathBuf,
+        /// The application the state was cut from, and the tempdir the whole
+        /// fixture lives in — both alive as long as the fixture is.
+        _harness: crate::routes::testkit::Harness,
+        _temp: tempfile::TempDir,
+    }
+
+    /// A config with a fake `aciddog-pkg` and a real bare remote, wrapped in
+    /// the shared application with that config swapped in.
+    ///
+    /// Only `cfg` decides which sibling a handler reaches, so everything else
+    /// — the session store the fan-out walks for workspace targets, the two
+    /// locks it takes — comes from the one harness rather than a fourth
+    /// hand-written `AppState` literal.
+    fn fixture(answers: impl Fn(&Path) -> Vec<Answer>) -> Fixture {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let mut cfg = crate::config::testing::config(&root);
+        let origin = seed_origin(&root);
+        let pkg = Siblings::new(&cfg).install(&mut cfg, "aciddog-pkg", &answers(&origin));
+        let draft = clone_draft(&cfg, "demo", &origin);
+        let harness = crate::routes::testkit::harness();
+        let mut state = harness.state.clone();
+        state.cfg = std::sync::Arc::new(cfg);
+        Fixture {
+            state,
+            pkg,
+            origin,
+            draft,
+            _harness: harness,
+            _temp: temp,
+        }
+    }
+
+    /// A config with a fake CLI and nothing else — for the fan-out unit, whose
+    /// signature is now the config alone.
+    fn bare(answers: &[Answer]) -> (tempfile::TempDir, Config, FakeBin) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let mut cfg = crate::config::testing::config(&root);
+        let pkg = Siblings::new(&cfg).install(&mut cfg, "aciddog-pkg", answers);
+        (temp, cfg, pkg)
+    }
+
+    fn req(repo: &str, bump: Option<&str>, message: Option<&str>) -> PushReq {
+        PushReq {
+            repo: repo.to_string(),
+            bump: bump.map(str::to_string),
+            message: message.map(str::to_string),
+        }
+    }
+
+    async fn push(f: &Fixture, req: PushReq) -> Result<Value, ApiError> {
+        push_handler(AuthUser(Caller::User), State(f.state.clone()), Json(req))
+            .await
+            .map(|json| json.0)
+    }
+
+    /// The whole orchestration in one pass: publish the dirty draft, make the
+    /// new revision resolvable, then visit every deployed target.
+    ///
+    /// The argv is asserted as a *sequence*, because the order is load-bearing
+    /// twice: `repo refresh` must precede every update (an update resolving
+    /// the old revision installs the version just superseded), and each list
+    /// must precede its own update (only packages this repo owns may move).
+    #[tokio::test]
+    async fn publishing_a_dirty_draft_fans_the_update_out_to_every_deployed_target() {
+        let f = fixture(cli_answers);
+        // Untracked scaffolding: what a half-authored package looks like.
+        std::fs::write(f.draft.join("new-package.wcl"), "package \"alpha\" {}\n").unwrap();
+
+        let body = push(&f, req("demo", Some("minor"), Some("add alpha")))
+            .await
+            .unwrap();
+
+        assert_eq!(body["published"]["tag"], "v0.2.0");
+        assert_eq!(body["published"]["packages"][0]["name"], "alpha");
+        // One row per target that had something to update. The subscription
+        // pair holds none of this repo's packages, so it is *omitted* rather
+        // than reported as a no-op — the report is a list of what moved.
+        assert_eq!(
+            body["updates"],
+            json!([{"target": "global", "status": "ok", "detail": "alpha 0.1.0 -> 0.2.0"}])
+        );
+
+        assert_eq!(
+            f.pkg.calls(),
+            vec![
+                // The resolver runs twice: the handler's own url check, then
+                // `ensure_and_refresh`'s.
+                "repo list --json".to_string(),
+                "repo list --json".to_string(),
+                format!(
+                    "package publish --dir {} --json --bump minor --message add alpha",
+                    f.draft.display()
+                ),
+                "repo refresh".to_string(),
+                "list --json --scope user".to_string(),
+                "update alpha --scope user".to_string(),
+                "sub list --json".to_string(),
+                "list --json --scope sub --harness claude --account work".to_string(),
+            ],
+            "the fan-out visited the wrong targets, or in the wrong order"
+        );
+    }
+
+    /// `--message` is absent rather than empty when the operator gave none:
+    /// the CLI writes its own commit subject, and an empty `-m` would replace
+    /// it with nothing.
+    #[tokio::test]
+    async fn an_omitted_message_is_not_sent_as_an_empty_one() {
+        let f = fixture(cli_answers);
+        std::fs::write(f.draft.join("new-package.wcl"), "package \"alpha\" {}\n").unwrap();
+
+        push(&f, req("demo", None, Some("   "))).await.unwrap();
+
+        let publish = f
+            .pkg
+            .calls()
+            .into_iter()
+            .find(|c| c.starts_with("package publish"))
+            .expect("the draft was dirty");
+        assert!(!publish.contains("--message"), "{publish}");
+        // …and the bump defaults to the smallest one that still moves the
+        // version, because a publish that changes no version is not one.
+        assert!(publish.ends_with("--bump patch"), "{publish}");
+    }
+
+    /// A draft left clean-but-ahead by an earlier failed push is not
+    /// re-published — the bump and the tag already happened, and a second
+    /// `package publish` would bump again. It pushes the pending commits
+    /// instead, **with their tags**: the tag the first attempt wrote is still
+    /// local, and a commit-only push leaves the repo tagless at the revision
+    /// its manifest claims.
+    #[tokio::test]
+    async fn a_clean_but_ahead_draft_re_pushes_its_commits_and_tags() {
+        let f = fixture(cli_answers);
+        std::fs::write(f.draft.join("alpha.wcl"), "package \"alpha\" {}\n").unwrap();
+        git(&f.draft, &["add", "."]);
+        git(&f.draft, &["commit", "-q", "-m", "publish alpha 0.2.0"]);
+        // Annotated, like `aciddog-pkg package publish` writes them:
+        // `--follow-tags` carries annotated tags only, so a lightweight one
+        // would be left behind here and the assertion below would be about
+        // the fixture rather than about the push.
+        git(&f.draft, &["tag", "-a", "v0.2.0", "-m", "alpha 0.2.0"]);
+
+        let body = push(&f, req("demo", None, None)).await.unwrap();
+        assert_eq!(body["published"]["note"], "re-pushed pending commits");
+        assert_eq!(body["published"]["branch"], "main");
+
+        // The remote really moved, tag and all — this is `crate::git` pushing
+        // to a real repository, not an assertion about a fake.
+        let read = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&f.origin)
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(read(&["tag", "--list"]), "v0.2.0");
+        assert_eq!(
+            read(&["log", "-1", "--format=%s", "main"]),
+            "publish alpha 0.2.0"
+        );
+
+        // Nothing was published a second time, and the fan-out still ran.
+        let calls = f.pkg.calls();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("package publish")),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&"repo refresh".to_string()), "{calls:?}");
+        assert_eq!(
+            body["updates"],
+            json!([{"target": "global", "status": "ok", "detail": "alpha 0.1.0 -> 0.2.0"}])
+        );
+    }
+
+    /// Refusals, and what they cost. Each of these is judged *before* the CLI
+    /// is reached, so the assertion is as much about the calls that did not
+    /// happen: a publish attempted on a malformed request is a version bump
+    /// and a tag nobody asked for.
+    #[tokio::test]
+    async fn a_bad_request_is_refused_before_anything_is_published() {
+        let f = fixture(cli_answers);
+        let long = "x".repeat(501);
+
+        for (bump, message) in [
+            (Some("massive"), None),
+            (Some("PATCH"), None),
+            (None, Some(long.as_str())),
+            (None, Some("first\rsecond")),
+        ] {
+            let error = push(&f, req("demo", bump, message))
+                .await
+                .expect_err("refused");
+            assert_eq!(
+                error.into_response().status(),
+                axum::http::StatusCode::BAD_REQUEST
+            );
+        }
+        // A repo name that is not a name never reaches the resolver either.
+        assert!(push(&f, req("../etc", None, None)).await.is_err());
+        assert!(
+            f.pkg.calls().is_empty(),
+            "the CLI ran for a refused request: {:?}",
+            f.pkg.calls()
+        );
+    }
+
+    /// A clean draft with nothing ahead has nothing to publish, and saying so
+    /// is the point: `package publish` on an unchanged tree still bumps the
+    /// version and writes a tag, so an empty push would ship a release whose
+    /// content is identical to the last one.
+    #[tokio::test]
+    async fn a_clean_draft_is_refused_rather_than_republished() {
+        let f = fixture(cli_answers);
+        let error = push(&f, req("demo", None, None))
+            .await
+            .expect_err("nothing to publish");
+        let rendered = format!("{error:?}");
+        assert!(rendered.contains("nothing to publish"), "{rendered}");
+        assert!(
+            !f.pkg
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("package publish")),
+            "{:?}",
+            f.pkg.calls()
+        );
+    }
+
+    /// An unknown repo is the caller's mistake, and the message names where to
+    /// add it. This resolver is also what refuses the container's read-only
+    /// built-in repo, so every draft operation depends on it answering.
+    #[tokio::test]
+    async fn an_unconfigured_repo_is_refused_by_the_resolver() {
+        let f = fixture(|_| {
+            vec![Answer::ok(
+                "repo list --json",
+                json!({"repos": [{"name": "other", "url": "https://example.invalid/o"}]})
+                    .to_string(),
+            )]
+        });
+        let error = push(&f, req("demo", None, None))
+            .await
+            .expect_err("no repo");
+        assert!(format!("{error:?}").contains("no package repo named"));
+    }
+
+    /* ----------------------- the fan-out, per target ---------------------- */
+
+    /// A target whose package list cannot be read is reported and skipped, not
+    /// updated blind: those names decide which packages move, and an update
+    /// with no names would be an update of *everything* at that target.
+    #[tokio::test]
+    async fn a_target_whose_list_fails_is_reported_and_not_updated() {
+        let (_temp, cfg, pkg) = bare(&[Answer::fail(
+            "list --json",
+            "error: no lockfile at this scope",
+            1,
+        )]);
+
+        let mut updates = Vec::new();
+        update_target(
+            &cfg,
+            "demo",
+            &["--scope", "user"],
+            None,
+            &mut updates,
+            "global",
+        )
+        .await;
+
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["target"], "global");
+        assert_eq!(updates[0]["status"], "error");
+        assert!(
+            updates[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("list failed"),
+            "{updates:?}"
+        );
+        assert_eq!(pkg.calls(), vec!["list --json --scope user".to_string()]);
+    }
+
+    /// A target holding none of this repo's packages produces no row at all.
+    /// The alternative — a row per target per push — is a report where the
+    /// three that matter are lost among a dozen "up to date"s.
+    #[tokio::test]
+    async fn a_target_with_no_packages_from_this_repo_is_omitted() {
+        let (_temp, cfg, pkg) = bare(&[Answer::ok(
+            "list --json",
+            json!({"packages": [{"name": "unrelated", "repo": "other"}]}).to_string(),
+        )]);
+
+        let mut updates = Vec::new();
+        update_target(
+            &cfg,
+            "demo",
+            &["--scope", "user"],
+            None,
+            &mut updates,
+            "global",
+        )
+        .await;
+
+        assert!(updates.is_empty(), "{updates:?}");
+        assert_eq!(
+            pkg.calls(),
+            vec!["list --json --scope user".to_string()],
+            "an update ran for a target holding nothing of ours"
+        );
+    }
+
+    /// An update that fails is a row, never a failed push: by the time the
+    /// fan-out runs the commit is already upstream, so failing the request
+    /// would report a publish that happened as one that did not.
+    #[tokio::test]
+    async fn an_update_failure_is_a_row_rather_than_a_failed_push() {
+        let (temp, cfg, pkg) = bare(&[
+            Answer::ok(
+                "list --json",
+                json!({"packages": [{"name": "alpha", "repo": "demo"},
+                                    {"name": "beta", "repo": "demo"}]})
+                .to_string(),
+            ),
+            Answer::fail("update", "alpha: version 0.2.0 not found in repo", 1),
+        ]);
+        let project = temp.path().join("workspace");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let mut updates = Vec::new();
+        update_target(
+            &cfg,
+            "demo",
+            &["--scope", "project"],
+            Some(&project),
+            &mut updates,
+            "workspace alpha",
+        )
+        .await;
+
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["target"], "workspace alpha");
+        assert_eq!(updates[0]["status"], "error");
+        assert!(
+            updates[0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("not found in repo"),
+            "{updates:?}"
+        );
+        // Every matching package in one invocation, and the scope on both
+        // calls — a `list` scoped to the target with an `update` that was not
+        // would update the user's copies instead.
+        assert_eq!(
+            pkg.calls(),
+            vec![
+                "list --json --scope project".to_string(),
+                "update alpha beta --scope project".to_string(),
+            ]
+        );
     }
 }

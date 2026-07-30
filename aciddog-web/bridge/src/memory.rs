@@ -308,13 +308,27 @@ pub async fn reconcile_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::testing::{Daemon, Siblings};
     use crate::jsonrpc::testing::{serve, serve_echo};
 
     /// A config whose memory daemon lives in a throwaway directory, with the
     /// admin token already written — the state a running daemon leaves.
+    ///
+    /// Expressed through the shared fake-sibling adapter since #35: which file
+    /// the credential goes in is the *daemon's* fact, not this suite's, and a
+    /// second copy of it here would keep passing after the config field moved.
     fn fixture(dir: &tempfile::TempDir) -> Config {
         let cfg = Config::for_tests(dir.path(), None);
-        std::fs::write(&cfg.memory_admin_token, "adm1n-t0ken\n").unwrap();
+        Siblings::new(&cfg).credential(&cfg, Daemon::Memory);
+        cfg
+    }
+
+    /// The same, plus a daemon that echoes the request back as its result —
+    /// how a *thin wrapper* is tested at all: its whole content is the method
+    /// name and the parameter names, and both are invisible to the caller.
+    fn echoing(dir: &tempfile::TempDir) -> Config {
+        let cfg = Config::for_tests(dir.path(), None);
+        Siblings::new(&cfg).daemon_echo(&cfg, Daemon::Memory);
         cfg
     }
 
@@ -451,6 +465,220 @@ mod tests {
             Err(RpcError::Unavailable) => {}
             other => panic!("expected unavailable for a missing token, got {other:?}"),
         }
+    }
+
+    /* ------------------------- the wrappers (#35) ------------------------ *
+     *
+     * The exchange got its tests in #29; the ~15 wrappers over it did not,
+     * and they are where the daemon's *vocabulary* lives. Every one of them
+     * is a method name and a set of parameter names, both chosen to match a
+     * daemon this crate does not compile against — so nothing but an
+     * assertion on the wire can catch a rename, and the symptom of getting
+     * one wrong is an "ambiguous selector" refusal at runtime.
+     */
+
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+
+    /// A definition carrying only what these tests read. Built through serde
+    /// rather than a struct literal: `AgentDef` is a wide record of workspace
+    /// settings, and spelling out fifteen defaults here would make this suite
+    /// a place that has to be edited when an unrelated one is added.
+    fn def(vaults: Value) -> AgentDef {
+        serde_json::from_value(json!({
+            "name": "writer", "harness": "claude", "vaults": vaults,
+        }))
+        .unwrap()
+    }
+
+    /// A daemon that records every request and answers by method. Echo cannot
+    /// serve the wrappers whose *result* is read (`issue`, `revoke_agent`,
+    /// `reconcile_workspace`), and those are precisely the ones with logic
+    /// above the call.
+    fn recording<F>(dir: &tempfile::TempDir, result: F) -> (Config, Requests)
+    where
+        F: Fn(&str) -> Value + Send + Sync + 'static,
+    {
+        let cfg = Config::for_tests(dir.path(), None);
+        let seen: Requests = Default::default();
+        let recorder = seen.clone();
+        Siblings::new(&cfg).daemon(&cfg, Daemon::Memory, move |request| {
+            let method = request["method"].as_str().unwrap_or_default().to_string();
+            recorder.lock().unwrap().push(request.clone());
+            vec![json!({"jsonrpc": "2.0", "id": request["id"],
+                        "result": result(&method)})
+            .to_string()]
+        });
+        (cfg, seen)
+    }
+
+    /// The vault file's path is the bridge's decision, not the daemon's: it
+    /// lands *inside the workspace* (`<root>/.aciddog/vaults/<name>.sqlite3`)
+    /// so closing a workspace takes its memories with it. Nothing else in the
+    /// crate names that layout, so nothing else could notice it moving.
+    #[tokio::test]
+    async fn a_workspace_vault_is_created_inside_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = echoing(&dir);
+        let root = dir.path().join("workspaces/alpha");
+        let seen = create_workspace(&cfg, "ws-1", &root, "notes")
+            .await
+            .unwrap();
+        assert_eq!(seen["method"], "vault.create");
+        assert_eq!(
+            seen["params"],
+            json!({
+                "name": "notes",
+                "scope": "workspace",
+                "workspace": "ws-1",
+                "path": root.join(".aciddog/vaults/notes.sqlite3"),
+            })
+        );
+    }
+
+    /// The two scopes address a vault differently, and the difference is not
+    /// symmetric: a workspace selector needs its `workspace` to disambiguate
+    /// same-named vaults in two workspaces, a global one must **not** carry
+    /// it — sending one would narrow a global vault to a workspace that does
+    /// not own it.
+    #[tokio::test]
+    async fn a_vault_selector_carries_its_scope_and_only_then_its_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = echoing(&dir);
+
+        let seen = remove_workspace(&cfg, "ws-1", "notes").await.unwrap();
+        assert_eq!(seen["method"], "vault.remove");
+        assert_eq!(
+            seen["params"],
+            json!({"vault": "workspace/notes", "workspace": "ws-1"})
+        );
+
+        let seen = remove_global(&cfg, "notes").await.unwrap();
+        assert_eq!(seen["params"], json!({"vault": "global/notes"}));
+        assert!(
+            seen["params"].get("workspace").is_none(),
+            "a global vault was narrowed to a workspace: {seen}"
+        );
+
+        let seen = create_global(&cfg, "notes").await.unwrap();
+        assert_eq!(seen["method"], "vault.create");
+        assert_eq!(seen["params"], json!({"name": "notes", "scope": "global"}));
+    }
+
+    /// `scoped` merges three sources into one params object, and the optional
+    /// members are optional in *both* directions — an absent `workspace` and
+    /// an absent `new_name` are different requests from ones carrying null,
+    /// which is what a struct with `Option` fields would have sent.
+    #[tokio::test]
+    async fn optional_parameters_are_absent_rather_than_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = echoing(&dir);
+
+        let seen = node_edit(&cfg, "global/notes", None, "old", None, "body")
+            .await
+            .unwrap();
+        assert_eq!(seen["method"], "memory.edit");
+        assert_eq!(
+            seen["params"],
+            json!({"vault": "global/notes", "name": "old", "content": "body"})
+        );
+
+        let seen = node_edit(
+            &cfg,
+            "workspace/notes",
+            Some("ws-1"),
+            "old",
+            Some("new"),
+            "body",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            seen["params"],
+            json!({"vault": "workspace/notes", "workspace": "ws-1",
+                   "name": "old", "new_name": "new", "content": "body"})
+        );
+    }
+
+    /// A definition with no vault grants must not *reach* the daemon: the
+    /// spawn path calls this for every agent, and a memory daemon that is not
+    /// installed would otherwise fail every spawn in the installation. The
+    /// fake proves it by not being there at all — a call would be an error,
+    /// not a `None`.
+    #[tokio::test]
+    async fn a_definition_with_no_vaults_never_dials_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::for_tests(dir.path(), None);
+        assert_eq!(issue(&cfg, "ws-1", &def(json!([]))).await.unwrap(), None);
+    }
+
+    /// The capability the harness is handed. Grants are re-shaped rather than
+    /// passed through — the daemon reads `vault`/`access`, the workspace.wcl
+    /// block is a `VaultGrant` — and the TTL is the bridge's choice.
+    #[tokio::test]
+    async fn issuing_a_capability_sends_the_grants_and_returns_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, seen) = recording(&dir, |_| json!({"token": "mem-t0ken"}));
+        let def = def(json!([{"vault": "workspace/notes", "access": "write"}]));
+
+        assert_eq!(
+            issue(&cfg, "ws-1", &def).await.unwrap(),
+            Some("mem-t0ken".to_string())
+        );
+        let request = seen.lock().unwrap()[0].clone();
+        assert_eq!(request["method"], "session.issue");
+        assert_eq!(
+            request["params"],
+            json!({"agent": "writer", "workspace": "ws-1", "ttl_secs": 86400,
+                   "grants": [{"vault": "workspace/notes", "access": "write"}]})
+        );
+    }
+
+    /// A daemon that answers `session.revoke_agent` without a count is not a
+    /// failure — there was nothing to revoke. The caller renders the number
+    /// into a log line saying what a live instance just lost, so a missing
+    /// field must read as zero rather than panic or error.
+    #[tokio::test]
+    async fn a_revocation_without_a_count_reads_as_none_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, _seen) = recording(&dir, |_| json!({}));
+        assert_eq!(revoke_agent(&cfg, "ws-1", "writer").await.unwrap(), 0);
+    }
+
+    /// Reconciliation is the one wrapper with a decision in it: it creates
+    /// what the workspace declares and the daemon does not already hold,
+    /// matching on all three of scope, workspace and name. Matching on the
+    /// name alone would skip a vault another workspace happens to have called
+    /// the same thing — and the workspace would silently come up without it.
+    #[tokio::test]
+    async fn reconciliation_creates_only_the_vaults_the_daemon_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, seen) = recording(&dir, |method| match method {
+            "vault.list" => json!([
+                {"scope": "workspace", "workspace": "ws-1", "name": "notes"},
+                // Same name, another workspace: not ours.
+                {"scope": "workspace", "workspace": "ws-2", "name": "designs"},
+                // Same name, global scope: also not ours.
+                {"scope": "global", "name": "research"},
+            ]),
+            _ => json!({}),
+        });
+        let root = dir.path().join("workspaces/alpha");
+        let defs = ["notes", "designs", "research"].map(|name| VaultDef {
+            name: name.to_string(),
+        });
+
+        reconcile_workspace(&cfg, "ws-1", &root, &defs)
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap().clone();
+        let created: Vec<&str> = requests
+            .iter()
+            .filter(|r| r["method"] == "vault.create")
+            .map(|r| r["params"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(created, vec!["designs", "research"]);
+        assert_eq!(requests[0]["method"], "vault.list");
     }
 
     /* The budgets are deliberately not re-tested here. A silent daemon is a
