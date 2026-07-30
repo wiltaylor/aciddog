@@ -1694,6 +1694,383 @@ pub(crate) fn slugify(name: &str) -> String {
     }
 }
 
+/// The block-kind seam — the expand half of the `workspace.wcl`
+/// expand-contract migration (issue #16, migrations #30/#31/#32).
+///
+/// A `workspace.wcl` holds eight kinds of block — agent, script, test, cron,
+/// repo, package, vault, webhook — and each kind is the same six pieces of
+/// code copied once per kind: a `read_*` loop, a stanza of the monolithic
+/// [`write`], an `upsert_*`, a `delete_*`, a snapshot refresh and a save
+/// handler. Copies drift, and these already have: `repo` and `package`
+/// upserts never grew rename support, `vault` has a bespoke
+/// add/delete/remove-grants trio instead of upsert/delete, and `webhook` has
+/// neither. What repeats across all eight is not the field lists — those
+/// genuinely differ — but the *frame*: pull the label, slug-check it, reject
+/// a duplicate, then per field decide a default on read and an omission on
+/// write.
+///
+/// This module makes the kind a parameter of that frame. **It replaces
+/// nothing yet.** Every hand-written reader, writer, upsert and delete is
+/// still in this file and still the one its callers reach; only `script`
+/// implements [`BlockKind`] so far, and the equivalence proof that it must
+/// keep agreeing with the hand-written path byte for byte lives in this
+/// file's test module. The migration tickets move kinds across one at a
+/// time, and both forms coexist until the last one lands.
+///
+/// Deliberately **not** in the trait: which `Vec` of [`StoredWorkspace`] a
+/// kind lives in. The generic mutators take `&mut Vec<K>`, so the trait has
+/// no dependency on `StoredWorkspace` at all — a kind is testable against a
+/// bare vector, which is what lets the test module witness the repo/package
+/// rename drift (below) without inventing a ninth field on the snapshot.
+///
+/// `#[allow(dead_code)]` is expand-phase scaffolding, not an oversight: the
+/// trait and its generic ops are reachable only from tests until the first
+/// kind actually migrates, so the warnings would say nothing except "the
+/// contract half of expand-contract has not happened yet". Delete the
+/// attribute with the last hand-written leg.
+#[allow(dead_code)]
+pub(crate) mod blockkind {
+    use super::{as_string, as_u64, quote, valid_slug, ScriptDef, DEFAULT_SCRIPT_TIMEOUT_SECS};
+    use anyhow::{bail, Result};
+    use std::path::Path;
+    use wcl_lang::{Block, Document, Value};
+
+    /// A boolean field whose **read default and write omission are one
+    /// declaration**.
+    ///
+    /// That pairing is currently enforced by nothing. `package`'s
+    /// `worktrees`/`git_exclude` default to `true` in `read_packages` and are
+    /// emitted by `write` only when `false`, and the two halves sit ~280
+    /// lines apart agreeing by hand. Break either half and the file the
+    /// operator wrote is silently rewritten rather than misread: drop the
+    /// writer half and a `worktrees = false` comes back as `true` the next
+    /// time an unrelated block is saved; drop the reader half and the same
+    /// line stops meaning anything. Neither shows up as a failing test,
+    /// because a round-trip test that constructs the value it expects passes
+    /// either way once *both* halves are gone.
+    ///
+    /// With one `BoolField` const per field there is only one place to break.
+    pub(crate) struct BoolField {
+        key: &'static str,
+        default: bool,
+    }
+
+    impl BoolField {
+        pub(crate) const fn new(key: &'static str, default: bool) -> Self {
+            Self { key, default }
+        }
+
+        /// Absent — or present with a non-boolean value — reads as the
+        /// declared default. The leniency is the hand-written readers'
+        /// (`bool_field(..).unwrap_or(..)`) and is kept on purpose: a
+        /// mistyped optional flag must not take the whole block down, which
+        /// for `enabled` would mean a webhook or cron silently vanishing.
+        pub(crate) fn read(&self, block: &Block<'_>) -> bool {
+            block
+                .field(self.key)
+                .and_then(|field| field.value().ok())
+                .and_then(|value| match value {
+                    Value::Bool(value) => Some(*value),
+                    _ => None,
+                })
+                .unwrap_or(self.default)
+        }
+
+        /// Emit only when the value differs from the declared default, so a
+        /// canonical rewrite stays as quiet as the hand-written one — the
+        /// file is bridge-owned and every save regenerates it whole, so an
+        /// unconditional emit would spray defaults through every operator's
+        /// workspace on the first save after the change.
+        pub(crate) fn write(&self, value: bool, out: &mut String) {
+            if value != self.default {
+                out.push_str(&format!("  {} = {value}\n", self.key));
+            }
+        }
+    }
+
+    /// An integer field with a default and an inclusive accepted range —
+    /// `timeout` in both `script` and `test`.
+    ///
+    /// Read is deliberately tri-state and so cannot collapse into a
+    /// `unwrap_or`: **absent** is the default, but **present and unparseable**
+    /// or **present and out of range** rejects the whole block. That
+    /// asymmetry is the hand-written readers' too, and it is the right way
+    /// round — an absent field means "I did not say", while `timeout = 0`
+    /// means something the bridge must not quietly reinterpret as ten
+    /// minutes.
+    pub(crate) struct IntField {
+        key: &'static str,
+        default: u64,
+        min: u64,
+        max: u64,
+    }
+
+    impl IntField {
+        pub(crate) const fn new(key: &'static str, default: u64, min: u64, max: u64) -> Self {
+            Self {
+                key,
+                default,
+                min,
+                max,
+            }
+        }
+
+        /// `Err` carries the operator-facing reason the block is being
+        /// skipped, which [`read_blocks`] logs — the readers' one job when
+        /// they reject something is to say why in the file's own vocabulary.
+        pub(crate) fn read(&self, block: &Block<'_>) -> Result<u64, String> {
+            let Some(field) = block.field(self.key) else {
+                return Ok(self.default);
+            };
+            let Some(value) = field.value().ok().and_then(as_u64) else {
+                return Err(format!("{} must be an integer", self.key));
+            };
+            if !(self.min..=self.max).contains(&value) {
+                return Err(format!(
+                    "{} must be {}-{} seconds",
+                    self.key, self.min, self.max
+                ));
+            }
+            Ok(value)
+        }
+
+        pub(crate) fn write(&self, value: u64, out: &mut String) {
+            if value != self.default {
+                out.push_str(&format!("  {} = {value}\n", self.key));
+            }
+        }
+    }
+
+    /// A required string field: absent, empty or whitespace-only rejects the
+    /// block, and the value is always emitted.
+    ///
+    /// `trim_trailing_newlines` mirrors the readers' heredoc normalization.
+    /// It is a round-trip property, not cosmetics: a heredoc body carries a
+    /// trailing newline the writer would then re-quote, so without the trim
+    /// `read → write → read` is not the identity and a save moves the file
+    /// under the operator.
+    pub(crate) struct TextField {
+        key: &'static str,
+        trim_trailing_newlines: bool,
+    }
+
+    impl TextField {
+        pub(crate) const fn new(key: &'static str, trim_trailing_newlines: bool) -> Self {
+            Self {
+                key,
+                trim_trailing_newlines,
+            }
+        }
+
+        pub(crate) fn read(&self, block: &Block<'_>) -> Result<String, String> {
+            let value = block
+                .field(self.key)
+                .and_then(|field| field.value().ok())
+                .and_then(as_string)
+                .map(|value| {
+                    if self.trim_trailing_newlines {
+                        value.trim_end_matches('\n').to_string()
+                    } else {
+                        value
+                    }
+                })
+                .filter(|value| !value.trim().is_empty());
+            value.ok_or_else(|| format!("missing {}", self.key))
+        }
+
+        pub(crate) fn write(&self, value: &str, out: &mut String) {
+            out.push_str(&format!("  {} = {}\n", self.key, quote(value)));
+        }
+    }
+
+    /// How a kind's upsert treats a rename.
+    ///
+    /// The variants are a description of what is on disk today, not a
+    /// preference. `KeyedOnly` exists so `repo` and `package` can adopt the
+    /// trait *without pretending* they support something they do not — an
+    /// expand-phase trait that only modelled the rename-capable shape would
+    /// force those two kinds to either grow behaviour in a migration commit
+    /// or stay outside the seam forever.
+    pub(crate) enum Rename {
+        /// `upsert(root, def, prev_name)`: `prev_name` names the entry being
+        /// replaced, so a rename is one call and a clash with an existing
+        /// name is an error. `agent`, `script`, `test` and `cron`.
+        ByPrevName,
+        /// The label is the whole key: an upsert replaces the entry with the
+        /// same name or appends, and there is no way to express "this used to
+        /// be called something else". `repo` and `package` as they stand —
+        /// renaming either from the UI is simply not possible, which is drift
+        /// rather than design and is its own ticket.
+        KeyedOnly,
+    }
+
+    /// One kind of `workspace.wcl` block, as a parameter.
+    ///
+    /// Implementors own only what genuinely differs per kind — the field
+    /// list, in both directions. Everything the eight copies share (label
+    /// extraction, slug validation, duplicate rejection, the block header and
+    /// footer, rename semantics, and the leniency contract that an invalid
+    /// block warns and is skipped rather than making the whole workspace
+    /// unreadable) belongs to the free functions below.
+    pub(crate) trait BlockKind: Sized {
+        /// The wcl keyword: `script` in `script "lint" { … }`.
+        const KIND: &'static str;
+        /// The noun operator-facing errors use. Defaults to [`Self::KIND`];
+        /// `cron` overrides it with "cron job", which is what its
+        /// hand-written messages already say.
+        const NOUN: &'static str = Self::KIND;
+        /// The indefinite article for `NOUN` — `agent` needs "an".
+        const ARTICLE: &'static str = "a";
+        /// Defaults to the shape six of the eight kinds want; `repo` and
+        /// `package` override it. See [`Rename`].
+        const RENAME: Rename = Rename::ByPrevName;
+
+        /// The block's label. Every kind is keyed by one kebab-case slug.
+        fn name(&self) -> &str;
+
+        /// Parse the body of a block whose label has already been extracted,
+        /// slug-checked and deduped. `Err` is the operator-facing reason this
+        /// block is skipped, phrased to follow "skipping <kind>: ".
+        fn parse_body(block: &Block<'_>, name: String) -> Result<Self, String>;
+
+        /// Render the lines between `<kind> "<name>" {` and `}` — and nothing
+        /// else, so [`write_blocks`] owns the frame for every kind.
+        fn write_body(&self, out: &mut String);
+    }
+
+    /// The shared reader loop. Leniency contract, identical for every kind: a
+    /// block that fails any check warns and is skipped, because one bad block
+    /// must never make a workspace unreadable — that would hide it from
+    /// `discover` entirely.
+    pub(crate) fn read_blocks<K: BlockKind>(doc: &Document, config: &Path) -> Vec<K> {
+        let mut out: Vec<K> = Vec::new();
+        for block in doc.blocks().filter(|block| block.kind() == K::KIND) {
+            let Some(name) = block
+                .labels()
+                .ok()
+                .and_then(|labels| labels.into_iter().next())
+                .as_ref()
+                .and_then(as_string)
+            else {
+                tracing::warn!(path = %config.display(), kind = K::KIND,
+                    "skipping {} block without a name label", K::KIND);
+                continue;
+            };
+            if !valid_slug(&name) || out.iter().any(|item| item.name() == name) {
+                tracing::warn!(path = %config.display(), kind = K::KIND, name = %name,
+                    "skipping invalid or duplicate {} definition", K::KIND);
+                continue;
+            }
+            match K::parse_body(&block, name.clone()) {
+                Ok(def) => out.push(def),
+                Err(reason) => {
+                    tracing::warn!(path = %config.display(), kind = K::KIND, name = %name,
+                        "skipping {}: {reason}", K::KIND);
+                }
+            }
+        }
+        out
+    }
+
+    /// The shared writer loop, appending to the canonical file `write`
+    /// regenerates. The leading blank line and the `"` around the label match
+    /// the hand-written stanzas byte for byte — the label needs no escaping
+    /// because `read_blocks` only ever admits a slug.
+    pub(crate) fn write_blocks<K: BlockKind>(items: &[K], out: &mut String) {
+        for item in items {
+            out.push_str(&format!("\n{} \"{}\" {{\n", K::KIND, item.name()));
+            item.write_body(out);
+            out.push_str("}\n");
+        }
+    }
+
+    /// Insert or replace one definition in a kind's list, per [`Rename`].
+    /// Takes the list rather than a workspace root so the caller keeps the
+    /// read-modify-write of the whole file, which is still `write`'s job.
+    pub(crate) fn upsert_block<K: BlockKind>(
+        items: &mut Vec<K>,
+        def: K,
+        prev_name: Option<&str>,
+    ) -> Result<()> {
+        match K::RENAME {
+            Rename::ByPrevName => {
+                let prev = prev_name.unwrap_or(def.name()).to_string();
+                if def.name() != prev && items.iter().any(|item| item.name() == def.name()) {
+                    bail!(
+                        "{} {} named \"{}\" already exists",
+                        K::ARTICLE,
+                        K::NOUN,
+                        def.name()
+                    );
+                }
+                match items.iter_mut().find(|item| item.name() == prev) {
+                    Some(slot) => *slot = def,
+                    // An explicit `prev_name` that matches nothing is a
+                    // rename of something that is gone, never a create — the
+                    // caller believed it was editing an entry that another
+                    // writer has since removed.
+                    None if prev_name.is_some() => bail!("no {} named \"{prev}\"", K::NOUN),
+                    None => items.push(def),
+                }
+            }
+            Rename::KeyedOnly => {
+                if prev_name.is_some_and(|prev| prev != def.name()) {
+                    bail!("renaming a {} is not supported", K::NOUN);
+                }
+                match items.iter_mut().find(|item| item.name() == def.name()) {
+                    Some(slot) => *slot = def,
+                    None => items.push(def),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove one definition. Deleting something that is not there is an
+    /// error for every kind today, and stays one: it means the caller's view
+    /// of the workspace is stale.
+    pub(crate) fn delete_block<K: BlockKind>(items: &mut Vec<K>, name: &str) -> Result<()> {
+        let before = items.len();
+        items.retain(|item| item.name() != name);
+        if items.len() == before {
+            bail!("no {} named \"{name}\"", K::NOUN);
+        }
+        Ok(())
+    }
+
+    const SCRIPT_COMMAND: TextField = TextField::new("command", true);
+    const SCRIPT_TIMEOUT: IntField =
+        IntField::new("timeout", DEFAULT_SCRIPT_TIMEOUT_SECS, 1, 86_400);
+    const SCRIPT_MAILBOX: BoolField = BoolField::new("mailbox", false);
+
+    /// The first kind through the seam. Field order in `parse_body` is
+    /// load-bearing: `?` short-circuits, so it decides which reason a block
+    /// failing two checks is reported with, and it is the order
+    /// `read_scripts` checks in.
+    impl BlockKind for ScriptDef {
+        const KIND: &'static str = "script";
+
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn parse_body(block: &Block<'_>, name: String) -> Result<Self, String> {
+            Ok(ScriptDef {
+                name,
+                command: SCRIPT_COMMAND.read(block)?,
+                timeout_secs: SCRIPT_TIMEOUT.read(block)?,
+                mailbox: SCRIPT_MAILBOX.read(block),
+            })
+        }
+
+        fn write_body(&self, out: &mut String) {
+            SCRIPT_COMMAND.write(&self.command, out);
+            SCRIPT_TIMEOUT.write(self.timeout_secs, out);
+            SCRIPT_MAILBOX.write(self.mailbox, out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2356,6 +2733,214 @@ mod tests {
         assert_eq!(loaded.crons[0].name, "ok");
         assert_eq!(loaded.crons[0].script.as_deref(), Some("lint"));
         assert!(loaded.crons[0].enabled);
+    }
+
+    // ── The block-kind seam (issue #16) ──────────────────────────────────
+    //
+    // These test `blockkind` against the hand-written `script` path rather
+    // than against expectations written out by hand. That is the whole point
+    // of the expand phase: the trait is only trustworthy while it is
+    // indistinguishable from the code it will eventually replace, and an
+    // assertion on a literal I typed here would agree with a mistake in the
+    // trait just as happily as with a correct one.
+
+    /// Every block shape the hand-written `read_scripts` distinguishes, valid
+    /// and invalid, so the two readers have to agree about the rejections and
+    /// not just the happy path.
+    const SCRIPT_FIXTURE: &str =
+        "\nscript \"full\" { command = \"cargo clippy\" timeout = 90 mailbox = true }\n\
+         script \"defaults\" { command = \"true\" }\n\
+         script \"defaults\" { command = \"duplicate\" }\n\
+         script \"Bad Name\" { command = \"true\" }\n\
+         script \"no-command\" {}\n\
+         script \"empty-command\" { command = \"   \" }\n\
+         script \"zero-timeout\" { command = \"true\" timeout = 0 }\n\
+         script \"huge-timeout\" { command = \"true\" timeout = 86401 }\n\
+         script \"typed-wrong\" { command = \"true\" timeout = \"fast\" }\n\
+         script \"quiet\" { command = \"true\" mailbox = \"yes\" }\n";
+
+    #[test]
+    fn script_blocks_read_and_write_identically_through_the_trait() {
+        use blockkind::{read_blocks, write_blocks};
+
+        let temp = tempfile::tempdir().unwrap();
+        let ws = create(temp.path(), "Scripts").unwrap();
+        let path = ws.root.join("workspace.wcl");
+        let mut source = std::fs::read_to_string(&path).unwrap();
+        source.push_str(SCRIPT_FIXTURE);
+        std::fs::write(&path, source).unwrap();
+
+        // Read leg: same definitions, in the same order, from the same file —
+        // including which blocks were dropped and which defaults were filled.
+        let doc = Document::from_file(&path).unwrap();
+        let hand_written = read_scripts(&doc, &path);
+        let via_trait: Vec<ScriptDef> = read_blocks(&doc, &path);
+        assert_eq!(via_trait, hand_written);
+        // Guard against the assertion passing vacuously if the fixture ever
+        // stops parsing at all.
+        assert_eq!(via_trait.len(), 3);
+        assert_eq!(via_trait[1].timeout_secs, DEFAULT_SCRIPT_TIMEOUT_SECS);
+        // A non-boolean `mailbox` is per-field leniency, not a rejection.
+        assert_eq!(via_trait[2].name, "quiet");
+        assert!(!via_trait[2].mailbox);
+
+        // Write leg: byte-identical to the stanzas `write` emits. The
+        // workspace block is `write`'s alone, so strip exactly it and the
+        // remainder must be what the trait renders — not merely something
+        // that parses back the same, which would let a formatting drift
+        // through and churn every operator's file on its next save.
+        let mut ws = read(&ws.root).unwrap();
+        ws.scripts = via_trait.clone();
+        write(&ws).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let header = format!(
+            "workspace {{\n  version = 1\n  id = \"{}\"\n  name = {}\n}}\n",
+            ws.id,
+            quote(&ws.name)
+        );
+        let hand_written_stanzas = written
+            .strip_prefix(&header)
+            .expect("write() starts with the workspace block");
+        let mut rendered = String::new();
+        write_blocks(&via_trait, &mut rendered);
+        assert_eq!(rendered, hand_written_stanzas);
+
+        // And the round trip closes: what the trait wrote, the trait reads
+        // back unchanged.
+        let doc = Document::from_file(&path).unwrap();
+        assert_eq!(read_blocks::<ScriptDef>(&doc, &path), via_trait);
+    }
+
+    #[test]
+    fn optional_fields_pair_their_read_default_with_their_write_omission() {
+        use blockkind::{write_blocks, BoolField};
+
+        // The pairing this exists for is `package`'s, which has not migrated
+        // yet — so witness the helper on exactly that declaration. A
+        // default-true flag is omitted when true and emitted when false, and
+        // an absent field reads back as true, from one const.
+        let worktrees = BoolField::new("worktrees", true);
+        let mut out = String::new();
+        worktrees.write(true, &mut out);
+        assert!(out.is_empty());
+        worktrees.write(false, &mut out);
+        assert_eq!(out, "  worktrees = false\n");
+
+        // Same property end to end for the kind that has migrated: a
+        // definition holding only defaults renders no optional line at all,
+        // and reading that back reconstructs the defaults.
+        let temp = tempfile::tempdir().unwrap();
+        let mut ws = create(temp.path(), "Scripts").unwrap();
+        let bare = ScriptDef {
+            name: "bare".into(),
+            command: "true".into(),
+            timeout_secs: DEFAULT_SCRIPT_TIMEOUT_SECS,
+            mailbox: false,
+        };
+        let mut rendered = String::new();
+        write_blocks(std::slice::from_ref(&bare), &mut rendered);
+        assert_eq!(rendered, "\nscript \"bare\" {\n  command = \"true\"\n}\n");
+        ws.scripts = vec![bare.clone()];
+        write(&ws).unwrap();
+        assert_eq!(read(&ws.root).unwrap().scripts, vec![bare]);
+    }
+
+    /// A kind whose upsert is keyed on the name alone — the shape `repo` and
+    /// `package` have today. It lives here rather than as a real impl because
+    /// this ticket migrates one kind; what it witnesses is that the trait can
+    /// express that drift uniformly, so the migration commits for those two
+    /// need not invent rename support they do not have.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct KeyedDef {
+        name: String,
+    }
+
+    impl blockkind::BlockKind for KeyedDef {
+        const KIND: &'static str = "keyed";
+        const RENAME: blockkind::Rename = blockkind::Rename::KeyedOnly;
+
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn parse_body(_block: &wcl_lang::Block<'_>, name: String) -> Result<Self, String> {
+            Ok(KeyedDef { name })
+        }
+
+        fn write_body(&self, _out: &mut String) {}
+    }
+
+    #[test]
+    fn upsert_matches_the_hand_written_rename_semantics_of_both_shapes() {
+        use blockkind::{delete_block, upsert_block};
+
+        // ByPrevName — mirrors `upsert_script` case for case.
+        let mut scripts = vec![ScriptDef {
+            name: "lint".into(),
+            command: "cargo clippy".into(),
+            timeout_secs: DEFAULT_SCRIPT_TIMEOUT_SECS,
+            mailbox: false,
+        }];
+        let renamed = ScriptDef {
+            name: "check".into(),
+            ..scripts[0].clone()
+        };
+        upsert_block(&mut scripts, renamed.clone(), Some("lint")).unwrap();
+        assert_eq!(scripts, vec![renamed.clone()]);
+        // A create still appends.
+        let other = ScriptDef {
+            name: "fmt".into(),
+            ..renamed.clone()
+        };
+        upsert_block(&mut scripts, other, None).unwrap();
+        assert_eq!(scripts.len(), 2);
+        // Renaming onto a live name, and renaming something that is gone,
+        // both refuse.
+        let clash = ScriptDef {
+            name: "fmt".into(),
+            ..renamed
+        };
+        assert!(upsert_block(&mut scripts, clash.clone(), Some("check")).is_err());
+        assert!(upsert_block(&mut scripts, clash, Some("vanished")).is_err());
+        assert_eq!(scripts.len(), 2);
+        delete_block(&mut scripts, "check").unwrap();
+        assert_eq!(scripts.len(), 1);
+        assert!(delete_block(&mut scripts, "check").is_err());
+
+        // KeyedOnly — replace in place, append when new, and refuse a rename
+        // outright rather than silently creating a second entry (which is
+        // what a `prev_name`-shaped call against repo/package would do today
+        // if the generic op ignored `RENAME`).
+        let mut keyed = vec![KeyedDef {
+            name: "aciddog".into(),
+        }];
+        upsert_block(
+            &mut keyed,
+            KeyedDef {
+                name: "aciddog".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(keyed.len(), 1);
+        upsert_block(
+            &mut keyed,
+            KeyedDef {
+                name: "notes".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(keyed.len(), 2);
+        assert!(upsert_block(
+            &mut keyed,
+            KeyedDef {
+                name: "renamed".into()
+            },
+            Some("notes")
+        )
+        .is_err());
+        assert_eq!(keyed.len(), 2);
     }
 
     #[test]
