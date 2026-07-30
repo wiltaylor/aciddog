@@ -68,6 +68,53 @@ impl ApiError {
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// Turn a sibling-daemon RPC failure into the status the caller can act
+    /// on: not there (503), too slow (504), spoke badly (502), refused the
+    /// call (400). This is the whole point of `jsonrpc::RpcError` — collapsing
+    /// the four into one 500 is what memory and remote control both did before
+    /// #29, so "the memory daemon is not installed" and "you asked for a vault
+    /// that does not exist" arrived at the browser indistinguishable.
+    ///
+    /// The daemon's identity is a *parameter* because `RpcError` deliberately
+    /// carries none: one client (`jsonrpc`) serves all three siblings and only
+    /// the caller knows which socket it dialled (#15). That is also why this
+    /// is a plain constructor and not a second `From` impl — a `From` cannot
+    /// be told. It takes two facts, not one:
+    ///
+    /// - `code` is the **wire** prefix (`<code>_unavailable` and friends).
+    ///   It is not cosmetic: `aciddog-cli/src/client.rs` and
+    ///   `src/api/client.ts` both key the task board's offline hint off the
+    ///   literal string `taskd_unavailable`, so it cannot be derived from the
+    ///   human name.
+    /// - `daemon` is how the failure is named to a human.
+    pub fn from_rpc(e: crate::jsonrpc::RpcError, code: &str, daemon: &str) -> Self {
+        use crate::jsonrpc::RpcError;
+        match e {
+            RpcError::Unavailable => Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: format!("{code}_unavailable"),
+                message: format!("{daemon} is not running"),
+            },
+            RpcError::Timeout => Self {
+                status: StatusCode::GATEWAY_TIMEOUT,
+                code: format!("{code}_timeout"),
+                message: format!("{daemon} did not respond in time"),
+            },
+            // The daemon's own words, unprefixed: a protocol fault is already
+            // about the exchange, and the code names the daemon.
+            RpcError::Protocol(m) => Self {
+                status: StatusCode::BAD_GATEWAY,
+                code: format!("{code}_protocol"),
+                message: m,
+            },
+            RpcError::Rpc { code: rpc, message } => Self {
+                status: StatusCode::BAD_REQUEST,
+                code: format!("{code}_rejected"),
+                message: format!("{message} (rpc {rpc})"),
+            },
+        }
+    }
 }
 
 impl From<FsError> for ApiError {
@@ -123,31 +170,15 @@ impl From<PkgError> for ApiError {
     }
 }
 
+/// The task daemon's own conversion, and the reason `from_rpc` exists rather
+/// than a third copy of this table. `TaskdError` *is* `jsonrpc::RpcError`
+/// (an alias since #15), so this impl covers every caller that `?`s a task
+/// daemon call — roughly thirty of them in `taskman.rs` — and it must keep
+/// producing the exact codes and wording it always has: `taskd_unavailable` is
+/// matched by string in the CLI and the frontend.
 impl From<crate::taskman::TaskdError> for ApiError {
     fn from(e: crate::taskman::TaskdError) -> Self {
-        use crate::taskman::TaskdError;
-        match e {
-            TaskdError::Unavailable => Self {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: "taskd_unavailable".into(),
-                message: "aciddog-task daemon is not running".into(),
-            },
-            TaskdError::Timeout => Self {
-                status: StatusCode::GATEWAY_TIMEOUT,
-                code: "taskd_timeout".into(),
-                message: "aciddog-task daemon did not respond in time".into(),
-            },
-            TaskdError::Protocol(m) => Self {
-                status: StatusCode::BAD_GATEWAY,
-                code: "taskd_protocol".into(),
-                message: m,
-            },
-            TaskdError::Rpc { code, message } => Self {
-                status: StatusCode::BAD_REQUEST,
-                code: "taskd_rejected".into(),
-                message: format!("{message} (rpc {code})"),
-            },
-        }
+        ApiError::from_rpc(e, "taskd", "aciddog-task daemon")
     }
 }
 
@@ -272,6 +303,77 @@ mod tests {
             e.code, "internal",
             "a filesystem failure must not answer as a CLI failure"
         );
+    }
+
+    /// The task daemon's four codes and their exact wording are a **wire
+    /// contract**, not internal detail: `aciddog-cli/src/client.rs` and
+    /// `src/api/client.ts` both decide "the board is offline, show the hint
+    /// instead of an error banner" by looking for the literal string
+    /// `taskd_unavailable`. #29 routed this impl through `from_rpc` to stop
+    /// there being three copies of the table; this pins that the refactor
+    /// changed nothing a client can see.
+    #[test]
+    fn the_task_daemons_codes_and_wording_are_unchanged() {
+        use crate::jsonrpc::RpcError;
+        let mapped = |e: RpcError| -> ApiError { e.into() };
+
+        let down = mapped(RpcError::Unavailable);
+        assert_eq!(down.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(down.code, "taskd_unavailable");
+        assert_eq!(down.message, "aciddog-task daemon is not running");
+
+        let slow = mapped(RpcError::Timeout);
+        assert_eq!(slow.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(slow.code, "taskd_timeout");
+        assert_eq!(slow.message, "aciddog-task daemon did not respond in time");
+
+        // A protocol fault carries the daemon's own detail, unprefixed.
+        let bad = mapped(RpcError::Protocol("daemon closed the connection".into()));
+        assert_eq!(bad.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(bad.code, "taskd_protocol");
+        assert_eq!(bad.message, "daemon closed the connection");
+
+        let refused = mapped(RpcError::Rpc {
+            code: -32020,
+            message: "transition not allowed".into(),
+        });
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert_eq!(refused.code, "taskd_rejected");
+        assert_eq!(refused.message, "transition not allowed (rpc -32020)");
+    }
+
+    /// The whole reason this is a constructor rather than a second `From`
+    /// impl: `RpcError` names no daemon (one client serves three of them), so
+    /// the same four modes have to be able to arrive under three identities.
+    /// A `From` cannot be told which socket was dialled, which is how memory
+    /// and remote control ended up reporting everything as a 500.
+    #[test]
+    fn another_daemon_gets_its_own_name_and_code_without_borrowing_taskds() {
+        use crate::jsonrpc::RpcError;
+        let down = ApiError::from_rpc(
+            RpcError::Unavailable,
+            "remote_control",
+            "remote-control daemon",
+        );
+        assert_eq!(down.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(down.code, "remote_control_unavailable");
+        assert_eq!(down.message, "remote-control daemon is not running");
+
+        let refused = ApiError::from_rpc(
+            RpcError::Rpc {
+                code: 0,
+                message: "machine 'nas' does not exist".into(),
+            },
+            "remote_control",
+            "remote-control daemon",
+        );
+        // A refusal is the caller's fault, so it is a 400 with the reason —
+        // and the status is the same one taskd's refusals get, because the
+        // taxonomy is shared even though the identity is not.
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+        assert_eq!(refused.code, "remote_control_rejected");
+        assert!(!refused.code.contains("taskd"));
+        assert!(refused.message.starts_with("machine 'nas' does not exist"));
     }
 
     /// The job view renders the same variants. They agree by construction —

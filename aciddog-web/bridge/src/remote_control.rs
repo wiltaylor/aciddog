@@ -1,3 +1,26 @@
+//! The bridge's client for the `aciddog-remote-control` daemon's local admin
+//! socket, plus the routes over it.
+//!
+//! The exchange is the shared one (`jsonrpc`, #29). The hand-rolled client it
+//! replaced had no connect budget, no call budget and no id matching, read
+//! **exactly one line** (so a notification arriving first would have been
+//! taken for the response), treated a *present* `"error": null` as a refusal,
+//! and — alone among the three siblings — never sent the `"jsonrpc"` field at
+//! all.
+//!
+//! **Sending it is the one wire change in the migration**, and it is a safe
+//! one: the daemon deserialises the line into a plain serde struct with no
+//! `deny_unknown_fields` (`aciddog-remote-control/src/local.rs`), so an extra
+//! top-level key is dropped on the floor. `id`/`method`/`params`/`auth` are
+//! unchanged, and the daemon echoes our `id` back, which is what makes id
+//! matching work here at all.
+//!
+//! The daemon's error objects carry a **message and no code**, so a refusal
+//! surfaces as `RpcError::Rpc { code: 0, .. }` — the message is the whole
+//! signal, and it is what the HTTP body carries.
+
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use axum::{
     body::Body,
@@ -13,67 +36,79 @@ use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
 use crate::{
     auth::AuthUser,
     config::Config,
     error::ApiError,
+    jsonrpc::{Rpc, RpcError},
     routes::AppState,
     workspace_store::{AgentDef, RemoteGrant},
 };
 
-async fn raw_call(cfg: &Config, auth: &str, method: &str, params: Value) -> Result<Value> {
-    let stream = UnixStream::connect(&cfg.remote_sock)
-        .await
-        .with_context(|| {
-            format!(
-                "connect remote-control daemon at {}",
-                cfg.remote_sock.display()
-            )
-        })?;
-    let (read, mut write) = stream.into_split();
-    write
-        .write_all(
-            format!(
-                "{}\n",
-                json!({"id":1,"method":method,"params":params,"auth":auth})
-            )
-            .as_bytes(),
-        )
-        .await?;
-    let mut line = String::new();
-    BufReader::new(read).read_line(&mut line).await?;
-    let value: Value = serde_json::from_str(&line)?;
-    if let Some(error) = value.get("error") {
-        anyhow::bail!(
-            "{}",
-            error["message"]
-                .as_str()
-                .unwrap_or("remote-control daemon error")
-        )
-    }
-    Ok(value.get("result").cloned().unwrap_or(Value::Null))
+/// How this daemon names itself in an HTTP failure: the wire code prefix and
+/// the human name `ApiError::from_rpc` needs. One constant so the three
+/// handlers cannot disagree about what they dialled.
+const DAEMON_CODE: &str = "remote_control";
+const DAEMON_NAME: &str = "remote-control daemon";
+
+/// The daemon does not compute `endpoint.install_ssh`, it *performs* it: ssh
+/// to another machine (allowing 15s for the connect alone), pull the endpoint
+/// binary back off this bridge, install a systemd unit, pair. The ordinary
+/// ten-second budget would abandon a half-finished install on the far host —
+/// the daemon carries on regardless, so a timeout here buys nothing and
+/// misreports a success in progress. Five minutes matches
+/// `HERDR_WEB_PKG_TIMEOUT_SECS`, the bridge's other "a child is doing real
+/// work over the network" ceiling.
+const INSTALL_SSH_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Administrator call (token from `cfg.remote_admin_token`), on the shared
+/// client's default budgets.
+async fn call(cfg: &Config, method: &str, params: Value) -> Result<Value, RpcError> {
+    call_within(cfg, None, method, params).await
 }
 
-/// Administrator call (token from `cfg.remote_admin_token`).
-async fn call(cfg: &Config, method: &str, params: Value) -> Result<Value> {
-    let auth = match tokio::fs::read_to_string(&cfg.remote_admin_token).await {
-        Ok(auth) => auth,
-        // The daemon writes the token file early at every startup, so a
-        // missing file means it isn't running at all (e.g. it FATALed at
-        // boot) — say that instead of leaking a confusing file path.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
-            "remote-control daemon is not running — check the container logs \
-             for `remote-control` (its admin token has not been written)"
-        ),
-        Err(error) => {
-            return Err(anyhow::Error::new(error)
-                .context(format!("read {}", cfg.remote_admin_token.display())));
-        }
-    };
-    raw_call(cfg, auth.trim(), method, params).await
+/// Same, with an explicit call budget for the one method that needs one.
+async fn call_within(
+    cfg: &Config,
+    budget: Option<Duration>,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let auth = admin_token(cfg).await?;
+    let mut rpc = Rpc::at(&cfg.remote_sock).with_auth(auth.trim());
+    if let Some(budget) = budget {
+        rpc = rpc.with_call_timeout(budget);
+    }
+    rpc.call(method, params).await
+}
+
+/// The admin credential, from the file the daemon writes at startup.
+///
+/// A filesystem read *before* the exchange, so it has to be folded into the
+/// same four modes. Missing is [`RpcError::Unavailable`], which is the claim
+/// this check has always made in prose: the daemon writes this file early at
+/// every startup, so no file means it never got that far (a boot FATAL, say).
+/// That is the same fact as a socket nobody is listening on, so it earns the
+/// same 503 rather than a 500 quoting a path the reader cannot act on.
+/// Anything else — present but unreadable — keeps its path and its cause,
+/// because "not running" would be a lie about a daemon that may well be up.
+async fn admin_token(cfg: &Config) -> Result<String, RpcError> {
+    match tokio::fs::read_to_string(&cfg.remote_admin_token).await {
+        Ok(auth) => Ok(auth),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(RpcError::Unavailable),
+        Err(error) => Err(RpcError::Protocol(format!(
+            "read {}: {error}",
+            cfg.remote_admin_token.display()
+        ))),
+    }
+}
+
+/// The four failure modes as an HTTP status. Before #29 every one of them was
+/// `ApiError::internal`, so a daemon that is not installed, a call the daemon
+/// refused and a genuine bridge fault all reached the browser as the same 500.
+fn api_error(e: RpcError) -> ApiError {
+    ApiError::from_rpc(e, DAEMON_CODE, DAEMON_NAME)
 }
 
 pub async fn issue(
@@ -162,7 +197,7 @@ pub async fn admin_call(
     call(&state.cfg, &req.method, req.params)
         .await
         .map(Json)
-        .map_err(|e| ApiError::internal(format!("remote control: {e:#}")))
+        .map_err(api_error)
 }
 
 /// The URL external machines can reach this bridge on: the public tunnel URL
@@ -312,12 +347,15 @@ pub async fn install_ssh(
         json!({"url": pairing_ws_url(&base)}),
     )
     .await
-    .map_err(|e| ApiError::internal(format!("remote control: {e:#}")))?;
+    .map_err(api_error)?;
     let code = pair["code"]
         .as_str()
         .ok_or_else(|| ApiError::internal("pair.create returned no code"))?;
-    let result = call(
+    // The one call in the bridge that outlives the shared default budget —
+    // see `INSTALL_SSH_TIMEOUT`.
+    let result = call_within(
         &state.cfg,
+        Some(INSTALL_SSH_TIMEOUT),
         "endpoint.install_ssh",
         json!({
             "host": req.host,
@@ -331,7 +369,7 @@ pub async fn install_ssh(
         }),
     )
     .await
-    .map_err(|e| ApiError::internal(format!("remote control: {e:#}")))?;
+    .map_err(api_error)?;
     Ok(Json(result))
 }
 
@@ -385,6 +423,161 @@ async fn relay(browser: WebSocket, url: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jsonrpc::testing::{serve, serve_echo};
+
+    /// A config whose remote-control daemon lives in a throwaway directory,
+    /// with the admin token already written — the state a running daemon
+    /// leaves behind.
+    fn fixture(dir: &tempfile::TempDir) -> Config {
+        let cfg = Config::for_tests(dir.path(), None);
+        std::fs::write(&cfg.remote_admin_token, "adm1n-t0ken\n").unwrap();
+        cfg
+    }
+
+    /// **The one wire change in the migration.** This client used to omit
+    /// `"jsonrpc"` entirely; it now sends it, and the daemon must not care.
+    /// It does not: `local.rs`'s `Request` is a plain serde struct with no
+    /// `deny_unknown_fields`, so the extra key is dropped. Everything the
+    /// daemon *does* read is asserted here unchanged — `auth` stays a
+    /// top-level sibling of `params`, trimmed of the newline the daemon's own
+    /// `writeln!` leaves on the token file.
+    #[tokio::test]
+    async fn a_call_now_sends_the_protocol_version_and_nothing_else_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = fixture(&dir);
+        serve_echo(&cfg.remote_sock);
+        let seen = call(&cfg, "machine.list", json!({"scope": "all"}))
+            .await
+            .unwrap();
+        assert_eq!(seen["jsonrpc"], "2.0");
+        assert_eq!(seen["method"], "machine.list");
+        assert_eq!(seen["params"], json!({"scope": "all"}));
+        assert_eq!(seen["auth"], "adm1n-t0ken");
+        assert!(seen["id"].is_number(), "the daemon echoes the id: {seen}");
+    }
+
+    /// **Latent bug 1, fixed by the migration.** The old client read exactly
+    /// one line and treated it as the response, so anything ahead of the
+    /// reply became the answer — `result` on a notification is `null`, which
+    /// a caller reads as "no machines" rather than as a failure.
+    #[tokio::test]
+    async fn a_notification_ahead_of_the_response_is_not_mistaken_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = fixture(&dir);
+        serve(&cfg.remote_sock, |request| {
+            vec![
+                json!({"jsonrpc": "2.0", "method": "shell.output", "params": {}}).to_string(),
+                json!({"id": request["id"], "result": {"machines": [{"name": "nas"}]}}).to_string(),
+            ]
+        });
+        let value = call(&cfg, "machine.list", json!({})).await.unwrap();
+        assert_eq!(value["machines"][0]["name"], "nas");
+    }
+
+    /// **Latent bug 2, fixed by the migration.** `value.get("error")` is
+    /// `Some(Null)` for a response carrying `"error": null`, so the old client
+    /// failed such a call with the message "remote-control daemon error" —
+    /// which names no cause because there was none.
+    #[tokio::test]
+    async fn a_null_error_beside_a_result_is_a_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = fixture(&dir);
+        serve(&cfg.remote_sock, |request| {
+            vec![json!({"id": request["id"], "error": null, "result": {"revoked": 2}}).to_string()]
+        });
+        assert_eq!(revoke_agent(&cfg, "ws-1", "ops").await.unwrap(), 2);
+    }
+
+    /// This daemon's error objects carry a message and **no code**
+    /// (`local.rs` builds `{"error":{"message":…}}`), so a refusal is
+    /// `code: 0` and the message is the whole signal. It must still be a
+    /// refusal — a 400 naming the reason — and not the 500 every failure
+    /// collapsed into before #29.
+    #[tokio::test]
+    async fn a_codeless_refusal_is_still_a_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = fixture(&dir);
+        serve(&cfg.remote_sock, |request| {
+            vec![json!({"id": request["id"],
+                        "error": {"message": "unknown administrator method nope"}})
+            .to_string()]
+        });
+        match call(&cfg, "nope", json!({})).await {
+            Err(RpcError::Rpc {
+                code: 0,
+                ref message,
+            }) => {
+                assert!(message.contains("unknown administrator method"));
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// Both halves of "the daemon is not running" report the same way, which
+    /// is what makes the route a 503 rather than a 500: no socket, and no
+    /// admin token. The token check is the older of the two — the daemon
+    /// writes that file early at every startup, so its absence has always
+    /// meant the daemon never got there — and it survives the migration as a
+    /// filesystem read *before* the call, mapped onto the shared vocabulary.
+    #[tokio::test]
+    async fn a_daemon_that_is_not_running_is_unavailable_either_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = fixture(&dir);
+        match call(&cfg, "info", json!({})).await {
+            Err(RpcError::Unavailable) => {}
+            other => panic!("expected unavailable for a dead socket, got {other:?}"),
+        }
+        serve_echo(&cfg.remote_sock);
+        std::fs::remove_file(&cfg.remote_admin_token).unwrap();
+        match call(&cfg, "info", json!({})).await {
+            Err(RpcError::Unavailable) => {}
+            other => panic!("expected unavailable for a missing token, got {other:?}"),
+        }
+    }
+
+    /// The four modes reach the browser as four statuses, under this
+    /// daemon's own name and code prefix. Before #29 all four were
+    /// `ApiError::internal` — "remote control: …", HTTP 500 — so a daemon
+    /// that is simply not installed and a call the daemon refused were
+    /// indistinguishable to the UI.
+    #[test]
+    fn the_four_failure_modes_map_onto_four_statuses() {
+        let rendered = |e: RpcError| format!("{:?}", api_error(e));
+        let unavailable = rendered(RpcError::Unavailable);
+        assert!(unavailable.contains("503"), "{unavailable}");
+        assert!(
+            unavailable.contains("remote_control_unavailable"),
+            "{unavailable}"
+        );
+        assert!(
+            unavailable.contains("remote-control daemon"),
+            "{unavailable}"
+        );
+        assert!(rendered(RpcError::Timeout).contains("504"));
+        assert!(rendered(RpcError::Protocol("half a line".into())).contains("502"));
+        let refused = rendered(RpcError::Rpc {
+            code: 0,
+            message: "machine 'nas' does not exist".into(),
+        });
+        assert!(refused.contains("400"), "{refused}");
+        assert!(refused.contains("does not exist"), "{refused}");
+        // Never the task daemon's identity: one client, three daemons, and
+        // the caller is the only one that knows which it dialled.
+        assert!(!refused.contains("taskd"), "{refused}");
+    }
+
+    /// The push-install is the only method whose budget is raised, and the
+    /// reason is that the daemon is not computing an answer but driving ssh
+    /// on another host. A regression to the shared default would not fail any
+    /// other test — it would just start timing out real installs — so the
+    /// number is pinned here.
+    #[test]
+    fn the_push_install_budget_outlives_an_ssh_connect() {
+        assert!(
+            INSTALL_SSH_TIMEOUT >= Duration::from_secs(60),
+            "an ssh push-install cannot finish inside {INSTALL_SSH_TIMEOUT:?}"
+        );
+    }
 
     #[test]
     fn arch_normalization_accepts_uname_aliases() {

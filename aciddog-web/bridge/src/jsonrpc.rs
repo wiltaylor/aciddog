@@ -8,8 +8,9 @@
 //! matched, whether an interleaved notification is skipped, whether the
 //! `"jsonrpc"` field is sent at all, and whether a failure is typed or collapses
 //! into a generic 500. The task daemon's was the only one that got all of it
-//! right, so it is the one that became shared; #29 moves the other two callers
-//! onto this module and deletes theirs.
+//! right, so it is the one that became shared; #29 moved the other two callers
+//! onto this module and deleted theirs. All three siblings now speak the same
+//! framing, on the same budgets, with the same four failure modes.
 //!
 //! **Failure modes are four, and they are not interchangeable.** Which one it
 //! is decides the HTTP status the UI sees (`error.rs`): the daemon is not there
@@ -73,9 +74,11 @@ impl std::fmt::Display for RpcError {
     }
 }
 
-// So an `RpcError` can travel through the `anyhow::Result` call sites that
-// memory and remote control still have above their own clients (#29 converts
-// the clients bottom-up; the layers above them stay `anyhow` for now).
+// So an `RpcError` can travel *inside* an `anyhow::Error` and be recovered by
+// `downcast_ref`. #29 converted the clients bottom-up: `memory`'s vault
+// wrappers and `remote_control`'s grant helpers still hand `anyhow` upwards,
+// because their callers (`routes::vaults`, `routes::agents`) do, so the typed
+// error rides along rather than being flattened to a string at the seam.
 impl std::error::Error for RpcError {}
 
 /// Connect budget. Short on purpose: a unix connect either happens at once or
@@ -83,7 +86,9 @@ impl std::error::Error for RpcError {}
 /// it can report `Unavailable`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Whole-exchange budget, measured after connect. Nothing these daemons do on
-/// a request/response method is long-running.
+/// an ordinary request/response method is long-running — the one method that
+/// is (`endpoint.install_ssh`, which runs a whole ssh session on another host)
+/// raises its own with [`Rpc::with_call_timeout`].
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The id every request carries. Constant is safe because a connection serves
@@ -119,17 +124,32 @@ impl<'a> Rpc<'a> {
 
     /// Present `token` as the request's `auth` field — the shape both
     /// token-taking daemons already expect (a sibling of `params`, not a
-    /// member of it).
-    ///
-    /// Unused until #29 moves memory and remote control over; it exists now
-    /// because it is the one extension that cannot be added later without
-    /// reshaping every call site (see the type's own note). Nothing else is
-    /// pre-built here: a per-endpoint timeout override, which remote control
-    /// may want for its slower methods, is purely *additive* and can be added
-    /// by whoever first needs it.
-    #[allow(dead_code)]
+    /// member of it). Used by `memory` and `remote_control` since #29; it was
+    /// built ahead of them because it is the one extension that cannot be
+    /// added later without reshaping every call site (see the type's own
+    /// note).
     pub fn with_auth(mut self, token: &'a str) -> Self {
         self.auth = Some(token);
+        self
+    }
+
+    /// Raise the call budget for a method that is genuinely long-running.
+    ///
+    /// Additive, and deliberately so: the default is right for every ordinary
+    /// request/response method and reshaping no call site was the condition
+    /// for adding this at all (#29). Exactly one method needs it today —
+    /// `remote_control`'s `endpoint.install_ssh`, which does not compute an
+    /// answer but *drives an ssh session on another machine*: connect (the
+    /// daemon allows 15s for that alone), download the endpoint binary from
+    /// this bridge, install a systemd unit, pair. Ten seconds is not a budget
+    /// for that; timing it out would abandon a half-finished install on the
+    /// far host while the daemon carried on regardless.
+    ///
+    /// The connect budget is *not* raised with it. A slow far-side install
+    /// says nothing about whether the local daemon is listening, and the two
+    /// report differently on purpose.
+    pub fn with_call_timeout(mut self, budget: Duration) -> Self {
+        self.call_timeout = budget;
         self
     }
 
@@ -226,18 +246,25 @@ pub fn request_line(id: u64, method: &str, params: Value, auth: Option<&str>) ->
     format!("{request}\n")
 }
 
+/// The in-test daemon, shared by every module that dials one.
+///
+/// It lives here rather than in each caller's `mod tests` because all three
+/// siblings now speak the *same* protocol, so a second copy would be a second
+/// opinion about what that protocol is — which is exactly the divergence #15
+/// and #29 exist to end. `memory` and `remote_control` got their first RPC
+/// tests against it (#29).
 #[cfg(test)]
-mod tests {
+pub mod testing {
     use super::*;
     use serde_json::json;
-    use std::path::PathBuf;
     use tokio::net::UnixListener;
 
-    /// An in-test daemon: for each request line it runs `reply` and writes
-    /// whatever that returns. The real seam — no fake framework, and the
-    /// protocol under test is exercised over a real socket, byte for byte
-    /// (the shape `taskman`'s own tests already used).
-    fn serve<F>(sock: &Path, reply: F)
+    /// For each request line, run `reply` and write back whatever it returns
+    /// (zero lines is a daemon that says nothing; several is a daemon
+    /// interleaving notifications with the response). The real seam — no fake
+    /// framework, and the protocol under test is exercised over a real unix
+    /// socket, byte for byte.
+    pub fn serve<F>(sock: &Path, reply: F)
     where
         F: Fn(Value) -> Vec<String> + Send + Sync + 'static,
     {
@@ -261,12 +288,22 @@ mod tests {
     }
 
     /// A daemon that hands the request straight back as its result, so a test
-    /// can assert on the bytes that actually went over the wire.
-    fn serve_echo(sock: &Path) {
+    /// can assert on the bytes that actually went over the wire — including
+    /// the ones a caller is not supposed to send.
+    pub fn serve_echo(sock: &Path) {
         serve(sock, |request| {
             vec![json!({"jsonrpc": "2.0", "id": request["id"], "result": request}).to_string()]
         });
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{serve, serve_echo};
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+    use tokio::net::UnixListener;
 
     fn sock(dir: &tempfile::TempDir, name: &str) -> PathBuf {
         dir.path().join(name)
@@ -399,6 +436,53 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "the call outlived its budget"
         );
+    }
+
+    /// A raised budget is the whole reason `endpoint.install_ssh` can go
+    /// through this client at all: the daemon takes minutes over it, and on
+    /// the default ten seconds the bridge would report a timeout for an
+    /// install that was going to succeed. Same server, same silence — only
+    /// the budget differs, so the pair pins that the override is honoured
+    /// rather than ignored.
+    #[tokio::test]
+    async fn a_raised_call_budget_outlives_the_default_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sock(&dir, "d.sock");
+        // A daemon that answers, but takes its time about it — the shape of a
+        // push-install, not of a hung socket. Hand-rolled rather than
+        // `serve`'d because the delay has to be an *async* sleep: a blocking
+        // one in the reply closure would stall the test runtime's timer and
+        // the client would never notice its own budget expiring.
+        let listener = UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": {"paired": true}});
+                        let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+                    }
+                });
+            }
+        });
+        let tight = Rpc::at(&path)
+            .with_timeouts(Duration::from_millis(500), Duration::from_millis(20))
+            .call("endpoint.install_ssh", json!({}))
+            .await;
+        assert!(
+            matches!(tight, Err(RpcError::Timeout)),
+            "expected the default-shaped budget to give up, got {tight:?}"
+        );
+        let patient = Rpc::at(&path)
+            .with_timeouts(Duration::from_millis(500), Duration::from_millis(20))
+            .with_call_timeout(Duration::from_secs(5))
+            .call("endpoint.install_ssh", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(patient, json!({"paired": true}));
     }
 
     /// Half a conversation is a protocol fault, not an absent daemon — the
