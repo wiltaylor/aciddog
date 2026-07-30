@@ -216,10 +216,8 @@ async fn prepare_and_register_repo(
         )));
     }
     if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: format!("create {}: {e}", parent.display()),
-        })?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| PkgError::Internal(format!("create {}: {e}", parent.display())))?;
     }
     let env = candidate_credential_env(state, &url, credential)?;
     let clone = draft_git(
@@ -259,10 +257,7 @@ async fn prepare_and_register_repo(
             dir.join("repo.wcl"),
             format!("repo {} {{{description_line}\n}}\n", wcl_string(name)),
         )
-        .map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: format!("write repo.wcl: {e}"),
-        })?;
+        .map_err(|e| PkgError::Internal(format!("write repo.wcl: {e}")))?;
         let sym = draft_git(
             Some(&dir),
             &["symbolic-ref", "HEAD", "refs/heads/main"],

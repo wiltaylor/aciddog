@@ -73,10 +73,8 @@ async fn skill_dir_from_request(
     let package_dir = package_dir_from_tree(&draft, &tree, package)?;
     let dir = abs_skill_dir(&package_dir, skill)?;
     ensure_path_has_no_symlinks(&draft, &dir, false)?;
-    let metadata = std::fs::symlink_metadata(&dir).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("read skill directory {}: {e}", dir.display()),
-    })?;
+    let metadata = std::fs::symlink_metadata(&dir)
+        .map_err(|e| PkgError::Internal(format!("read skill directory {}: {e}", dir.display())))?;
     if !metadata.is_dir() {
         return Err(PkgError::InvalidInput(format!(
             "skill '{}' path is not a directory",
@@ -113,10 +111,10 @@ fn ensure_path_has_no_symlinks(
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing => break,
             Err(e) => {
-                return Err(PkgError::CliFailed {
-                    status: None,
-                    stderr: format!("inspect {}: {e}", current.display()),
-                });
+                return Err(PkgError::Internal(format!(
+                    "inspect {}: {e}",
+                    current.display()
+                )));
             }
         }
     }
@@ -143,25 +141,18 @@ fn collect_skill_entries(
             "skill contains more than 2,000 files and folders".into(),
         ));
     }
-    let rows = std::fs::read_dir(dir).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("list {}: {e}", dir.display()),
-    })?;
+    let rows = std::fs::read_dir(dir)
+        .map_err(|e| PkgError::Internal(format!("list {}: {e}", dir.display())))?;
     for row in rows {
         if entries.len() >= 2_000 {
             return Err(PkgError::InvalidInput(
                 "skill contains more than 2,000 files and folders".into(),
             ));
         }
-        let row = row.map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: format!("list {}: {e}", dir.display()),
-        })?;
+        let row = row.map_err(|e| PkgError::Internal(format!("list {}: {e}", dir.display())))?;
         let path = row.path();
-        let metadata = std::fs::symlink_metadata(&path).map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: format!("inspect {}: {e}", path.display()),
-        })?;
+        let metadata = std::fs::symlink_metadata(&path)
+            .map_err(|e| PkgError::Internal(format!("inspect {}: {e}", path.display())))?;
         // A package may contain a symlink committed outside this editor. Do
         // not expose or follow it through the browser API.
         if metadata.file_type().is_symlink() {
@@ -216,10 +207,8 @@ pub async fn skill_file_get_handler(
         .ok_or_else(|| PkgError::InvalidInput("skill file path is required".into()))?;
     let dir = skill_dir_from_request(&state, &q.repo, &q.package, &q.name).await?;
     let path = resolve_skill_rel(&dir, rel, false)?;
-    let metadata = std::fs::symlink_metadata(&path).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("read {}: {e}", path.display()),
-    })?;
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|e| PkgError::Internal(format!("read {}: {e}", path.display())))?;
     if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 {
         return Err(PkgError::InvalidInput(
             "skill file must be a text file no larger than 2 MiB".into(),
@@ -265,25 +254,15 @@ pub async fn skill_file_save_handler(
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(PkgError::CliFailed {
-                status: None,
-                stderr: format!("inspect {}: {e}", path.display()),
-            }
-            .into());
+            return Err(PkgError::Internal(format!("inspect {}: {e}", path.display())).into());
         }
     }
-    std::fs::write(&path, req.content).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("write {}: {e}", path.display()),
-    })?;
+    std::fs::write(&path, req.content)
+        .map_err(|e| PkgError::Internal(format!("write {}: {e}", path.display())))?;
     if is_script_path(&path) {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| {
-            PkgError::CliFailed {
-                status: None,
-                stderr: format!("chmod {}: {e}", path.display()),
-            }
-        })?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| PkgError::Internal(format!("chmod {}: {e}", path.display())))?;
     }
     Ok(Json(json!({ "saved": true })))
 }
@@ -306,10 +285,8 @@ pub async fn skill_folder_create_handler(
     let _lock = lock.lock().await;
     let dir = skill_dir_from_request(&state, &req.repo, &req.package, &req.name).await?;
     let path = resolve_skill_rel(&dir, &req.path, true)?;
-    std::fs::create_dir_all(&path).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("create folder {}: {e}", path.display()),
-    })?;
+    std::fs::create_dir_all(&path)
+        .map_err(|e| PkgError::Internal(format!("create folder {}: {e}", path.display())))?;
     Ok(Json(json!({ "created": true })))
 }
 
@@ -328,19 +305,14 @@ pub async fn skill_path_delete_handler(
     let _lock = lock.lock().await;
     let dir = skill_dir_from_request(&state, &req.repo, &req.package, &req.name).await?;
     let path = resolve_skill_rel(&dir, &req.path, false)?;
-    let metadata = std::fs::symlink_metadata(&path).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("inspect {}: {e}", path.display()),
-    })?;
+    let metadata = std::fs::symlink_metadata(&path)
+        .map_err(|e| PkgError::Internal(format!("inspect {}: {e}", path.display())))?;
     if metadata.is_dir() {
         std::fs::remove_dir_all(&path)
     } else {
         std::fs::remove_file(&path)
     }
-    .map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("delete {}: {e}", path.display()),
-    })?;
+    .map_err(|e| PkgError::Internal(format!("delete {}: {e}", path.display())))?;
     Ok(Json(json!({ "deleted": true })))
 }
 

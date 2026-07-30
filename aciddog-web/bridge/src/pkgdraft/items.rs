@@ -495,10 +495,7 @@ pub async fn delete_handler(
     } else {
         std::fs::remove_file(&abs)
     };
-    result.map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("delete {}: {e}", req.path),
-    })?;
+    result.map_err(|e| PkgError::Internal(format!("delete {}: {e}", req.path)))?;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -533,10 +530,8 @@ pub async fn item_get_handler(
     if q.kind == "settings" {
         let package_dir = package_dir_from_tree(&draft, &tree, &q.package)?;
         let manifest = package_dir.join("package.wcl");
-        let source = std::fs::read_to_string(&manifest).map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: format!("read {}: {e}", manifest.display()),
-        })?;
+        let source = std::fs::read_to_string(&manifest)
+            .map_err(|e| PkgError::Internal(format!("read {}: {e}", manifest.display())))?;
         let scope = q.scope.as_deref().unwrap_or("any");
         let content = settings_values(&source, &manifest, &q.name, scope)?;
         return Ok(Json(json!({
@@ -552,10 +547,8 @@ pub async fn item_get_handler(
     })?;
     let package_dir = package_dir_from_tree(&draft, &tree, &q.package)?;
     let abs = resolve_draft_rel(&package_dir, &rel)?;
-    let content = std::fs::read_to_string(&abs).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("read {}: {e}", abs.display()),
-    })?;
+    let content = std::fs::read_to_string(&abs)
+        .map_err(|e| PkgError::Internal(format!("read {}: {e}", abs.display())))?;
     Ok(Json(json!({
         "content": content,
         "filename": abs.file_name().and_then(|n| n.to_str()).unwrap_or(&q.name),
@@ -608,15 +601,11 @@ pub async fn item_save_handler(
             return Err(PkgError::InvalidInput(format!("unknown settings scope '{scope}'")).into());
         }
         let manifest = package_dir.join("package.wcl");
-        let previous = std::fs::read_to_string(&manifest).map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: format!("read {}: {e}", manifest.display()),
-        })?;
+        let previous = std::fs::read_to_string(&manifest)
+            .map_err(|e| PkgError::Internal(format!("read {}: {e}", manifest.display())))?;
         let next = replace_settings(&previous, &manifest, &req.name, scope, &req.content)?;
-        std::fs::write(&manifest, next).map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: format!("write {}: {e}", manifest.display()),
-        })?;
+        std::fs::write(&manifest, next)
+            .map_err(|e| PkgError::Internal(format!("write {}: {e}", manifest.display())))?;
         if let Err(e) = lint_package(&state, &package_dir).await {
             let hint = rollback_write(&manifest, previous);
             return Err(PkgError::InvalidInput(format!(
@@ -633,22 +622,14 @@ pub async fn item_save_handler(
             ))
         })?;
         let abs = resolve_draft_rel(&package_dir, &rel)?;
-        let previous_content = std::fs::read(&abs).map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: format!("read {}: {e}", abs.display()),
-        })?;
-        std::fs::write(&abs, req.content).map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: format!("write {}: {e}", abs.display()),
-        })?;
+        let previous_content = std::fs::read(&abs)
+            .map_err(|e| PkgError::Internal(format!("read {}: {e}", abs.display())))?;
+        std::fs::write(&abs, req.content)
+            .map_err(|e| PkgError::Internal(format!("write {}: {e}", abs.display())))?;
         if req.kind == "hook" {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(0o755)).map_err(
-                |e| PkgError::CliFailed {
-                    status: None,
-                    stderr: format!("chmod {}: {e}", abs.display()),
-                },
-            )?;
+            std::fs::set_permissions(&abs, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| PkgError::Internal(format!("chmod {}: {e}", abs.display())))?;
         }
         if req.kind == "hook" {
             let event = req
@@ -662,11 +643,8 @@ pub async fn item_save_handler(
                 );
             }
             let manifest = package_dir.join("package.wcl");
-            let previous_manifest =
-                std::fs::read_to_string(&manifest).map_err(|e| PkgError::CliFailed {
-                    status: None,
-                    stderr: format!("read {}: {e}", manifest.display()),
-                })?;
+            let previous_manifest = std::fs::read_to_string(&manifest)
+                .map_err(|e| PkgError::Internal(format!("read {}: {e}", manifest.display())))?;
             let next = match replace_hook_event(&previous_manifest, &manifest, &req.name, event) {
                 Ok(next) => next,
                 Err(e) => {
@@ -674,10 +652,8 @@ pub async fn item_save_handler(
                     return Err(e.into());
                 }
             };
-            std::fs::write(&manifest, next).map_err(|e| PkgError::CliFailed {
-                status: None,
-                stderr: format!("write {}: {e}", manifest.display()),
-            })?;
+            std::fs::write(&manifest, next)
+                .map_err(|e| PkgError::Internal(format!("write {}: {e}", manifest.display())))?;
             if let Err(e) = lint_package(&state, &package_dir).await {
                 let hint = [
                     rollback_write(&manifest, previous_manifest),
@@ -728,10 +704,8 @@ pub async fn item_delete_handler(
     let row = item_row(package, &req.kind, &req.name, req.scope.as_deref())?;
     let package_dir = package_dir_from_tree(&draft, &tree, &req.package)?;
     let manifest = package_dir.join("package.wcl");
-    let previous = std::fs::read_to_string(&manifest).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("read {}: {e}", manifest.display()),
-    })?;
+    let previous = std::fs::read_to_string(&manifest)
+        .map_err(|e| PkgError::Internal(format!("read {}: {e}", manifest.display())))?;
     let block_kind = req.kind.as_str();
     let next = remove_child_block(
         &previous,
@@ -760,17 +734,13 @@ pub async fn item_delete_handler(
                     std::fs::remove_file(&tmp)
                 };
             }
-            std::fs::rename(&abs, &tmp).map_err(|e| PkgError::CliFailed {
-                status: None,
-                stderr: format!("stage delete {}: {e}", abs.display()),
-            })?;
+            std::fs::rename(&abs, &tmp)
+                .map_err(|e| PkgError::Internal(format!("stage delete {}: {e}", abs.display())))?;
             backup = Some((tmp, abs));
         }
     }
-    std::fs::write(&manifest, next).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("write {}: {e}", manifest.display()),
-    })?;
+    std::fs::write(&manifest, next)
+        .map_err(|e| PkgError::Internal(format!("write {}: {e}", manifest.display())))?;
     if let Err(e) = lint_package(&state, &package_dir).await {
         let _ = std::fs::write(&manifest, previous);
         if let Some((tmp, abs)) = &backup {
@@ -860,20 +830,16 @@ pub async fn package_save_handler(
     let tree = inspect_tree(&state, &req.repo).await?;
     let package_dir = package_dir_from_tree(&draft, &tree, &req.package)?;
     let manifest = package_dir.join("package.wcl");
-    let previous = std::fs::read_to_string(&manifest).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("read {}: {e}", manifest.display()),
-    })?;
+    let previous = std::fs::read_to_string(&manifest)
+        .map_err(|e| PkgError::Internal(format!("read {}: {e}", manifest.display())))?;
     let next = replace_package_metadata(
         &previous,
         &manifest,
         req.description.trim(),
         req.license.as_deref(),
     )?;
-    std::fs::write(&manifest, next).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("write {}: {e}", manifest.display()),
-    })?;
+    std::fs::write(&manifest, next)
+        .map_err(|e| PkgError::Internal(format!("write {}: {e}", manifest.display())))?;
     if let Err(e) = lint_package(&state, &package_dir).await {
         let hint = rollback_write(&manifest, previous);
         return Err(PkgError::InvalidInput(format!(
@@ -906,23 +872,17 @@ pub async fn package_delete_handler(
     let tree = inspect_tree(&state, &req.repo).await?;
     let package_dir = package_dir_from_tree(&draft, &tree, &req.package)?;
     let manifest = draft.join("repo.wcl");
-    let previous = std::fs::read_to_string(&manifest).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("read {}: {e}", manifest.display()),
-    })?;
+    let previous = std::fs::read_to_string(&manifest)
+        .map_err(|e| PkgError::Internal(format!("read {}: {e}", manifest.display())))?;
     let next = remove_child_block(&previous, &manifest, "repo", "package", &req.package, None)?;
     let backup = draft.with_file_name(format!(".{}-{}-delete", req.repo, req.package));
     if backup.exists() {
         let _ = std::fs::remove_dir_all(&backup);
     }
-    std::fs::rename(&package_dir, &backup).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("stage package delete: {e}"),
-    })?;
-    std::fs::write(&manifest, next).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("write {}: {e}", manifest.display()),
-    })?;
+    std::fs::rename(&package_dir, &backup)
+        .map_err(|e| PkgError::Internal(format!("stage package delete: {e}")))?;
+    std::fs::write(&manifest, next)
+        .map_err(|e| PkgError::Internal(format!("write {}: {e}", manifest.display())))?;
     let check = pkg::run_pkg(
         &state.cfg,
         &["repo", "inspect", &draft.display().to_string(), "--json"],

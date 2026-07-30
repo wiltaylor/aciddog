@@ -28,7 +28,7 @@ use crate::workspace_store::{self, PackageDecl, RepoDef};
 
 fn error_text(e: &PkgError) -> String {
     match e {
-        PkgError::InvalidInput(m) | PkgError::Timeout(m) => m.clone(),
+        PkgError::InvalidInput(m) | PkgError::Timeout(m) | PkgError::Internal(m) => m.clone(),
         PkgError::NotInstalled(bin) => format!("{bin} is not installed"),
         PkgError::CliFailed { stderr, .. } => stderr.clone(),
         PkgError::Fs(e) => format!("{e:?}"),
@@ -155,12 +155,11 @@ pub async fn sync_workspace(state: &AppState, workspace_id: &str) -> Result<Stri
     }
     let ws = {
         let root = root.clone();
+        // A blocking task that did not join is the bridge's own failure, not
+        // a CLI's — nothing was spawned here (#18).
         tokio::task::spawn_blocking(move || workspace_store::read(&root))
             .await
-            .map_err(|e| PkgError::CliFailed {
-                status: None,
-                stderr: e.to_string(),
-            })?
+            .map_err(|e| PkgError::Internal(format!("read workspace.wcl: {e}")))?
             .map_err(|e| PkgError::InvalidInput(format!("{e:#}")))?
     };
     state

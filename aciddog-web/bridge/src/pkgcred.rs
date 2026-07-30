@@ -51,19 +51,14 @@ fn load_assignments(gitcred_dir: &Path) -> Assignments {
 }
 
 fn save_assignments(gitcred_dir: &Path, a: &Assignments) -> Result<(), PkgError> {
-    std::fs::create_dir_all(gitcred_dir).map_err(|e| PkgError::CliFailed {
-        status: None,
-        stderr: format!("create {}: {e}", gitcred_dir.display()),
-    })?;
+    std::fs::create_dir_all(gitcred_dir)
+        .map_err(|e| PkgError::Internal(format!("create {}: {e}", gitcred_dir.display())))?;
     let path = file(gitcred_dir);
     let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(a).expect("assignments serialize");
     std::fs::write(&tmp, bytes)
         .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: format!("write {}: {e}", path.display()),
-        })
+        .map_err(|e| PkgError::Internal(format!("write {}: {e}", path.display())))
 }
 
 /// All current assignments (for the repos list and env building).

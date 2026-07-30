@@ -44,7 +44,31 @@ pub type PkgLock = Arc<tokio::sync::Mutex<()>>;
 pub enum PkgError {
     InvalidInput(String),
     NotInstalled(String),
-    CliFailed { status: Option<i32>, stderr: String },
+    /// A child process ran and did not succeed — or could not be started at
+    /// all, in which case `status` is None.
+    ///
+    /// `bin` is that child's own name. This type carries failures from
+    /// aciddog-pkg, aciddog-subman, playwright, npm *and* the package-draft
+    /// `git`, and until #18 it named none of them: the identity was known
+    /// only inside `run_bin_env` and died at its return, so the HTTP mapping
+    /// could either claim the wrong tool or name nothing (1e8a5ed). With one
+    /// runner, the name travels with the output — see [`CliRun`].
+    CliFailed {
+        bin: String,
+        status: Option<i32>,
+        stderr: String,
+    },
+    /// A failure of the bridge itself, with no child involved: the
+    /// `read`/`write`/`rename` of a draft manifest, a `spawn_blocking` that
+    /// did not join.
+    ///
+    /// These are roughly forty of this module's error sites and they used to
+    /// share `CliFailed`, which is what made that variant unable to name
+    /// anything honestly — "aciddog-pkg was killed: read /w/package.wcl: No
+    /// such file or directory" describes an event that never happened. They
+    /// have no binary and no exit status, so they get neither: the message is
+    /// the whole truth about them.
+    Internal(String),
     Timeout(String),
     Fs(FsError),
 }
@@ -350,7 +374,7 @@ pub(crate) async fn run_pkg(
     args: &[&str],
     cwd: Option<&Path>,
     timeout: Duration,
-) -> Result<std::process::Output, PkgError> {
+) -> Result<CliRun, PkgError> {
     run_pkg_env(cfg, args, cwd, timeout, &[]).await
 }
 
@@ -362,8 +386,33 @@ pub(crate) async fn run_pkg_env(
     cwd: Option<&Path>,
     timeout: Duration,
     extra_env: &[(String, String)],
-) -> Result<std::process::Output, PkgError> {
+) -> Result<CliRun, PkgError> {
     run_bin_env(&pkg_bin(cfg)?, args, cwd, timeout, extra_env, None).await
+}
+
+/// A finished child, carrying the name of the binary that was run.
+///
+/// The runner is the only place that knows whether it just ran aciddog-pkg,
+/// aciddog-subman, playwright, npm or git, and a bare `Output` drops that on
+/// the floor — which is why `PkgError::CliFailed` could not name the child
+/// and had to describe it as "command" (1e8a5ed). Bundling the two means no
+/// call site has to restate the name, and none can pair the wrong name with
+/// an output either: `json_result`/`text_result`/`cli_failure` read it off
+/// the value they are already given (#18).
+pub(crate) struct CliRun {
+    pub(crate) bin: String,
+    pub(crate) output: std::process::Output,
+}
+
+impl CliRun {
+    /// For the one child the shared runner does not spawn: `pkgdraft`'s
+    /// `draft_git`, whose binary is a literal in its own `Command::new`.
+    pub(crate) fn new(bin: impl Into<String>, output: std::process::Output) -> Self {
+        Self {
+            bin: bin.into(),
+            output,
+        }
+    }
 }
 
 /// Run an arbitrary pre-resolved binary with the same hermetic setup as the
@@ -389,7 +438,7 @@ pub(crate) async fn run_bin_env(
     timeout: Duration,
     extra_env: &[(String, String)],
     stdin_data: Option<&[u8]>,
-) -> Result<std::process::Output, PkgError> {
+) -> Result<CliRun, PkgError> {
     let dir = cwd.map(Path::to_path_buf).unwrap_or_else(home_dir);
     // Harness detection/version probing and npm-installed harnesses live in
     // ~/.local/bin; make sure the child sees it even if the bridge doesn't.
@@ -419,15 +468,17 @@ pub(crate) async fn run_bin_env(
     // for all of them: a GIT_CONFIG_COUNT naming a pair that is not there
     // (from an inherited set, or from a credential's own) makes git refuse
     // every command the CLI would run (t-51e53d5a3f64).
+    // The child's own name, which is also what every failure downstream is
+    // reported as: this is the only place that knows it.
+    let name = bin
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     // Labelled by binary + subcommand, skipping flags and anything that is
     // plainly not a subcommand: the first argument is `-c` for the
     // `/bin/sh -c <script>` shape, and naming every such child "-c" — or
     // pasting a whole script into the log line — would defeat the point of
     // naming the child at all.
-    let name = bin
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
     let subcommand = args
         .iter()
         .find(|a| !a.starts_with('-') && !a.contains(char::is_whitespace))
@@ -447,15 +498,21 @@ pub(crate) async fn run_bin_env(
         child.wait_with_output().await
     };
     match tokio::time::timeout(timeout, run).await {
-        Ok(out) => out.map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: e.to_string(),
-        }),
+        // A spawn or wait that errored: the child never produced a status, so
+        // there is none to report — but there is still a binary that was
+        // supposed to run, and naming it is the whole point of the failure.
+        Ok(out) => out
+            .map(|output| CliRun {
+                bin: name.clone(),
+                output,
+            })
+            .map_err(|e| PkgError::CliFailed {
+                bin: name,
+                status: None,
+                stderr: e.to_string(),
+            }),
         Err(_) => Err(PkgError::Timeout(format!(
-            "{} {} timed out after {}s",
-            bin.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            "{name} {} timed out after {}s",
             args.first().unwrap_or(&""),
             timeout.as_secs()
         ))),
@@ -464,33 +521,35 @@ pub(crate) async fn run_bin_env(
 
 /// Read command: success ⇒ stdout parsed as JSON (the `--json` contract),
 /// failure ⇒ CliFailed with sanitized output.
-pub(crate) fn json_result(out: std::process::Output) -> Result<Value, PkgError> {
-    if !out.status.success() {
-        return Err(cli_failure(out));
+pub(crate) fn json_result(run: CliRun) -> Result<Value, PkgError> {
+    if !run.output.status.success() {
+        return Err(cli_failure(run));
     }
-    serde_json::from_slice(&out.stdout).map_err(|e| PkgError::CliFailed {
-        status: out.status.code(),
+    serde_json::from_slice(&run.output.stdout).map_err(|e| PkgError::CliFailed {
+        bin: run.bin,
+        status: run.output.status.code(),
         stderr: format!("bad --json output: {e}"),
     })
 }
 
 /// Mutation: success ⇒ sanitized stdout tail (progress lines for the UI).
-pub(crate) fn text_result(out: std::process::Output) -> Result<String, PkgError> {
-    if !out.status.success() {
-        return Err(cli_failure(out));
+pub(crate) fn text_result(run: CliRun) -> Result<String, PkgError> {
+    if !run.output.status.success() {
+        return Err(cli_failure(run));
     }
-    Ok(sanitize_cli_output(&out.stdout))
+    Ok(sanitize_cli_output(&run.output.stdout))
 }
 
-pub(crate) fn cli_failure(out: std::process::Output) -> PkgError {
-    let text = if out.stderr.is_empty() {
-        &out.stdout
+pub(crate) fn cli_failure(run: CliRun) -> PkgError {
+    let text = if run.output.stderr.is_empty() {
+        &run.output.stdout
     } else {
-        &out.stderr
+        &run.output.stderr
     };
     PkgError::CliFailed {
-        status: out.status.code(),
+        status: run.output.status.code(),
         stderr: sanitize_cli_output(text),
+        bin: run.bin,
     }
 }
 
@@ -621,26 +680,34 @@ const FINISHED_JOBS_KEPT: usize = 16;
 /// The one rendering of a failed [`PkgError::CliFailed`], shared by the job
 /// view and the HTTP mapping in `error.rs` so the two cannot drift.
 ///
-/// Deliberately names no binary. `PkgError` carries failures from
-/// aciddog-pkg, aciddog-subman, playwright, npm and the package-draft `git`,
-/// plus ~40 plain filesystem failures that reach this variant with no status
-/// at all — so neither arm can know which binary ran, or whether one ran.
-/// Naming one sends the reader to the wrong tool, and "killed" describes an
-/// event that never happened for the filesystem cases. The child's identity
-/// is not carried by this type and cannot be recovered here.
-pub(crate) fn cli_failed_text(status: Option<i32>, stderr: &str) -> String {
+/// It names the child, which is the whole point of #18: the same variant
+/// reports aciddog-pkg, aciddog-subman, playwright, npm and the
+/// package-draft `git`, and a refused `git push` rendered as "aciddog-pkg
+/// exited with status 128" sends the reader to the wrong tool entirely
+/// (1e8a5ed). The filesystem failures that used to share this variant are
+/// `PkgError::Internal` now and never reach here, so `bin` is always a
+/// process that really was run.
+///
+/// The no-status arm still avoids the word "killed": it covers a signal
+/// *and* a spawn that failed, and "aciddog-subman was killed: No such file or
+/// directory" would be a claim about the second that is not true.
+pub(crate) fn cli_failed_text(bin: &str, status: Option<i32>, stderr: &str) -> String {
     match status {
-        Some(s) => format!("command exited with status {s}: {stderr}"),
-        None => format!("command failed: {stderr}"),
+        Some(s) => format!("{bin} exited with status {s}: {stderr}"),
+        None => format!("{bin} failed: {stderr}"),
     }
 }
 
 /// The job-facing rendering of a PkgError (mirrors the ApiError mapping).
 pub(crate) fn pkg_error_text(e: &PkgError) -> String {
     match e {
-        PkgError::InvalidInput(m) | PkgError::Timeout(m) => m.clone(),
+        PkgError::InvalidInput(m) | PkgError::Timeout(m) | PkgError::Internal(m) => m.clone(),
         PkgError::NotInstalled(b) => format!("'{b}' is not installed"),
-        PkgError::CliFailed { status, stderr } => cli_failed_text(*status, stderr),
+        PkgError::CliFailed {
+            bin,
+            status,
+            stderr,
+        } => cli_failed_text(bin, *status, stderr),
         PkgError::Fs(_) => "filesystem error".into(),
     }
 }
@@ -937,12 +1004,11 @@ pub async fn repo_remove_handler(
     let output = text_result(out)?;
     crate::pkgcred::unassign(&state.cfg.gitcred_dir, &body.name)?;
     if draft.exists() {
-        std::fs::remove_dir_all(&draft).map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: format!(
+        std::fs::remove_dir_all(&draft).map_err(|e| {
+            PkgError::Internal(format!(
                 "removed repository, but could not remove draft {}: {e}",
                 draft.display()
-            ),
+            ))
         })?;
     }
     Ok(Json(json!({ "output": output })))
@@ -1479,9 +1545,9 @@ pub(crate) mod tests {
         .await
         .expect("run sh");
         assert!(
-            out.status.success(),
+            out.output.status.success(),
             "git failed in the child: {}",
-            String::from_utf8_lossy(&out.stderr)
+            String::from_utf8_lossy(&out.output.stderr)
         );
         assert_the_child_set_was_repaired(&root);
     }
@@ -1505,8 +1571,11 @@ pub(crate) mod tests {
         )
         .await
         .expect("run sh");
-        assert!(out.status.success());
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "sk-not-a-real-key");
+        assert!(out.output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.output.stdout),
+            "sk-not-a-real-key"
+        );
 
         // Without a value the child gets /dev/null, not the bridge's own
         // stdin — a CLI that decides to prompt must reach EOF immediately.
@@ -1520,8 +1589,39 @@ pub(crate) mod tests {
         )
         .await
         .expect("run sh");
-        assert!(out.status.success());
-        assert!(out.stdout.is_empty());
+        assert!(out.output.status.success());
+        assert!(out.output.stdout.is_empty());
+    }
+
+    /// The end of the thread #18 pulled: the runner is the only place that
+    /// knows which binary it just ran, and this proves the name survives its
+    /// return, `text_result`'s failure path and the rendering — rather than
+    /// being reconstructed from a constant somewhere, which is what made
+    /// every failure read as aciddog-pkg.
+    #[tokio::test]
+    async fn a_failed_child_is_reported_under_its_own_name() {
+        let root = test_root("identity");
+        let run = run_bin_env(
+            Path::new("/bin/sh"),
+            &["-c", "echo 'it went wrong' >&2; exit 3"],
+            Some(&root),
+            Duration::from_secs(30),
+            &[],
+            None,
+        )
+        .await
+        .expect("run sh");
+        assert_eq!(run.bin, "sh");
+
+        let Err(e) = text_result(run) else {
+            panic!("a status of 3 is not a success");
+        };
+        let text = pkg_error_text(&e);
+        assert_eq!(text, "sh exited with status 3: it went wrong");
+        assert!(
+            !text.contains("aciddog-pkg"),
+            "named the module's own CLI for another binary's failure: {text}"
+        );
     }
 
     #[test]

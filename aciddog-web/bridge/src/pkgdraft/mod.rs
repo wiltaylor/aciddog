@@ -81,7 +81,7 @@ pub const SETTINGS_SCOPES: &[&str] = &["any", "user", "project", "sub"];
 
 fn err_text(e: &PkgError) -> String {
     match e {
-        PkgError::InvalidInput(m) | PkgError::Timeout(m) => m.clone(),
+        PkgError::InvalidInput(m) | PkgError::Timeout(m) | PkgError::Internal(m) => m.clone(),
         PkgError::NotInstalled(b) => format!("{b} is not installed"),
         PkgError::CliFailed { stderr, .. } => stderr.clone(),
         PkgError::Fs(e) => format!("{e:?}"),

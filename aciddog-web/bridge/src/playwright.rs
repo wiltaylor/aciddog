@@ -128,10 +128,10 @@ async fn probe_version(bin: &Path) -> Option<String> {
     let out = pkg::run_bin_env(bin, &["--version"], None, FAST_TIMEOUT, &[], None)
         .await
         .ok()?;
-    if !out.status.success() {
+    if !out.output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&out.output.stdout);
     let text = text.trim();
     Some(text.strip_prefix("Version ").unwrap_or(text).to_string())
 }

@@ -51,6 +51,7 @@ pub(super) async fn draft_git(
     );
     match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(out) => out.map_err(|e| PkgError::CliFailed {
+            bin: GIT.into(),
             status: None,
             stderr: e.to_string(),
         }),
@@ -62,16 +63,19 @@ pub(super) async fn draft_git(
     }
 }
 
+/// The child this module runs. It is a literal in the `Command::new` above,
+/// so unlike the shared runner's callers there is nothing to thread through —
+/// but the failures still have to say it, because a refused draft `git push`
+/// reaching the browser as an aciddog-pkg failure is the exact misdirection
+/// #18 exists to end.
+const GIT: &str = "git";
+
+/// The draft-git counterpart of `pkg::text_result`, and it defers to
+/// `pkg::cli_failure` for the failure so the sanitizing and the shape stay in
+/// one place.
 pub(super) fn git_text(out: std::process::Output) -> Result<String, PkgError> {
     if !out.status.success() {
-        return Err(PkgError::CliFailed {
-            status: out.status.code(),
-            stderr: pkg::sanitize_cli_output(if out.stderr.is_empty() {
-                &out.stdout
-            } else {
-                &out.stderr
-            }),
-        });
+        return Err(pkg::cli_failure(pkg::CliRun::new(GIT, out)));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -189,10 +193,8 @@ pub(super) async fn ensure_and_refresh(
 
     if !dir.join(".git").exists() {
         if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| PkgError::CliFailed {
-                status: None,
-                stderr: format!("create {}: {e}", parent.display()),
-            })?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| PkgError::Internal(format!("create {}: {e}", parent.display())))?;
         }
         let out = draft_git(
             None,
@@ -241,10 +243,8 @@ pub(super) async fn reset(state: &AppState, repo: &str) -> Result<DraftStatus, P
     let dir = draft_dir(&state.cfg, repo);
     let st = status(&state.cfg, repo, Some(&url)).await;
     if st.cloned && st.url_mismatch {
-        std::fs::remove_dir_all(&dir).map_err(|e| PkgError::CliFailed {
-            status: None,
-            stderr: format!("remove {}: {e}", dir.display()),
-        })?;
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| PkgError::Internal(format!("remove {}: {e}", dir.display())))?;
         return ensure_and_refresh(state, repo).await;
     }
     if !st.cloned {

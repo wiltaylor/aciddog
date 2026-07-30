@@ -192,7 +192,7 @@ async fn run_subman(
     args: &[&str],
     stdin_data: Option<&[u8]>,
     timeout: Duration,
-) -> Result<std::process::Output, PkgError> {
+) -> Result<pkg::CliRun, PkgError> {
     let bin = subman_bin(cfg)?;
     // Model discovery shells back out to aciddog-run; point it at the same
     // binary agent panes use (may be off-PATH in the container).
@@ -525,9 +525,9 @@ mod tests {
         .await
         .expect("run sh");
         assert!(
-            out.status.success(),
+            out.output.status.success(),
             "git failed in the child: {}",
-            String::from_utf8_lossy(&out.stderr)
+            String::from_utf8_lossy(&out.output.stderr)
         );
         crate::pkg::tests::assert_the_child_set_was_repaired(&root);
     }
