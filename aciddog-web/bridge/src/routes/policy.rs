@@ -781,7 +781,33 @@ mod tests {
         router: axum::Router,
         state: AppState,
         workspaces: Vec<String>,
+        run_calls: std::path::PathBuf,
         _temp: tempfile::TempDir,
+    }
+
+    /// A recording `aciddog-run` inside the test's own tempdir. Routes under
+    /// test shell out to `aciddog-run sessions --json`, and the real binary
+    /// answers about the *live machine* — these assertions would then depend
+    /// on what happens to be running on the host, one route change away from
+    /// being a mutating call (t-baa63c101d9f). The stub records its argv and
+    /// answers with an empty session list.
+    fn recording_run_bin(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("aciddog-run");
+        let calls = bin_dir.join("calls");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {calls}\n\
+                 if [ \"$1\" = sessions ]; then echo '{{\"sessions\":[]}}'; fi\nexit 0\n",
+                calls = calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (bin, calls)
     }
 
     fn def(scope: ApiScope) -> AgentDef {
@@ -809,10 +835,10 @@ mod tests {
     fn harness() -> Harness {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
-        let cfg = std::sync::Arc::new(crate::config::Config::for_tests(
-            &root,
-            Some("x".repeat(32)),
-        ));
+        let (run_bin, run_calls) = recording_run_bin(&root);
+        let mut cfg = crate::config::Config::for_tests(&root, Some("x".repeat(32)));
+        cfg.aciddog_run_bin = run_bin.to_string_lossy().into_owned();
+        let cfg = std::sync::Arc::new(cfg);
         std::fs::create_dir_all(&cfg.workspaces_dir).unwrap();
         let bus = forge_server::EventBus::new();
         let (sessions, _exit) = crate::sessions::Sessions::new_with_workspace_base(
@@ -821,7 +847,7 @@ mod tests {
             cfg.home.clone(),
             cfg.fs_root.clone(),
             cfg.aciddog_run_bin.clone(),
-            "aciddog-subman".into(),
+            "/nonexistent/aciddog-subman".into(),
             cfg.gitcred_dir.clone(),
             bus.clone(),
             cfg.workspaces_dir.clone(),
@@ -858,11 +884,21 @@ mod tests {
             router: super::super::router(state.clone()),
             state,
             workspaces,
+            run_calls,
             _temp: temp,
         }
     }
 
     impl Harness {
+        /// Every `aciddog-run` invocation the routes made, one argv per line.
+        fn run_calls(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.run_calls)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
         fn token(&self, workspace: &str, scope: ApiScope) -> String {
             self.state
                 .api_tokens
@@ -913,14 +949,16 @@ mod tests {
         let (mine, theirs) = (&h.workspaces[0], &h.workspaces[1]);
         let token = h.token(mine, ApiScope::Workspace);
 
-        // Its own workspace: allowed (the handler answers, whatever it says).
+        // Its own workspace: allowed, and the handler answers for real — the
+        // session list comes from the tempdir stub, not from the host daemon.
         let (status, _) = h
             .get(
                 &format!("/api/workspace/agents?workspace_id={mine}"),
                 Some(&token),
             )
             .await;
-        assert_ne!(status, StatusCode::FORBIDDEN);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h.run_calls(), vec!["sessions --json".to_string()]);
 
         // Someone else's workspace: refused, and the message says why.
         let (status, body) = h
@@ -1018,7 +1056,7 @@ mod tests {
             ))
             .unwrap();
         let response = h.router.clone().oneshot(request).await.unwrap();
-        assert_ne!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

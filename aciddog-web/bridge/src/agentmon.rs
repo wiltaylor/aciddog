@@ -267,8 +267,10 @@ mod tests {
             4096,
             PathBuf::from("/"),
             PathBuf::from("/"),
-            "aciddog-run".into(),
-            "aciddog-subman".into(),
+            // Inert stand-ins: a bare name is PATH-resolved to the real
+            // binary, and a spawn from a unit test leaks a live agent.
+            "/bin/true".into(),
+            "/bin/true".into(),
             PathBuf::from("/nonexistent-gitcred"),
             EventBus::new(),
         );

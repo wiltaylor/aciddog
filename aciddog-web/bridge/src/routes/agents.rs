@@ -2380,7 +2380,7 @@ mod tests {
         let ticket = "t-5fc2a90076df";
         let name = registration_name(&def.name, Some(ticket), 0xdead_beef);
         let cmd = spawn_command(&SpawnPlan {
-            run_bin: "aciddog-run",
+            run_bin: "/nonexistent/aciddog-run",
             def: &def,
             cwd: &worktree,
             workspace_id: "aciddog",
@@ -2426,7 +2426,7 @@ mod tests {
         // Only a ticket spawn carries a ticket: a manual one registers as the
         // definition itself and claims no card.
         let manual = spawn_command(&SpawnPlan {
-            run_bin: "aciddog-run",
+            run_bin: "/nonexistent/aciddog-run",
             def: &def,
             cwd: &root,
             workspace_id: "aciddog",

@@ -1633,6 +1633,16 @@ mod tests {
         make_with_gitcred(PathBuf::from("/nonexistent-gitcred"))
     }
 
+    /// The inert stand-ins every test `Sessions` spawns through. Never a bare
+    /// `"aciddog-run"`/`"aciddog-subman"`: PATH resolves those to the real
+    /// binaries, and one `agent: Some(...)` pane then daemonises a real
+    /// `claude` that outlives the test binary and is reaped by nothing
+    /// (t-baa63c101d9f). `/bin/true` exists, so the spawn still succeeds and
+    /// the assertions on the returned `Pane` still run — it just exits at
+    /// once.
+    const INERT_RUN_BIN: &str = "/bin/true";
+    const INERT_SUBMAN_BIN: &str = "/bin/true";
+
     /// A `Sessions` whose `aciddog-run` is a binary that certainly exists, so
     /// agent panes really spawn where the real one is absent (it exits at
     /// once — the assertions are on the `Pane` open_pane returns, not on a
@@ -1644,7 +1654,7 @@ mod tests {
             PathBuf::from("/"),
             PathBuf::from("/"),
             bin.into(),
-            "aciddog-subman".into(),
+            INERT_SUBMAN_BIN.into(),
             PathBuf::from("/nonexistent-gitcred"),
             EventBus::new(),
         );
@@ -1657,8 +1667,8 @@ mod tests {
             4096,
             PathBuf::from("/"),
             PathBuf::from("/"),
-            "aciddog-run".into(),
-            "aciddog-subman".into(),
+            INERT_RUN_BIN.into(),
+            INERT_SUBMAN_BIN.into(),
             gitcred_dir,
             EventBus::new(),
         );
@@ -1703,8 +1713,8 @@ mod tests {
                 4096,
                 temp.path().to_path_buf(),
                 temp.path().to_path_buf(),
-                "aciddog-run".into(),
-                "aciddog-subman".into(),
+                INERT_RUN_BIN.into(),
+                INERT_SUBMAN_BIN.into(),
                 temp.path().join("gitcred"),
                 EventBus::new(),
                 base.clone(),
@@ -2095,8 +2105,8 @@ mod tests {
             4096,
             PathBuf::from("/tmp"),
             PathBuf::from("/tmp"),
-            "aciddog-run".into(),
-            "aciddog-subman".into(),
+            INERT_RUN_BIN.into(),
+            INERT_SUBMAN_BIN.into(),
             PathBuf::from("/nonexistent-gitcred"),
             EventBus::new(),
         );
@@ -2108,7 +2118,10 @@ mod tests {
 
     #[test]
     fn agent_pane_sets_metadata_and_validates_harness() {
-        let s = make();
+        // An inert stand-in, never the real `aciddog-run`: a valid harness
+        // reaches the spawn path, and the real binary daemonises an agent
+        // nothing here would ever stop.
+        let s = make_with_run_bin(INERT_RUN_BIN);
         let _ws = s.create_workspace(None, None).unwrap();
         let tab = s.snapshot().tabs[0].id.clone();
 
@@ -2139,27 +2152,25 @@ mod tests {
             Err(SessionError::BadRequest(_))
         ));
 
-        // A valid harness: metadata is set even though the aciddog-run binary
-        // may be missing in the test environment (spawn failure is fine to
-        // assert separately — portable-pty spawn fails fast on missing bins).
-        match s.open_pane(OpenPane {
-            tab_id: tab,
-            kind: PaneKind::Terminal,
-            cwd: None,
-            url: None,
-            target: None,
-            agent: Some("claude".into()),
-            agent_name: None,
-            subman_login: None,
-        }) {
-            Ok(p) => {
-                assert_eq!(p.agent.as_deref(), Some("claude"));
-                assert_eq!(p.agent_state.as_deref(), Some("working"));
-                assert_eq!(p.title, "claude");
-            }
-            Err(SessionError::Spawn(_)) => {} // binary not on PATH here
-            Err(e) => panic!("unexpected error: {e}"),
-        }
+        // A valid harness: the pane opens and carries the agent metadata.
+        // Asserted unconditionally — an `Err(Spawn)` arm here would pass
+        // whether the pane spawned nothing, a stub, or a real agent, which is
+        // exactly how the leak hid.
+        let p = s
+            .open_pane(OpenPane {
+                tab_id: tab,
+                kind: PaneKind::Terminal,
+                cwd: None,
+                url: None,
+                target: None,
+                agent: Some("claude".into()),
+                agent_name: None,
+                subman_login: None,
+            })
+            .unwrap();
+        assert_eq!(p.agent.as_deref(), Some("claude"));
+        assert_eq!(p.agent_state.as_deref(), Some("working"));
+        assert_eq!(p.title, "claude");
     }
 
     #[test]
