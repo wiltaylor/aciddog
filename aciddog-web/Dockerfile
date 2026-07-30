@@ -177,8 +177,9 @@ RUN cargo fmt --version && cargo clippy --version
 # `rust:1-trixie` (Debian, ships `g++`) and only the finished binary is copied
 # in, so nothing else in the build ever links C++ *on Fedora*. Same shape as
 # the rustfmt/clippy test above: t-95fc90ae89bf shipped that fix and it recurred
-# because nothing asserted it. Caveat, as for the `.rust-rev` layer below:
-# docker-image.yml only runs on push to main, so this fires after the merge.
+# because nothing asserted it. Caveat, as for the `.rust-rev` layer below: the
+# image build (ci.yml's `build-push` jobs) only runs on push to main, so this
+# fires after the merge.
 RUN printf 'int main(void){return 0;}\n' > /tmp/cxxlink.c \
     && { cc /tmp/cxxlink.c -lstdc++ -o /tmp/cxxlink || { \
          echo "cxx-link: the runtime stage cannot link -lstdc++." >&2; \

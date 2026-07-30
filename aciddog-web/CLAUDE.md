@@ -297,9 +297,8 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
 - **Production deploy** (`deploy/`, justfile `deploy-*` recipes): prebuilt
   image from GHCR (the `build-push` jobs at the bottom of
   `.github/workflows/ci.yml` — they check forge out as a second build context
-  and only run once every gate job in that file is green) run from an install
-  dir
-  (default `~/.local/share/aciddog/deploy`) holding the prod compose +
+  and only run once every gate job in that file is green) run from an
+  install dir (default `~/.local/share/aciddog/deploy`) holding the prod compose +
   secrets `.env` + a standalone justfile; `deploy/deploy.py` (uv, stdlib)
   does scaffold/validate/compose and, on the host machine,
   `remote-install` (endpoint download + pair + startup). The endpoint bin
@@ -992,6 +991,9 @@ in with an `if: always()` or a conditional `docker/metadata-action` tag list.
   `if:` says so directly; `!cancelled()` is there only so the condition is
   evaluated at all after a failed `needs:` (without a status function GitHub
   implies `success()` and skips the job before reading it). Do not close this.
+  `just aciddog-web image-push` / `updater-image-push` are the same kind of
+  hatch from a laptop and are equally out of the gate's reach — the audit reads
+  workflows, so "no second path to GHCR" means no second *automatic* one.
 - **`v*` tag pushes go through the same gate.** `ci.yml` gained `tags: ['v*']`
   in the same change. Before it, `branches:` did not match tags, so CI never ran
   on a tag while docker-image.yml happily published the semver one.
