@@ -243,6 +243,14 @@ pub struct SubmanLogin {
 pub struct Sessions {
     state: Mutex<SessionState>,
     ptys: Mutex<HashMap<String, Arc<PtySession>>>,
+    /// Serializes workspace identity rewrites. `rename_workspace` persists to
+    /// `workspace.wcl` *outside* the state lock (the write is slow enough to
+    /// stall every `snapshot()` if held), which leaves the write and the
+    /// in-memory assignment as two steps — and two concurrent renames could
+    /// otherwise interleave to write-A, write-B, assign-B, assign-A, leaving
+    /// the file and the snapshot disagreeing. Deliberately *not* the state
+    /// lock: readers must stay unblocked, and only renames contend here.
+    identity: Mutex<()>,
     shell: String,
     scrollback: usize,
     home: PathBuf,
@@ -342,6 +350,7 @@ impl Sessions {
             Arc::new_cyclic(|self_ref| Sessions {
                 state: Mutex::new(SessionState::default()),
                 ptys: Mutex::new(HashMap::new()),
+                identity: Mutex::new(()),
                 shell,
                 scrollback,
                 home,
@@ -579,21 +588,40 @@ impl Sessions {
         Ok(())
     }
 
+    /// Persist first, then believe it. `write_identity` re-reads and rewrites
+    /// the whole `workspace.wcl`, so it is both slow and fallible: doing it
+    /// under the state lock blocks every `snapshot()` in the process on a
+    /// read-parse-write-rename chain, and doing it after the in-memory
+    /// assignment leaves a refused rename showing in the only copy the UI
+    /// ever reads.
     pub fn rename_workspace(&self, id: &str, name: String) -> Result<(), SessionError> {
+        // Held across the write *and* the assignment, so the two steps are one
+        // unit against a concurrent rename. Readers never touch it.
+        let _identity = self.identity.lock().unwrap();
+        let root = {
+            let s = self.state.lock().unwrap();
+            let ws = s
+                .workspaces
+                .iter()
+                .find(|w| w.id == id)
+                .ok_or_else(|| SessionError::NotFound(format!("workspace {id}")))?;
+            ws.root.clone()
+        };
+        if self.workspace_base.is_some() {
+            // Identity-only rewrite: agent definitions live on disk, not
+            // in the in-memory Workspace, and must survive a rename.
+            crate::workspace_store::write_identity(Path::new(&root), id, &name)
+                .map_err(|e| SessionError::Spawn(format!("save workspace: {e:#}")))?;
+        }
         {
             let mut s = self.state.lock().unwrap();
+            // Re-validate: the workspace can close while the file is written.
             let ws = s
                 .workspaces
                 .iter_mut()
                 .find(|w| w.id == id)
                 .ok_or_else(|| SessionError::NotFound(format!("workspace {id}")))?;
             ws.name = name;
-            if self.workspace_base.is_some() {
-                // Identity-only rewrite: agent definitions live on disk, not
-                // in the in-memory Workspace, and must survive a rename.
-                crate::workspace_store::write_identity(Path::new(&ws.root), &ws.id, &ws.name)
-                    .map_err(|e| SessionError::Spawn(format!("save workspace: {e:#}")))?;
-            }
         }
         self.emit_state_changed("workspace_renamed");
         Ok(())
@@ -1734,6 +1762,45 @@ mod tests {
         assert_eq!(workspace.id, id);
         assert_eq!(workspace.name, "Remembered");
         assert!(Path::new(&workspace.root).join("workspace.wcl").is_file());
+    }
+
+    /// The rename is persisted before it is believed. `write_identity`
+    /// re-reads and rewrites the whole `workspace.wcl`, so it can fail — and
+    /// when it does the caller is told, which makes an in-memory name that
+    /// already changed a lie no later read can correct (the snapshot is the
+    /// only copy the UI ever sees).
+    #[test]
+    fn a_failed_persist_leaves_the_workspace_name_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("workspaces");
+        let sessions = Sessions::new_with_workspace_base(
+            "/bin/sh".into(),
+            4096,
+            temp.path().to_path_buf(),
+            temp.path().to_path_buf(),
+            INERT_RUN_BIN.into(),
+            INERT_SUBMAN_BIN.into(),
+            temp.path().join("gitcred"),
+            EventBus::new(),
+            base.clone(),
+            false,
+        )
+        .0;
+        sessions.bootstrap_persistent();
+        let workspace = sessions.snapshot().workspaces[0].clone();
+        let before = workspace.name.clone();
+
+        // The root is gone, so the identity rewrite cannot land.
+        std::fs::remove_dir_all(&workspace.root).unwrap();
+
+        assert!(sessions
+            .rename_workspace(&workspace.id, "Renamed".into())
+            .is_err());
+        assert_eq!(
+            sessions.snapshot().workspaces[0].name,
+            before,
+            "a refused rename must not survive in memory"
+        );
     }
 
     #[test]
