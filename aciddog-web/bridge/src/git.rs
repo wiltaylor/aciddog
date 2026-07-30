@@ -11,6 +11,9 @@
 //! whether a child really ran without `GIT_ASKPASS` was to read four
 //! functions and believe them.
 //!
+//! All four have moved (#14 built this, #26/#27/#28 folded the rest in), so
+//! the four `Command`s are one and the drift they carried has nowhere to live.
+//!
 //! So the baseline lives here, is applied by [`build`] alone, and is asserted
 //! by this module's own tests against a *real* git child (`the_baseline_
 //! reaches_the_real_child`). Nothing above it can opt out, because nothing
@@ -147,6 +150,15 @@ pub enum Op<'a> {
     OriginHead,
     /// The branch this checkout has checked out. Local read.
     HeadBranch,
+    /// The commit `HEAD` names. `short` asks git for the abbreviated form,
+    /// which is what a UI shows; the full sha is what an audit record keeps,
+    /// and self-update writes both — the run record names the commit its
+    /// artefacts were built from, so it must not be ambiguous (#28).
+    HeadCommit { short: bool },
+    /// The subject line of the commit `HEAD` names. Deliberately not
+    /// [`Op::Log`] with a one-commit range: `--oneline` prefixes the sha, and
+    /// a caller that wants the subject alone would have to unprefix it.
+    HeadSubject,
     /// Does this ref resolve? (`refs/heads/x`, `refs/remotes/origin/x`, …)
     RefExists(&'a str),
     /// Does the current branch have an upstream configured?
@@ -278,6 +290,15 @@ impl Op<'_> {
                 s("refs/remotes/origin/HEAD"),
             ],
             Op::HeadBranch => vec![s("symbolic-ref"), s("--quiet"), s("--short"), s("HEAD")],
+            Op::HeadCommit { short } => {
+                let mut args = vec![s("rev-parse")];
+                if *short {
+                    args.push(s("--short"));
+                }
+                args.push(s("HEAD"));
+                args
+            }
+            Op::HeadSubject => vec![s("log"), s("-1"), s("--pretty=%s")],
             Op::RefExists(r) => vec![s("rev-parse"), s("--verify"), s("--quiet"), s(r)],
             Op::UpstreamRef => vec![s("rev-parse"), s("--abbrev-ref"), s("@{upstream}")],
             Op::CommonDir => vec![s("rev-parse"), s("--git-common-dir")],
@@ -388,7 +409,11 @@ impl Op<'_> {
             Op::Clone { .. } => "clone",
             Op::SetOriginHead => "remote set-head",
             Op::OriginHead | Op::HeadBranch => "symbolic-ref",
-            Op::RefExists(_) | Op::UpstreamRef | Op::CommonDir | Op::TopLevel => "rev-parse",
+            Op::RefExists(_)
+            | Op::UpstreamRef
+            | Op::CommonDir
+            | Op::TopLevel
+            | Op::HeadCommit { .. } => "rev-parse",
             Op::Status | Op::StatusWithUntracked => "status",
             Op::DiffNameStatus(_) | Op::DiffPath { .. } | Op::DiffUntracked(_) => "diff",
             Op::IsTracked(_) => "ls-files",
@@ -401,7 +426,7 @@ impl Op<'_> {
             Op::PruneWorktrees => "worktree prune",
             Op::DeleteBranch(_) => "branch -d",
             Op::IsAncestor { .. } | Op::MergeBase { .. } => "merge-base",
-            Op::Log(_) => "log",
+            Op::Log(_) | Op::HeadSubject => "log",
             Op::RemoteUrl => "remote get-url",
             Op::ResetHard(_) => "reset --hard",
             Op::CleanUntracked => "clean",
@@ -683,6 +708,9 @@ mod tests {
             Op::SetOriginHead,
             Op::OriginHead,
             Op::HeadBranch,
+            Op::HeadCommit { short: true },
+            Op::HeadCommit { short: false },
+            Op::HeadSubject,
             Op::RefExists("refs/heads/main"),
             Op::UpstreamRef,
             Op::CommonDir,
@@ -755,6 +783,8 @@ mod tests {
                 | Op::SetOriginHead
                 | Op::OriginHead
                 | Op::HeadBranch
+                | Op::HeadCommit { .. }
+                | Op::HeadSubject
                 | Op::RefExists(_)
                 | Op::UpstreamRef
                 | Op::CommonDir
@@ -1061,6 +1091,18 @@ mod tests {
         assert_eq!(git.run(Op::HeadBranch).await.unwrap().out, "main");
         // A clean tree is empty output, not an error.
         assert!(git.run(Op::Status).await.unwrap().out.is_empty());
+
+        // The self-update run record's two halves (#28): the abbreviation is
+        // a prefix of the full sha, and the subject is the message alone —
+        // no sha in front of it, which is what `Op::Log` would have given.
+        let full = git.run(Op::HeadCommit { short: false }).await.unwrap().out;
+        let short = git.run(Op::HeadCommit { short: true }).await.unwrap().out;
+        assert_eq!(full.len(), 40, "{full}");
+        assert!(
+            short.len() < full.len() && full.starts_with(&short),
+            "{short}"
+        );
+        assert_eq!(git.run(Op::HeadSubject).await.unwrap().out, "init");
 
         // And a dirty one keeps porcelain's **first column**, which is a
         // space when the change is unstaged. `Done::out` trims the end only

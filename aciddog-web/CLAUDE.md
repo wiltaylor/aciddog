@@ -593,13 +593,23 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `gitcred::guard_command_env` (`Command::get_envs` overlaid on
   `std::env::vars`).
   **And so does every place the bridge runs git itself**, which is the half
-  that inheritance hits hardest: `gitrepo::git_repo` (clone/fetch/pull/push/
-  status/worktree), `files::git` (the Files tab's status and branch diffs),
-  `pkgdraft::repo::draft_git`, `selfupdate::binaries`' checkout probe,
+  that inheritance hits hardest — and there are now **three** of them, not
+  six. `bridge/src/git.rs` is the runner every bridge-run git goes through:
+  callers name an `Op`, never an argv, and `git::build` applies the one
+  baseline (prompt-disable, askpass removal, null stdin, timeout,
+  `kill_on_drop`) and guards last. The four hand-built `Command`s it replaced
+  — `gitrepo::git_repo` (clone/fetch/pull/push/status/worktree),
+  `files::git` (the Files tab's status and branch diffs),
+  `pkgdraft::repo::draft_git` and `selfupdate::binaries`' checkout probe —
+  are gone, each having been missing a *different* setting; #14 built the
+  module and #26/#27/#28 folded the rest in. Read git.rs's header before
+  adding a git call anywhere: there is deliberately no escape hatch, and a
+  new capability is a new `Op` plus its two lines in the exhaustive-match
+  tripwire test. The other two are not git and cannot move here:
   `selfupdate::shell` (every build/install step of an update run — `just
-  forge-sync` and `just forge-check` both fetch; it was the one site that
-  went unguarded, and being inheritance-only is exactly why nothing on a
-  clean machine ever showed it), and
+  forge-sync` and `just forge-check` both fetch, but it runs `just`; it was
+  the one site that went unguarded, and being inheritance-only is exactly why
+  nothing on a clean machine ever showed it) and
   `pkg::run_bin_env` (the choke point for every aciddog-pkg/aciddog-subman/
   playwright/npm child — those CLIs run git of their own; subman reached it
   by way of #18, which deleted the forked runner in subman.rs that had

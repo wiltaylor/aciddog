@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 
 use crate::config::UpdateConfig;
 use crate::error::ApiError;
+use crate::git::{self, Git, Op};
 use crate::routes::AppState;
 use crate::testrunner::{run_host_process, ExecEnd};
 
@@ -121,13 +122,19 @@ pub async fn source_status(cfg: &UpdateConfig) -> Value {
             ),
         });
     }
-    let head = git(dir, &["rev-parse", "--short", "HEAD"]).await;
-    let subject = git(dir, &["log", "-1", "--pretty=%s"]).await;
-    let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
-    let dirty = !git(dir, &["status", "--porcelain"])
+    let head = read(dir, Op::HeadCommit { short: true }).await;
+    let subject = read(dir, Op::HeadSubject).await;
+    // `symbolic-ref`, not the old `rev-parse --abbrev-ref HEAD`: a detached
+    // HEAD now reports `null` rather than the literal string "HEAD", which is
+    // the same claim the UI already renders for a checkout with no branch.
+    let branch = read(dir, Op::HeadBranch).await;
+    // A read that fails shows as clean *here* on purpose: this route is a
+    // preview, and previewing "dirty" for a checkout mid-rebase would refuse
+    // the button for the wrong reason. The gate is `require_clean`, which
+    // refuses rather than guesses (#28).
+    let dirty = read(dir, Op::Status)
         .await
-        .unwrap_or_default()
-        .is_empty();
+        .is_some_and(|out| !out.is_empty());
     json!({
         "path": dir.display().to_string(),
         "available": true,
@@ -139,28 +146,73 @@ pub async fn source_status(cfg: &UpdateConfig) -> Value {
     })
 }
 
-/// One `git` read, trimmed. `None` when the command fails — a status route
-/// must degrade rather than 500 because a checkout is mid-rebase.
-async fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    // Degrading is this function's contract, which is exactly why the guard
-    // belongs here: a malformed inherited set would make every read fail and
-    // the update page would report the source checkout as unavailable, with
-    // nothing anywhere saying why (t-51e53d5a3f64).
-    crate::gitcred::guard_command_env(
-        &mut cmd,
-        &format!("selfupdate git {}", args.first().copied().unwrap_or("")),
-        &[],
-    );
-    let output = cmd.output().await.ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+/// One advisory read of the source checkout. `None` when git refused or could
+/// not answer — the update page must degrade rather than 500 because a
+/// checkout is mid-rebase, and a run record would rather say "(unknown)" than
+/// abandon a build over a commit subject.
+///
+/// The runner is [`crate::git`]'s since #28. What this was is the last of the
+/// four hand-built `Command`s that module exists to replace, and it was the
+/// worst-equipped of them: no `kill_on_drop`, no askpass removal and — the
+/// reason it was a ticket — **no deadline at all**. The env guard the old body
+/// spelled out is now `git::build`'s, applied to every operation rather than
+/// to the ones someone remembered (t-51e53d5a3f64).
+async fn read(dir: &Path, op: Op<'_>) -> Option<String> {
+    Git::at(dir).run(op).await.ok().map(|done| done.out)
+}
+
+/// The checkout probe: the first thing a build does, and the one read it is
+/// not allowed to shrug off.
+///
+/// A dirty tree is refused deliberately — building one produces binaries
+/// nobody can reproduce and an audit entry that names a commit the artefacts
+/// are not. Since #28 a git that *could not answer* is refused in the same
+/// breath and the same words: it used to arrive as "could not read git status
+/// in <dir>", which reads as an infrastructure fault rather than as the update
+/// declining to build, and with no deadline on the probe it could equally
+/// never arrive at all.
+///
+/// The deadline is a parameter rather than [`git::FAST_TIMEOUT`] taken
+/// internally, so the suite can wedge a real git and watch the refusal land
+/// without sitting out fifteen seconds for it.
+async fn require_clean(source: &Path, timeout: Duration) -> Result<(), String> {
+    let status = Git::at(source)
+        .timeout(timeout)
+        .run(Op::Status)
+        .await
+        .map_err(|e| refusal(source, e))?;
+    if !status.out.is_empty() {
+        return Err(format!(
+            "{} has uncommitted changes — self-update builds only from a clean \
+             checkout:\n{}",
+            source.display(),
+            status.out
+        ));
+    }
+    Ok(())
+}
+
+/// A git that could not report on the checkout, in this module's vocabulary.
+///
+/// `gitrepo`, `files` and `pkgdraft::repo` each own a `From<git::Failure>` for
+/// their own error type; a self-update run's failure is a line of text, so
+/// this is that impl's shape without the type. Every classification lands in
+/// the message — git's `Access` hint included — because there is no status
+/// code here to carry it, and the framing is fixed: the update is **refused**,
+/// exactly as it is for a dirty tree. Ambiguity is the thing being removed;
+/// an operator reading this has to know the build did not start.
+fn refusal(source: &Path, e: git::Failure) -> String {
+    let detail = match e {
+        git::Failure::Access(m)
+        | git::Failure::Refused(m)
+        | git::Failure::Timeout(m)
+        | git::Failure::Spawn(m) => m,
+    };
+    format!(
+        "refusing to build from {}: git could not report on the checkout, so it \
+         cannot be shown to be clean — {detail}",
+        source.display()
+    )
 }
 
 /// The sibling forge checkout, resolved exactly as `scripts/forge-rev.sh`
@@ -265,20 +317,13 @@ async fn build_and_install(state: &AppState, run_id: &str) -> Result<(), String>
 
     runs.set_phase(run_id, "build");
 
-    // Refuse a dirty tree outright. Building one produces binaries nobody can
-    // reproduce and an audit entry that names a commit the artefacts are not.
-    let dirty = git(&source, &["status", "--porcelain"])
-        .await
-        .ok_or_else(|| format!("could not read git status in {}", source.display()))?;
-    if !dirty.is_empty() {
-        return Err(format!(
-            "{} has uncommitted changes — self-update builds only from a clean \
-             checkout:\n{dirty}",
-            source.display()
-        ));
-    }
-    let commit = git(&source, &["rev-parse", "HEAD"]).await;
-    let subject = git(&source, &["log", "-1", "--pretty=%s"]).await;
+    // The first step of the run, and a gate rather than a reading: a dirty
+    // tree — or a git that cannot say whether the tree is dirty — stops here.
+    require_clean(&source, git::FAST_TIMEOUT).await?;
+    // Advisory by comparison: these two name the build in the run record and
+    // in the audit mail, and neither is worth abandoning a build over.
+    let commit = read(&source, Op::HeadCommit { short: false }).await;
+    let subject = read(&source, Op::HeadSubject).await;
     runs.set_details(run_id, |run| {
         run.commit = commit.clone();
         run.commit_subject = subject.clone();
@@ -731,6 +776,104 @@ mod tests {
         assert!(made[0].is_dir());
         assert!(made[1].is_dir());
         assert!(made[5].is_dir(), "the newest set is always kept");
+    }
+
+    /* ----- the checkout probe (#28) ----- */
+
+    /// A real repo in a temp directory — the house fixture, shared with
+    /// `git`'s own suite and `files`'. No fake git: what is under test here is
+    /// how *git* answers, and a stand-in would only ever answer as written.
+    async fn checkout(dir: &Path) {
+        crate::git::fixture::repo(dir).await;
+    }
+
+    /// The gate itself: clean builds, dirty does not, and the refusal names
+    /// what is in the way.
+    #[tokio::test]
+    async fn a_dirty_checkout_is_refused_and_a_clean_one_is_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("src");
+        checkout(&source).await;
+        require_clean(&source, git::FAST_TIMEOUT).await.unwrap();
+
+        std::fs::write(source.join("readme.md"), "changed\n").unwrap();
+        let refused = require_clean(&source, git::FAST_TIMEOUT).await.unwrap_err();
+        assert!(refused.contains("uncommitted changes"), "{refused}");
+        // Porcelain's own lines ride along: an operator has to see what to
+        // commit or clean without opening a shell.
+        assert!(refused.contains("readme.md"), "{refused}");
+    }
+
+    /// A directory that is not a checkout at all. git exits 128 with nothing
+    /// on stdout, which is byte-identical to a clean tree — so this must be a
+    /// refusal, never a pass.
+    #[tokio::test]
+    async fn a_directory_that_is_not_a_checkout_is_refused_not_read_as_clean() {
+        let temp = tempfile::tempdir().unwrap();
+        let refused = require_clean(temp.path(), git::FAST_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(refused.contains("refusing to build"), "{refused}");
+        assert!(refused.contains("not a git repository"), "{refused}");
+    }
+
+    /// The half the old private runner had no answer for: a git that never
+    /// returns. Without a deadline this is an update run parked on its very
+    /// first step forever, and the operator's only signal is a phase that
+    /// never changes.
+    ///
+    /// `core.fsmonitor` names a hook git runs during `status` and reads to
+    /// EOF, so a sleeping script wedges a **purely local** git — no network,
+    /// no server, no fake git. A git that was somehow not wedged returns
+    /// `Ok`, and `unwrap_err` fails loudly rather than passing quietly.
+    #[tokio::test]
+    async fn a_wedged_probe_is_refused_on_a_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("src");
+        checkout(&source).await;
+        let wedge = temp.path().join("wedge.sh");
+        std::fs::write(&wedge, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&wedge, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::git::fixture::sh_git(
+            &source,
+            &["config", "core.fsmonitor", wedge.to_str().unwrap()],
+        )
+        .await;
+
+        let started = std::time::Instant::now();
+        let refused = require_clean(&source, Duration::from_millis(800))
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the probe had no deadline: {refused}"
+        );
+        // And it reads as the update declining, not as a mystery: refusal
+        // first, git's own reason second.
+        assert!(refused.contains("refusing to build"), "{refused}");
+        assert!(refused.contains("timed out"), "{refused}");
+    }
+
+    /// The status route over a real checkout — the shape the update page
+    /// renders, including the two reads that changed operation in #28.
+    #[tokio::test]
+    async fn source_status_reads_a_real_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = cfg_at(temp.path());
+        cfg.source_dir = temp.path().join("src");
+        checkout(&cfg.source_dir).await;
+
+        let status = source_status(&cfg).await;
+        assert_eq!(status["available"], true);
+        assert_eq!(status["branch"], "main");
+        assert_eq!(status["commit_subject"], "init");
+        assert_eq!(status["dirty"], false);
+        // Abbreviated, because this one is for a human to read.
+        let commit = status["commit"].as_str().unwrap();
+        assert!((7..40).contains(&commit.len()), "{commit}");
+
+        std::fs::write(cfg.source_dir.join("readme.md"), "changed\n").unwrap();
+        assert_eq!(source_status(&cfg).await["dirty"], true);
     }
 
     #[tokio::test]
