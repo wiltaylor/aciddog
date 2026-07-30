@@ -65,10 +65,9 @@ const agent = (over: Partial<OverviewAgent> = {}): OverviewAgent => ({
   ...over,
 });
 
-// `load()` is async, so every assertion waits a microtask turn for the
-// accounts fetch the panel fires in onMount.
-async function mount(accounts: SubmanAccount[], agents: OverviewAgent[] = []) {
-  api.submanAccounts.mockResolvedValue(accounts);
+// Mount without waiting, so a test can observe the panel while the accounts
+// fetch is still in flight — `mount()` below is the settled-state version.
+function renderPanel(agents: OverviewAgent[] = []) {
   Object.assign(state, { agents });
   const host = document.createElement('div');
   document.body.append(host);
@@ -78,9 +77,17 @@ async function mount(accounts: SubmanAccount[], agents: OverviewAgent[] = []) {
     () => <SubscriptionsPanel session={session} notify={notify} onClose={vi.fn()} />,
     host,
   );
-  await Promise.resolve();
-  await Promise.resolve();
   return { host, notify };
+}
+
+// `load()` is async, so every assertion waits a microtask turn for the
+// accounts fetch the panel fires in onMount.
+async function mount(accounts: SubmanAccount[], agents: OverviewAgent[] = []) {
+  api.submanAccounts.mockResolvedValue(accounts);
+  const mounted = renderPanel(agents);
+  await Promise.resolve();
+  await Promise.resolve();
+  return mounted;
 }
 
 // The account rows carry no ids, so find them by the name in the Account cell.
@@ -96,6 +103,11 @@ const buttonOf = (host: HTMLElement, name: string, label: string) =>
   [...rowFor(host, name).querySelectorAll<HTMLButtonElement>('button')].find((b) =>
     b.textContent?.includes(label),
   )!;
+
+const unattributableLine = (host: HTMLElement) =>
+  [...host.querySelectorAll('p.sub')]
+    .map((p) => p.textContent ?? '')
+    .find((text) => text.includes('unidentified account'));
 
 afterEach(() => {
   dispose?.();
@@ -176,10 +188,36 @@ describe('SubscriptionsPanel agent counts', () => {
       // pi with no ref has three candidate providers — genuinely unknown.
       [agent({ pid: 1, harness: 'pi' }), agent({ pid: 2, harness: 'omp' })],
     );
-    const lines = [...host.querySelectorAll('p.sub')].map((p) => p.textContent ?? '');
-    expect(lines.some((l) => l.includes('2 running sessions on an unidentified account'))).toBe(
-      true,
-    );
+    expect(unattributableLine(host)).toContain('2 running sessions on an unidentified account');
     expect(badgeOf(host, 'alt')).toBeNull();
+  });
+
+  // overview.ts is a module singleton whose agents survive the Dashboard's
+  // stop(), so on the first open of Settings → Subscriptions the panel has live
+  // sessions but no accounts yet — and with `accounts()` still empty every one
+  // of them fails both attribution paths. Claiming they are unidentifiable is
+  // the one wrong statement this feature could make, so the line waits for the
+  // same load the rows do.
+  it('says nothing about unidentified sessions while the accounts are loading', async () => {
+    let land: (accounts: SubmanAccount[]) => void = () => {};
+    api.submanAccounts.mockReturnValue(
+      new Promise<SubmanAccount[]>((resolve) => {
+        land = resolve;
+      }),
+    );
+    const { host } = renderPanel([
+      agent({ pid: 1, subscription: 'claude/alt' }),
+      agent({ pid: 2 }),
+    ]);
+    await Promise.resolve();
+    expect(host.textContent).toContain('Loading accounts…');
+    expect(unattributableLine(host)).toBeUndefined();
+
+    land([account({ name: 'alt', active: true })]);
+    await Promise.resolve();
+    await Promise.resolve();
+    // Both were attributable all along — one explicitly, one on the active login.
+    expect(unattributableLine(host)).toBeUndefined();
+    expect(badgeOf(host, 'alt')?.textContent).toBe('2 agents');
   });
 });

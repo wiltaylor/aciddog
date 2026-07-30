@@ -161,8 +161,12 @@ export default function SubscriptionsPanel(props: {
       </p>
       {/* Sessions no card can honestly claim: pi/omp with no subscription (three
           candidate providers), or a ref naming an account that is no longer
-          stored. Stated rather than dropped, so silence never implies zero. */}
-      <Show when={agentCounts().unattributable > 0}>
+          stored. Stated rather than dropped, so silence never implies zero.
+          Gated on the same load as the rows: until the accounts fetch lands
+          `accounts()` is empty, so EVERY live session fails both attribution
+          paths and this line would name sessions unidentifiable that it is
+          about to attribute correctly a moment later. */}
+      <Show when={!loading() && agentCounts().unattributable > 0}>
         <p class="sub">
           {sessions(agentCounts().unattributable)} on an unidentified account — launched with no
           subscription on a multi-provider harness (pi/omp), or on an account that is no longer
