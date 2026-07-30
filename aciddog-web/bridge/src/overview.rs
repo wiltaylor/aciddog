@@ -295,6 +295,25 @@ pub async fn overview_handler(
             }
         })
         .collect();
+    // `statvfs` is the one read here that can block for a long time: it is a
+    // synchronous syscall against whatever server backs the mount, so a wedged
+    // NFS or fuse mount parks the thread rather than returning an error the
+    // per-metric degradation could catch. On a blocking pool that costs one
+    // pooled thread; on an async worker it would stall unrelated requests. The
+    // /proc reads are microseconds and would not need this on their own.
+    // A panicked join degrades to `Default` — every metric absent — which is
+    // the same contract as an unreadable file, not a failed route.
+    let tracker = state.cpu_sampler.clone();
+    let workspaces_dir = state.cfg.workspaces_dir.clone();
+    let resources = tokio::task::spawn_blocking(move || {
+        resources::collect(
+            &resources::ResourceRoots::default(),
+            &workspaces_dir,
+            &tracker,
+        )
+    })
+    .await
+    .unwrap_or_default();
     Ok(Json(Overview {
         workspaces: snapshot
             .workspaces
@@ -306,14 +325,10 @@ pub async fn overview_handler(
             .collect(),
         agents,
         tasks: task_overview(&state).await,
-        // Note the absence of a `?`: unlike `runner_sessions_all` above, no
+        // Note the absence of a `?` above: unlike `runner_sessions_all`, no
         // resource read may fail the route. Each one degrades to "unavailable"
         // on its own so an unreadable `/proc` cannot blank the cards next to it.
-        resources: resources::collect(
-            &resources::ResourceRoots::default(),
-            &state.cfg.workspaces_dir,
-            &state.cpu_sampler,
-        ),
+        resources,
     }))
 }
 
