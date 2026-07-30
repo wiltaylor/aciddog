@@ -61,7 +61,7 @@ pub async fn monitor(
     };
     // Publish it: the frontend reaches the session's chat log and input route
     // by pid, and for a spawned pane this is the first time anyone knows it.
-    sessions.set_agent_session_pid(&pane_id, session_pid);
+    sessions.pane(&pane_id).set_agent_session_pid(session_pid);
     let path = socket_path(session_pid);
     let mut budget = CONNECT_BUDGET;
     loop {
@@ -191,11 +191,11 @@ async fn follow(
                     continue;
                 };
                 match message_state(&msg) {
-                    Msg::State(state) => sessions.set_agent_state(pane_id, &state),
+                    Msg::State(state) => sessions.pane(pane_id).set_agent_state(&state),
                     Msg::Meta {
                         model,
                         subscription,
-                    } => sessions.set_agent_meta(pane_id, model, subscription),
+                    } => sessions.pane(pane_id).set_agent_meta(model, subscription),
                     Msg::Exited => return FollowEnd::SessionExited,
                     Msg::Other => {}
                 }
@@ -277,7 +277,7 @@ mod tests {
         sessions.create_workspace(None, None).unwrap();
         let snap = sessions.snapshot();
         let pane_id = snap.panes[0].id.clone();
-        sessions.mark_agent_for_test(&pane_id);
+        sessions.pane(&pane_id).mark_agent_for_test();
         (sessions, pane_id)
     }
 

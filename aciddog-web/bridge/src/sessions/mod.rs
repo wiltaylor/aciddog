@@ -5,6 +5,18 @@
 //! Locking: `state` and `ptys` are std mutexes held only for short sync
 //! sections, never across an await. PTY spawning happens between two lock
 //! sections with re-validation, so a slow spawn can't block other mutations.
+//!
+//! **The store has no `async fn`, and that is the guarantee** (#37): every
+//! caller of a mutation is an axum handler or a tokio task, so the only reason
+//! those std mutexes are provably never held across an await is that the code
+//! taking them cannot await at all. So a method here is not "a pass-through
+//! worth inlining into its handler" just because it has one caller — inlining
+//! it would move the `lock()` into `async fn` and delete the guarantee. #37
+//! therefore *grouped* the one-caller edits rather than deleting them: an
+//! operation addressed at an existing tab or pane hangs off [`TabRef`] /
+//! [`PaneRef`] instead of sitting loose on `Sessions`. Both are borrowed
+//! handles that hold **no** guard, only `&Sessions` and an id, so keeping one
+//! across an await is as harmless as keeping the `Arc`.
 
 #[cfg(test)]
 pub mod fakepty;
@@ -414,7 +426,9 @@ impl Sessions {
     }
 
     /// The fresh-boot state: one workspace with one tab and one shell.
-    pub fn bootstrap_default(&self) {
+    /// Private since #37 — every caller is inside this file (the persistent
+    /// bootstrap's empty case, and closing the last workspace).
+    fn bootstrap_default(&self) {
         if let Err(e) = self.create_workspace(Some("main".into()), None) {
             tracing::error!("bootstrap default workspace: {e}");
         }
@@ -673,8 +687,10 @@ impl Sessions {
     }
 
     /// Fallback target for agent commands that arrive without a workspace id
-    /// (e.g. `webui open` from a shell that isn't a pane).
-    pub fn first_workspace_id(&self) -> Option<String> {
+    /// (e.g. `webui open` from a shell that isn't a pane). Private since #37:
+    /// its one caller now asks for [`Self::reveal_web`], which owns the
+    /// fallback.
+    fn first_workspace_id(&self) -> Option<String> {
         let s = self.state.lock().unwrap();
         s.workspaces.first().map(|w| w.id.clone())
     }
@@ -908,7 +924,9 @@ impl Sessions {
             .cloned()
     }
 
-    pub fn workspace_for_number(&self, n: u32) -> Option<String> {
+    /// Which workspace owns X display `:n`. Private since #37: the desktop
+    /// watcher's only use of it is the first step of [`Self::reveal_desktop`].
+    fn workspace_for_number(&self, n: u32) -> Option<String> {
         let s = self.state.lock().unwrap();
         s.workspaces
             .iter()
@@ -917,6 +935,15 @@ impl Sessions {
     }
 
     /* ------------------------------- tabs -------------------------------- */
+
+    /// Operations addressed at a tab that already exists — see [`TabRef`].
+    /// Creation stays on `Sessions` because it has no id to address yet.
+    pub fn tab<'a>(&'a self, tab_id: &'a str) -> TabRef<'a> {
+        TabRef {
+            sessions: self,
+            id: tab_id,
+        }
+    }
 
     pub fn create_tab(
         &self,
@@ -947,55 +974,17 @@ impl Sessions {
         Ok(tab_id)
     }
 
-    pub fn close_tab(&self, tab_id: &str) -> Result<(), SessionError> {
-        let (doomed, ws_id, ws_now_empty) = {
-            let mut s = self.state.lock().unwrap();
-            let Some(tab) = s.tabs.iter().find(|t| t.id == tab_id) else {
-                return Err(SessionError::NotFound(format!("tab {tab_id}")));
-            };
-            let ws_id = tab.workspace_id.clone();
-            s.tabs.retain(|t| t.id != tab_id);
-            s.layouts.remove(tab_id);
-            let doomed: Vec<String> = s
-                .panes
-                .iter()
-                .filter(|p| p.tab_id == tab_id)
-                .map(|p| p.id.clone())
-                .collect();
-            s.panes.retain(|p| p.tab_id != tab_id);
-            let ws_now_empty = !s.tabs.iter().any(|t| t.workspace_id == ws_id);
-            (doomed, ws_id, ws_now_empty)
-        };
-        self.kill_panes(&doomed);
-        // Legacy transient mode: the last tab closes the workspace.
-        if ws_now_empty && self.workspace_base.is_none() {
-            let _ = self.close_workspace(&ws_id);
-            return Ok(());
-        }
-        // A persistent workspace is allowed to sit with no tabs at all; the UI
-        // offers to open one. Conjuring a replacement here used to spawn a tab
-        // and a PTY *inside* the close request, so its `state_changed` events
-        // raced the close's own refetch and the client could settle on the tab
-        // it had just closed — a blank canvas that no later refresh repaired.
-        self.emit_state_changed("tab_closed");
-        Ok(())
-    }
-
-    pub fn rename_tab(&self, tab_id: &str, name: String) -> Result<(), SessionError> {
-        {
-            let mut s = self.state.lock().unwrap();
-            let tab = s
-                .tabs
-                .iter_mut()
-                .find(|t| t.id == tab_id)
-                .ok_or_else(|| SessionError::NotFound(format!("tab {tab_id}")))?;
-            tab.name = name;
-        }
-        self.emit_state_changed("tab_renamed");
-        Ok(())
-    }
-
     /* ------------------------------- panes ------------------------------- */
+
+    /// Operations addressed at a pane that already exists — see [`PaneRef`].
+    /// Opening one stays on `Sessions`: it mints the id, and it is one of the
+    /// two methods here that hold real behaviour.
+    pub fn pane<'a>(&'a self, pane_id: &'a str) -> PaneRef<'a> {
+        PaneRef {
+            sessions: self,
+            id: pane_id,
+        }
+    }
 
     pub fn open_pane(&self, req: OpenPane) -> Result<Pane, SessionError> {
         let attached_agent = req.agent.as_deref().and_then(parse_attach_agent);
@@ -1262,148 +1251,6 @@ impl Sessions {
         Ok(pane)
     }
 
-    /// Record an agent pane's state and broadcast it as an `agent_state`
-    /// event. Idempotent and tolerant of a vanished pane (the monitor task
-    /// races pane close, like the exit reaper does).
-    pub fn set_agent_state(&self, pane_id: &str, state: &str) {
-        {
-            let mut s = self.state.lock().unwrap();
-            let Some(pane) = s.panes.iter_mut().find(|p| p.id == pane_id) else {
-                return;
-            };
-            if pane.agent.is_none() || pane.agent_state.as_deref() == Some(state) {
-                return;
-            }
-            pane.agent_state = Some(state.to_string());
-        }
-        // A dedicated event (not `state_changed`): badges want low latency
-        // without triggering the debounced full-snapshot refetch.
-        self.bus.publish(
-            "agent_state",
-            serde_json::json!({ "pane_id": pane_id, "state": state }),
-        );
-    }
-
-    /// Record the aciddog-run session a freshly spawned agent pane ended up
-    /// owning. `attach:` panes know theirs from the spec, but `aciddog-run
-    /// run` forks — the session host is the PTY child's child — so the
-    /// monitor resolves it and reports it back here. Clients need it to reach
-    /// the session's chat log and to send it messages.
-    pub fn set_agent_session_pid(&self, pane_id: &str, pid: u32) {
-        {
-            let mut s = self.state.lock().unwrap();
-            let Some(pane) = s.panes.iter_mut().find(|p| p.id == pane_id) else {
-                return;
-            };
-            if pane.agent.is_none() || pane.agent_session_pid == Some(pid) {
-                return;
-            }
-            pane.agent_session_pid = Some(pid);
-        }
-        self.emit_state_changed("agent_session_pid");
-    }
-
-    /// Record an agent pane's session metadata (model/subscription from the
-    /// monitor's session.info fetch — once per connection). Publishes
-    /// `state_changed` so clients refetch the snapshot the badges read from.
-    pub fn set_agent_meta(
-        &self,
-        pane_id: &str,
-        model: Option<String>,
-        subscription: Option<String>,
-    ) {
-        {
-            let mut s = self.state.lock().unwrap();
-            let Some(pane) = s.panes.iter_mut().find(|p| p.id == pane_id) else {
-                return;
-            };
-            if pane.agent.is_none()
-                || (pane.agent_model == model && pane.agent_subscription == subscription)
-            {
-                return;
-            }
-            pane.agent_model = model;
-            pane.agent_subscription = subscription;
-        }
-        self.emit_state_changed("agent_meta");
-    }
-
-    pub fn close_pane(&self, pane_id: &str) -> Result<(), SessionError> {
-        if !self.remove_pane_from_state(pane_id) {
-            return Err(SessionError::NotFound(format!("pane {pane_id}")));
-        }
-        self.kill_panes(std::slice::from_ref(&pane_id.to_string()));
-        self.emit_state_changed("pane_closed");
-        Ok(())
-    }
-
-    pub fn rename_pane(&self, pane_id: &str, title: String) -> Result<(), SessionError> {
-        {
-            let mut s = self.state.lock().unwrap();
-            let pane = s
-                .panes
-                .iter_mut()
-                .find(|p| p.id == pane_id)
-                .ok_or_else(|| SessionError::NotFound(format!("pane {pane_id}")))?;
-            pane.title = title;
-        }
-        self.emit_state_changed("pane_renamed");
-        Ok(())
-    }
-
-    pub fn focus_pane(&self, pane_id: &str) -> Result<(), SessionError> {
-        {
-            let mut s = self.state.lock().unwrap();
-            let tab_id = s
-                .panes
-                .iter()
-                .find(|p| p.id == pane_id)
-                .map(|p| p.tab_id.clone())
-                .ok_or_else(|| SessionError::NotFound(format!("pane {pane_id}")))?;
-            if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tab_id) {
-                tab.focused_pane_id = Some(pane_id.to_string());
-            }
-        }
-        self.emit_state_changed("pane_focused");
-        Ok(())
-    }
-
-    pub fn set_pane_url(&self, pane_id: &str, url: String) -> Result<(), SessionError> {
-        {
-            let mut s = self.state.lock().unwrap();
-            let pane = s
-                .panes
-                .iter_mut()
-                .find(|p| p.id == pane_id)
-                .ok_or_else(|| SessionError::NotFound(format!("pane {pane_id}")))?;
-            if pane.kind != PaneKind::Web {
-                return Err(SessionError::BadRequest(format!(
-                    "pane {pane_id} is not a web pane"
-                )));
-            }
-            pane.url = Some(url);
-        }
-        // URL changes are frequent (per navigation) and only matter to other
-        // browsers on reconnect/refresh; still broadcast so they converge.
-        self.emit_state_changed("pane_url");
-        Ok(())
-    }
-
-    pub fn set_ratio(&self, tab_id: &str, split_id: u64, ratio: f32) -> Result<(), SessionError> {
-        {
-            let mut s = self.state.lock().unwrap();
-            let layout = s
-                .layouts
-                .get_mut(tab_id)
-                .ok_or_else(|| SessionError::NotFound(format!("tab {tab_id}")))?;
-            if !layout.set_ratio(split_id, ratio) {
-                return Err(SessionError::NotFound(format!("split {split_id}")));
-            }
-        }
-        self.emit_state_changed("layout_ratio");
-        Ok(())
-    }
-
     /// Move a pane within its tab or to another tab in the same workspace
     /// (`to_tab: None` → a fresh tab). Returns the destination tab id. Only
     /// the layout trees and the pane's `tab_id` change — the PTY (keyed by
@@ -1566,9 +1413,58 @@ impl Sessions {
 
     /* ------------------------- agent-driven panes ------------------------ */
 
+    /// Show `url` in the workspace's web pane and tell the browsers to look at
+    /// it. `workspace_id` is the caller's `HERDR_WORKSPACE_ID`, which is empty
+    /// for a shell that is not a pane — hence the first-workspace fallback.
+    ///
+    /// One verb rather than the three calls `agent.rs` used to make (#37):
+    /// picking the workspace, opening-or-reusing the pane and publishing the
+    /// hint are one operation, and two of the three steps take the state lock,
+    /// so the sequence belongs on the synchronous side of the seam. Note the
+    /// hint is *not* optional decoration — the pane may have been created
+    /// here, and nothing else tells a client to select it.
+    pub fn reveal_web(&self, workspace_id: Option<&str>, url: &str) -> Result<(), SessionError> {
+        let ws = match workspace_id.filter(|w| !w.is_empty()) {
+            Some(w) => w.to_string(),
+            None => self.first_workspace_id().ok_or_else(|| {
+                SessionError::NotFound("no workspace to open a web pane in".into())
+            })?,
+        };
+        let (tab_id, pane_id) = self.open_or_focus_web(&ws, url)?;
+        self.emit_ui(serde_json::json!({
+            "type": "ui.open_url",
+            "url": url,
+            "workspace_id": ws,
+            "tab_id": tab_id,
+            "pane_id": pane_id,
+        }));
+        Ok(())
+    }
+
+    /// Show the desktop of the workspace on X display `:display` and tell the
+    /// browsers to look at it — the desktop counterpart of
+    /// [`Self::reveal_web`], driven by `desktop-watch` seeing a new window.
+    ///
+    /// `NotFound` means the workspace has closed while its X server kept
+    /// running, which is ordinary; the watcher treats it as such.
+    pub fn reveal_desktop(&self, display: u32) -> Result<(), SessionError> {
+        let ws = self
+            .workspace_for_number(display)
+            .ok_or_else(|| SessionError::NotFound(format!("workspace on display :{display}")))?;
+        let (tab_id, pane_id) = self.open_or_focus_desktop(&ws)?;
+        self.emit_ui(serde_json::json!({
+            "type": "ui.open_desktop",
+            "workspace_id": ws,
+            "tab_id": tab_id,
+            "pane_id": pane_id,
+            "number": display,
+        }));
+        Ok(())
+    }
+
     /// Reuse the workspace's web pane (updating its URL) or create a tab with
     /// one. Returns (tab_id, pane_id) for the focus hint.
-    pub fn open_or_focus_web(
+    fn open_or_focus_web(
         &self,
         workspace_id: &str,
         url: &str,
@@ -1602,10 +1498,7 @@ impl Sessions {
     }
 
     /// Reuse the workspace's desktop pane or create a tab with one.
-    pub fn open_or_focus_desktop(
-        &self,
-        workspace_id: &str,
-    ) -> Result<(String, String), SessionError> {
+    fn open_or_focus_desktop(&self, workspace_id: &str) -> Result<(String, String), SessionError> {
         if let Some((tab_id, pane_id)) = self.find_pane_of_kind(workspace_id, PaneKind::Desktop) {
             {
                 let mut s = self.state.lock().unwrap();
@@ -1677,20 +1570,15 @@ impl Sessions {
         }
     }
 
-    /// Test-only: flag a pane as an agent pane without spawning aciddog-run.
-    #[cfg(test)]
-    pub fn mark_agent_for_test(&self, pane_id: &str) {
-        let mut s = self.state.lock().unwrap();
-        if let Some(p) = s.panes.iter_mut().find(|p| p.id == pane_id) {
-            p.agent = Some("claude".into());
-            p.agent_state = Some("working".into());
-        }
-    }
-
-    /// Broadcast a `ui.*` focus hint (agent socket / desktop watcher) onto the
-    /// same bus the session events use. The event's `type` field is the topic
-    /// (e.g. `ui.open_url`), so `@forge/client`'s `events.on('ui.open_url', …)`
-    /// receives the whole payload.
+    /// Broadcast a `ui.*` focus hint onto the same bus the session events use.
+    /// The event's `type` field is the topic (e.g. `ui.open_url`), so
+    /// `@forge/client`'s `events.on('ui.open_url', …)` receives the whole
+    /// payload.
+    ///
+    /// The two hints that name a tab and a pane this store just created are
+    /// published by [`Self::reveal_web`] / [`Self::reveal_desktop`] (#37), so
+    /// the only caller left outside is `ui.open_external` — a url that gets no
+    /// pane at all and therefore has no session state to speak of.
     pub fn emit_ui(&self, event: serde_json::Value) {
         let topic = event
             .get("type")
@@ -1703,6 +1591,245 @@ impl Sessions {
     fn emit_state_changed(&self, reason: &str) {
         self.bus
             .publish("state_changed", serde_json::json!({ "reason": reason }));
+    }
+}
+
+/// A tab that already exists, addressed by id (#37).
+///
+/// Every method here was a loose `Sessions::*_tab(tab_id, …)` with exactly one
+/// caller — an axum handler that did nothing but forward the request fields.
+/// They were **not** inlined into those handlers: each takes the state lock,
+/// and a handler is `async`, so inlining would have put a std mutex inside a
+/// future. Grouping keeps the lock on the synchronous side and still takes the
+/// names off the store's own surface.
+///
+/// Holds no guard — only a borrow of the store and the id — so it is free to
+/// build and safe to hold anywhere.
+pub struct TabRef<'a> {
+    sessions: &'a Sessions,
+    id: &'a str,
+}
+
+impl TabRef<'_> {
+    pub fn close(&self) -> Result<(), SessionError> {
+        let tab_id = self.id;
+        let (doomed, ws_id, ws_now_empty) = {
+            let mut s = self.sessions.state.lock().unwrap();
+            let Some(tab) = s.tabs.iter().find(|t| t.id == tab_id) else {
+                return Err(SessionError::NotFound(format!("tab {tab_id}")));
+            };
+            let ws_id = tab.workspace_id.clone();
+            s.tabs.retain(|t| t.id != tab_id);
+            s.layouts.remove(tab_id);
+            let doomed: Vec<String> = s
+                .panes
+                .iter()
+                .filter(|p| p.tab_id == tab_id)
+                .map(|p| p.id.clone())
+                .collect();
+            s.panes.retain(|p| p.tab_id != tab_id);
+            let ws_now_empty = !s.tabs.iter().any(|t| t.workspace_id == ws_id);
+            (doomed, ws_id, ws_now_empty)
+        };
+        self.sessions.kill_panes(&doomed);
+        // Legacy transient mode: the last tab closes the workspace.
+        if ws_now_empty && self.sessions.workspace_base.is_none() {
+            let _ = self.sessions.close_workspace(&ws_id);
+            return Ok(());
+        }
+        // A persistent workspace is allowed to sit with no tabs at all; the UI
+        // offers to open one. Conjuring a replacement here used to spawn a tab
+        // and a PTY *inside* the close request, so its `state_changed` events
+        // raced the close's own refetch and the client could settle on the tab
+        // it had just closed — a blank canvas that no later refresh repaired.
+        self.sessions.emit_state_changed("tab_closed");
+        Ok(())
+    }
+
+    pub fn rename(&self, name: String) -> Result<(), SessionError> {
+        {
+            let mut s = self.sessions.state.lock().unwrap();
+            let tab = s
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == self.id)
+                .ok_or_else(|| SessionError::NotFound(format!("tab {}", self.id)))?;
+            tab.name = name;
+        }
+        self.sessions.emit_state_changed("tab_renamed");
+        Ok(())
+    }
+
+    /// Resize one split of this tab's layout tree. Tab-keyed rather than
+    /// pane-keyed because a split id is only unique within its own tree.
+    pub fn set_ratio(&self, split_id: u64, ratio: f32) -> Result<(), SessionError> {
+        {
+            let mut s = self.sessions.state.lock().unwrap();
+            let layout = s
+                .layouts
+                .get_mut(self.id)
+                .ok_or_else(|| SessionError::NotFound(format!("tab {}", self.id)))?;
+            if !layout.set_ratio(split_id, ratio) {
+                return Err(SessionError::NotFound(format!("split {split_id}")));
+            }
+        }
+        self.sessions.emit_state_changed("layout_ratio");
+        Ok(())
+    }
+}
+
+/// A pane that already exists, addressed by id (#37) — same bargain as
+/// [`TabRef`], and the same reason these are not inlined into their callers.
+///
+/// Two families live here: the edits a browser asks for through
+/// `routes/panes.rs`, and the three mirrors the agent monitor writes back.
+/// They share a shape — find the pane, mutate under the lock, publish, and
+/// tolerate the pane having vanished — because both race a pane close.
+///
+/// What is *not* here, and why: `open_pane` and `move_pane` mint or relocate
+/// rather than address (and are the two methods that hold real behaviour), and
+/// `pty`/`write_to_pane`/`handle_pane_exit` are pane-keyed but their callers
+/// (`term.rs`, `routes/misc.rs`, `main.rs`) were outside #37's blast radius.
+pub struct PaneRef<'a> {
+    sessions: &'a Sessions,
+    id: &'a str,
+}
+
+impl PaneRef<'_> {
+    pub fn close(&self) -> Result<(), SessionError> {
+        if !self.sessions.remove_pane_from_state(self.id) {
+            return Err(SessionError::NotFound(format!("pane {}", self.id)));
+        }
+        self.sessions
+            .kill_panes(std::slice::from_ref(&self.id.to_string()));
+        self.sessions.emit_state_changed("pane_closed");
+        Ok(())
+    }
+
+    pub fn rename(&self, title: String) -> Result<(), SessionError> {
+        {
+            let mut s = self.sessions.state.lock().unwrap();
+            let pane = s
+                .panes
+                .iter_mut()
+                .find(|p| p.id == self.id)
+                .ok_or_else(|| SessionError::NotFound(format!("pane {}", self.id)))?;
+            pane.title = title;
+        }
+        self.sessions.emit_state_changed("pane_renamed");
+        Ok(())
+    }
+
+    pub fn focus(&self) -> Result<(), SessionError> {
+        {
+            let mut s = self.sessions.state.lock().unwrap();
+            let tab_id = s
+                .panes
+                .iter()
+                .find(|p| p.id == self.id)
+                .map(|p| p.tab_id.clone())
+                .ok_or_else(|| SessionError::NotFound(format!("pane {}", self.id)))?;
+            if let Some(tab) = s.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.focused_pane_id = Some(self.id.to_string());
+            }
+        }
+        self.sessions.emit_state_changed("pane_focused");
+        Ok(())
+    }
+
+    pub fn set_url(&self, url: String) -> Result<(), SessionError> {
+        {
+            let mut s = self.sessions.state.lock().unwrap();
+            let pane = s
+                .panes
+                .iter_mut()
+                .find(|p| p.id == self.id)
+                .ok_or_else(|| SessionError::NotFound(format!("pane {}", self.id)))?;
+            if pane.kind != PaneKind::Web {
+                return Err(SessionError::BadRequest(format!(
+                    "pane {} is not a web pane",
+                    self.id
+                )));
+            }
+            pane.url = Some(url);
+        }
+        // URL changes are frequent (per navigation) and only matter to other
+        // browsers on reconnect/refresh; still broadcast so they converge.
+        self.sessions.emit_state_changed("pane_url");
+        Ok(())
+    }
+
+    /* ---------------------- what the agent monitor sees ------------------- */
+
+    /// Record an agent pane's state and broadcast it as an `agent_state`
+    /// event. Idempotent and tolerant of a vanished pane (the monitor task
+    /// races pane close, like the exit reaper does).
+    pub fn set_agent_state(&self, state: &str) {
+        {
+            let mut s = self.sessions.state.lock().unwrap();
+            let Some(pane) = s.panes.iter_mut().find(|p| p.id == self.id) else {
+                return;
+            };
+            if pane.agent.is_none() || pane.agent_state.as_deref() == Some(state) {
+                return;
+            }
+            pane.agent_state = Some(state.to_string());
+        }
+        // A dedicated event (not `state_changed`): badges want low latency
+        // without triggering the debounced full-snapshot refetch.
+        self.sessions.bus.publish(
+            "agent_state",
+            serde_json::json!({ "pane_id": self.id, "state": state }),
+        );
+    }
+
+    /// Record the aciddog-run session a freshly spawned agent pane ended up
+    /// owning. `attach:` panes know theirs from the spec, but `aciddog-run
+    /// run` forks — the session host is the PTY child's child — so the
+    /// monitor resolves it and reports it back here. Clients need it to reach
+    /// the session's chat log and to send it messages.
+    pub fn set_agent_session_pid(&self, pid: u32) {
+        {
+            let mut s = self.sessions.state.lock().unwrap();
+            let Some(pane) = s.panes.iter_mut().find(|p| p.id == self.id) else {
+                return;
+            };
+            if pane.agent.is_none() || pane.agent_session_pid == Some(pid) {
+                return;
+            }
+            pane.agent_session_pid = Some(pid);
+        }
+        self.sessions.emit_state_changed("agent_session_pid");
+    }
+
+    /// Record an agent pane's session metadata (model/subscription from the
+    /// monitor's session.info fetch — once per connection). Publishes
+    /// `state_changed` so clients refetch the snapshot the badges read from.
+    pub fn set_agent_meta(&self, model: Option<String>, subscription: Option<String>) {
+        {
+            let mut s = self.sessions.state.lock().unwrap();
+            let Some(pane) = s.panes.iter_mut().find(|p| p.id == self.id) else {
+                return;
+            };
+            if pane.agent.is_none()
+                || (pane.agent_model == model && pane.agent_subscription == subscription)
+            {
+                return;
+            }
+            pane.agent_model = model;
+            pane.agent_subscription = subscription;
+        }
+        self.sessions.emit_state_changed("agent_meta");
+    }
+
+    /// Test-only: flag a pane as an agent pane without spawning aciddog-run.
+    #[cfg(test)]
+    pub fn mark_agent_for_test(&self) {
+        let mut s = self.sessions.state.lock().unwrap();
+        if let Some(p) = s.panes.iter_mut().find(|p| p.id == self.id) {
+            p.agent = Some("claude".into());
+            p.agent_state = Some("working".into());
+        }
     }
 }
 
@@ -1928,7 +2055,7 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        s.close_tab(&tab).unwrap();
+        s.tab(&tab).close().unwrap();
         let snap = s.snapshot();
         assert!(!snap.workspaces.iter().any(|w| w.id == ws));
         assert_eq!(snap.workspaces.len(), 1);
@@ -1955,13 +2082,13 @@ mod tests {
         );
 
         // Closing the focused pane hands focus to its layout neighbor.
-        s.close_pane(&p2.id).unwrap();
+        s.pane(&p2.id).close().unwrap();
         let snap = s.snapshot();
         assert_eq!(snap.layouts[&tab].leaves(), vec![p1.as_str()]);
         assert_eq!(snap.tabs[0].focused_pane_id.as_deref(), Some(p1.as_str()));
 
         // Closing the last pane leaves an empty tab (add-pane prompt in UI).
-        s.close_pane(&p1).unwrap();
+        s.pane(&p1).close().unwrap();
         let snap = s.snapshot();
         assert!(!snap.layouts.contains_key(&tab));
         assert_eq!(snap.tabs.len(), 1);
@@ -2178,13 +2305,13 @@ mod tests {
         let LayoutNode::Split { id: split_id, .. } = snap2.layouts[&tab] else {
             panic!("root should be a split after the second pane");
         };
-        assert!(s.set_ratio(&tab, split_id, 0.3).is_ok());
-        assert!(s.set_ratio(&tab, 99, 0.3).is_err());
-        assert!(s.set_ratio("nope", 1, 0.3).is_err());
+        assert!(s.tab(&tab).set_ratio(split_id, 0.3).is_ok());
+        assert!(s.tab(&tab).set_ratio(99, 0.3).is_err());
+        assert!(s.tab("nope").set_ratio(1, 0.3).is_err());
 
-        assert!(s.set_pane_url(&p2.id, "http://x".into()).is_ok());
+        assert!(s.pane(&p2.id).set_url("http://x".into()).is_ok());
         let term = snap.panes[0].id.clone();
-        assert!(s.set_pane_url(&term, "http://x".into()).is_err());
+        assert!(s.pane(&term).set_url("http://x".into()).is_err());
     }
 
     #[test]
@@ -2540,11 +2667,11 @@ mod tests {
         let term = snap.panes[0].id.clone();
 
         // Non-agent pane: ignored.
-        s.set_agent_state(&term, "idle");
+        s.pane(&term).set_agent_state("idle");
         assert!(s.snapshot().panes[0].agent_state.is_none());
 
         // Vanished pane: no panic.
-        s.set_agent_state("p-gone", "idle");
+        s.pane("p-gone").set_agent_state("idle");
 
         // Agent pane: state recorded (fake the agent metadata directly since
         // spawning aciddog-run isn't possible in unit tests).
@@ -2554,11 +2681,11 @@ mod tests {
             pane.agent = Some("claude".into());
             pane.agent_state = Some("working".into());
         }
-        s.set_agent_state(&term, "blocked");
+        s.pane(&term).set_agent_state("blocked");
         let snap = s.snapshot();
         assert_eq!(snap.panes[0].agent_state.as_deref(), Some("blocked"));
         // Idempotent on repeat.
-        s.set_agent_state(&term, "blocked");
+        s.pane(&term).set_agent_state("blocked");
         assert_eq!(
             s.snapshot().panes[0].agent_state.as_deref(),
             Some("blocked")
@@ -2572,19 +2699,19 @@ mod tests {
         let term = s.snapshot().panes[0].id.clone();
 
         // Non-agent pane: ignored (nothing else may claim the field).
-        s.set_agent_session_pid(&term, 4242);
+        s.pane(&term).set_agent_session_pid(4242);
         assert!(s.snapshot().panes[0].agent_session_pid.is_none());
         // Vanished pane: no panic.
-        s.set_agent_session_pid("p-gone", 4242);
+        s.pane("p-gone").set_agent_session_pid(4242);
 
         {
             let mut st = s.state.lock().unwrap();
             st.panes.iter_mut().find(|p| p.id == term).unwrap().agent = Some("claude".into());
         }
         // The monitor reports the pid it resolved from the process tree.
-        s.set_agent_session_pid(&term, 4242);
+        s.pane(&term).set_agent_session_pid(4242);
         assert_eq!(s.snapshot().panes[0].agent_session_pid, Some(4242));
-        s.set_agent_session_pid(&term, 4242); // idempotent
+        s.pane(&term).set_agent_session_pid(4242); // idempotent
         assert_eq!(s.snapshot().panes[0].agent_session_pid, Some(4242));
     }
 

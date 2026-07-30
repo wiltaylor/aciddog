@@ -10,11 +10,10 @@ use std::collections::HashSet;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
 
-use crate::sessions::Sessions;
+use crate::sessions::{SessionError, Sessions};
 
 /// Tracks which display numbers are up, and which are mid-`desktop-up` (so two
 /// ensures for the same display don't race while others proceed in parallel).
@@ -103,21 +102,18 @@ async fn watch_display(sessions: Arc<Sessions>, n: u32) {
     let mut lines = BufReader::new(stdout).lines();
     loop {
         match lines.next_line().await {
-            Ok(Some(_)) => {
-                let Some(ws) = sessions.workspace_for_number(n) else {
-                    continue;
-                };
-                match sessions.open_or_focus_desktop(&ws) {
-                    Ok((tab_id, pane_id)) => sessions.emit_ui(json!({
-                        "type": "ui.open_desktop",
-                        "workspace_id": ws,
-                        "tab_id": tab_id,
-                        "pane_id": pane_id,
-                        "number": n,
-                    })),
-                    Err(e) => tracing::warn!("desktop-watch {n}: reveal failed: {e}"),
-                }
-            }
+            // Resolving the workspace, opening-or-reusing its desktop pane and
+            // publishing the hint were three store calls here until #37; two
+            // of them take the state lock, so the sequence belongs on the
+            // store's synchronous side and this loop just reports.
+            Ok(Some(_)) => match sessions.reveal_desktop(n) {
+                Ok(()) => {}
+                // The workspace can close while its X server keeps running, so
+                // a display with no workspace behind it is ordinary, not a
+                // fault — and warning per window would flood the log.
+                Err(SessionError::NotFound(_)) => {}
+                Err(e) => tracing::warn!("desktop-watch {n}: reveal failed: {e}"),
+            },
             Ok(None) => break,
             Err(e) => {
                 tracing::warn!("desktop-watch {n} read failed: {e}");

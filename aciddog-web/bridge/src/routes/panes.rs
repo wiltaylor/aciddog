@@ -42,7 +42,7 @@ pub(super) async fn tab_close(
     State(state): State<AppState>,
     Json(req): Json<TabIdReq>,
 ) -> Result<StatusCode, ApiError> {
-    state.sessions.close_tab(&req.tab_id)?;
+    state.sessions.tab(&req.tab_id).close()?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -54,7 +54,7 @@ pub(super) async fn tab_rename(
     let name = req
         .name
         .ok_or_else(|| ApiError::bad_request("missing 'name'"))?;
-    state.sessions.rename_tab(&req.tab_id, name)?;
+    state.sessions.tab(&req.tab_id).rename(name)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -126,7 +126,7 @@ pub(super) async fn pane_close(
     State(state): State<AppState>,
     Json(req): Json<PaneIdReq>,
 ) -> Result<StatusCode, ApiError> {
-    state.sessions.close_pane(&req.pane_id)?;
+    state.sessions.pane(&req.pane_id).close()?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -138,7 +138,7 @@ pub(super) async fn pane_rename(
     let title = req
         .title
         .ok_or_else(|| ApiError::bad_request("missing 'title'"))?;
-    state.sessions.rename_pane(&req.pane_id, title)?;
+    state.sessions.pane(&req.pane_id).rename(title)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -147,7 +147,7 @@ pub(super) async fn pane_focus(
     State(state): State<AppState>,
     Json(req): Json<PaneIdReq>,
 ) -> Result<StatusCode, ApiError> {
-    state.sessions.focus_pane(&req.pane_id)?;
+    state.sessions.pane(&req.pane_id).focus()?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -183,7 +183,7 @@ pub(super) async fn pane_set_url(
     let url = req
         .url
         .ok_or_else(|| ApiError::bad_request("missing 'url'"))?;
-    state.sessions.set_pane_url(&req.pane_id, url)?;
+    state.sessions.pane(&req.pane_id).set_url(url)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -201,7 +201,8 @@ pub(super) async fn layout_ratio(
 ) -> Result<StatusCode, ApiError> {
     state
         .sessions
-        .set_ratio(&req.tab_id, req.split_id, req.ratio)?;
+        .tab(&req.tab_id)
+        .set_ratio(req.split_id, req.ratio)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

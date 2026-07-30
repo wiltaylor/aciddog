@@ -90,23 +90,15 @@ async fn handle(stream: tokio::net::UnixStream, sessions: Arc<Sessions>, desktop
                     sessions.emit_ui(json!({ "type": "ui.open_external", "url": url }));
                     continue;
                 }
-                let ws = match cmd.get("workspace_id").and_then(Value::as_str) {
-                    Some(w) if !w.is_empty() => w.to_string(),
-                    _ => match sessions.first_workspace_id() {
-                        Some(w) => w,
-                        None => continue,
-                    },
-                };
-                let ws = ws.as_str();
-                match sessions.open_or_focus_web(ws, url) {
-                    Ok((tab_id, pane_id)) => sessions.emit_ui(json!({
-                        "type": "ui.open_url",
-                        "url": url,
-                        "workspace_id": ws,
-                        "tab_id": tab_id,
-                        "pane_id": pane_id,
-                    })),
-                    Err(e) => tracing::warn!("open_url for {ws}: {e}"),
+                // Choosing the workspace (this socket's caller may be a shell
+                // with no pane, hence the empty id), opening-or-reusing the
+                // pane and publishing the focus hint were three store calls
+                // here until #37 — one operation, two of whose steps take the
+                // state lock, so the store owns the sequence and this loop
+                // only reports the outcome.
+                let ws = cmd.get("workspace_id").and_then(Value::as_str);
+                if let Err(e) = sessions.reveal_web(ws, url) {
+                    tracing::warn!("open_url {url}: {e}");
                 }
             }
             _ => {}
