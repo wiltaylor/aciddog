@@ -40,6 +40,9 @@ tokio-tungstenite.workspace = true
 portable-pty = "0.8"
 libc.workspace = true
 wcl_lang.workspace = true
+# The GIT_CONFIG_* guard every spawner applies, shared with aciddog-run: the
+# harness needs the same rule when the bridge is not its parent.
+aciddog-common = { path = "../../aciddog-common" }
 chrono.workspace = true
 sha2.workspace = true
 hex.workspace = true

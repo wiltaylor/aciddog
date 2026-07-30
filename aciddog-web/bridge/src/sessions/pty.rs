@@ -115,6 +115,14 @@ impl PtySession {
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
+        // The child reads (inherited ∪ applied), and a GIT_CONFIG_COUNT naming
+        // a pair that is not there costs it *every* git command — so the set is
+        // checked here, where it is finally known (t-51e53d5a3f64).
+        crate::gitcred::guard_pty_env(
+            &mut cmd,
+            &format!("pane {pane_id} (workspace {workspace_id})"),
+            extra_env,
+        );
         // Harness CLIs install into ~/.local/bin (the persistent volume), but
         // the bridge's own PATH under supervisord is the minimal system one.
         // Interactive shells fix PATH up in their profile; agent panes exec
@@ -259,6 +267,8 @@ impl PtySession {
 
 #[cfg(test)]
 mod tests {
+    use aciddog_common::gitconfig;
+
     use super::*;
 
     #[test]
@@ -326,6 +336,65 @@ mod tests {
         let (snap, _rx, _c) = session.attach();
         assert!(String::from_utf8_lossy(&snap).contains("aciddog_marker"));
         session.detach(client);
+    }
+
+    /// A pane whose effective env would carry a `GIT_CONFIG_COUNT` naming
+    /// pairs that are not there gets the repaired set instead — the reported
+    /// session could run no git command at all, not even `git status`
+    /// (t-51e53d5a3f64). The child writes what it actually got to disk, and the
+    /// assertion is the invariant rather than a number: the contiguous prefix
+    /// depends on the env this test itself runs under.
+    #[tokio::test]
+    async fn pty_repairs_a_truncated_git_config_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        let (exit_tx, mut exit_rx) = mpsc::unbounded_channel();
+        // Over-count with no pairs of its own: fatal to git as it stands.
+        let git_env = [("GIT_CONFIG_COUNT".to_string(), "20".to_string())];
+        let session = PtySession::spawn(
+            "p-git".into(),
+            "ws-git",
+            None,
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                format!(
+                    "cd '{root}'; env | grep '^GIT_CONFIG_' > env.txt; git init -q repo; git -C repo rev-parse --git-dir > git.txt 2>&1"
+                ),
+            ],
+            Path::new("/"),
+            None,
+            &git_env,
+            64 * 1024,
+            exit_tx,
+        )
+        .expect("spawn sh");
+
+        let exited = tokio::time::timeout(std::time::Duration::from_secs(20), exit_rx.recv())
+            .await
+            .expect("timed out waiting for exit");
+        assert_eq!(exited.as_deref(), Some("p-git"));
+        drop(session);
+
+        let dumped = std::fs::read_to_string(dir.path().join("env.txt")).unwrap_or_default();
+        let effective = gitconfig::protocol_vars(
+            dumped
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        assert_ne!(
+            effective.get(gitconfig::COUNT).map(String::as_str),
+            Some("20"),
+            "the declared count survived: {effective:?}"
+        );
+        assert_eq!(
+            gitconfig::inspect(&effective),
+            None,
+            "the pane's set still needs repairing: {effective:?}"
+        );
+        let out = std::fs::read_to_string(dir.path().join("git.txt")).unwrap_or_default();
+        assert!(out.contains(".git"), "git failed in the pane: {out}");
     }
 
     #[tokio::test]

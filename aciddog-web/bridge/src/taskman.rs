@@ -655,9 +655,17 @@ async fn run_script_on_task(state: &AppState, task_id: &str, script_name: &str, 
     // The workspace's repo credentials, so the script's own `git fetch/pull/
     // push` authenticate (the bridge's clone/fetch already do). Built from the
     // cached repo blocks; a repo with no credential contributes nothing.
-    for (k, v) in state.sessions.workspace_git_env(workspace) {
+    let git_env = state.sessions.workspace_git_env(workspace);
+    for (k, v) in &git_env {
         command.env(k, v);
     }
+    // Inherited fragments count too: a GIT_CONFIG_COUNT naming a pair that is
+    // not there makes git refuse every command in the script (t-51e53d5a3f64).
+    crate::gitcred::guard_command_env(
+        &mut command,
+        &format!("column script (task {task_id}, workspace {workspace})"),
+        &git_env,
+    );
 
     let (completion, output) = match command.spawn() {
         Ok(child) => match tokio::time::timeout(

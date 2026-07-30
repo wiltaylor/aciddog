@@ -7,3 +7,4 @@ description = "Directory-resolution and WCL value helpers shared by the aciddog 
 
 [dependencies]
 wcl_lang.workspace = true
+tracing.workspace = true

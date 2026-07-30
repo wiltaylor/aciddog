@@ -1058,12 +1058,21 @@ async fn run_script_mailbox(
         // from the cached repo blocks; a repo with no credential contributes
         // nothing. cwd is the workspace root, but the checkouts are below it
         // and env is inherited, so `cd <repo> && git push` is covered too.
-        for (k, v) in state.sessions.workspace_git_env(workspace_id) {
+        let git_env = state.sessions.workspace_git_env(workspace_id);
+        for (k, v) in &git_env {
             command.env(k, v);
         }
         if let Some(task) = message["task"].as_str() {
             command.env("ACIDDOG_MAIL_TASK", task);
         }
+        // Inherited fragments count too: a GIT_CONFIG_COUNT naming a pair that
+        // is not there makes git refuse every command the script runs
+        // (t-51e53d5a3f64).
+        crate::gitcred::guard_command_env(
+            &mut command,
+            &format!("mailbox script (workspace {workspace_id})"),
+            &git_env,
+        );
         let outcome = match command.spawn() {
             Ok(child) => {
                 match tokio::time::timeout(
@@ -1501,6 +1510,16 @@ fn spawn_command(plan: &SpawnPlan<'_>) -> tokio::process::Command {
         ]);
     }
     cmd.arg(&def.harness);
+    // Last, over the effective env: the harness inherits the bridge's own
+    // GIT_CONFIG_* variables as well as the pairs above, and a count that
+    // outruns its pairs costs the agent every git command it would run
+    // (t-51e53d5a3f64). aciddog-run guards its own harness spawn too — this one
+    // catches the malformed set one hop earlier, where the workspace is known.
+    crate::gitcred::guard_command_env(
+        &mut cmd,
+        &format!("agent '{}' (workspace {})", def.name, plan.workspace_id),
+        plan.git_env,
+    );
     cmd
 }
 
@@ -2019,6 +2038,8 @@ pub(super) async fn workspace_agent_attach(
 
 #[cfg(test)]
 mod tests {
+    use aciddog_common::gitconfig;
+
     use super::*;
     use crate::workspace_store::{AgentDef, ApiGrant, ApiScope, RemoteGrant, VaultGrant};
 
@@ -2448,6 +2469,48 @@ mod tests {
         let manual = manual.as_std();
         assert_eq!(manual.get_current_dir(), Some(root.as_path()));
         assert!(!manual.get_envs().any(|(k, _)| k == "ACIDDOG_TASK_TASK"));
+    }
+
+    /// The reported session could run no git command at all — not `status`,
+    /// not `diff`, not `commit` — because its `GIT_CONFIG_COUNT` named pairs
+    /// that were not there. A headless agent must spawn with a set git accepts
+    /// however broken the bridge's own inherited one is (t-51e53d5a3f64). The
+    /// assertion is the invariant rather than a number: what the contiguous
+    /// prefix comes to depends on the env this test itself runs under.
+    #[test]
+    fn agent_spawn_repairs_a_truncated_git_config_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _) = workspace(temp.path());
+        let def = agent_def("worker");
+        // Over-count with no pairs of its own: fatal to git as it stands.
+        let git_env = [("GIT_CONFIG_COUNT".to_string(), "20".to_string())];
+        let cmd = spawn_command(&SpawnPlan {
+            run_bin: "/nonexistent/aciddog-run",
+            def: &def,
+            cwd: &root,
+            workspace_id: "aciddog",
+            workspace_root: &root,
+            registration_name: &registration_name(&def.name, None, 0),
+            purpose: &AgentSpawnPurpose::Manual,
+            display: None,
+            memory: None,
+            remote: None,
+            api: None,
+            git_env: &git_env,
+            resume_session: None,
+            prompt: None,
+        });
+        let effective = crate::gitcred::effective_git_config(&cmd);
+        assert_ne!(
+            effective.get(gitconfig::COUNT).map(String::as_str),
+            Some("20"),
+            "the declared count survived: {effective:?}"
+        );
+        assert_eq!(
+            gitconfig::inspect(&effective),
+            None,
+            "the agent's set still needs repairing: {effective:?}"
+        );
     }
 
     /// A mail worker addresses its definition's mailbox record *by id*, and

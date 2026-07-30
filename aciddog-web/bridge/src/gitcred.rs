@@ -12,6 +12,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use aciddog_common::gitconfig;
 use axum::extract::State;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -438,6 +439,87 @@ pub fn git_config_env(
         env.push((format!("GIT_CONFIG_VALUE_{i}"), v));
     }
     env
+}
+
+/* --------------------------- injection guard ----------------------------- */
+
+/// Every `GIT_CONFIG_*` variable a child would actually read: the bridge's own
+/// environment (children inherit it) overlaid with what `cmd` sets or removes.
+///
+/// The overlay is the whole point. [`git_config_env`] is atomic and provably
+/// well-formed on its own, so validating the vector it returns proves nothing —
+/// the set git parses only exists as (inherited ∪ applied), and it was an
+/// inherited *fragment* that took git away from the session in t-51e53d5a3f64.
+pub fn effective_git_config(
+    cmd: &tokio::process::Command,
+) -> std::collections::BTreeMap<String, String> {
+    let mut effective = gitconfig::protocol_vars(std::env::vars());
+    for (key, value) in cmd.as_std().get_envs() {
+        let Some(key) = key.to_str() else { continue };
+        if !gitconfig::is_protocol_var(key) {
+            continue;
+        }
+        match value {
+            Some(value) => {
+                effective.insert(key.to_string(), value.to_string_lossy().into_owned());
+            }
+            None => {
+                effective.remove(key);
+            }
+        }
+    }
+    effective
+}
+
+/// Last hop before a script/agent child spawns: log what is being injected and
+/// repair the effective `GIT_CONFIG_*` set if it is one git would refuse. Call
+/// it *after* every `env` pair is on the command — including a definition's own
+/// `env`, which can set these variables too.
+///
+/// `child` names the target in the log line (`"cron job (workspace ws-1)"`).
+/// `applied` is the pair vector this site injected, for the debug line only.
+pub fn guard_command_env(
+    cmd: &mut tokio::process::Command,
+    child: &str,
+    applied: &[(String, String)],
+) {
+    gitconfig::log_injection(child, applied);
+    let Some(repair) = gitconfig::inspect(&effective_git_config(cmd)) else {
+        return;
+    };
+    repair.log(child);
+    for (k, v) in &repair.set {
+        cmd.env(k, v);
+    }
+    for k in &repair.remove {
+        cmd.env_remove(k);
+    }
+}
+
+/// [`guard_command_env`] for the PTY spawner. `CommandBuilder` seeds itself
+/// from `environ` and `as_command` clears and re-applies the lot, so
+/// `iter_full_env_as_str` *is* the effective child env — no overlay needed.
+///
+/// aciddog-run's harness spawner carries its own copy of these few lines: it is
+/// on a different `portable-pty` major, so the `CommandBuilder` is a different
+/// type. The rule they share lives in `aciddog_common::gitconfig`.
+pub fn guard_pty_env(
+    cmd: &mut portable_pty::CommandBuilder,
+    child: &str,
+    applied: &[(String, String)],
+) {
+    gitconfig::log_injection(child, applied);
+    let effective = gitconfig::protocol_vars(cmd.iter_full_env_as_str());
+    let Some(repair) = gitconfig::inspect(&effective) else {
+        return;
+    };
+    repair.log(child);
+    for (k, v) in &repair.set {
+        cmd.env(k, v);
+    }
+    for k in &repair.remove {
+        cmd.env_remove(k);
+    }
 }
 
 fn now_unix() -> u64 {
@@ -981,6 +1063,65 @@ mod tests {
 
     fn get_from(env: &[(String, String)], key: &str) -> Option<String> {
         env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    /// The builder and the guard are two statements of one invariant, written
+    /// in different places, so they can drift. Every shape this builder emits
+    /// must be a shape the guard passes through untouched — a builder change
+    /// that starts tripping the guard would silently cost sessions their
+    /// credentials instead of failing here (t-51e53d5a3f64).
+    #[test]
+    fn every_shape_the_builder_emits_satisfies_the_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("store");
+        save(&base, meta("gh", CredKind::GithubToken, None), "tok").unwrap();
+        save(&base, meta("up", CredKind::UserPass, Some("alice")), "pw").unwrap();
+        save(&base, meta("key", CredKind::SshKey, None), "PEMDATA").unwrap();
+        let rewrite = [(
+            "url.git@aciddog-ws1-a:o/c.git.insteadOf".to_string(),
+            "git@github.com:o/c.git".to_string(),
+        )];
+        let guard_passes = |what: &str, pairs: &[(String, String)], extra: &[(String, String)]| {
+            let env = git_config_env(&base, pairs, "ACIDDOG_TEST_GIT", extra);
+            let emitted = gitconfig::protocol_vars(env.iter().cloned());
+            assert_eq!(
+                gitconfig::inspect(&emitted),
+                None,
+                "the builder emitted a set the guard would repair ({what}): {emitted:?}"
+            );
+        };
+        let https = |url: &str, cred: &str| (url.to_string(), cred.to_string());
+
+        guard_passes("no repos", &[], &[]);
+        guard_passes(
+            "one https repo",
+            &[https("https://github.com/o/a", "gh")],
+            &[],
+        );
+        guard_passes(
+            "two https repos, two credentials",
+            &[
+                https("https://github.com/o/a", "gh"),
+                https("https://git.example.com/o/b", "up"),
+            ],
+            &[],
+        );
+        guard_passes(
+            "https plus an unusable, an ssh-kind and a non-https repo",
+            &[
+                https("https://github.com/o/a", "gh"),
+                https("https://ssh.example/x", "key"),
+                https("/local/path", "gh"),
+                https("https://gone.example", "nope"),
+            ],
+            &[],
+        );
+        guard_passes(
+            "https plus ssh rewrites",
+            &[https("https://github.com/o/a", "gh")],
+            &rewrite,
+        );
+        guard_passes("ssh rewrites only", &[], &rewrite);
     }
 
     #[test]

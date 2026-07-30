@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use aciddog_common::gitconfig;
 use axum::extract::{Query, State};
 use axum::Json;
 use serde::Deserialize;
@@ -208,14 +209,28 @@ impl CredEnv {
     /// itself (e.g. `aciddog-pkg promote`), where the argv-based
     /// `-c credential.helper=` isn't available: the helper-disable rides as
     /// GIT_CONFIG_* env instead (git ≥ 2.31).
+    ///
+    /// This is a *second*, independently-built `GIT_CONFIG_*` set, and
+    /// `GIT_CONFIG_COUNT` is one global slot per process: it does not merge
+    /// with an inherited set, it replaces index 0 and drops everything the
+    /// other set had beyond its own count. Nothing can enforce "the two never
+    /// meet in one child" — inheritance makes meeting the default — so the
+    /// meeting is *reported* instead: a silently ignored per-URL credential
+    /// looks exactly like one that was never assigned (t-51e53d5a3f64).
     pub fn as_env_pairs(&self) -> Vec<(String, String)> {
         let mut vars = self.vars.clone();
         if self.disable_helpers {
             vars.extend([
-                ("GIT_CONFIG_COUNT".into(), "1".into()),
-                ("GIT_CONFIG_KEY_0".into(), "credential.helper".into()),
-                ("GIT_CONFIG_VALUE_0".into(), String::new()),
+                (gitconfig::COUNT.into(), "1".into()),
+                (gitconfig::key_var(0), "credential.helper".into()),
+                (gitconfig::value_var(0), String::new()),
             ]);
+            if let Ok(inherited) = std::env::var(gitconfig::COUNT) {
+                tracing::warn!(
+                    inherited = %inherited,
+                    "the bridge's own GIT_CONFIG_* set is landing under a credential's helper-disable set; the inherited entries are replaced index-by-index and any beyond count 1 are silently ignored"
+                );
+            }
         }
         vars
     }

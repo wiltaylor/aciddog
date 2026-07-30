@@ -503,6 +503,14 @@ fn host_command(
             command.env(key, value);
         }
     }
+    // After the definition's own env, which can name GIT_CONFIG_* too: a count
+    // that outruns its pairs costs the suite every git command it runs
+    // (t-51e53d5a3f64).
+    crate::gitcred::guard_command_env(
+        &mut command,
+        &format!("test '{}' (workspace {workspace_id})", def.name),
+        git_env,
+    );
     command
 }
 
@@ -913,6 +921,8 @@ pub async fn def_delete_handler(
 
 #[cfg(test)]
 mod tests {
+    use aciddog_common::gitconfig;
+
     use super::*;
 
     #[test]
@@ -943,8 +953,15 @@ mod tests {
             timeout_secs: 60,
             env: vec!["ACIDDOG_WS_GIT_USER_0=from-def".into()],
         };
+        // A *well-formed* set, because the injection is now guarded: a count
+        // with no pairs behind it is exactly what the guard takes away.
         let git_env = [
-            ("GIT_CONFIG_COUNT".to_string(), "2".to_string()),
+            ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+            (
+                "GIT_CONFIG_KEY_0".to_string(),
+                "credential.https://h/r.git.helper".to_string(),
+            ),
+            ("GIT_CONFIG_VALUE_0".to_string(), String::new()),
             (
                 "ACIDDOG_WS_GIT_USER_0".to_string(),
                 "from-workspace".to_string(),
@@ -964,7 +981,7 @@ mod tests {
             .get_envs()
             .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
             .collect();
-        assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("2"));
+        assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("1"));
         assert_eq!(
             env.get("ACIDDOG_WS_GIT_USER_0").map(String::as_str),
             Some("from-def")
@@ -985,5 +1002,41 @@ mod tests {
             .as_std()
             .get_envs()
             .any(|(k, _)| k == "GIT_CONFIG_COUNT"));
+    }
+
+    /// A `GIT_CONFIG_COUNT` naming pairs that are not there makes git refuse
+    /// *every* command in the suite, so the run must never inherit or receive
+    /// one — from the workspace env or from the definition's own `env`, which
+    /// is applied after it (t-51e53d5a3f64).
+    #[test]
+    fn host_command_repairs_a_truncated_git_config_set() {
+        let def = TestDef {
+            name: "e2e".into(),
+            command: "just e2e".into(),
+            repo: None,
+            dir: None,
+            timeout_secs: 60,
+            env: vec!["GIT_CONFIG_COUNT=20".into()],
+        };
+        let command = host_command(
+            &def,
+            Path::new("/tmp"),
+            "ws-1",
+            "r-1",
+            "/usr/bin".to_string(),
+            None,
+            &[],
+        );
+        let effective = crate::gitcred::effective_git_config(&command);
+        assert_ne!(
+            effective.get(gitconfig::COUNT).map(String::as_str),
+            Some("20"),
+            "the declared count survived: {effective:?}"
+        );
+        assert_eq!(
+            gitconfig::inspect(&effective),
+            None,
+            "the run's set still needs repairing: {effective:?}"
+        );
     }
 }

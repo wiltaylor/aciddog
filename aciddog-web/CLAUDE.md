@@ -570,7 +570,35 @@ packages are built in a dedicated stage (forge's .dockerignore ships no dist).
   `gitcred::git_config_env`, also behind `pkgcred::git_env` — each caller
   passes its own var prefix, `ACIDDOG_WS_GIT_*` here, because
   `GIT_CONFIG_COUNT` is one global slot per process and two sets must never
-  meet in one child). ssh keys can't ride there (`GIT_SSH_COMMAND` is one
+  meet in one child).
+  **The count and its pairs are one atomic unit, and the guard that keeps them
+  so is `aciddog_common::gitconfig`** (shared with aciddog-run, which needs the
+  same rule when the bridge is not the harness's parent). git refuses *every*
+  invocation — `error: missing config key GIT_CONFIG_KEY_1`, before doing any
+  work — when `GIT_CONFIG_COUNT` names a pair that is not there, so a truncated
+  set is strictly worse than no set: with none the child falls back to ambient
+  auth and git still works. An **over**-count is fatal, an **under**-count is
+  harmless (measured, git 2.54.0 — the table is in the module header), so the
+  guard clamps `COUNT` down to the largest contiguous `KEY_n`+`VALUE_n` prefix,
+  and wipes the count/pair vars entirely when that prefix is empty. A
+  well-formed set — and a harmless tail past the count — is passed through
+  byte-for-byte.
+  It runs over the **effective** child env (inherited ∪ applied), never over
+  the vector the builder returned: that vector is provably atomic, and it was
+  an *inherited fragment* that cost one session every git command
+  (t-51e53d5a3f64). Every spawner therefore guards last, after the pairs are
+  on the command — `sessions::pty` and aciddog-run's `runner::pty` via
+  `gitcred::guard_pty_env` (`CommandBuilder::iter_full_env_as_str` **is** the
+  effective env), the four script paths and `spawn_agent_definition` via
+  `gitcred::guard_command_env` (`Command::get_envs` overlaid on
+  `std::env::vars`). A repair logs one `warn` with both counts and the config
+  **key names only** — a `GIT_CONFIG_VALUE_n` for a helper expands the secret
+  vars — and each injection logs one `debug` line, because a recurrence with no
+  log line is why that ticket had no root cause. `CredEnv::as_env_pairs` builds
+  a second, independent set and warns when it lands on an inherited one: the
+  smaller count wins, and a silently ignored per-URL credential looks exactly
+  like one that was never assigned.
+  ssh keys can't ride there (`GIT_SSH_COMMAND` is one
   process-global var with no per-URL scoping), so they get a **generated
   per-workspace ssh_config** instead — `gitcred::ensure_workspace_ssh_config`
   writes `<gitcred_dir>/ssh/<workspace id>.config` (0600, dir 0700, the same

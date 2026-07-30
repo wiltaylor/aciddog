@@ -521,6 +521,14 @@ fn script_command(
     for (k, v) in git_env {
         command.env(k, v);
     }
+    // Inheritance is also how a malformed GIT_CONFIG_* set reaches a child that
+    // never built one, and such a set costs it every git command
+    // (t-51e53d5a3f64). Guarded last, over the effective env.
+    crate::gitcred::guard_command_env(
+        &mut command,
+        &format!("cron job '{cron_name}' (workspace {workspace_id})"),
+        git_env,
+    );
     command
 }
 
@@ -711,6 +719,8 @@ pub async fn run_handler(
 
 #[cfg(test)]
 mod tests {
+    use aciddog_common::gitconfig;
+
     use super::*;
     use crate::workspace_store::{CronMail, CronTicket};
 
@@ -1066,8 +1076,16 @@ mod tests {
         workspace_store::upsert_script(&ws.root, script.clone(), None).unwrap();
         let sock = temp.path().join("taskd.sock");
         let path_env = std::env::var("PATH").unwrap_or_default();
+        // A *well-formed* set, because the injection is now guarded: a count
+        // with no pairs behind it is exactly what the guard takes away
+        // (t-51e53d5a3f64).
         let git_env = [
-            ("GIT_CONFIG_COUNT".to_string(), "2".to_string()),
+            ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+            (
+                "GIT_CONFIG_KEY_0".to_string(),
+                "credential.https://h/r.git.helper".to_string(),
+            ),
+            ("GIT_CONFIG_VALUE_0".to_string(), String::new()),
             ("ACIDDOG_WS_GIT_USER_0".to_string(), "x-token".to_string()),
         ];
 
@@ -1084,7 +1102,7 @@ mod tests {
         .await
         .unwrap();
         let marker = std::fs::read_to_string(ws.root.join("git-marker")).unwrap();
-        assert_eq!(marker.trim(), "2:x-token");
+        assert_eq!(marker.trim(), "1:x-token");
 
         let env = command_env(&script_command(
             &sock,
@@ -1098,7 +1116,7 @@ mod tests {
         ));
         assert_eq!(
             env.get("GIT_CONFIG_COUNT").and_then(Option::as_deref),
-            Some("2")
+            Some("1")
         );
         assert_eq!(
             env.get("ACIDDOG_WS_GIT_USER_0").and_then(Option::as_deref),
@@ -1124,6 +1142,62 @@ mod tests {
         ));
         assert!(!plain.contains_key("GIT_CONFIG_COUNT"));
         assert!(!plain.keys().any(|k| k.starts_with("ACIDDOG_WS_GIT")));
+    }
+
+    /// A count that outruns its pairs is fatal to *every* git command in the
+    /// child, so the script must never get one — whether it came from the
+    /// injected pairs or from the bridge's own inherited env. The assertion is
+    /// the invariant rather than a number, because what the contiguous prefix
+    /// comes to depends on the env this test itself runs under
+    /// (t-51e53d5a3f64).
+    #[tokio::test]
+    async fn script_action_repairs_a_truncated_git_config_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = workspace_store::create(temp.path(), "Crons").unwrap();
+        let script = workspace_store::ScriptDef {
+            name: "dump-git-env".into(),
+            command: "env | grep '^GIT_CONFIG_' > git-marker; git init -q repo && git -C repo rev-parse --git-dir > git-out 2>&1".into(),
+            timeout_secs: 20,
+            mailbox: false,
+        };
+        workspace_store::upsert_script(&ws.root, script.clone(), None).unwrap();
+        let sock = temp.path().join("taskd.sock");
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        // Over-count with no pairs of its own: fatal to git as it stands.
+        let git_env = [("GIT_CONFIG_COUNT".to_string(), "20".to_string())];
+
+        run_script(
+            &sock,
+            path_env,
+            None,
+            &git_env,
+            "demo",
+            &ws.root,
+            "job",
+            "dump-git-env",
+        )
+        .await
+        .expect("the script's own git must work");
+
+        let dumped = std::fs::read_to_string(ws.root.join("git-marker")).unwrap_or_default();
+        let effective = gitconfig::protocol_vars(
+            dumped
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        assert_ne!(
+            effective.get(gitconfig::COUNT).map(String::as_str),
+            Some("20"),
+            "the declared count survived: {effective:?}"
+        );
+        assert_eq!(
+            gitconfig::inspect(&effective),
+            None,
+            "the child's set still needs repairing: {effective:?}"
+        );
+        let out = std::fs::read_to_string(ws.root.join("git-out")).unwrap_or_default();
+        assert!(out.contains(".git"), "git failed in the child: {out}");
     }
 
     /// Every key the command touches explicitly — NOT the ambient environment

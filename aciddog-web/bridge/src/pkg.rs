@@ -389,6 +389,22 @@ pub(crate) async fn run_bin_env(
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
+    // Every pkg/pkgdraft/playwright child funnels through here, and the CLI
+    // runs git itself — so this is the one place that has to hold for all of
+    // them: a GIT_CONFIG_COUNT naming a pair that is not there (from an
+    // inherited set, or from a credential's own) makes git refuse every
+    // command the CLI would run (t-51e53d5a3f64).
+    crate::gitcred::guard_command_env(
+        &mut cmd,
+        &format!(
+            "{} {}",
+            bin.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            args.first().unwrap_or(&"")
+        ),
+        extra_env,
+    );
     let run = cmd.output();
     match tokio::time::timeout(timeout, run).await {
         Ok(out) => out.map_err(|e| PkgError::CliFailed {
@@ -1352,6 +1368,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::canonicalize(&root).unwrap()
+    }
+
+    /// Every pkg, pkgdraft and playwright child funnels through
+    /// `run_bin_env`, and the CLI runs git itself — a `GIT_CONFIG_COUNT`
+    /// naming pairs that are not there would cost it every one of those
+    /// commands (t-51e53d5a3f64). The assertion is the invariant rather than a
+    /// number: what the contiguous prefix comes to depends on the env this
+    /// test itself runs under.
+    #[tokio::test]
+    async fn run_bin_env_repairs_a_truncated_git_config_set() {
+        let root = test_root("gitconfig");
+        let script = format!(
+            "env | grep '^GIT_CONFIG_' > '{}/env.txt'; git init -q repo && git -C repo rev-parse --git-dir",
+            root.display()
+        );
+        // Over-count with no pairs of its own: fatal to git as it stands.
+        let out = run_bin_env(
+            Path::new("/bin/sh"),
+            &["-c", &script],
+            Some(&root),
+            Duration::from_secs(30),
+            &[("GIT_CONFIG_COUNT".to_string(), "20".to_string())],
+        )
+        .await
+        .expect("run sh");
+        assert!(
+            out.status.success(),
+            "git failed in the child: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let dumped = std::fs::read_to_string(root.join("env.txt")).unwrap_or_default();
+        let effective = aciddog_common::gitconfig::protocol_vars(
+            dumped
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        assert_ne!(
+            effective
+                .get(aciddog_common::gitconfig::COUNT)
+                .map(String::as_str),
+            Some("20"),
+            "the declared count survived: {effective:?}"
+        );
+        assert_eq!(
+            aciddog_common::gitconfig::inspect(&effective),
+            None,
+            "the child's set still needs repairing: {effective:?}"
+        );
     }
 
     #[test]
