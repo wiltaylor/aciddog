@@ -16,6 +16,7 @@ mod cron;
 mod desktop;
 mod error;
 mod files;
+mod git;
 mod gitcred;
 mod gitrepo;
 mod memory;

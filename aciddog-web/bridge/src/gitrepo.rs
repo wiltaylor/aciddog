@@ -4,6 +4,12 @@
 //! for the repo browser. Agent instances spawn with a worktree as cwd so
 //! several can share one repo without interfering.
 //!
+//! git itself is not run here: every invocation goes through [`crate::git`],
+//! which owns the hermetic baseline (prompt-disable, askpass removal, null
+//! stdin, timeout, `kill_on_drop`, the injection guard) and the reading of
+//! failure. This file names *operations* — clone, fetch, worktree add — and
+//! decides what each one means for a workspace.
+//!
 //! Auth: a repo may name a credential from the gitcred store. Secrets reach
 //! git only through child-process env (`GIT_SSH_COMMAND` pointing at the 0600
 //! key file, or `GIT_ASKPASS` + env for https) — never argv, URLs, or logs;
@@ -29,12 +35,12 @@ use serde_json::{json, Value};
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::files::{self, FsError};
+use crate::git::{Branch, Cred, Git, Op};
 use crate::gitcred::{self, CredKind, Credential, GitCredError};
-use crate::pkg::{sanitize_cli_output, validate_name};
+use crate::pkg::validate_name;
 use crate::routes::AppState;
 use crate::workspace_store::{self, RepoDef};
 
-const FAST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_URL_LEN: usize = 2048;
 
 /// Per-repo mutation locks, keyed by canonical repo dir, plus one global
@@ -67,6 +73,29 @@ pub enum GitError {
 impl From<FsError> for GitError {
     fn from(e: FsError) -> Self {
         GitError::Fs(e)
+    }
+}
+
+/// How a git failure reaches the API. The mapping is the whole reason
+/// [`crate::git`] classifies at all: an auth-shaped refusal is the user's
+/// configuration to fix and belongs on a 400 with the hint attached, while
+/// everything else reads as a server fault. Every caller in this file gets it
+/// by construction now — three of them used to build their own error from a
+/// raw `Output` and so could only ever produce the 5xx.
+///
+/// Handlers spell this hop (`.map_err(GitError::from)?`) because `?` chains
+/// exactly one `From` and the second one, `GitError` → `ApiError`, already
+/// exists. The alternative — a `From<git::Failure> for ApiError` — would put
+/// git's vocabulary in `error.rs`, which knows nothing about git and should
+/// not have to.
+impl From<crate::git::Failure> for GitError {
+    fn from(e: crate::git::Failure) -> Self {
+        match e {
+            crate::git::Failure::Access(m) => GitError::InvalidInput(m),
+            crate::git::Failure::Refused(m) => GitError::CliFailed(m),
+            crate::git::Failure::Timeout(m) => GitError::Timeout(m),
+            crate::git::Failure::Spawn(m) => GitError::Io(m),
+        }
     }
 }
 
@@ -498,102 +527,32 @@ fn sanitize_alias(name: &str) -> String {
         .collect()
 }
 
-/// Run `git -C <dir> …` with the credential env layered over a hermetic
-/// baseline. Returns the raw Output; callers decide what failure means.
-async fn git_repo(
-    dir: &Path,
-    args: &[&str],
-    cred: Option<&CredEnv>,
-    timeout: Duration,
-) -> Result<std::process::Output, GitError> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C").arg(dir);
-    if cred.is_some_and(|c| c.disable_helpers) {
-        cmd.args(["-c", "credential.helper="]);
-    }
-    cmd.args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env_remove("GIT_ASKPASS")
-        .env_remove("SSH_ASKPASS")
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null());
-    if let Some(cred) = cred {
-        for (k, v) in &cred.vars {
-            cmd.env(k, v);
+impl CredEnv {
+    /// This credential as [`crate::git`] sees it. The env pairs travel as
+    /// they are; `disable_helpers` — the one part that cannot ride in env,
+    /// because git only reads `-c` before the subcommand — becomes the
+    /// module's own [`Cred::without_helpers`], which is the single spelling
+    /// of it now rather than the two that used to disagree here and in
+    /// [`CredEnv::as_env_pairs`].
+    fn as_cred(&self) -> Cred<'_> {
+        let cred = Cred::env(&self.vars);
+        if self.disable_helpers {
+            cred.without_helpers()
+        } else {
+            cred
         }
     }
-    // This *is* git, so it is the one place a malformed inherited set costs
-    // the bridge its own clone/fetch/pull/push rather than an agent's. Nothing
-    // above clears the set — `cred.vars` carries no `GIT_CONFIG_*` at all
-    // (that is `CredEnv::as_env_pairs`, for children that run git themselves)
-    // — so whatever the bridge process inherited reaches git untouched
-    // (t-51e53d5a3f64).
-    crate::gitcred::guard_command_env(
-        &mut cmd,
-        &format!("bridge git {}", args.first().copied().unwrap_or("")),
-        &[],
-    );
-    match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(out) => out.map_err(|e| GitError::Io(format!("run git: {e}"))),
-        Err(_) => Err(GitError::Timeout(format!(
-            "git {} timed out",
-            args.first().copied().unwrap_or("")
-        ))),
-    }
 }
 
-/// Auth/access-shaped git failures are the user's configuration to fix
-/// (missing, wrong or under-scoped credential), not a server fault — surface
-/// them as InvalidInput with a hint instead of a 5xx that reads like an
-/// outage. Everything else stays CliFailed.
-fn classify_git_failure(command: &str, output: String) -> GitError {
-    const ACCESS_MARKS: &[&str] = &[
-        "could not read Username",
-        "could not read Password",
-        "Authentication failed",
-        "Permission denied",
-        "Repository not found",
-        "Host key verification failed",
-        "terminal prompts disabled",
-    ];
-    if ACCESS_MARKS.iter().any(|mark| output.contains(mark)) {
-        return GitError::InvalidInput(format!(
-            "git {command} was refused access: {output}\nPrivate repositories need a git \
-             credential that can read them — for GitHub tokens that means `repo` scope \
-             (classic) or Contents read access (fine-grained); a read:packages-only token \
-             cannot clone source."
-        ));
-    }
-    GitError::CliFailed(format!("git {command} failed: {output}"))
+/// The credential for a repo that may not have one. `None` means ambient
+/// auth — the machine's ssh-agent and configured helpers — which is what a
+/// public repo and a repo with no `credential` block both want.
+fn cred_of(cred: Option<&CredEnv>) -> Cred<'_> {
+    cred.map_or(Cred::AMBIENT, CredEnv::as_cred)
 }
 
-/// Success output as trimmed stdout; failure as a sanitized, classified error.
-async fn git_ok(
-    dir: &Path,
-    args: &[&str],
-    cred: Option<&CredEnv>,
-    timeout: Duration,
-) -> Result<String, GitError> {
-    let out = git_repo(dir, args, cred, timeout).await?;
-    if !out.status.success() {
-        let mut all = out.stderr;
-        all.extend_from_slice(&out.stdout);
-        return Err(classify_git_failure(
-            args.first().copied().unwrap_or(""),
-            sanitize_cli_output(&all),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// Quiet probe: success bool only.
-async fn git_check(dir: &Path, args: &[&str]) -> Result<bool, GitError> {
-    Ok(git_repo(dir, args, None, FAST_TIMEOUT)
-        .await?
-        .status
-        .success())
-}
-
+/// The leash for the operations that talk to a remote. Local ops keep
+/// [`crate::git::FAST_TIMEOUT`], which is the default on every handle.
 fn slow(cfg: &crate::config::Config) -> Duration {
     Duration::from_secs(cfg.pkg_timeout_secs.max(30))
 }
@@ -602,50 +561,35 @@ fn slow(cfg: &crate::config::Config) -> Duration {
 
 /// The repo's default branch (main/master/trunk), local information only.
 pub(crate) async fn default_branch(dir: &Path) -> Result<String, GitError> {
-    if let Ok(head) = git_ok(
-        dir,
-        &[
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ],
-        None,
-        FAST_TIMEOUT,
-    )
-    .await
-    {
-        if let Some(branch) = head.strip_prefix("origin/") {
+    let git = Git::at(dir);
+    if let Ok(head) = git.run(Op::OriginHead).await {
+        if let Some(branch) = head.out.strip_prefix("origin/") {
             return Ok(branch.to_string());
         }
     }
     for cand in ["main", "master", "trunk"] {
         let remote = format!("refs/remotes/origin/{cand}");
-        if git_check(dir, &["rev-parse", "--verify", "--quiet", &remote]).await? {
+        if git.probe(Op::RefExists(&remote)).await? {
             return Ok(cand.to_string());
         }
     }
     for cand in ["main", "master", "trunk"] {
         let local = format!("refs/heads/{cand}");
-        if git_check(dir, &["rev-parse", "--verify", "--quiet", &local]).await? {
+        if git.probe(Op::RefExists(&local)).await? {
             return Ok(cand.to_string());
         }
     }
     // Last resort: whatever the main checkout has checked out.
-    git_ok(
-        dir,
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-        None,
-        FAST_TIMEOUT,
-    )
-    .await
-    .map_err(|_| GitError::CliFailed("cannot determine the default branch".into()))
+    git.run(Op::HeadBranch)
+        .await
+        .map(|head| head.out)
+        .map_err(|_| GitError::CliFailed("cannot determine the default branch".into()))
 }
 
 /// Idempotently exclude `/.tree/` from git status via the common-dir's
 /// info/exclude (a worktree's `.git` is a file; the common dir is shared).
 async fn ensure_tree_excluded(dir: &Path) -> Result<(), GitError> {
-    let common = git_ok(dir, &["rev-parse", "--git-common-dir"], None, FAST_TIMEOUT).await?;
+    let common = Git::at(dir).run(Op::CommonDir).await?.out;
     let common = if Path::new(&common).is_absolute() {
         PathBuf::from(common)
     } else {
@@ -867,13 +811,16 @@ pub async fn add_handler(
     let dir = root.join(&name);
     let _repo = state.git_locks.repo(&dir);
     let _repo = _repo.lock().await;
-    let cloned = git_ok(
-        &root,
-        &["clone", "--", &url, &name],
-        cred.as_ref(),
-        slow(&state.cfg),
-    )
-    .await;
+    // The clone runs in the workspace root — the only operation whose handle
+    // names a directory that is not yet a repo.
+    let cloned = Git::at(&root)
+        .cred(cred_of(cred.as_ref()))
+        .timeout(slow(&state.cfg))
+        .run(Op::Clone {
+            url: &url,
+            into: &name,
+        })
+        .await;
     if let Err(e) = cloned {
         // Roll back: drop the wcl block and any partial checkout.
         let _ = std::fs::remove_dir_all(&dir);
@@ -882,17 +829,16 @@ pub async fn add_handler(
         let name = name.clone();
         let _ =
             tokio::task::spawn_blocking(move || workspace_store::delete_repo(&root, &name)).await;
-        return Err(e.into());
+        return Err(GitError::from(e).into());
     }
     // Best-effort: make origin/HEAD exist (default-branch detection) and hide
-    // .tree from status. Neither failing should fail the add.
-    let _ = git_repo(
-        &dir,
-        &["remote", "set-head", "origin", "-a"],
-        cred.as_ref(),
-        FAST_TIMEOUT,
-    )
-    .await;
+    // .tree from status. Neither failing should fail the add — hence `probe`,
+    // whose answer is a bool nobody reads, on the fast leash: the remote just
+    // served a clone, so it is reachable or the add already failed.
+    let _ = Git::at(&dir)
+        .cred(cred_of(cred.as_ref()))
+        .probe(Op::SetOriginHead)
+        .await;
     if let Err(e) = ensure_tree_excluded(&dir).await {
         tracing::warn!(repo = %name, "failed to write .tree exclude: {e:?}");
     }
@@ -992,13 +938,11 @@ pub async fn info_handler(
     let dir = repo_dir(&state, &root, &q.name)?;
     let default = default_branch(&dir).await?;
 
-    let listed = git_ok(
-        &dir,
-        &["worktree", "list", "--porcelain"],
-        None,
-        FAST_TIMEOUT,
-    )
-    .await?;
+    let listed = Git::at(&dir)
+        .run(Op::Worktrees)
+        .await
+        .map_err(GitError::from)?
+        .out;
     let tree_base = dir.join(".tree");
     let mut checkouts = Vec::new();
     for (i, entry) in parse_worktree_list(&listed).into_iter().enumerate() {
@@ -1025,33 +969,24 @@ async fn checkout_info(
     name: String,
     default: &str,
 ) -> Result<Value, GitError> {
-    let dir = &entry.path;
-    let dirty = !git_ok(dir, &["status", "--porcelain"], None, FAST_TIMEOUT)
-        .await?
-        .is_empty();
+    let git = Git::at(&entry.path);
+    let dirty = !git.run(Op::Status).await?.out.is_empty();
     // Ahead/behind vs upstream when set, else vs origin/<default>, else null.
     let (mut ahead, mut behind, mut base) = (None, None, "default");
-    let candidate = if git_check(dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]).await? {
+    let candidate = if git.probe(Op::UpstreamRef).await? {
         base = "upstream";
         Some("@{upstream}...HEAD".to_string())
     } else {
         let remote_default = format!("refs/remotes/origin/{default}");
-        if git_check(dir, &["rev-parse", "--verify", "--quiet", &remote_default]).await? {
+        if git.probe(Op::RefExists(&remote_default)).await? {
             Some(format!("origin/{default}...HEAD"))
         } else {
             None
         }
     };
     if let Some(range) = candidate {
-        if let Ok(counts) = git_ok(
-            dir,
-            &["rev-list", "--left-right", "--count", &range],
-            None,
-            FAST_TIMEOUT,
-        )
-        .await
-        {
-            let mut parts = counts.split_whitespace();
+        if let Ok(counts) = git.run(Op::CountAheadBehind(&range)).await {
+            let mut parts = counts.out.split_whitespace();
             behind = parts.next().and_then(|v| v.parse::<u64>().ok());
             ahead = parts.next().and_then(|v| v.parse::<u64>().ok());
         }
@@ -1080,21 +1015,18 @@ pub async fn fetch_handler(
     let cred = cred_env(&state.cfg, def.credential.as_deref())?;
     let _repo = state.git_locks.repo(&dir);
     let _repo = _repo.lock().await;
-    let out = git_repo(
-        &dir,
-        &["fetch", "--prune", "origin"],
-        cred.as_ref(),
-        slow(&state.cfg),
-    )
-    .await?;
-    if !out.status.success() {
-        return Err(GitError::CliFailed(format!(
-            "git fetch failed: {}",
-            sanitize_cli_output(&out.stderr)
-        ))
-        .into());
-    }
-    Ok(Json(json!({ "output": sanitize_cli_output(&out.stderr) })))
+    // git writes a fetch's "From <url> / * branch …" summary to stderr, so
+    // that stream is this handler's output rather than its error channel —
+    // which is why this used to read the raw `Output` and build its own
+    // `CliFailed`, and so was the one fetch in the bridge that could never
+    // report a refused credential as anything but a 500.
+    let done = Git::at(&dir)
+        .cred(cred_of(cred.as_ref()))
+        .timeout(slow(&state.cfg))
+        .run(Op::Fetch { prune: true })
+        .await
+        .map_err(GitError::from)?;
+    Ok(Json(json!({ "output": done.log })))
 }
 
 pub async fn pull_handler(
@@ -1108,16 +1040,26 @@ pub async fn pull_handler(
     let cred = cred_env(&state.cfg, def.credential.as_deref())?;
     let _repo = state.git_locks.repo(&dir);
     let _repo = _repo.lock().await;
-    git_ok(&dir, &["fetch", "origin"], cred.as_ref(), slow(&state.cfg)).await?;
+    Git::at(&dir)
+        .cred(cred_of(cred.as_ref()))
+        .timeout(slow(&state.cfg))
+        .run(Op::Fetch { prune: false })
+        .await
+        .map_err(GitError::from)?;
     // Fast-forward only — the main checkout is the agents' shared base and
-    // must never grow merge commits from the UI.
-    let target = if git_check(&dir, &["rev-parse", "--abbrev-ref", "@{upstream}"]).await? {
+    // must never grow merge commits from the UI. The merge itself is local,
+    // so it drops back to the fast leash and needs no credential.
+    let git = Git::at(&dir);
+    let target = if git.probe(Op::UpstreamRef).await.map_err(GitError::from)? {
         "@{upstream}".to_string()
     } else {
         format!("origin/{}", default_branch(&dir).await?)
     };
-    let merged = git_ok(&dir, &["merge", "--ff-only", &target], None, FAST_TIMEOUT).await?;
-    Ok(Json(json!({ "output": merged })))
+    let merged = git
+        .run(Op::FastForward(&target))
+        .await
+        .map_err(GitError::from)?;
+    Ok(Json(json!({ "output": merged.out })))
 }
 
 #[derive(Deserialize)]
@@ -1167,24 +1109,19 @@ pub(crate) async fn create_worktree(dir: &Path, name: &str) -> Result<PathBuf, G
     ensure_tree_excluded(dir).await?;
     let rel = format!(".tree/{name}");
     let branch_ref = format!("refs/heads/{name}");
-    if git_check(dir, &["rev-parse", "--verify", "--quiet", &branch_ref]).await? {
-        git_ok(
-            dir,
-            &["worktree", "add", "--", &rel, name],
-            None,
-            FAST_TIMEOUT,
-        )
-        .await?;
+    let git = Git::at(dir);
+    // The start point only exists in the create case, and it has to outlive
+    // the `Branch` that borrows it — hence the `Option` rather than an `if`.
+    let start = if git.probe(Op::RefExists(&branch_ref)).await? {
+        None
     } else {
-        let default = default_branch(dir).await?;
-        git_ok(
-            dir,
-            &["worktree", "add", "-b", name, "--", &rel, &default],
-            None,
-            FAST_TIMEOUT,
-        )
-        .await?;
-    }
+        Some(default_branch(dir).await?)
+    };
+    let branch = match &start {
+        Some(start) => Branch::New { name, start },
+        None => Branch::Existing(name),
+    };
+    git.run(Op::AddWorktree { rel: &rel, branch }).await?;
     Ok(target)
 }
 
@@ -1225,18 +1162,23 @@ pub async fn worktree_delete_handler(
     let _repo = state.git_locks.repo(&dir);
     let _repo = _repo.lock().await;
     let rel = format!(".tree/{}", req.name);
-    let mut args = vec!["worktree", "remove"];
-    if req.force {
-        args.push("--force");
-    }
-    args.extend(["--", rel.as_str()]);
-    git_ok(&dir, &args, None, FAST_TIMEOUT).await?;
-    // Merged-only branch cleanup; never -D. Report, don't fail.
+    let git = Git::at(&dir);
+    git.run(Op::RemoveWorktree {
+        rel: &rel,
+        force: req.force,
+    })
+    .await
+    .map_err(GitError::from)?;
+    // Merged-only branch cleanup (`DeleteBranch` is `-d`, never `-D`).
+    // Refusing is an answer, not a fault — git declines an unmerged branch and
+    // the caller is told, so this is a `probe` and its failure is reported
+    // rather than raised.
     let mut branch_deleted = false;
     if req.delete_branch {
-        branch_deleted = git_repo(&dir, &["branch", "-d", &req.name], None, FAST_TIMEOUT)
+        branch_deleted = git
+            .probe(Op::DeleteBranch(&req.name))
             .await
-            .is_ok_and(|o| o.status.success());
+            .unwrap_or(false);
     }
     Ok(Json(
         json!({ "removed": req.name, "branch_deleted": branch_deleted }),
@@ -1389,7 +1331,7 @@ async fn default_ref(dir: &Path, default: &str) -> Result<String, GitError> {
         format!("refs/heads/{default}"),
         format!("refs/remotes/origin/{default}"),
     ] {
-        if git_check(dir, &["rev-parse", "--verify", "--quiet", &candidate]).await? {
+        if Git::at(dir).probe(Op::RefExists(&candidate)).await? {
             return Ok(candidate);
         }
     }
@@ -1404,13 +1346,7 @@ async fn default_ref(dir: &Path, default: &str) -> Result<String, GitError> {
 /// status, which therefore cannot satisfy the merged/clean conditions and is
 /// reported rather than deleted.
 async fn sweep_candidates(dir: &Path) -> Result<(Vec<Candidate>, Vec<Skipped>), GitError> {
-    let listed = git_ok(
-        dir,
-        &["worktree", "list", "--porcelain"],
-        None,
-        FAST_TIMEOUT,
-    )
-    .await?;
+    let listed = Git::at(dir).run(Op::Worktrees).await?.out;
     let tree_base = std::fs::canonicalize(dir.join(".tree")).ok();
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut skipped: Vec<Skipped> = Vec::new();
@@ -1528,12 +1464,12 @@ pub(crate) async fn sweep_repo<B: SweepBoard>(
                 // is a refusal, not a pass, and it refuses this one candidate
                 // rather than aborting the sweep — a single corrupt checkout
                 // must not stop the others from being reconciled.
-                Some(branch) => match git_ok(&path, &["status", "--porcelain"], None, FAST_TIMEOUT).await {
+                Some(branch) => match Git::at(&path).run(Op::Status).await {
                     Err(e) => Some(format!("its working tree status could not be read ({e:?})")),
-                    Ok(status) if !status.is_empty() => {
+                    Ok(status) if !status.out.is_empty() => {
                         Some("uncommitted changes in the working tree".to_string())
                     }
-                    Ok(_) => match git_check(dir, &["merge-base", "--is-ancestor", branch, &default_ref]).await {
+                    Ok(_) => match Git::at(dir).probe(Op::IsAncestor { branch, onto: &default_ref }).await {
                         Err(e) => Some(format!("whether it is merged could not be established ({e:?})")),
                         Ok(false) => Some(format!("commits on '{branch}' that are not in '{default}'")),
                         Ok(true) => None,
@@ -1577,7 +1513,13 @@ pub(crate) async fn sweep_repo<B: SweepBoard>(
             continue;
         }
         let rel = format!(".tree/{name}");
-        if let Err(e) = git_ok(dir, &["worktree", "remove", "--", &rel], None, FAST_TIMEOUT).await {
+        if let Err(e) = Git::at(dir)
+            .run(Op::RemoveWorktree {
+                rel: &rel,
+                force: false,
+            })
+            .await
+        {
             // A concurrent create/delete, or the tree turning dirty between
             // the check and the removal. Never fatal for the whole sweep.
             tracing::warn!(repo, worktree = %name, "could not remove orphan worktree: {e:?}");
@@ -1590,9 +1532,10 @@ pub(crate) async fn sweep_repo<B: SweepBoard>(
         let branch_deleted = match &branch {
             // Merged-only; never -D. The ancestor check above is what makes
             // this succeed, so a failure here means the state moved.
-            Some(branch) => git_repo(dir, &["branch", "-d", branch], None, FAST_TIMEOUT)
+            Some(branch) => Git::at(dir)
+                .probe(Op::DeleteBranch(branch))
                 .await
-                .is_ok_and(|o| o.status.success()),
+                .unwrap_or(false),
             None => false,
         };
         reaped_any = true;
@@ -1612,7 +1555,7 @@ pub(crate) async fn sweep_repo<B: SweepBoard>(
         });
     }
     if reaped_any {
-        let _ = git_ok(dir, &["worktree", "prune"], None, FAST_TIMEOUT).await;
+        let _ = Git::at(dir).run(Op::PruneWorktrees).await;
     }
     Ok(report)
 }
@@ -1704,8 +1647,10 @@ async fn orphan_card_description(
         }
     };
     let status = or_empty(
-        git_ok(path, &["status", "--porcelain"], None, FAST_TIMEOUT)
+        Git::at(path)
+            .run(Op::Status)
             .await
+            .map(|done| done.out)
             .unwrap_or_else(|e| format!("(unavailable: {e:?})")),
     );
     // With no branch there is nothing to diff against the default, and
@@ -1715,8 +1660,10 @@ async fn orphan_card_description(
         Some(branch) => {
             let range = format!("{default_ref}..{branch}");
             let log = or_empty(
-                git_ok(dir, &["log", "--oneline", &range], None, FAST_TIMEOUT)
+                Git::at(dir)
+                    .run(Op::Log(&range))
                     .await
+                    .map(|done| done.out)
                     .unwrap_or_else(|e| format!("(unavailable: {e:?})")),
             );
             (
@@ -2037,6 +1984,8 @@ pub(crate) async fn resolve_ticket_dir(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     /// A credential in the store, written directly (the store's own writer is
@@ -2607,24 +2556,64 @@ mod tests {
         .is_empty());
     }
 
-    #[test]
-    fn access_failures_classify_as_invalid_input_with_hint() {
-        let denied = classify_git_failure(
-            "clone",
-            "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
-                .into(),
-        );
+    /// Classification itself lives in [`crate::git`] and is asserted there
+    /// against the marker list. What is *this* file's to prove is the last
+    /// hop: a refused clone reaches the API as a 400 carrying the hint rather
+    /// than a 5xx that reads like an outage — end to end, through a real git
+    /// whose transport denies it, because that path had no test at all while
+    /// the pure function did.
+    #[tokio::test]
+    async fn access_failures_classify_as_invalid_input_with_hint() {
+        let temp = tempfile::tempdir().unwrap();
+        // A stand-in for `ssh` that refuses the way a wrong key does. No
+        // network: git never resolves the host, it only runs this.
+        let ssh = temp.path().join("deny.sh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\necho 'git@github.com: Permission denied (publickey).' >&2\nexit 255\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let vars = vec![("GIT_SSH_COMMAND".to_string(), ssh.display().to_string())];
+
+        let denied: GitError = Git::at(temp.path())
+            .cred(
+                CredEnv {
+                    vars,
+                    disable_helpers: true,
+                }
+                .as_cred(),
+            )
+            .run(Op::Clone {
+                url: "ssh://git@nowhere.invalid/x.git",
+                into: "c",
+            })
+            .await
+            .unwrap_err()
+            .into();
         match denied {
             GitError::InvalidInput(m) => {
-                assert!(m.contains("refused access"));
-                assert!(m.contains("credential"));
+                assert!(m.contains("refused access"), "{m}");
+                assert!(m.contains("credential"), "{m}");
             }
             other => panic!("expected InvalidInput, got {other:?}"),
         }
-        let auth = classify_git_failure("fetch", "remote: Authentication failed".into());
-        assert!(matches!(auth, GitError::InvalidInput(_)));
-        let plain = classify_git_failure("clone", "fatal: repository corrupted".into());
-        assert!(matches!(plain, GitError::CliFailed(_)));
+        // And the other three readings of a git failure keep their status
+        // codes: a refusal and a spawn error are the server's, a timeout is
+        // its own.
+        use crate::git::Failure;
+        assert!(matches!(
+            GitError::from(Failure::Refused("git clone failed: corrupt".into())),
+            GitError::CliFailed(_)
+        ));
+        assert!(matches!(
+            GitError::from(Failure::Timeout("git fetch timed out".into())),
+            GitError::Timeout(_)
+        ));
+        assert!(matches!(
+            GitError::from(Failure::Spawn("no such file".into())),
+            GitError::Io(_)
+        ));
     }
 
     #[test]
@@ -2679,7 +2668,7 @@ mod tests {
     /// code regression, which is half of what sent t-51e53d5a3f64's triage the
     /// wrong way. A test that fails because of the shell it was started from
     /// is a test that lies.
-    async fn sh_git(dir: &Path, args: &[&str]) {
+    async fn sh_git_out(dir: &Path, args: &[&str]) -> std::process::Output {
         let mut cmd = tokio::process::Command::new("git");
         cmd.arg("-C")
             .arg(dir)
@@ -2689,7 +2678,11 @@ mod tests {
             .env("GIT_COMMITTER_NAME", "t")
             .env("GIT_COMMITTER_EMAIL", "t@t");
         crate::gitcred::guard_command_env(&mut cmd, "fixture git", &[]);
-        let out = cmd.output().await.unwrap();
+        cmd.output().await.unwrap()
+    }
+
+    async fn sh_git(dir: &Path, args: &[&str]) {
+        let out = sh_git_out(dir, args).await;
         assert!(
             out.status.success(),
             "git {args:?}: {}",
@@ -2707,7 +2700,7 @@ mod tests {
     }
 
     /// The bridge's *own* git — every clone, fetch, pull, push, status and
-    /// worktree op goes through `git_repo` — must survive a malformed
+    /// worktree op goes through [`crate::git`] — must survive a malformed
     /// `GIT_CONFIG_*` set as surely as an agent's does. This is the one
     /// surface the triage could never rule out, because the bridge's own
     /// environ is root-only and was never readable (t-51e53d5a3f64), and
@@ -2726,20 +2719,12 @@ mod tests {
             vars: vec![(gitconfig::COUNT.to_string(), "20".to_string())],
             disable_helpers: false,
         };
-        let out = git_repo(
-            &repo,
-            &["rev-parse", "--git-dir"],
-            Some(&cred),
-            FAST_TIMEOUT,
-        )
-        .await
-        .expect("git ran");
-        assert!(
-            out.status.success(),
-            "git refused the repaired set: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(String::from_utf8_lossy(&out.stdout).contains(".git"));
+        let done = Git::at(&repo)
+            .cred(cred.as_cred())
+            .run(Op::CommonDir)
+            .await
+            .expect("git refused the repaired set");
+        assert!(done.out.contains(".git"), "{done:?}");
     }
 
     #[tokio::test]
@@ -2760,20 +2745,11 @@ mod tests {
         let wt = create_worktree(&repo, "feat-x").await.unwrap();
         assert!(wt.join("readme.md").is_file());
         // Branch is feat-x, off main.
-        let head = git_ok(
-            &wt,
-            &["symbolic-ref", "--short", "HEAD"],
-            None,
-            FAST_TIMEOUT,
-        )
-        .await
-        .unwrap();
-        assert_eq!(head, "feat-x");
+        let head = Git::at(&wt).run(Op::HeadBranch).await.unwrap();
+        assert_eq!(head.out, "feat-x");
         // .tree is excluded from status in the main checkout.
-        let status = git_ok(&repo, &["status", "--porcelain"], None, FAST_TIMEOUT)
-            .await
-            .unwrap();
-        assert!(status.is_empty(), "status not clean: {status}");
+        let status = Git::at(&repo).run(Op::Status).await.unwrap();
+        assert!(status.out.is_empty(), "status not clean: {}", status.out);
         // Exclude write is idempotent.
         ensure_tree_excluded(&repo).await.unwrap();
         let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap_or_default();
@@ -2781,32 +2757,22 @@ mod tests {
 
         // Duplicate name refused; listing sees both checkouts.
         assert!(create_worktree(&repo, "feat-x").await.is_err());
-        let listed = git_ok(
-            &repo,
-            &["worktree", "list", "--porcelain"],
-            None,
-            FAST_TIMEOUT,
-        )
-        .await
-        .unwrap();
-        assert_eq!(parse_worktree_list(&listed).len(), 2);
+        let listed = Git::at(&repo).run(Op::Worktrees).await.unwrap();
+        assert_eq!(parse_worktree_list(&listed.out).len(), 2);
 
         // Remove, then the branch survives (delete_branch is a separate step).
-        git_ok(
-            &repo,
-            &["worktree", "remove", "--", ".tree/feat-x"],
-            None,
-            FAST_TIMEOUT,
-        )
-        .await
-        .unwrap();
+        Git::at(&repo)
+            .run(Op::RemoveWorktree {
+                rel: ".tree/feat-x",
+                force: false,
+            })
+            .await
+            .unwrap();
         assert!(!wt.exists());
-        assert!(git_check(
-            &repo,
-            &["rev-parse", "--verify", "--quiet", "refs/heads/feat-x"]
-        )
-        .await
-        .unwrap());
+        assert!(Git::at(&repo)
+            .probe(Op::RefExists("refs/heads/feat-x"))
+            .await
+            .unwrap());
     }
 
     /* ----- orphan ticket-worktree sweep ----- */
@@ -2926,9 +2892,7 @@ mod tests {
 
     async fn branch_exists(repo: &Path, name: &str) -> bool {
         let branch = format!("refs/heads/{name}");
-        git_check(repo, &["rev-parse", "--verify", "--quiet", &branch])
-            .await
-            .unwrap()
+        Git::at(repo).probe(Op::RefExists(&branch)).await.unwrap()
     }
 
     #[tokio::test]
@@ -2945,14 +2909,7 @@ mod tests {
         assert!(report.unsafe_.is_empty());
         assert!(!worktree_exists(&repo, ORPHAN));
         assert!(!branch_exists(&repo, ORPHAN).await);
-        let listed = git_ok(
-            &repo,
-            &["worktree", "list", "--porcelain"],
-            None,
-            FAST_TIMEOUT,
-        )
-        .await
-        .unwrap();
+        let listed = Git::at(&repo).run(Op::Worktrees).await.unwrap().out;
         assert!(!listed.contains(ORPHAN), "still listed: {listed}");
         assert_eq!(board.cards(), Vec::<String>::new());
         // Idempotent: a second sweep finds nothing left to do.
@@ -3044,9 +3001,13 @@ mod tests {
         std::fs::write(wt.join("feature.txt"), "shipped\n").unwrap();
         sh_git(&wt, &["add", "."]).await;
         sh_git(&wt, &["commit", "-m", "unmerged work"]).await;
-        let tip = git_ok(&wt, &["rev-parse", "HEAD"], None, FAST_TIMEOUT)
-            .await
-            .unwrap();
+        // Fixture git, not a bridge operation: reading a tip and asking
+        // whether an object still exists are how this suite proves work
+        // survived a refusal, and neither is something the bridge does — so
+        // neither is an `Op`.
+        let tip = String::from_utf8_lossy(&sh_git_out(&wt, &["rev-parse", "HEAD"]).await.stdout)
+            .trim()
+            .to_string();
         let board = FakeBoard::default();
 
         let report = sweep_repo(&board, "r", &repo, &[], false).await.unwrap();
@@ -3056,7 +3017,10 @@ mod tests {
         assert!(report.unsafe_[0].reason.contains("not in 'main'"));
         assert!(worktree_exists(&repo, ORPHAN));
         // The commit is still reachable.
-        assert!(git_check(&repo, &["cat-file", "-e", &tip]).await.unwrap());
+        assert!(sh_git_out(&repo, &["cat-file", "-e", &tip])
+            .await
+            .status
+            .success());
         assert_eq!(board.cards().len(), 1);
     }
 
@@ -3421,22 +3385,19 @@ mod tests {
         let work = temp.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
         let origin_str = origin.display().to_string();
-        git_ok(
-            &work,
-            &["clone", "--", &origin_str, "r"],
-            None,
-            FAST_TIMEOUT,
-        )
-        .await
-        .unwrap();
+        Git::at(&work)
+            .run(Op::Clone {
+                url: &origin_str,
+                into: "r",
+            })
+            .await
+            .unwrap();
         let clone = work.join("r");
         assert_eq!(default_branch(&clone).await.unwrap(), "main");
         ensure_tree_excluded(&clone).await.unwrap();
         let wt = create_worktree(&clone, "agent-1").await.unwrap();
         // Worktree branches off the default branch and is clean.
-        let status = git_ok(&wt, &["status", "--porcelain"], None, FAST_TIMEOUT)
-            .await
-            .unwrap();
-        assert!(status.is_empty());
+        let status = Git::at(&wt).run(Op::Status).await.unwrap();
+        assert!(status.out.is_empty());
     }
 }

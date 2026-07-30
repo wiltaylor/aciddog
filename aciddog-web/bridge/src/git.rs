@@ -1,0 +1,857 @@
+//! Running git. One baseline, one credential model, one reading of failure.
+//!
+//! The bridge shells out to git from four places — this module's first caller
+//! `gitrepo` (workspace clones, fetches, pulls, worktrees), `files` (the Files
+//! tab's status and diffs), `pkgdraft::repo` (the authoring checkouts) and
+//! `selfupdate::binaries`' checkout probe. Each of them used to build its own
+//! `tokio::process::Command`, and each was missing a *different* safety
+//! setting: prompt-disable, askpass removal, null stdin, a timeout,
+//! `kill_on_drop`. Four hand-kept copies of one rule is four chances to keep
+//! it wrong, and the rule was asserted in none of them — the only way to know
+//! whether a child really ran without `GIT_ASKPASS` was to read four
+//! functions and believe them.
+//!
+//! So the baseline lives here, is applied by [`build`] alone, and is asserted
+//! by this module's own tests against a *real* git child (`the_baseline_
+//! reaches_the_real_child`). Nothing above it can opt out, because nothing
+//! above it constructs a `Command`.
+//!
+//! **Callers name an operation, not an argv.** [`Op`] is the whole vocabulary
+//! the bridge has for git; `gitrepo` alone used to spell 26 literal string
+//! arrays, so "does every fetch disable prompts?" was a question about 26
+//! call sites rather than about one enum. A named operation also gives the
+//! guard log and the error text a stable subject ("git worktree add failed")
+//! without anyone formatting one.
+//!
+//! **Failure is classified here, once.** An auth-shaped refusal is the user's
+//! configuration to fix, so it becomes [`Failure::Access`] with a hint about
+//! token scopes and a 400 upstream; everything else stays [`Failure::Refused`]
+//! and reads as a server fault. Three call sites in `gitrepo` used to build
+//! their own error from a raw `Output` and so could never produce the hint —
+//! reaching classification is now the default and bypassing it takes
+//! [`Git::probe`], which exists for the ops whose *non-zero exit is the
+//! answer*.
+//!
+//! **Credentials never touch argv.** Secrets ride as child-process env
+//! ([`Cred::env`]); the one thing that cannot (a credential helper must be
+//! *disabled*, which is config, not a secret) rides as `-c credential.helper=`
+//! ahead of the subcommand and is spelled once, as [`Cred::without_helpers`].
+//! It used to be a bool on `gitrepo::CredEnv` honoured two different ways in
+//! two different places, and there was no way at all to express it to the
+//! draft-checkout path.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use crate::pkg::sanitize_cli_output;
+
+/// The leash on a git that talks to nothing but the local disk. Every handle
+/// starts here: a local op that has not answered in fifteen seconds is wedged,
+/// not slow, and an HTTP handler waiting on it is a pane that never paints.
+///
+/// Network ops widen it deliberately with [`Git::timeout`] — from config, so
+/// the operator owns how long a clone may take. The default is *not* the wide
+/// one: forgetting to narrow a probe costs a hung request, while forgetting to
+/// widen a clone costs a retry, and only one of those is recoverable by the
+/// person looking at the screen.
+pub const FAST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/* -------------------------------- credential ------------------------------ */
+
+/// What a credential does to configured credential helpers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Helpers {
+    /// Whatever the machine has configured applies — the ambient ssh-agent,
+    /// `credential.helper` from ~/.gitconfig, a container's store. This is
+    /// what a repo with no assigned credential wants, and what an ssh key
+    /// wants too (it authenticates through `GIT_SSH_COMMAND`, which no helper
+    /// can shadow).
+    Configured,
+    /// `-c credential.helper=` for this invocation only. An https credential
+    /// answers through `GIT_ASKPASS`, and git asks a *configured helper*
+    /// first — so without this a stale helper entry for the same host wins
+    /// and the assigned credential is silently never consulted.
+    Disabled,
+}
+
+/// The credential half of one invocation: env pairs (where secrets are
+/// allowed to live, because argv is world-readable through `/proc` and env is
+/// not) plus what to do about configured helpers.
+#[derive(Debug, Clone, Copy)]
+pub struct Cred<'a> {
+    vars: &'a [(String, String)],
+    helpers: Helpers,
+}
+
+impl Cred<'_> {
+    /// No credential: the machine's own ssh-agent and helpers authenticate,
+    /// exactly as they would for a human at a shell. Public repos and repos
+    /// with no `credential` block take this.
+    pub const AMBIENT: Cred<'static> = Cred {
+        vars: &[],
+        helpers: Helpers::Configured,
+    };
+}
+
+impl<'a> Cred<'a> {
+    /// A credential delivered as child-process env — `GIT_SSH_COMMAND` for a
+    /// key, `GIT_ASKPASS` plus its username/password vars for https.
+    ///
+    /// These are applied *after* the baseline's askpass removal, which is the
+    /// whole reason the removal is safe: the baseline drops whatever askpass
+    /// the bridge happened to inherit, and then the credential installs its
+    /// own on top. Reverse the two and an https credential could never answer
+    /// a prompt.
+    pub fn env(vars: &'a [(String, String)]) -> Self {
+        Cred {
+            vars,
+            helpers: Helpers::Configured,
+        }
+    }
+
+    /// Also disable configured credential helpers for this invocation.
+    pub fn without_helpers(self) -> Self {
+        Cred {
+            helpers: Helpers::Disabled,
+            ..self
+        }
+    }
+}
+
+/* -------------------------------- operations ------------------------------ */
+
+/// Which branch a new worktree checks out.
+#[derive(Debug, Clone, Copy)]
+pub enum Branch<'a> {
+    /// Reuse a branch that already exists.
+    Existing(&'a str),
+    /// Create `name` off `start` (the repo's detected default branch, for
+    /// every caller today).
+    New { name: &'a str, start: &'a str },
+}
+
+/// Everything the bridge asks git to do. Adding a case here is how a new git
+/// capability enters the bridge; there is deliberately no "run these words"
+/// escape hatch, because that is what let the four old baselines drift.
+#[derive(Debug, Clone, Copy)]
+pub enum Op<'a> {
+    /// Clone `url` into a *new* directory `into`. The handle names the
+    /// directory that will contain the checkout — the one operation whose
+    /// `Git::at` is a parent rather than a repo.
+    Clone { url: &'a str, into: &'a str },
+    /// Ask the remote which branch its HEAD is and record it locally, so
+    /// `refs/remotes/origin/HEAD` exists for default-branch detection.
+    SetOriginHead,
+    /// The recorded `origin/<branch>`, as `origin/…`. Local read.
+    OriginHead,
+    /// The branch this checkout has checked out. Local read.
+    HeadBranch,
+    /// Does this ref resolve? (`refs/heads/x`, `refs/remotes/origin/x`, …)
+    RefExists(&'a str),
+    /// Does the current branch have an upstream configured?
+    UpstreamRef,
+    /// The shared `.git` directory — a worktree's own `.git` is a file, so
+    /// anything writing `info/exclude` has to ask for this first.
+    CommonDir,
+    /// Porcelain working-tree status; empty output means clean.
+    Status,
+    /// Every checkout of this repo, porcelain.
+    Worktrees,
+    /// `<behind> <ahead>` for a `a...b` range.
+    CountAheadBehind(&'a str),
+    /// Fetch `origin`. `prune` drops remote-tracking refs the remote deleted.
+    Fetch { prune: bool },
+    /// Fast-forward the checkout onto `target`, never merging. The main
+    /// checkout is the agents' shared base and must not grow merge commits
+    /// from a button in the UI.
+    FastForward(&'a str),
+    /// Create `<repo>/<rel>` as a checkout of `branch`.
+    AddWorktree { rel: &'a str, branch: Branch<'a> },
+    /// Remove the checkout at `<repo>/<rel>`. `force` overrides git's refusal
+    /// to discard a dirty tree.
+    RemoveWorktree { rel: &'a str, force: bool },
+    /// Forget worktree registrations whose directory is gone.
+    PruneWorktrees,
+    /// Delete a branch **only if it is merged** — never `-D`. Every caller
+    /// wants the refusal, so it is baked into the operation rather than left
+    /// as a flag someone can pass wrong.
+    DeleteBranch(&'a str),
+    /// Is `branch` already contained in `onto`?
+    IsAncestor { branch: &'a str, onto: &'a str },
+    /// One line per commit in a range.
+    Log(&'a str),
+}
+
+impl Op<'_> {
+    /// The argv after `git -C <dir>` (and after any `-c` from the credential:
+    /// git only reads `-c` *before* the subcommand).
+    fn args(&self) -> Vec<String> {
+        let s = str::to_string;
+        match self {
+            Op::Clone { url, into } => vec![s("clone"), s("--"), s(url), s(into)],
+            Op::SetOriginHead => vec![s("remote"), s("set-head"), s("origin"), s("-a")],
+            Op::OriginHead => vec![
+                s("symbolic-ref"),
+                s("--quiet"),
+                s("--short"),
+                s("refs/remotes/origin/HEAD"),
+            ],
+            Op::HeadBranch => vec![s("symbolic-ref"), s("--quiet"), s("--short"), s("HEAD")],
+            Op::RefExists(r) => vec![s("rev-parse"), s("--verify"), s("--quiet"), s(r)],
+            Op::UpstreamRef => vec![s("rev-parse"), s("--abbrev-ref"), s("@{upstream}")],
+            Op::CommonDir => vec![s("rev-parse"), s("--git-common-dir")],
+            Op::Status => vec![s("status"), s("--porcelain")],
+            Op::Worktrees => vec![s("worktree"), s("list"), s("--porcelain")],
+            Op::CountAheadBehind(range) => {
+                vec![s("rev-list"), s("--left-right"), s("--count"), s(range)]
+            }
+            Op::Fetch { prune } => {
+                let mut args = vec![s("fetch")];
+                if *prune {
+                    args.push(s("--prune"));
+                }
+                args.push(s("origin"));
+                args
+            }
+            Op::FastForward(target) => vec![s("merge"), s("--ff-only"), s(target)],
+            // `--` before the path in both shapes: a worktree name is a slug
+            // from a URL or a task id, and a leading dash must land as a path
+            // rather than as an option.
+            Op::AddWorktree { rel, branch } => match branch {
+                Branch::Existing(name) => vec![s("worktree"), s("add"), s("--"), s(rel), s(name)],
+                Branch::New { name, start } => vec![
+                    s("worktree"),
+                    s("add"),
+                    s("-b"),
+                    s(name),
+                    s("--"),
+                    s(rel),
+                    s(start),
+                ],
+            },
+            Op::RemoveWorktree { rel, force } => {
+                let mut args = vec![s("worktree"), s("remove")];
+                if *force {
+                    args.push(s("--force"));
+                }
+                args.extend([s("--"), s(rel)]);
+                args
+            }
+            Op::PruneWorktrees => vec![s("worktree"), s("prune")],
+            Op::DeleteBranch(name) => vec![s("branch"), s("-d"), s(name)],
+            Op::IsAncestor { branch, onto } => {
+                vec![s("merge-base"), s("--is-ancestor"), s(branch), s(onto)]
+            }
+            Op::Log(range) => vec![s("log"), s("--oneline"), s(range)],
+        }
+    }
+
+    /// What this operation is called in an error message and in the
+    /// injection-guard log line. Not the argv: `worktree add` reads better in
+    /// "git worktree add failed" than the bare `worktree` the old
+    /// `args.first()` produced for all four worktree operations at once.
+    fn name(&self) -> &'static str {
+        match self {
+            Op::Clone { .. } => "clone",
+            Op::SetOriginHead => "remote set-head",
+            Op::OriginHead | Op::HeadBranch => "symbolic-ref",
+            Op::RefExists(_) | Op::UpstreamRef | Op::CommonDir => "rev-parse",
+            Op::Status => "status",
+            Op::Worktrees => "worktree list",
+            Op::CountAheadBehind(_) => "rev-list",
+            Op::Fetch { .. } => "fetch",
+            Op::FastForward(_) => "merge",
+            Op::AddWorktree { .. } => "worktree add",
+            Op::RemoveWorktree { .. } => "worktree remove",
+            Op::PruneWorktrees => "worktree prune",
+            Op::DeleteBranch(_) => "branch -d",
+            Op::IsAncestor { .. } => "merge-base",
+            Op::Log(_) => "log",
+        }
+    }
+}
+
+/* --------------------------------- results -------------------------------- */
+
+/// A git that ran and succeeded.
+#[derive(Debug, Clone)]
+pub struct Done {
+    /// Trimmed stdout — the answer, for the operations that have one.
+    pub out: String,
+    /// Sanitized stderr. Not an error channel: git writes progress and its
+    /// "From <url> / * branch …" summary there, and for `fetch` that summary
+    /// *is* the output the UI shows.
+    pub log: String,
+}
+
+/// A git that did not.
+#[derive(Debug)]
+pub enum Failure {
+    /// Auth- or access-shaped, so the user's configuration is what has to
+    /// change: a missing, wrong or under-scoped credential. Carries the hint
+    /// and belongs on a 400, not a 500 that reads like an outage.
+    Access(String),
+    /// git ran and refused for some other reason.
+    Refused(String),
+    /// git did not answer inside the handle's timeout and was killed.
+    Timeout(String),
+    /// git could not be started at all.
+    Spawn(String),
+}
+
+/// Auth/access-shaped failures are the user's configuration to fix, not a
+/// server fault — and the hint is the useful half, because the commonest
+/// version of this is a GitHub token that can read packages but not source.
+///
+/// Matching on stderr text is unlovely and is the only option: git reports
+/// every one of these as exit 128.
+fn classify(op: &str, output: String) -> Failure {
+    const ACCESS_MARKS: &[&str] = &[
+        "could not read Username",
+        "could not read Password",
+        "Authentication failed",
+        "Permission denied",
+        "Repository not found",
+        "Host key verification failed",
+        "terminal prompts disabled",
+    ];
+    if ACCESS_MARKS.iter().any(|mark| output.contains(mark)) {
+        return Failure::Access(format!(
+            "git {op} was refused access: {output}\nPrivate repositories need a git \
+             credential that can read them — for GitHub tokens that means `repo` scope \
+             (classic) or Contents read access (fine-grained); a read:packages-only token \
+             cannot clone source."
+        ));
+    }
+    Failure::Refused(format!("git {op} failed: {output}"))
+}
+
+/* --------------------------------- running -------------------------------- */
+
+/// One git invocation, minus the operation: where it runs, what it
+/// authenticates with, how long it may take.
+///
+/// Curried rather than a single four-argument call because the three halves
+/// have different lifetimes at every call site — a handler resolves the
+/// directory and the credential once and then runs several operations against
+/// them, and `default_branch` alone runs up to eight.
+#[derive(Debug, Clone, Copy)]
+pub struct Git<'a> {
+    dir: &'a Path,
+    cred: Cred<'a>,
+    timeout: Duration,
+}
+
+impl<'a> Git<'a> {
+    /// git in `dir` — a checkout, or (for [`Op::Clone`] alone) the directory
+    /// the checkout is about to appear in. Ambient credentials, local leash.
+    pub fn at(dir: &'a Path) -> Self {
+        Git {
+            dir,
+            cred: Cred::AMBIENT,
+            timeout: FAST_TIMEOUT,
+        }
+    }
+
+    pub fn cred(self, cred: Cred<'a>) -> Self {
+        Git { cred, ..self }
+    }
+
+    /// Widen (or narrow) the leash — the network ops take the configured
+    /// package timeout, which is minutes rather than seconds.
+    pub fn timeout(self, timeout: Duration) -> Self {
+        Git { timeout, ..self }
+    }
+
+    /// Run `op`, and read a non-zero exit as a failure worth classifying.
+    /// This is the path every caller wants unless the operation is a
+    /// question — see [`Git::probe`].
+    pub async fn run(&self, op: Op<'_>) -> Result<Done, Failure> {
+        let out = self.output(&op).await?;
+        if !out.status.success() {
+            // stderr first: it is where git says why, and the two streams are
+            // merged because some subcommands report on stdout.
+            let mut all = out.stderr;
+            all.extend_from_slice(&out.stdout);
+            return Err(classify(op.name(), sanitize_cli_output(&all)));
+        }
+        Ok(Done {
+            out: String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            log: sanitize_cli_output(&out.stderr),
+        })
+    }
+
+    /// Run `op` as a yes/no question: `Ok(true)` when git exited 0.
+    ///
+    /// Deliberately *not* the classified path, because for these operations a
+    /// non-zero exit is the answer and not a fault — "that ref does not
+    /// exist", "that branch is not merged", "that branch would not delete
+    /// cleanly, so leave it". Turning those into errors is what would force a
+    /// caller back to a raw `Output`, which is how three call sites in
+    /// `gitrepo` came to bypass classification in the first place. A git that
+    /// could not be started, or that hung, is still an error here.
+    pub async fn probe(&self, op: Op<'_>) -> Result<bool, Failure> {
+        Ok(self.output(&op).await?.status.success())
+    }
+
+    async fn output(&self, op: &Op<'_>) -> Result<std::process::Output, Failure> {
+        let mut cmd = build(self.dir, op, self.cred);
+        match tokio::time::timeout(self.timeout, cmd.output()).await {
+            Ok(out) => out.map_err(|e| Failure::Spawn(format!("run git {}: {e}", op.name()))),
+            Err(_) => Err(Failure::Timeout(format!(
+                "git {} timed out after {:?}",
+                op.name(),
+                self.timeout
+            ))),
+        }
+    }
+}
+
+/// The whole baseline, in one place, applied to every git the bridge runs.
+///
+/// - `GIT_TERMINAL_PROMPT=0` — a missing credential must fail in
+///   milliseconds. Without it git blocks on a prompt nobody can answer and
+///   the caller sits on it until the timeout.
+/// - `env_remove(GIT_ASKPASS)` / `env_remove(SSH_ASKPASS)` — whatever the
+///   *bridge process* inherited must not answer for a repo it knows nothing
+///   about, silently authenticating one workspace's fetch as another
+///   identity. Applied before `cred.vars`, so an https credential's own
+///   askpass still lands (see [`Cred::env`]).
+/// - `stdin(null)` — belt to the prompt-disable braces: nothing git or its
+///   transports spawn can consume the bridge's stdin or block reading it.
+/// - `kill_on_drop` — the timeout below drops this future, and without it the
+///   git behind a hung fetch keeps running (and keeps its lock) for as long
+///   as its transport takes to give up.
+/// - the guard, **last** — see below.
+fn build(dir: &Path, op: &Op<'_>, cred: Cred<'_>) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C").arg(dir);
+    // git only reads `-c` before the subcommand, so helper-disabling has to
+    // go in here rather than anywhere the operation could put it.
+    if cred.helpers == Helpers::Disabled {
+        cmd.args(["-c", "credential.helper="]);
+    }
+    cmd.args(op.args())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .kill_on_drop(true)
+        .stdin(Stdio::null());
+    for (k, v) in cred.vars {
+        cmd.env(k, v);
+    }
+    // Last, after every env pair is on the command, because the guard's
+    // subject is the *effective* child environment (inherited ∪ applied) and
+    // not the vector any one site built. This is git itself, so a malformed
+    // inherited `GIT_CONFIG_*` set costs the bridge its own clone/fetch/pull/
+    // push rather than an agent's — and the bridge's `/proc/PID/environ` is
+    // root-only, which is exactly why that could never be ruled out
+    // (t-51e53d5a3f64). Nothing above clears the set: credential vars carry
+    // no `GIT_CONFIG_*` at all (that is `gitrepo::CredEnv::as_env_pairs`, for
+    // children that run git themselves), so whatever the bridge inherited
+    // reaches git untouched.
+    crate::gitcred::guard_command_env(&mut cmd, &format!("bridge git {}", op.name()), cred.vars);
+    cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every operation, so the baseline assertion below covers all of them
+    /// rather than the three someone thought of. The `match` is the tripwire:
+    /// a new variant stops this compiling until it is listed, and the list is
+    /// two lines from the vector.
+    fn every_op() -> Vec<Op<'static>> {
+        let ops = vec![
+            Op::Clone {
+                url: "https://example.com/r.git",
+                into: "r",
+            },
+            Op::SetOriginHead,
+            Op::OriginHead,
+            Op::HeadBranch,
+            Op::RefExists("refs/heads/main"),
+            Op::UpstreamRef,
+            Op::CommonDir,
+            Op::Status,
+            Op::Worktrees,
+            Op::CountAheadBehind("origin/main...HEAD"),
+            Op::Fetch { prune: true },
+            Op::Fetch { prune: false },
+            Op::FastForward("@{upstream}"),
+            Op::AddWorktree {
+                rel: ".tree/x",
+                branch: Branch::Existing("x"),
+            },
+            Op::AddWorktree {
+                rel: ".tree/x",
+                branch: Branch::New {
+                    name: "x",
+                    start: "main",
+                },
+            },
+            Op::RemoveWorktree {
+                rel: ".tree/x",
+                force: false,
+            },
+            Op::RemoveWorktree {
+                rel: ".tree/x",
+                force: true,
+            },
+            Op::PruneWorktrees,
+            Op::DeleteBranch("x"),
+            Op::IsAncestor {
+                branch: "x",
+                onto: "refs/heads/main",
+            },
+            Op::Log("main..x"),
+        ];
+        for op in &ops {
+            match op {
+                Op::Clone { .. }
+                | Op::SetOriginHead
+                | Op::OriginHead
+                | Op::HeadBranch
+                | Op::RefExists(_)
+                | Op::UpstreamRef
+                | Op::CommonDir
+                | Op::Status
+                | Op::Worktrees
+                | Op::CountAheadBehind(_)
+                | Op::Fetch { .. }
+                | Op::FastForward(_)
+                | Op::AddWorktree { .. }
+                | Op::RemoveWorktree { .. }
+                | Op::PruneWorktrees
+                | Op::DeleteBranch(_)
+                | Op::IsAncestor { .. }
+                | Op::Log(_) => {}
+            }
+        }
+        ops
+    }
+
+    fn argv(cmd: &tokio::process::Command) -> Vec<String> {
+        cmd.as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn envs(cmd: &tokio::process::Command) -> Vec<(String, Option<String>)> {
+        cmd.as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    /// The structural half of the baseline: no operation can be built without
+    /// it, and the `-C <dir>` prefix is what confines an operation to the repo
+    /// the caller named rather than the bridge's own cwd.
+    ///
+    /// `stdin` and `kill_on_drop` are not readable back off a `Command` at
+    /// all — `std::process::Command` exposes no getter for either — so they
+    /// are asserted behaviourally instead, in the two tests below.
+    #[test]
+    fn every_operation_is_built_from_one_hermetic_baseline() {
+        let dir = Path::new("/w/repo");
+        for op in every_op() {
+            let cmd = build(dir, &op, Cred::AMBIENT);
+            let label = op.name();
+            assert_eq!(cmd.as_std().get_program(), "git", "{label}");
+            let args = argv(&cmd);
+            assert_eq!(
+                &args[..2],
+                &["-C".to_string(), "/w/repo".to_string()],
+                "{label}"
+            );
+            // The operation's own argv, verbatim and complete — nothing here
+            // rewrites or drops a word.
+            assert_eq!(&args[2..], op.args().as_slice(), "{label}");
+            let env = envs(&cmd);
+            assert!(
+                env.contains(&("GIT_TERMINAL_PROMPT".into(), Some("0".into()))),
+                "{label}: {env:?}"
+            );
+            // `None` is a removal: whatever the bridge inherited must not
+            // answer a prompt on this repo's behalf.
+            assert!(
+                env.contains(&("GIT_ASKPASS".into(), None)),
+                "{label}: {env:?}"
+            );
+            assert!(
+                env.contains(&("SSH_ASKPASS".into(), None)),
+                "{label}: {env:?}"
+            );
+        }
+    }
+
+    /// Helper-disabling is config, not a secret, so it is the one thing that
+    /// rides in argv — and it only works ahead of the subcommand.
+    #[test]
+    fn disabling_helpers_lands_before_the_subcommand() {
+        let dir = Path::new("/w/repo");
+        let ambient = argv(&build(dir, &Op::Fetch { prune: true }, Cred::AMBIENT));
+        assert_eq!(ambient, ["-C", "/w/repo", "fetch", "--prune", "origin"]);
+
+        let vars = vec![("GIT_ASKPASS".to_string(), "/store/askpass.sh".to_string())];
+        let cmd = build(
+            dir,
+            &Op::Fetch { prune: true },
+            Cred::env(&vars).without_helpers(),
+        );
+        assert_eq!(
+            argv(&cmd),
+            [
+                "-C",
+                "/w/repo",
+                "-c",
+                "credential.helper=",
+                "fetch",
+                "--prune",
+                "origin"
+            ]
+        );
+        // And the credential's own askpass survives the baseline's removal —
+        // the removal is about the *inherited* one. Get this order wrong and
+        // an https credential can never answer git's prompt.
+        assert!(envs(&cmd).contains(&(
+            "GIT_ASKPASS".to_string(),
+            Some("/store/askpass.sh".to_string())
+        )));
+        // A credential that does not ask for it leaves helpers alone: an ssh
+        // key authenticates through GIT_SSH_COMMAND, which no helper shadows.
+        assert!(!argv(&build(dir, &Op::Status, Cred::env(&vars))).contains(&"-c".to_string()));
+    }
+
+    /* ----- behavioural: a real git in a temp directory ----- */
+
+    /// A repo with one commit on `main`. Raw git, because this is fixture
+    /// setup rather than a bridge operation.
+    fn fixture_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("readme.md"), "hello\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+    }
+
+    /// A stand-in for `ssh`, installed through the credential's own
+    /// `GIT_SSH_COMMAND`, that records what git handed it and then does
+    /// `tail`. It is how this suite observes the *effective* child — the
+    /// thing the baseline is actually about — without a network, a server or
+    /// a fake git.
+    ///
+    /// `$PPID` is not reliably git (git runs the ssh command through a shell,
+    /// which may or may not `exec`), so it walks up the process tree to the
+    /// nearest ancestor actually named `git` and reports about that one.
+    fn ssh_spy(path: &Path, dump: &Path, tail: &str) -> Vec<(String, String)> {
+        let script = format!(
+            "#!/bin/sh\n\
+             p=$PPID\n\
+             n=0\n\
+             while [ \"$p\" != \"1\" ] && [ \"$n\" -lt 12 ]; do\n\
+             \x20 [ \"$(cat /proc/$p/comm 2>/dev/null)\" = git ] && break\n\
+             \x20 p=$(sed -n 's/^PPid:[[:space:]]*//p' /proc/$p/status 2>/dev/null)\n\
+             \x20 [ -z \"$p\" ] && break\n\
+             \x20 n=$((n+1))\n\
+             done\n\
+             {{ echo \"GITPID=$p\"\n\
+             \x20 echo \"GITSTDIN=$(readlink /proc/$p/fd/0 2>/dev/null)\"\n\
+             \x20 env; }} > {dump}\n\
+             {tail}\n",
+            dump = dump.display(),
+        );
+        std::fs::write(path, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        vec![("GIT_SSH_COMMAND".to_string(), path.display().to_string())]
+    }
+
+    /// The assertion the four hand-kept baselines never had: what git *really*
+    /// runs with. Everything above is a `Command` we built and read back;
+    /// this is a git process that started, and an environment observed from
+    /// inside its own child.
+    ///
+    /// Hermetic despite the URL: `GIT_SSH_COMMAND` replaces ssh entirely, so
+    /// `nowhere.invalid` is never resolved and nothing leaves the machine.
+    #[tokio::test]
+    async fn the_baseline_reaches_the_real_child() {
+        let temp = tempfile::tempdir().unwrap();
+        let dump = temp.path().join("dump");
+        let vars = ssh_spy(&temp.path().join("spy.sh"), &dump, "exit 1");
+
+        let failed = Git::at(temp.path())
+            .cred(Cred::env(&vars))
+            .run(Op::Clone {
+                url: "ssh://git@nowhere.invalid/x.git",
+                into: "c",
+            })
+            .await;
+        assert!(failed.is_err(), "the spy is not a real ssh");
+
+        let dump = std::fs::read_to_string(&dump).expect("git ran the spy");
+        let lines: Vec<&str> = dump.lines().collect();
+        // Prompts off, so a repo with no usable credential fails in
+        // milliseconds instead of blocking on a question nobody can answer.
+        assert!(
+            lines.contains(&"GIT_TERMINAL_PROMPT=0"),
+            "prompts were not disabled: {dump}"
+        );
+        // Neither askpass reached the child, so nothing the bridge inherited
+        // can authenticate a workspace repo as some other identity.
+        assert!(
+            !lines.iter().any(|l| l.starts_with("GIT_ASKPASS=")),
+            "an inherited GIT_ASKPASS reached git: {dump}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("SSH_ASKPASS=")),
+            "an inherited SSH_ASKPASS reached git: {dump}"
+        );
+        // And git's own stdin is /dev/null — the only way to see this, since
+        // a `Command`'s stdin cannot be read back.
+        assert!(
+            lines.contains(&"GITSTDIN=/dev/null"),
+            "git's stdin was not /dev/null: {dump}"
+        );
+        // The credential's own env pair did land, or the three assertions
+        // above would be vacuous (git would never have run the spy).
+        assert!(lines.iter().any(|l| l.starts_with("GIT_SSH_COMMAND=")));
+    }
+
+    /// The other two halves of the baseline that a `Command` cannot report:
+    /// a git that stops answering is abandoned on a deadline, and the process
+    /// behind it is killed rather than left holding the repo.
+    #[tokio::test]
+    async fn a_wedged_git_is_timed_out_and_killed() {
+        let temp = tempfile::tempdir().unwrap();
+        let dump = temp.path().join("dump");
+        let vars = ssh_spy(&temp.path().join("spy.sh"), &dump, "sleep 5");
+
+        let started = std::time::Instant::now();
+        let failure = Git::at(temp.path())
+            .cred(Cred::env(&vars))
+            .timeout(Duration::from_millis(800))
+            .run(Op::Clone {
+                url: "ssh://git@nowhere.invalid/x.git",
+                into: "c",
+            })
+            .await
+            .unwrap_err();
+
+        assert!(matches!(failure, Failure::Timeout(_)), "{failure:?}");
+        // The deadline is the deadline: without one this waits on the ssh
+        // transport for as long as it feels like taking.
+        assert!(started.elapsed() < Duration::from_secs(4), "{failure:?}");
+
+        // kill_on_drop: dropping the timed-out future must take git with it.
+        // The spy is a grandchild and survives — it is git's own pid that
+        // has to be gone (or a zombie awaiting tokio's reaper), and without
+        // the setting it would still be sitting in `sleep 5`.
+        let pid = std::fs::read_to_string(&dump)
+            .expect("git ran the spy")
+            .lines()
+            .find_map(|l| l.strip_prefix("GITPID=").map(str::to_string))
+            .expect("the spy found git")
+            .trim()
+            .to_string();
+        let alive = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                // state is the first field after the parenthesised comm
+                .and_then(|s| {
+                    s.rsplit_once(')')
+                        .and_then(|(_, rest)| rest.split_whitespace().next().map(str::to_string))
+                })
+                .is_some_and(|state| state != "Z")
+        };
+        for _ in 0..30 {
+            if !alive() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("git {pid} outlived the dropped future");
+    }
+
+    #[tokio::test]
+    async fn run_answers_with_output_and_probe_answers_with_a_bool() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("r");
+        fixture_repo(&repo);
+        let git = Git::at(&repo);
+
+        assert_eq!(git.run(Op::HeadBranch).await.unwrap().out, "main");
+        // A clean tree is empty output, not an error.
+        assert!(git.run(Op::Status).await.unwrap().out.is_empty());
+
+        // A question: both answers are `Ok`, because a non-zero exit here is
+        // git telling us "no", not git failing.
+        assert!(git.probe(Op::RefExists("refs/heads/main")).await.unwrap());
+        assert!(!git.probe(Op::RefExists("refs/heads/nope")).await.unwrap());
+
+        // The same non-answer through `run` is a failure with git's own words
+        // in it, classified as an ordinary refusal.
+        match git.run(Op::Log("refs/heads/nope")).await.unwrap_err() {
+            Failure::Refused(m) => assert!(m.starts_with("git log failed: "), "{m}"),
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn access_shaped_failures_carry_a_credential_hint() {
+        let denied = classify(
+            "clone",
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled"
+                .into(),
+        );
+        match denied {
+            Failure::Access(m) => {
+                assert!(m.contains("refused access"));
+                // The hint is the point: the commonest cause is a token that
+                // can read packages but not source.
+                assert!(m.contains("read:packages-only"));
+            }
+            other => panic!("expected Access, got {other:?}"),
+        }
+        for stderr in [
+            "remote: Authentication failed",
+            "git@github.com: Permission denied (publickey).",
+            "ERROR: Repository not found.",
+            "Host key verification failed.",
+        ] {
+            assert!(
+                matches!(classify("fetch", stderr.into()), Failure::Access(_)),
+                "{stderr}"
+            );
+        }
+        assert!(matches!(
+            classify("clone", "fatal: repository corrupted".into()),
+            Failure::Refused(_)
+        ));
+    }
+}
