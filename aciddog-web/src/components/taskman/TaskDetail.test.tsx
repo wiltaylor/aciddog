@@ -19,6 +19,10 @@ const hoisted = vi.hoisted(() => ({
   client: {
     attachWorkspaceAgent: vi.fn(),
     workspaceAgents: vi.fn(),
+    // The Recent activity section polls these; stubbed so the drawer's own
+    // tests never reach the network (AgentActivity.test.tsx owns its states).
+    chatLogs: vi.fn(),
+    chatLogRead: vi.fn(),
   },
 }));
 
@@ -91,6 +95,9 @@ beforeEach(() => {
   hoisted.client.attachWorkspaceAgent.mockReset();
   hoisted.client.workspaceAgents.mockReset();
   hoisted.client.workspaceAgents.mockResolvedValue({ defs: [], scripts: [], sessions: [] });
+  hoisted.client.chatLogs.mockReset();
+  hoisted.client.chatLogs.mockResolvedValue([]);
+  hoisted.client.chatLogRead.mockReset();
   hoisted.taskState.workspace = 'ws-1';
   hoisted.taskState.agents = [];
   hoisted.taskState.detail = null;
@@ -190,5 +197,45 @@ describe('TaskDetail assigned agent', () => {
     const { host } = await mount(agent({ run_pid: null, run_state: null }));
     expect(assigneeSection(host).querySelector('.fbadge')!.textContent!.trim()).toBe('online');
     expect(attachButton(host)).toBeUndefined();
+  });
+
+  // The drawer's half of the Recent activity section: it is mounted, and it is
+  // pointed at the live assignee's session (its own states are covered by
+  // AgentActivity.test.tsx).
+  it('previews the live assignee’s transcript inline, without leaving the board', async () => {
+    const log = {
+      id: 'chat-1-4242',
+      harness: 'claude',
+      cwd: '/work/ws',
+      pid: 4242,
+      started_at: '2026-07-30T05:18:14Z',
+      status: 'active' as const,
+      events: 1,
+    };
+    hoisted.client.chatLogs.mockResolvedValue([log]);
+    hoisted.client.chatLogRead.mockResolvedValue({
+      manifest: log,
+      records: [
+        {
+          record: 'event',
+          seq: 1,
+          at: '2026-07-30T05:18:20Z',
+          raw: {
+            type: 'assistant',
+            message: { id: 'm-1', content: [{ type: 'text', text: 'reading the drawer' }] },
+          },
+        },
+      ],
+    });
+
+    const { host } = await mount(agent());
+    expect(hoisted.client.chatLogs).toHaveBeenCalledWith('ws-1');
+    const row = host.querySelector('.agent-activity-row')!;
+    expect(row.textContent).toContain('reading the drawer');
+  });
+
+  it('issues no chat-log reads for an offline assignee', async () => {
+    await mount(agent({ status: 'offline', run_state: null, run_pid: null }));
+    expect(hoisted.client.chatLogs).not.toHaveBeenCalled();
   });
 });

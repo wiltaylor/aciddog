@@ -37,6 +37,7 @@ import {
 import { createResourceList } from '../../state/resourceList';
 import type { SessionStore } from '../../state/session';
 import type { TaskAttachment } from '../../api/types';
+import AgentActivity from './AgentActivity';
 import { createAttachmentCache } from './attachments';
 import AttachmentsSection from './AttachmentsSection';
 import AttachmentViewer from './AttachmentViewer';
@@ -489,6 +490,20 @@ export default function TaskDetail(props: {
               </div>
             </Show>
           </div>
+
+          {/* What the assignee is doing right now, read-only, so the board
+            doesn't have to be left to find out. Falls back to the badge and
+            the last worklog entry when there is no live session to read. */}
+          <AgentActivity
+            workspaceId={state.workspace}
+            taskId={task()!.id}
+            assignee={assignee()}
+            worklog={task()!.worklog}
+            attachable={attachable()}
+            attachLabel={attachedPane() ? 'Open' : 'Attach'}
+            onAttach={() => void openAgent()}
+            actorName={actorName}
+          />
 
           <div class="task-detail-section">
             <div class="eyebrow">Repository &amp; tags</div>

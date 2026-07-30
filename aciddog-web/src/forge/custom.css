@@ -3653,6 +3653,131 @@ body.pane-dragging .pane-frame-head {
   white-space: pre-wrap;
 }
 
+/* "Recent activity": the assigned agent's live transcript tail, inline in the
+   drawer (AgentActivity.tsx). Read-only and deliberately compact — the drawer
+   is narrow, and the attach button is what opens the full conversation. */
+.agent-activity {
+  gap: 4px;
+}
+.agent-activity-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--fg-2);
+  cursor: pointer;
+  text-align: left;
+}
+.agent-activity-head:hover {
+  color: var(--fg-1);
+}
+.agent-activity-head .eyebrow {
+  cursor: inherit;
+}
+.agent-activity-error {
+  font-size: 11px;
+  color: var(--danger);
+}
+.agent-activity-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: flex-start;
+  font-size: 12px;
+}
+.agent-activity-hint {
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.agent-activity-worklog {
+  display: flex;
+  flex-direction: column;
+  border-left: 2px solid var(--border);
+  padding: 2px 6px;
+  font-size: 12px;
+}
+/* The tail itself. Fixed max height with its own scroller: the drawer body
+   scrolls too, and a chatty session would otherwise push the worklog out of
+   reach. */
+.agent-activity-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 4px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-0);
+  font-size: 12px;
+}
+.agent-activity-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-left: 2px solid var(--border);
+  padding-left: 6px;
+}
+.agent-activity-row.is-event {
+  border-left-color: transparent;
+  color: var(--fg-2);
+  font-style: italic;
+}
+.agent-activity-rowhead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.agent-activity-author {
+  font-weight: 600;
+  color: var(--fg-1);
+}
+.agent-activity-at {
+  font-size: 10px;
+  color: var(--fg-2);
+}
+/* Clipped rather than wrapped past a few lines: this is a peek, and a 400-char
+   turn would otherwise be the whole panel. */
+.agent-activity-text {
+  white-space: pre-wrap;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-clamp: 4;
+}
+.agent-activity-tool {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  color: var(--fg-2);
+}
+.agent-activity-tool-name {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--fg-1);
+}
+.agent-activity-tool-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agent-activity-tool.is-running .agent-activity-tool-name {
+  color: var(--accent);
+}
+.agent-activity-tool.is-error .agent-activity-tool-name {
+  color: var(--danger);
+}
+.agent-activity-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 /* Modals (task/column/template forms). */
 .taskman-modal-backdrop {
   position: fixed;
