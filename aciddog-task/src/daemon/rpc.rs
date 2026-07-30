@@ -36,6 +36,14 @@ impl RpcError {
             message: msg.into(),
         }
     }
+    /// Same code as `StoreError::Conflict`: the request is well-formed but
+    /// collides with state the daemon will not overwrite.
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        RpcError {
+            code: -32009,
+            message: msg.into(),
+        }
+    }
 }
 
 impl From<StoreError> for RpcError {
@@ -137,9 +145,9 @@ fn to_value<T: serde::Serialize>(v: &T) -> Value {
 }
 
 /// Does this register name an existing agent whose recorded route belongs to
-/// a *different*, still-live process? Then the caller may not move it: any
-/// tool an agent shells out to inherits `ACIDDOG_TASK_AGENT` and can
-/// otherwise repoint a live agent at itself (see `Store::register_agent`).
+/// a *different*, still-live process? Then the caller may not move it: a
+/// short-lived child holding a borrowed agent id can otherwise repoint a live
+/// agent at itself (see `Store::register_agent`). Returns that incumbent's pid.
 ///
 /// The probe is deliberately here rather than in the store: it does socket
 /// I/O, which must never run under `shared.mutate`'s lock. It is skipped
@@ -151,19 +159,17 @@ async fn incumbent_route_live(
     name: Option<&str>,
     workspace: &Option<String>,
     run_pid: Option<u32>,
-) -> bool {
-    let Some(incoming) = run_pid else {
-        return false;
-    };
+) -> Option<u32> {
+    let incoming = run_pid?;
     let recorded = shared.read(|s| s.registered_route(id, name, workspace.as_deref()));
     let Some((recorded_pid, Some(recorded_socket))) = recorded else {
-        return false;
+        return None;
     };
     if recorded_pid == incoming {
-        return false; // the same session re-registering
+        return None; // the same session re-registering
     }
     if !monitor::route_alive(recorded_pid, &recorded_socket).await {
-        return false; // the recorded session is gone: reconnect wins
+        return None; // the recorded session is gone: reconnect wins
     }
     tracing::warn!(
         agent = id.unwrap_or(name.unwrap_or("?")),
@@ -171,7 +177,7 @@ async fn incumbent_route_live(
         incoming_pid = incoming,
         "agent.register from another pid while the recorded session is live; keeping its route"
     );
-    true
+    Some(recorded_pid)
 }
 
 /// Dispatch a request. `subscribe` is intercepted by the socket loop (it owns
@@ -193,9 +199,31 @@ pub async fn dispatch(shared: &Shared, method: &str, params: Value) -> Result<Va
             let task = p_str(&params, "task");
             let workspace = p_str(&params, "workspace");
             let run_pid = p_u64(&params, "run_pid").map(|p| p as u32);
-            let route_retained =
+            let live_incumbent =
                 incumbent_route_live(shared, id.as_deref(), name.as_deref(), &workspace, run_pid)
                     .await;
+            // Registering under an id *alone* against a live incumbent is
+            // impersonation, not a reconnect: only that agent's own session
+            // knows its id, so a second process presenting nothing else
+            // inherited it from somewhere (t-4593a4d222d6). Retaining the route
+            // is not enough — the caller would still get the record, go Online
+            // under it, and then drain that agent's mailbox and nudge its card.
+            // Refuse instead.
+            //
+            // A register that also carries a `name` keeps today's behaviour
+            // (route retained, registration accepted): the bridge legitimately
+            // respawns a definition's instance by name while a wedged
+            // predecessor is still alive, a name is public anyway, and such a
+            // session sends its learned id beside that name on every reconnect
+            // so a rename cannot fork a duplicate record.
+            if let (Some(id), None, Some(incumbent)) = (&id, &name, live_incumbent) {
+                return Err(RpcError::conflict(format!(
+                    "agent '{id}' already has a live session (pid {incumbent}); refusing an \
+                     id-based registration from pid {} — register by name to take over",
+                    run_pid.map_or_else(|| "?".to_string(), |p| p.to_string()),
+                )));
+            }
+            let route_retained = live_incumbent.is_some();
             let agent = shared.mutate(|s| match task.as_deref() {
                 Some(task_id) => s.register_agent_for_task(RegisterAgentForTaskParams {
                     id: id.as_deref(),

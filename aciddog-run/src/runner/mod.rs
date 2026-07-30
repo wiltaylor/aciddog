@@ -3,6 +3,7 @@ pub mod client;
 pub mod creds;
 pub mod discover;
 pub mod emu;
+pub mod env_keys;
 pub mod integrate;
 pub mod keys;
 pub mod pty;
@@ -46,6 +47,10 @@ pub struct RunParams<'a> {
     pub harness: &'a str,
     pub args: &'a [String],
     pub task_agent: Option<&'a str>,
+    /// An *existing* aciddog-task agent id to register as (reconnect
+    /// identity). The only source of one: `ACIDDOG_TASK_AGENT` in the
+    /// environment is a session's output, never its input (t-4593a4d222d6).
+    pub task_agent_id: Option<&'a str>,
     /// Workspace agent-definition tag (registry + session.info). Distinct
     /// from the aciddog-task agent identity in `task_agent`.
     pub agent_name: Option<&'a str>,
@@ -155,6 +160,7 @@ fn run_host(
         harness,
         args,
         task_agent,
+        task_agent_id,
         agent_name,
         model,
         prompt,
@@ -183,7 +189,7 @@ fn run_host(
 
     // Resolved early so launch handlers know this session is task-driven
     // (they strip interactive-only tools like claude's AskUserQuestion).
-    let task_activation = taskbridge::activation(task_agent, &config.runner.task);
+    let task_activation = taskbridge::activation(task_agent, task_agent_id, &config.runner.task);
 
     // Per-harness handler script (launch injection, hook mapping, rules,
     // optional automation).
@@ -346,6 +352,11 @@ fn run_host(
             task_meta.run_pid,
         );
     }
+    // The harness's CLI identity. `pty::spawn` scrubs every one of these keys
+    // off the inherited environment first (`env_keys`), so what a harness gets
+    // is exactly what this session owns: a stray session pushes nothing back
+    // and its `aciddog-task` reports no identity at all.
+    //
     // A chat instance gets no ACIDDOG_TASK_AGENT — it has no mailbox identity
     // — but still needs the socket and workspace so `aciddog-task chat post`
     // works from inside the harness (it posts as ACIDDOG_CHAT_AGENT).
@@ -358,6 +369,18 @@ fn run_host(
         if let Some(ws) = task_activation.as_ref().and_then(|a| a.workspace.clone()) {
             envs.push(("ACIDDOG_TASK_WORKSPACE".to_string(), ws));
         }
+    }
+    // Chat participants — a dedicated instance and a standing (pinned) one
+    // alike — post as their definition name, which is what the CLI reads out
+    // of ACIDDOG_CHAT_AGENT. Gated on *being* one of those two, because the
+    // name itself can only have arrived by inheritance: pushing it back for a
+    // ticket session started inside a chat agent's harness would let its
+    // `aciddog-task chat post` speak as that agent — the same badge-borrowing,
+    // one identity over.
+    if (chat || pinned)
+        && let Some(chat_agent) = task_activation.as_ref().and_then(|a| a.chat_agent.clone())
+    {
+        envs.push(("ACIDDOG_CHAT_AGENT".to_string(), chat_agent));
     }
     if let Some(id) = &task_agent_id {
         envs.push(("ACIDDOG_TASK_AGENT".to_string(), id.clone()));

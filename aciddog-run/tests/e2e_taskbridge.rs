@@ -105,11 +105,30 @@ fn serve_conn(stream: UnixStream, state: MockState) {
         let id = req["id"].clone();
         calls.lock().unwrap().push((method.clone(), params.clone()));
         let result = match method.as_str() {
-            "agent.register" => json!({"agent": {"id": "a-test", "name": "tester"}}),
+            // The real daemon resolves an `id` register to that agent record,
+            // so echo the requested id back: a session that registers under a
+            // borrowed identity must not be able to hide behind a canned
+            // `a-test` in the mail/task queries that follow.
+            "agent.register" => {
+                let resolved = params["id"].as_str().unwrap_or("a-test");
+                json!({"agent": {"id": resolved, "name": "tester"}})
+            }
             "agent.deregister" => json!({"agent": {"id": "a-test"}}),
             "subscribe" => json!({"subscribed": true, "seq": 0}),
             "daemon.info" => json!({"version": "test", "pid": 0, "seq": 0}),
-            "mail.list" => json!({"messages": mail.lock().unwrap().clone()}),
+            // Addressed like the real daemon: a mailbox holds one agent's mail,
+            // so a session listing someone else's is visible as theft.
+            "mail.list" => {
+                let mailbox = params["mailbox"].as_str().unwrap_or("").to_string();
+                let messages: Vec<Value> = mail
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m["to"] == mailbox.as_str())
+                    .cloned()
+                    .collect();
+                json!({"messages": messages})
+            }
             "mail.ack" => {
                 let acked: Vec<String> = params["ids"]
                     .as_array()
@@ -143,7 +162,17 @@ fn serve_conn(stream: UnixStream, state: MockState) {
                     .retain(|p| p["message"]["id"] != params["message"]);
                 json!({"ok": true})
             }
-            "task.list" => json!({"tasks": tasks.lock().unwrap().clone()}),
+            "task.list" => {
+                let assignee = params["assignee"].as_str().unwrap_or("").to_string();
+                let matching: Vec<Value> = tasks
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|t| t["assignee"] == assignee.as_str())
+                    .cloned()
+                    .collect();
+                json!({"tasks": matching})
+            }
             "column.list" => json!({"columns": [
                 {"id": "c-in-progress", "board": "ws1", "name": "In Progress",
                  "order": 0, "status": "in_progress"},
@@ -167,42 +196,103 @@ struct TestSession {
     socket: PathBuf,
 }
 
+/// How one test session is launched. `Default` is the plain named session.
+#[derive(Default)]
+struct SessionOpts<'a> {
+    mail_worker: bool,
+    /// A dedicated chat instance: `ACIDDOG_CHAT_ID` scoped, and deliberately
+    /// launched *without* `--task-agent` — it must never register an identity.
+    chat_id: Option<&'a str>,
+    /// A ticket-owned session: `ACIDDOG_TASK_TASK` plus the workspace-owned
+    /// chat-log root the web bridge supplies.
+    task_id: Option<&'a str>,
+    /// Planted *before* the scrub: the variables a test run from inside an
+    /// agent session would otherwise inherit.
+    ambient: &'a [(&'a str, &'a str)],
+    /// Planted *after* the scrub, so the child sees precisely what a child of
+    /// an agent session sees. Combined with `stray` this is the impostor shape.
+    inherited: &'a [(&'a str, &'a str)],
+    /// Launch with no identity of its own: no `--task-agent`, no
+    /// `--task-agent-id`. What `cargo test`, a script, or a command typed in an
+    /// agent's shell produces.
+    stray: bool,
+}
+
 /// Start `aciddog-run --task-agent tester run fake` against the mock daemon.
 fn start_session(daemon: &MockDaemon) -> TestSession {
-    start_session_mode(daemon, false)
+    start_session_opts(daemon, SessionOpts::default())
 }
 
 fn start_session_mode(daemon: &MockDaemon, mail_worker: bool) -> TestSession {
-    start_session_opts(daemon, mail_worker, None, None, &[])
+    start_session_opts(
+        daemon,
+        SessionOpts {
+            mail_worker,
+            ..SessionOpts::default()
+        },
+    )
 }
 
-/// A dedicated chat instance: `ACIDDOG_CHAT_ID` scoped, and deliberately
-/// launched *without* `--task-agent` — it must never register an identity.
 fn start_chat_session(daemon: &MockDaemon, chat_id: &str) -> TestSession {
-    start_session_opts(daemon, false, Some(chat_id), None, &[])
+    start_session_opts(
+        daemon,
+        SessionOpts {
+            chat_id: Some(chat_id),
+            ..SessionOpts::default()
+        },
+    )
 }
 
 /// Like `start_session`, but with `ambient` planted on the child environment
 /// *before* the scrub — standing in for the variables a test run from inside
 /// an agent session would otherwise inherit.
 fn start_session_with_ambient(daemon: &MockDaemon, ambient: &[(&str, &str)]) -> TestSession {
-    start_session_opts(daemon, false, None, None, ambient)
+    start_session_opts(
+        daemon,
+        SessionOpts {
+            ambient,
+            ..SessionOpts::default()
+        },
+    )
 }
 
-/// A ticket-owned session: `ACIDDOG_TASK_TASK` plus the workspace-owned chat
-/// log root the web bridge supplies, so the session captures a chat log and
-/// attaches it to its ticket.
 fn start_task_session(daemon: &MockDaemon, task_id: &str) -> TestSession {
-    start_session_opts(daemon, false, None, Some(task_id), &[])
+    start_session_opts(
+        daemon,
+        SessionOpts {
+            task_id: Some(task_id),
+            ..SessionOpts::default()
+        },
+    )
 }
 
-fn start_session_opts(
+/// `aciddog-run run fake` carrying an *inherited* identity and nothing of its
+/// own: no `--task-agent`, no `--task-agent-id`, the two identity variables
+/// planted after the scrub. Byte-identical to what an agent's own shell hands a
+/// child (t-4593a4d222d6).
+fn start_stray_session<'a>(
     daemon: &MockDaemon,
-    mail_worker: bool,
-    chat_id: Option<&str>,
-    task_id: Option<&str>,
-    ambient: &[(&str, &str)],
+    inherited: &'a [(&'a str, &'a str)],
 ) -> TestSession {
+    start_session_opts(
+        daemon,
+        SessionOpts {
+            inherited,
+            stray: true,
+            ..SessionOpts::default()
+        },
+    )
+}
+
+fn start_session_opts(daemon: &MockDaemon, opts: SessionOpts<'_>) -> TestSession {
+    let SessionOpts {
+        mail_worker,
+        chat_id,
+        task_id,
+        ambient,
+        inherited,
+        stray,
+    } = opts;
     let tmp = tempfile::tempdir().expect("tempdir");
     let base = tmp.path();
     for sub in ["rt", "cfg", "cache", "data", "state"] {
@@ -255,7 +345,8 @@ runner {{
             cmd.env("ACIDDOG_CHAT_AGENT", "tester");
             cmd.env("ACIDDOG_CHAT_ID", id);
         }
-        None => cmd.args(["--task-agent", "tester"]),
+        None if !stray => cmd.args(["--task-agent", "tester"]),
+        None => {}
     }
     cmd.env("ACIDDOG_RUN_RUNTIME_DIR", base.join("rt"));
     cmd.env("ACIDDOG_RUN_CONFIG_DIR", base.join("cfg"));
@@ -271,6 +362,11 @@ runner {{
         cmd.env("ACIDDOG_TASK_TASK", task);
         // Chat logging is a workspace launch: the bridge owns the root.
         cmd.env("ACIDDOG_CHAT_LOG_DIR", base.join("chatlogs"));
+    }
+    // Last, so an inherited identity is exactly what the process environment
+    // would have held — the scrub above cannot have cleared it.
+    for (key, value) in inherited {
+        cmd.env(key, value);
     }
     let child = pty.slave.spawn_command(cmd).expect("spawn aciddog-run");
     drop(pty.slave);
@@ -643,6 +739,159 @@ fn nudges_idle_agent_with_assigned_task() {
 
     let _ = session.child.kill();
     let _ = session.child.wait();
+}
+
+/// An identity is a flag, never an environment. A session handed an inherited
+/// `ACIDDOG_TASK_AGENT`/`ACIDDOG_TASK_TASK` and nothing of its own registers
+/// nothing at all: no `agent.register` under the borrowed id, no `mail.list` on
+/// that mailbox, no `task.list` for that assignee, and the incumbent's mail is
+/// still there afterwards (t-4593a4d222d6).
+///
+/// This is the inversion of the triage probe. Before the fix every assertion
+/// here failed: the session registered as `a-outer`, injected and acked the
+/// real worker's mail, and typed a check-in prompt for `t-outer`.
+#[test]
+fn an_inherited_identity_registers_nothing_and_takes_no_mail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = MockDaemon::start(&tmp.path().join("taskd"));
+    daemon.mail.lock().unwrap().push(json!({
+        "id": "m-1", "from": "user", "to": "a-outer", "task": "t-outer",
+        "body": "answer for the real worker", "sent_at": "2026-01-01T00:00:00Z",
+        "acked_at": null
+    }));
+    daemon.tasks.lock().unwrap().push(json!({
+        "id": "t-outer", "board": "ws1", "title": "the incumbent's card",
+        "column": "c-in-progress", "assignee": "a-outer", "parent": null
+    }));
+
+    let mut session = start_stray_session(
+        &daemon,
+        &[
+            ("ACIDDOG_TASK_AGENT", "a-outer"),
+            ("ACIDDOG_TASK_TASK", "t-outer"),
+        ],
+    );
+
+    // Generous: the driver settles for 3s and polls every 5s, and the probe saw
+    // the register land inside 10s and the mail inside 40s.
+    std::thread::sleep(Duration::from_secs(20));
+    for method in ["agent.register", "subscribe", "mail.list", "task.list"] {
+        assert!(
+            !daemon.saw(method),
+            "a session with no identity of its own called {method}; calls: {:?}",
+            daemon.calls.lock().unwrap()
+        );
+    }
+    assert_eq!(
+        daemon.mail.lock().unwrap().len(),
+        1,
+        "the incumbent's mail was consumed by a session that is not the incumbent"
+    );
+    assert!(
+        !screen_text(&session.socket).contains("t-outer"),
+        "the incumbent's card was nudged on a stray session's screen:\n{}",
+        screen_text(&session.socket)
+    );
+
+    let _ = session.child.kill();
+    let _ = session.child.wait();
+}
+
+/// The other half of the hazard: `pty::spawn` builds the harness command on the
+/// *inherited* environment, so a stray session's harness — and every
+/// `aciddog-task` command it runs — used to carry the parent's badge even when
+/// `aciddog-run` itself set nothing. The scrub is targeted, not wholesale: a
+/// variable that is not an identity still rides through.
+#[test]
+fn the_harness_child_carries_only_this_sessions_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = MockDaemon::start(&tmp.path().join("taskd"));
+    let mut stray = start_stray_session(
+        &daemon,
+        &[
+            ("ACIDDOG_TASK_AGENT", "a-outer"),
+            ("ACIDDOG_TASK_TASK", "t-outer"),
+            ("HARNESS_ENV_WITNESS", "inherited"),
+        ],
+    );
+    let env = harness_environ(&stray.socket);
+    for key in ["ACIDDOG_TASK_AGENT", "ACIDDOG_TASK_TASK"] {
+        assert!(
+            !env.lines().any(|line| line.starts_with(&format!("{key}="))),
+            "{key} reached a stray session's harness:\n{env}"
+        );
+    }
+    assert!(
+        env.lines()
+            .any(|line| line == "HARNESS_ENV_WITNESS=inherited"),
+        "the scrub is meant to drop identity keys, not the whole environment:\n{env}"
+    );
+    let _ = stray.child.kill();
+    let _ = stray.child.wait();
+
+    // A legitimate ticket session still exports both: that pair is what makes
+    // `aciddog-task` inside the harness know who it is and which card it holds.
+    let mut owned = start_task_session(&daemon, "t-99");
+    let env = harness_environ(&owned.socket);
+    for expected in [
+        "ACIDDOG_TASK_AGENT=a-test",
+        "ACIDDOG_TASK_TASK=t-99",
+        "ACIDDOG_TASK_WORKSPACE=ws1",
+    ] {
+        assert!(
+            env.lines().any(|line| line == expected),
+            "{expected} missing from a legitimate session's harness:\n{env}"
+        );
+    }
+    let _ = owned.child.kill();
+    let _ = owned.child.wait();
+
+    // A chat instance holds no task identity, but `aciddog-task chat post`
+    // inside its harness posts as ACIDDOG_CHAT_AGENT — which used to arrive by
+    // inheritance alone and now has to be pushed back explicitly.
+    let mut chat = start_chat_session(&daemon, "ch-mine");
+    let env = harness_environ(&chat.socket);
+    for expected in ["ACIDDOG_CHAT_AGENT=tester", "ACIDDOG_TASK_WORKSPACE=ws1"] {
+        assert!(
+            env.lines().any(|line| line == expected),
+            "{expected} missing from a chat instance's harness:\n{env}"
+        );
+    }
+    assert!(
+        !env.lines()
+            .any(|line| line.starts_with("ACIDDOG_TASK_AGENT=")),
+        "a chat instance's harness must hold no mailbox identity:\n{env}"
+    );
+    let _ = chat.child.kill();
+    let _ = chat.child.wait();
+}
+
+/// The environment of the harness `aciddog-run` spawned, from `/proc`. The
+/// session's pid is its socket's file stem.
+fn harness_environ(socket: &Path) -> String {
+    let run_pid: u32 = socket
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse().ok())
+        .expect("session pid from the socket name");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let children = std::fs::read_to_string(format!("/proc/{run_pid}/task/{run_pid}/children"))
+            .unwrap_or_default();
+        let found = children.split_whitespace().find_map(|pid| {
+            std::fs::read(format!("/proc/{pid}/environ"))
+                .ok()
+                .map(|bytes| String::from_utf8_lossy(&bytes).replace('\0', "\n"))
+        });
+        if let Some(env) = found {
+            return env;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no harness child of {run_pid} appeared"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Same guard as e2e_runner: no spawn may inherit the ambient environment.

@@ -44,8 +44,11 @@ impl Default for RunnerConfig {
     }
 }
 
-/// aciddog-task integration (`runner { task { … } }`). Off by default; the
-/// `--task-agent` flag and the `ACIDDOG_TASK_AGENT` env override it.
+/// aciddog-task integration (`runner { task { … } }`). Off by default;
+/// identity priority is `--task-agent-id` > `--task-agent` > this block. The
+/// `ACIDDOG_TASK_AGENT`/`ACIDDOG_TASK_TASK` pair is *output* — what a session
+/// exports for the `aciddog-task` CLI inside its harness — and never an input
+/// (see `runner::taskbridge`).
 #[derive(Debug, Clone)]
 pub struct TaskConfig {
     pub enabled: bool,

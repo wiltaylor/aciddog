@@ -17,6 +17,10 @@ pub struct Cli {
     pub command: Command,
 }
 
+/// `Run` carries every launch flag and so dwarfs the other variants. Boxing it
+/// would only hide the size behind an allocation: one `Cli` is parsed and
+/// matched once per process, never stored or passed around in bulk.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Run a harness inside a PTY with the aciddog-run socket API attached
@@ -36,6 +40,13 @@ pub enum Command {
         /// Register this session as an agent in aciddog-task under this name
         #[arg(long)]
         task_agent: Option<String>,
+        /// Register this session as the *existing* aciddog-task agent with
+        /// this id (reconnect identity, e.g. a mail worker on a definition's
+        /// mailbox). The only way to claim an identity: the
+        /// ACIDDOG_TASK_AGENT/_TASK a session exports for its harness are
+        /// output only and are never read back as an identity
+        #[arg(long)]
+        task_agent_id: Option<String>,
         /// Don't attach; print {"pid":…,"socket":…,"harness":…} JSON on
         /// stdout once the session is ready and exit
         #[arg(long)]

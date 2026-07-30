@@ -69,11 +69,12 @@ impl Store {
     /// `incumbent_route_live` is the caller's verdict on the recorded route
     /// (see [`Store::registered_route`] and `monitor::route_alive`): when set,
     /// the session facts — which *process* this agent is — are left alone and
-    /// only the registration itself lands. `ACIDDOG_TASK_AGENT` is the
-    /// documented reconnect identity and every tool an agent shells out to
-    /// inherits it, so without that guard a short-lived child can repoint a
-    /// live agent's route at itself and the daemon loses its only route to the
-    /// real session.
+    /// only the registration itself lands, so a second process cannot repoint
+    /// a live agent's route at itself and cost the daemon its only route to the
+    /// real session. It reaches here only for registers that carry a `name`:
+    /// `rpc.rs` refuses an id-*only* register outright while the incumbent is
+    /// live, since nothing but that agent's own session knows its id
+    /// (t-4593a4d222d6).
     pub fn register_agent(&mut self, params: RegisterAgentParams<'_>) -> Result<Agent> {
         let RegisterAgentParams {
             id,

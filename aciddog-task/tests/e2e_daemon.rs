@@ -727,13 +727,18 @@ fn accept_within(listener: &UnixListener, timeout: Duration) -> Option<UnixStrea
     }
 }
 
-/// `ACIDDOG_TASK_AGENT` is the documented reconnect identity and every tool an
-/// agent shells out to inherits it, so a short-lived child can re-register
-/// under it. While the recorded session is provably live (pid alive *and* its
-/// socket answering) that must not move the route: the daemon has no other
-/// way back to the real session.
+/// Only an agent's own session knows its id, so a *second* process presenting
+/// one **and nothing else** while that session is provably live (pid alive *and*
+/// its socket answering) inherited it from somewhere — it is an impostor, not a
+/// reconnect. Refuse the registration outright: retaining the route is not
+/// enough, because the caller would still get the record, go Online under it,
+/// then drain that agent's mailbox and nudge its card (t-4593a4d222d6).
+///
+/// A register carrying a `name` keeps today's behaviour either way — with or
+/// without the id beside it — because a session that has its own registration
+/// name is not claiming someone else's identity.
 #[test]
-fn a_live_sessions_route_survives_a_stray_register() {
+fn an_id_only_register_against_a_live_session_is_refused() {
     let d = Daemon::start();
     let live_socket = d.tmp.path().join("live-run.sock");
     let live_listener = UnixListener::bind(&live_socket).unwrap();
@@ -750,22 +755,65 @@ fn a_live_sessions_route_survives_a_stray_register() {
     let stray_dir = tempfile::TempDir::new().unwrap();
     let stray_socket = stray_dir.path().join("stray.sock");
     let _stray_listener = UnixListener::bind(&stray_socket).unwrap();
-    let stray = d.rpc(
+    let stray = d.rpc_raw(
         "agent.register",
         json!({"id": agent_id, "harness": "codex", "cwd": stray_dir.path(),
                "run_pid": reaped_pid(), "run_socket": stray_socket}),
     );
-    assert_eq!(stray["route_retained"], true, "{stray}");
-    // The registration still succeeded and returned the record — carrying the
-    // incumbent's session facts, not the caller's.
-    let stray_agent = &stray["agent"];
-    assert_eq!(stray_agent["id"], agent_id.as_str());
-    assert_eq!(stray_agent["status"], "online");
+    assert!(
+        stray["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already has a live session"),
+        "an id-based register was not refused: {stray}"
+    );
+    assert!(stray["result"].is_null(), "{stray}");
+    // The record is untouched: still the incumbent's session facts.
     let rec = d.rpc("agent.get", json!({"id": agent_id}))["agent"].clone();
     assert_eq!(rec["run_pid"], live_pid);
     assert_eq!(rec["run_socket"], live_socket.to_str().unwrap());
     assert_eq!(rec["cwd"], "/home/live");
     assert_eq!(rec["harness"], "claude");
+
+    // By *name* the same collision still succeeds with the route retained: the
+    // bridge legitimately respawns a definition's instance by name while a
+    // wedged predecessor is still alive, and a name is public anyway.
+    let named = d.rpc(
+        "agent.register",
+        json!({"name": "dev", "workspace": "ws1", "harness": "codex",
+               "cwd": stray_dir.path(), "run_pid": reaped_pid(),
+               "run_socket": stray_socket}),
+    );
+    assert_eq!(named["route_retained"], true, "{named}");
+    assert_eq!(named["agent"]["id"], agent_id.as_str());
+    assert_eq!(named["agent"]["status"], "online");
+    let rec = d.rpc("agent.get", json!({"id": agent_id}))["agent"].clone();
+    assert_eq!(
+        rec["run_pid"], live_pid,
+        "a name-based register moved a live route"
+    );
+    assert_eq!(rec["run_socket"], live_socket.to_str().unwrap());
+    assert_eq!(rec["cwd"], "/home/live");
+    assert_eq!(rec["harness"], "claude");
+
+    // And by name *with* the learned id beside it — the shape every session
+    // sends once it has registered a first time, so a rename cannot fork a
+    // duplicate record. Refusing this would strand a session that took over
+    // from a wedged predecessor the moment it reconnected.
+    let reconnect = d.rpc(
+        "agent.register",
+        json!({"id": agent_id, "name": "dev", "workspace": "ws1",
+               "harness": "codex", "cwd": stray_dir.path(),
+               "run_pid": reaped_pid(), "run_socket": stray_socket}),
+    );
+    assert_eq!(reconnect["route_retained"], true, "{reconnect}");
+    assert_eq!(reconnect["agent"]["id"], agent_id.as_str());
+    assert_eq!(reconnect["agent"]["status"], "online");
+    let rec = d.rpc("agent.get", json!({"id": agent_id}))["agent"].clone();
+    assert_eq!(
+        rec["run_pid"], live_pid,
+        "a named reconnect moved a live route"
+    );
     drop(live_listener);
 }
 

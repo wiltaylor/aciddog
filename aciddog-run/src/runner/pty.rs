@@ -21,6 +21,12 @@ pub fn size(rows: u16, cols: u16) -> PtySize {
 
 /// Spawn `bin args...` on a fresh PTY of the given size. The slave end is
 /// dropped after spawn so the master reader sees EOF when the child exits.
+///
+/// `CommandBuilder` seeds the child from this process's environment, so the
+/// identity of whoever spawned *us* would otherwise reach the harness and every
+/// `aciddog-task` command it runs. Scrub first, then apply `envs` — the
+/// harness's identity is exactly what this session owns and nothing else
+/// (`env_keys`, t-4593a4d222d6).
 pub fn spawn(
     bin: &str,
     args: &[String],
@@ -34,6 +40,9 @@ pub fn spawn(
     cmd.args(args);
     if let Ok(cwd) = std::env::current_dir() {
         cmd.cwd(cwd);
+    }
+    for key in super::env_keys::IDENTITY_KEYS {
+        cmd.env_remove(key);
     }
     for (k, v) in envs {
         cmd.env(k, v);

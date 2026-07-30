@@ -4,10 +4,20 @@
 //! task. Entirely optional: without an identity (env, flag or config) the
 //! module is inert, and a missing daemon never affects the session.
 //!
-//! Identity priority: `ACIDDOG_TASK_AGENT` env (a known agent id, e.g. on
-//! reconnect) > `--task-agent <name>` > config `runner.task`. The optional
-//! `ACIDDOG_TASK_WORKSPACE` env (set by the web bridge when spawning
-//! workspace agents) scopes the registration to that workspace's board.
+//! Identity priority: `--task-agent-id <id>` (a known agent id, e.g. on
+//! reconnect) > `--task-agent <name>` > config `runner.task`. All three are
+//! flags or config — never the environment. `ACIDDOG_TASK_AGENT` and
+//! `ACIDDOG_TASK_TASK` are **output only**: a session exports them so the
+//! `aciddog-task` CLI inside its harness knows who it is, and every process
+//! the agent starts inherits them, so honouring them as *input* let any such
+//! process register as that agent, take its mail and nudge its card
+//! (t-4593a4d222d6). A session with neither flag nor configured name gets no
+//! activation at all and this module stays inert.
+//!
+//! The optional `ACIDDOG_TASK_WORKSPACE` env (set by the web bridge when
+//! spawning workspace agents) scopes the registration to that workspace's
+//! board, and `ACIDDOG_TASK_TASK` still names the card — but only for a session
+//! that brought a registration name of its own.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -57,7 +67,8 @@ pub fn daemon_socket() -> PathBuf {
 /// Resolved task-integration identity for this session.
 #[derive(Debug, Clone)]
 pub struct Activation {
-    /// Known agent id (reconnect identity).
+    /// Known agent id (reconnect identity), from `--task-agent-id` alone.
+    /// Never from `ACIDDOG_TASK_AGENT` — see the module doc.
     pub env_id: Option<String>,
     /// Persistent registration name (flag or config).
     pub name: Option<String>,
@@ -80,12 +91,14 @@ pub struct Activation {
     pub max_nudges: u32,
 }
 
-/// The environment `activation()` resolves identity from. Split out so tests
-/// can supply one explicitly instead of mutating process-global state.
+/// The environment `activation()` reads alongside the identity flags. Split out
+/// so tests can supply one explicitly instead of mutating process-global state.
+///
+/// Deliberately has no `agent` field: `ACIDDOG_TASK_AGENT` is a session's
+/// *output*, and reading it back is the impersonation this module no longer
+/// allows (see the module doc).
 #[derive(Debug, Clone, Default)]
 pub struct TaskEnv {
-    /// `ACIDDOG_TASK_AGENT`
-    pub agent: Option<String>,
     /// `ACIDDOG_TASK_TASK`
     pub task: Option<String>,
     /// `ACIDDOG_TASK_WORKSPACE`
@@ -105,7 +118,6 @@ impl TaskEnv {
     pub fn from_process() -> Self {
         let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
         Self {
-            agent: env("ACIDDOG_TASK_AGENT"),
             task: env("ACIDDOG_TASK_TASK"),
             workspace: env("ACIDDOG_TASK_WORKSPACE"),
             chat_agent: env("ACIDDOG_CHAT_AGENT"),
@@ -115,11 +127,22 @@ impl TaskEnv {
     }
 }
 
-pub fn activation(flag: Option<&str>, cfg: &TaskConfig) -> Option<Activation> {
-    activation_in(flag, cfg, &TaskEnv::from_process())
+/// Resolve this session's task identity from `--task-agent <name>`,
+/// `--task-agent-id <id>` and the config.
+pub fn activation(
+    flag: Option<&str>,
+    id_flag: Option<&str>,
+    cfg: &TaskConfig,
+) -> Option<Activation> {
+    activation_in(flag, id_flag, cfg, &TaskEnv::from_process())
 }
 
-fn activation_in(flag: Option<&str>, cfg: &TaskConfig, env: &TaskEnv) -> Option<Activation> {
+fn activation_in(
+    flag: Option<&str>,
+    id_flag: Option<&str>,
+    cfg: &TaskConfig,
+    env: &TaskEnv,
+) -> Option<Activation> {
     let workspace = env.workspace.clone();
     let chat_agent = env.chat_agent.clone();
     let chat_only = env.chat_only.clone();
@@ -139,7 +162,7 @@ fn activation_in(flag: Option<&str>, cfg: &TaskConfig, env: &TaskEnv) -> Option<
             max_nudges: cfg.max_nudges,
         });
     }
-    let env_id = env.agent.clone();
+    let env_id = id_flag.map(str::to_owned);
     let mail_worker = env.mail_worker;
     let name = flag.map(str::to_owned).or_else(|| {
         if cfg.enabled {
@@ -151,14 +174,14 @@ fn activation_in(flag: Option<&str>, cfg: &TaskConfig, env: &TaskEnv) -> Option<
     if env_id.is_none() && name.is_none() {
         return None;
     }
-    // A session with no registration name of its own — neither `--task-agent`
-    // nor a configured one — is running on an *inherited* `ACIDDOG_TASK_AGENT`,
-    // because every tool an agent shells out to carries that variable and
-    // `ACIDDOG_TASK_TASK` beside it. It may re-announce the record it borrowed,
-    // but it must not present itself as the ticket's session: claiming the
-    // card, attaching its chat log to the worklog and nudging on the card all
-    // belong to the process the bridge actually spawned, which registers by
-    // its own unique name (t-5fc2a90076df).
+    // `ACIDDOG_TASK_TASK` names a card, and a session with no registration name
+    // of its own — neither `--task-agent` nor a configured one — is not the
+    // session that card was spawned for. It re-announces an existing record by
+    // id (`--task-agent-id`, how a mail worker reaches its definition's
+    // mailbox), which is not a claim on a ticket: claiming the card, attaching
+    // a chat log to the worklog and nudging on the card all belong to the
+    // process the bridge spawned for it, which registers by its own unique
+    // name (t-5fc2a90076df).
     let task = if name.is_some() {
         env.task.clone()
     } else {
@@ -193,10 +216,16 @@ fn register_params(act: &Activation, meta: &SessionMeta) -> Value {
     if let Some(task) = &act.task {
         params["task"] = json!(task);
     }
-    match (&act.env_id, &act.name) {
-        (Some(id), _) => params["id"] = json!(id),
-        (None, Some(name)) => params["name"] = json!(name),
-        (None, None) => {}
+    // The id resolves the record (so a rename cannot fork a duplicate), and the
+    // name says this session has one of its own. Both together, when both are
+    // known: an *id alone* is a claim only that agent's own session can make,
+    // and the daemon refuses one while the incumbent is live
+    // (t-4593a4d222d6) — a named session's reconnect must not look like that.
+    if let Some(id) = &act.env_id {
+        params["id"] = json!(id);
+    }
+    if let Some(name) = &act.name {
+        params["name"] = json!(name);
     }
     params
 }
@@ -211,11 +240,20 @@ pub struct SessionMeta {
     pub definition: Option<String>,
 }
 
-/// Best-effort blocking registration before the harness spawns, so the
-/// resolved agent id can be injected into the harness env (the CLI identity).
-/// Returns the agent id; falls back to the env id when the daemon is down.
-pub fn register_blocking(act: &Activation, meta: &SessionMeta) -> Option<String> {
-    let registered = (|| -> anyhow::Result<String> {
+/// What one pre-spawn `agent.register` produced. `Refused` and `Unreachable`
+/// are not interchangeable: an unreachable daemon says nothing about this
+/// session's claim, while a refusal is the daemon's verdict *on* that claim.
+enum Registered {
+    Ok(String),
+    /// The daemon answered with an error — e.g. this agent id already has a
+    /// live session of its own (`rpc.rs`, `agent.register`).
+    Refused(String),
+    /// No answer at all: daemon down, socket gone, connection dropped.
+    Unreachable(anyhow::Error),
+}
+
+fn register_once(act: &Activation, meta: &SessionMeta) -> Registered {
+    let answer = (|| -> anyhow::Result<Registered> {
         let stream = std::os::unix::net::UnixStream::connect(daemon_socket())?;
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -239,18 +277,38 @@ pub fn register_blocking(act: &Activation, meta: &SessionMeta) -> Option<String>
                 continue;
             }
             if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
-                anyhow::bail!("register failed: {err}");
+                return Ok(Registered::Refused(err.to_string()));
             }
             return v
                 .pointer("/result/agent/id")
                 .and_then(Value::as_str)
-                .map(str::to_owned)
+                .map(|id| Registered::Ok(id.to_owned()))
                 .ok_or_else(|| anyhow::anyhow!("register result missing agent id"));
         }
     })();
-    match registered {
-        Ok(id) => Some(id),
-        Err(e) => {
+    answer.unwrap_or_else(Registered::Unreachable)
+}
+
+/// Best-effort blocking registration before the harness spawns, so the
+/// resolved agent id can be injected into the harness env (the CLI identity).
+/// Returns the agent id.
+///
+/// An unreachable daemon falls back to the id this session was given, so a
+/// reconnecting session still knows who it is while the bridge task retries.
+/// A *refused* registration must not: the daemon has just said this session may
+/// not present that identity, and handing it to the harness anyway would give
+/// the `aciddog-task` CLI inside it the very badge that was denied.
+pub fn register_blocking(act: &Activation, meta: &SessionMeta) -> Option<String> {
+    match register_once(act, meta) {
+        Registered::Ok(id) => Some(id),
+        Registered::Refused(refusal) => {
+            tracing::warn!(
+                agent = ?act.env_id, name = ?act.name,
+                "task daemon refused this session's registration: {refusal}"
+            );
+            None
+        }
+        Registered::Unreachable(e) => {
             tracing::info!("task daemon not reachable at launch: {e:#}");
             if act.task.is_some() {
                 None
@@ -282,10 +340,9 @@ pub fn clear_task_session_blocking(task_id: &str, definition: &str) {
 
 /// Attach this session's chat log to its ticket. `agent`/`run_pid` identify
 /// the caller: the daemon drops the call when that agent's record points at a
-/// different session, so a tool that inherited `ACIDDOG_TASK_AGENT` and
-/// `ACIDDOG_TASK_TASK` cannot pile its own chat logs onto someone else's
-/// ticket. Ordering works out — this runs after `register_blocking`, so the
-/// record already holds this session's pid.
+/// different session, so nothing holding a borrowed agent id can pile its own
+/// chat logs onto someone else's ticket. Ordering works out — this runs after
+/// `register_blocking`, so the record already holds this session's pid.
 pub fn attach_chat_log_blocking(task_id: &str, log_id: &str, agent: Option<&str>, run_pid: u32) {
     let mut params = json!({
         "id": task_id,
@@ -301,12 +358,12 @@ pub fn attach_chat_log_blocking(task_id: &str, log_id: &str, agent: Option<&str>
 }
 
 /// The daemon-side teardown a session performs when it ends: the agent id to
-/// deregister, and the ticket to release first. `None` when this session
-/// borrowed its identity — a session launched under an inherited/known agent
-/// id (`env_id`) does not own that record, so it must neither release that
-/// agent's ticket nor flip it Offline (which also clears its route). Both the
-/// normal exit path and the PTY-spawn-failure path go through here so the two
-/// cannot drift apart.
+/// deregister, and the ticket to release first. `None` when this session was
+/// handed an existing identity — a session launched under a known agent id
+/// (`env_id`, from `--task-agent-id`) does not own that record, so it must
+/// neither release that agent's ticket nor flip it Offline (which also clears
+/// its route). Both the normal exit path and the PTY-spawn-failure path go
+/// through here so the two cannot drift apart.
 pub fn exit_teardown<'a>(
     act: Option<&'a Activation>,
     agent_id: Option<&'a str>,
@@ -1081,25 +1138,22 @@ mod tests {
             max_nudges: 2,
         };
         // Flag beats config.
-        let act = activation_in(Some("from-flag"), &cfg, &TaskEnv::default()).unwrap();
+        let act = activation_in(Some("from-flag"), None, &cfg, &TaskEnv::default()).unwrap();
         assert_eq!(act.name.as_deref(), Some("from-flag"));
         assert_eq!(act.max_nudges, 2);
         assert_eq!(act.workspace, None);
         // Config name applies only when enabled.
-        let act = activation_in(None, &cfg, &TaskEnv::default()).unwrap();
+        let act = activation_in(None, None, &cfg, &TaskEnv::default()).unwrap();
         assert_eq!(act.name.as_deref(), Some("from-config"));
         let disabled = TaskConfig {
             enabled: false,
             ..cfg.clone()
         };
-        assert!(activation_in(None, &disabled, &TaskEnv::default()).is_none());
+        assert!(activation_in(None, None, &disabled, &TaskEnv::default()).is_none());
         // A known agent id is the reconnect identity: it activates even with
-        // config-driven activation off, and carries no registration name.
-        let reconnect = TaskEnv {
-            agent: Some("a-1".into()),
-            ..TaskEnv::default()
-        };
-        let act = activation_in(None, &disabled, &reconnect).unwrap();
+        // config-driven activation off, and carries no registration name. It
+        // comes from `--task-agent-id` and from nowhere else.
+        let act = activation_in(None, Some("a-1"), &disabled, &TaskEnv::default()).unwrap();
         assert_eq!(act.env_id.as_deref(), Some("a-1"));
         assert_eq!(act.name, None);
         // Workspace comes from the environment and rides into registration.
@@ -1108,7 +1162,7 @@ mod tests {
             task: Some("t-123".into()),
             ..TaskEnv::default()
         };
-        let act = activation_in(Some("from-flag"), &cfg, &env).unwrap();
+        let act = activation_in(Some("from-flag"), None, &cfg, &env).unwrap();
         assert_eq!(act.workspace.as_deref(), Some("ws7"));
         let meta = SessionMeta {
             harness: "claude".into(),
@@ -1120,7 +1174,44 @@ mod tests {
         let params = register_params(&act, &meta);
         assert_eq!(params["workspace"], "ws7");
         assert_eq!(params["name"], "from-flag");
+        assert_eq!(params["id"], Value::Null);
         assert_eq!(params["task"], "t-123");
+    }
+
+    /// A session that has registered once knows its own agent id and sends it
+    /// on every reconnect, so a rename cannot fork a duplicate record
+    /// (`refreshed_activation`). It must keep sending its *name* beside it: an
+    /// id on its own is the claim the daemon refuses while an incumbent route
+    /// is live, and a reconnect after a name-based takeover of a wedged
+    /// predecessor is exactly that case (t-4593a4d222d6).
+    #[test]
+    fn a_reconnect_sends_the_learned_id_beside_its_own_name() {
+        let cfg = TaskConfig {
+            enabled: false,
+            agent_name: None,
+            nudge_interval_ms: 1000,
+            max_nudges: 2,
+        };
+        let meta = SessionMeta {
+            harness: "claude".into(),
+            cwd: "/tmp".into(),
+            run_pid: 1,
+            run_socket: "/tmp/x.sock".into(),
+            definition: None,
+        };
+        let mut act = activation_in(Some("worker-t-1-0000002a"), None, &cfg, &TaskEnv::default())
+            .expect("a named session activates");
+        // What `refreshed_activation` does once the first register answers.
+        act.env_id = Some("a-1".into());
+        let params = register_params(&act, &meta);
+        assert_eq!(params["id"], "a-1");
+        assert_eq!(params["name"], "worker-t-1-0000002a");
+        // A session handed only an id (a mail worker) has no name to send, and
+        // that is the shape the daemon guards.
+        let handed = activation_in(None, Some("a-2"), &cfg, &TaskEnv::default()).unwrap();
+        let params = register_params(&handed, &meta);
+        assert_eq!(params["id"], "a-2");
+        assert_eq!(params["name"], Value::Null);
     }
 
     #[test]
@@ -1137,25 +1228,25 @@ mod tests {
             task: Some("t-1".into()),
             ..TaskEnv::default()
         };
-        let own = activation_in(Some("worker"), &cfg, &env).unwrap();
+        let own = activation_in(Some("worker"), None, &cfg, &env).unwrap();
         assert_eq!(
             exit_teardown(Some(&own), Some("a-1")),
             Some(("a-1", Some("t-1")))
         );
         // A manual agent with no ticket still deregisters itself.
-        let no_task = activation_in(Some("worker"), &cfg, &TaskEnv::default()).unwrap();
+        let no_task = activation_in(Some("worker"), None, &cfg, &TaskEnv::default()).unwrap();
         assert_eq!(
             exit_teardown(Some(&no_task), Some("a-1")),
             Some(("a-1", None))
         );
-        // An inherited ACIDDOG_TASK_AGENT (+ _TASK) is someone else's record:
-        // touching it would unassign their ticket and clear their route.
-        let inherited = TaskEnv {
-            agent: Some("a-outer".into()),
+        // An id this session was handed (`--task-agent-id`, e.g. a mail worker
+        // on a definition's mailbox) is someone else's record: touching it
+        // would unassign their ticket and clear their route.
+        let handed = TaskEnv {
             task: Some("t-outer".into()),
             ..TaskEnv::default()
         };
-        let borrowed = activation_in(None, &cfg, &inherited).unwrap();
+        let borrowed = activation_in(None, Some("a-outer"), &cfg, &handed).unwrap();
         assert_eq!(exit_teardown(Some(&borrowed), Some("a-outer")), None);
         // Nothing to tear down without an activation or a resolved agent id.
         assert_eq!(exit_teardown(None, Some("a-1")), None);
@@ -1163,20 +1254,43 @@ mod tests {
     }
 
     /// Anything an agent shells out to inherits `ACIDDOG_TASK_AGENT` and
-    /// `ACIDDOG_TASK_TASK`. Such a session may re-announce the record it
-    /// borrowed, but it must never present itself as the ticket's session:
-    /// the card, its worklog and its nudges belong to the process the bridge
-    /// spawned, which registers under its own unique name (t-5fc2a90076df).
+    /// `ACIDDOG_TASK_TASK`, so an environment cannot confer an identity: a
+    /// session with no identity *flag* gets no activation at all, and the
+    /// bridge stays inert — no register, no mail, no nudges (t-4593a4d222d6).
     #[test]
-    fn an_inherited_identity_cannot_present_as_the_ticket_session() {
+    fn an_environment_alone_confers_no_identity() {
         let cfg = TaskConfig {
             enabled: false,
             agent_name: None,
             nudge_interval_ms: 1000,
             max_nudges: 2,
         };
+        // Byte-identical to what a child of a ticket agent inherits.
         let inherited = TaskEnv {
-            agent: Some("a-outer".into()),
+            task: Some("t-outer".into()),
+            workspace: Some("ws1".into()),
+            ..TaskEnv::default()
+        };
+        assert!(
+            activation_in(None, None, &cfg, &inherited).is_none(),
+            "an inherited environment activated the task bridge"
+        );
+    }
+
+    /// A session handed an existing agent id (`--task-agent-id`, how a mail
+    /// worker reaches its definition's mailbox) re-announces that record, but
+    /// must never present itself as the ticket's session: the card, its worklog
+    /// and its nudges belong to the process the bridge spawned for it, which
+    /// registers under its own unique name (t-5fc2a90076df).
+    #[test]
+    fn a_handed_id_cannot_present_as_the_ticket_session() {
+        let cfg = TaskConfig {
+            enabled: false,
+            agent_name: None,
+            nudge_interval_ms: 1000,
+            max_nudges: 2,
+        };
+        let env = TaskEnv {
             task: Some("t-outer".into()),
             ..TaskEnv::default()
         };
@@ -1188,16 +1302,16 @@ mod tests {
             definition: None,
         };
 
-        let stray = activation_in(None, &cfg, &inherited).unwrap();
-        assert_eq!(stray.env_id.as_deref(), Some("a-outer"));
-        assert_eq!(stray.task, None, "a borrowed identity claimed a card");
-        let params = register_params(&stray, &meta);
+        let handed = activation_in(None, Some("a-outer"), &cfg, &env).unwrap();
+        assert_eq!(handed.env_id.as_deref(), Some("a-outer"));
+        assert_eq!(handed.task, None, "a handed identity claimed a card");
+        let params = register_params(&handed, &meta);
         assert_eq!(params["id"], "a-outer");
         assert_eq!(params["task"], Value::Null);
 
         // The instance the bridge spawned carries its own registration name,
         // so it keeps the ticket — by flag, and by configured name.
-        let spawned = activation_in(Some("worker-t-outer-0000002a"), &cfg, &inherited).unwrap();
+        let spawned = activation_in(Some("worker-t-outer-0000002a"), None, &cfg, &env).unwrap();
         assert_eq!(spawned.task.as_deref(), Some("t-outer"));
         let configured = TaskConfig {
             enabled: true,
@@ -1205,7 +1319,7 @@ mod tests {
             ..cfg.clone()
         };
         assert_eq!(
-            activation_in(None, &configured, &inherited)
+            activation_in(None, None, &configured, &env)
                 .unwrap()
                 .task
                 .as_deref(),

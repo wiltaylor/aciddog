@@ -2,36 +2,42 @@
 
 use portable_pty::CommandBuilder;
 
-/// Ambient `ACIDDOG_*` variables that must never reach a spawned test session.
+/// The production scrub list, shared rather than copied: `pty::spawn` removes
+/// exactly these keys from every harness command, and a test spawning
+/// `aciddog-run` needs the same list one level up. Reached by path because
+/// `aciddog-run` is a binary crate with nothing for a test to `use`.
+#[path = "../../src/runner/env_keys.rs"]
+mod env_keys;
+
+/// Hermeticity knobs on top of [`env_keys::IDENTITY_KEYS`], which a *test*
+/// child must not inherit but a legitimate harness may.
 ///
-/// Both spawn builders inherit the parent environment, so a test run from
-/// inside an aciddog-run agent session would otherwise hand the child the
-/// *outer* session's identity: `ACIDDOG_TASK_AGENT` makes
-/// `taskbridge::activation` resolve an `env_id` and register by `id` instead of
-/// `name`, and `ACIDDOG_CHAT_ID` short-circuits activation into a chat-only
-/// session with no task identity at all. `ACIDDOG_TASK_SOCKET` is what makes
-/// the rest reach a *live* daemon: with it inherited, a test child registers
-/// over the top of the outer agent's record and subscribes to its mail.
-///
-/// The rest are the remaining identity, routing and hermeticity knobs
-/// `aciddog-run` reads (`taskbridge.rs`, `runner/mod.rs`, `chatlog.rs`,
-/// `dirs.rs`, `main.rs`, `creds.rs`). Helpers that want one of these set it
-/// themselves after the scrub.
-const AMBIENT_KEYS: [&str; 13] = [
-    "ACIDDOG_TASK_AGENT",
-    "ACIDDOG_TASK_TASK",
-    "ACIDDOG_TASK_SOCKET",
-    "ACIDDOG_TASK_WORKSPACE",
+/// `ACIDDOG_TASK_RUNTIME_DIR` is the daemon-socket fallback, so leaving it in
+/// place is what makes an otherwise-scrubbed child reach a *live* daemon; the
+/// other three redirect the runner's own home, log and subman binary
+/// (`dirs.rs`, `main.rs`, `creds.rs`).
+const TEST_ONLY_KEYS: [&str; 4] = [
     "ACIDDOG_TASK_RUNTIME_DIR",
-    "ACIDDOG_MAIL_WORKER",
-    "ACIDDOG_CHAT_AGENT",
-    "ACIDDOG_CHAT_ID",
-    "ACIDDOG_CHAT_LOG_DIR",
-    "ACIDDOG_PINNED_AGENT",
     "ACIDDOG_RUN_HOME_OVERRIDE",
     "ACIDDOG_RUN_LOG",
     "ACIDDOG_RUN_SUBMAN_BIN",
 ];
+
+/// Every ambient `ACIDDOG_*` variable that must never reach a spawned test
+/// session.
+///
+/// Both spawn builders inherit the parent environment, so a test run from
+/// inside an aciddog-run agent session would otherwise hand the child the
+/// *outer* session's identity: `ACIDDOG_CHAT_ID` short-circuits activation into
+/// a chat-only session with no task identity at all, `ACIDDOG_MAIL_WORKER`
+/// turns any session into a drain-then-exit worker, and with a live daemon in
+/// reach the child registers over the top of the outer agent's record and
+/// subscribes to its mail.
+///
+/// Helpers that want one of these set it themselves after the scrub.
+fn ambient_keys() -> impl Iterator<Item = &'static str> {
+    env_keys::IDENTITY_KEYS.into_iter().chain(TEST_ONLY_KEYS)
+}
 
 /// The `env_remove` half of a spawn builder. The e2e tests spawn through both
 /// `portable_pty::CommandBuilder` (PTY sessions) and `std::process::Command`
@@ -61,7 +67,7 @@ impl Spawner for std::process::Command {
 /// Deliberately not `env_clear()`: the child still needs `PATH`, `HOME` and
 /// `TERM` from the ambient environment.
 pub fn scrub_ambient_env(cmd: &mut impl Spawner) {
-    for key in AMBIENT_KEYS {
+    for key in ambient_keys() {
         cmd.remove_env(key);
     }
 }

@@ -1454,8 +1454,11 @@ fn spawn_command(plan: &SpawnPlan<'_>) -> tokio::process::Command {
                 .env("ACIDDOG_CHAT_AGENT", &def.name);
         }
         AgentSpawnPurpose::MailWorker { agent_id } => {
+            // The mailbox record is addressed by id, as a flag: a session's
+            // identity may never arrive as ACIDDOG_TASK_AGENT, which every
+            // process an agent starts inherits (t-4593a4d222d6).
             cmd.env("ACIDDOG_MAIL_WORKER", "1")
-                .env("ACIDDOG_TASK_AGENT", *agent_id);
+                .args(["--task-agent-id", agent_id]);
         }
         AgentSpawnPurpose::Chat { chat_id } => {
             cmd.env("ACIDDOG_CHAT_AGENT", &def.name)
@@ -2444,6 +2447,52 @@ mod tests {
         let manual = manual.as_std();
         assert_eq!(manual.get_current_dir(), Some(root.as_path()));
         assert!(!manual.get_envs().any(|(k, _)| k == "ACIDDOG_TASK_TASK"));
+    }
+
+    /// A mail worker addresses its definition's mailbox record *by id*, and
+    /// that id must ride on a flag. As `ACIDDOG_TASK_AGENT` it would also be
+    /// inherited by everything the worker's harness starts, and any of those
+    /// reaching `aciddog-run` used to come up as the same agent
+    /// (t-4593a4d222d6).
+    #[test]
+    fn mail_worker_spawn_carries_its_id_as_a_flag_not_an_env() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _) = workspace(temp.path());
+        let def = agent_def("worker");
+        let cmd = spawn_command(&SpawnPlan {
+            run_bin: "/nonexistent/aciddog-run",
+            def: &def,
+            cwd: &root,
+            workspace_id: "aciddog",
+            workspace_root: &root,
+            registration_name: &registration_name(&def.name, None, 0),
+            purpose: &AgentSpawnPurpose::MailWorker {
+                agent_id: "a-4593a4d222d6",
+            },
+            display: None,
+            memory: None,
+            remote: None,
+            api: None,
+            git_env: &[],
+            resume_session: None,
+            prompt: None,
+        });
+        let cmd = cmd.as_std();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let flag = args
+            .iter()
+            .position(|a| a == "--task-agent-id")
+            .and_then(|i| args.get(i + 1));
+        assert_eq!(flag.map(String::as_str), Some("a-4593a4d222d6"), "{args:?}");
+        // Flags must precede the harness positional (trailing_var_arg).
+        assert_eq!(args.last().map(String::as_str), Some("claude"));
+        assert!(!cmd.get_envs().any(|(k, _)| k == "ACIDDOG_TASK_AGENT"));
+        assert!(cmd
+            .get_envs()
+            .any(|(k, v)| k == "ACIDDOG_MAIL_WORKER" && v.map(|v| v == "1").unwrap_or(false)));
     }
 
     #[test]
