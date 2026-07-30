@@ -22,19 +22,18 @@ fn main() {
     std::process::exit(exit);
 }
 
-/// Copilot's global-switch path: make `name` the active aciddog-subman
+/// Copilot's global-switch path: make `spec` the active aciddog-subman
 /// account before launching (its CLI has no config-dir env var, so it can't
 /// use the shared per-account workspaces claude/codex use in runner::creds).
 /// Shell-out keeps subman the sole owner of its store lock; switching to
-/// the already-active account is idempotent.
-fn select_subscription(harness: &str, name: &str) -> Result<()> {
-    let provider = match harness {
-        "copilot" => "copilot",
-        other => anyhow::bail!("--subscription is not supported for harness '{other}'"),
-    };
+/// the already-active account is idempotent. The spec is resolved through
+/// runner::creds so a qualified `copilot/main` reaches `subman switch` as the
+/// bare account name it validates.
+fn select_subscription(harness: &str, spec: &str) -> Result<()> {
+    let (provider, name) = runner::creds::resolve_global_switch(harness, spec)?;
     let bin = std::env::var("ACIDDOG_RUN_SUBMAN_BIN").unwrap_or_else(|_| "aciddog-subman".into());
     let status = std::process::Command::new(&bin)
-        .args(["switch", provider, name])
+        .args(["switch", &provider, &name])
         .status()
         .map_err(|e| {
             anyhow::anyhow!("failed to run '{bin}' (is aciddog-subman installed?): {e}")

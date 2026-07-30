@@ -5,8 +5,12 @@ import type {
   OverviewBoard,
   OverviewResources,
   OverviewSnapshot,
+  SubmanAccount,
 } from '../api/types';
 import {
+  agentCountDetail,
+  agentCountLabel,
+  agentCountsBySubscription,
   agentStateCounts,
   createOverviewStore,
   formatBytes,
@@ -140,6 +144,137 @@ describe('workspaceAgentRows', () => {
 
   it('has no rows at all when nothing is running', () => {
     expect(workspaceAgentRows(snapshot())).toEqual([]);
+  });
+});
+
+const account = (over: Partial<SubmanAccount> = {}): SubmanAccount => ({
+  provider: 'claude',
+  name: 'work',
+  active: false,
+  label: null,
+  plan: null,
+  models: [],
+  harnesses: ['claude', 'pi', 'omp'],
+  created_at: '',
+  last_used_at: '',
+  ...over,
+});
+
+describe('agentCountsBySubscription', () => {
+  const alt = account({ name: 'alt', active: true });
+  const work = account({ name: 'work' });
+  const copilot = account({ provider: 'copilot', name: 'main', harnesses: ['copilot'] });
+  const accounts = [alt, work, copilot];
+
+  it('counts sessions launched with an explicit ref against that account', () => {
+    const counts = agentCountsBySubscription(
+      [
+        agent({ pid: 1, subscription: 'claude/work' }),
+        agent({ pid: 2, subscription: 'claude/work' }),
+        agent({ pid: 3, harness: 'pi', subscription: 'claude/alt' }),
+      ],
+      accounts,
+    );
+    expect(counts.byKey.get('claude/work')).toEqual({ explicit: 2, activeLogin: 0, total: 2 });
+    expect(counts.byKey.get('claude/alt')).toEqual({ explicit: 1, activeLogin: 0, total: 1 });
+    expect(counts.unattributable).toBe(0);
+  });
+
+  // The D3 rule: no ref = whatever credentials the harness's files hold right
+  // now, which is the provider's active account — kept as its own sub-count
+  // because that is a rule, not an observation.
+  it('attributes ref-less sessions to the active account of the harness provider', () => {
+    const counts = agentCountsBySubscription(
+      [
+        agent({ pid: 1, subscription: null }),
+        // An older bridge omits the field entirely.
+        agent({ pid: 2 }),
+        agent({ pid: 3, subscription: 'claude/alt' }),
+      ],
+      accounts,
+    );
+    expect(counts.byKey.get('claude/alt')).toEqual({ explicit: 1, activeLogin: 2, total: 3 });
+    expect(counts.unattributable).toBe(0);
+  });
+
+  it('cannot attribute a ref-less pi/omp session to any account', () => {
+    const counts = agentCountsBySubscription(
+      [agent({ pid: 1, harness: 'pi' }), agent({ pid: 2, harness: 'omp', subscription: '' })],
+      accounts,
+    );
+    expect(counts.byKey.size).toBe(0);
+    expect(counts.unattributable).toBe(2);
+  });
+
+  it('cannot attribute a ref-less session whose provider has no active account', () => {
+    const counts = agentCountsBySubscription(
+      [agent({ pid: 1, harness: 'copilot' })],
+      // copilot/main is stored but parked.
+      accounts,
+    );
+    expect(counts.byKey.size).toBe(0);
+    expect(counts.unattributable).toBe(1);
+  });
+
+  // A session started by a pre-fix aciddog-run reports the bare name on the
+  // copilot global-switch path, and survives a bridge hot-swap.
+  it('qualifies a bare ref before keying on provider/name', () => {
+    const counts = agentCountsBySubscription(
+      [agent({ pid: 1, harness: 'copilot', subscription: 'main' })],
+      accounts,
+    );
+    expect(counts.byKey.get('copilot/main')).toEqual({ explicit: 1, activeLogin: 0, total: 1 });
+    expect(counts.unattributable).toBe(0);
+  });
+
+  it('counts a ref no stored account answers as unattributable, not as a phantom row', () => {
+    const counts = agentCountsBySubscription(
+      [
+        agent({ pid: 1, subscription: 'claude/removed' }),
+        // Bare and ambiguous: two claude accounts, neither named 'either'.
+        agent({ pid: 2, harness: 'pi', subscription: 'either' }),
+      ],
+      accounts,
+    );
+    expect(counts.byKey.size).toBe(0);
+    expect(counts.unattributable).toBe(2);
+  });
+
+  it('counts every session kind — pinned, mail worker, chat and ticket alike', () => {
+    const counts = agentCountsBySubscription(
+      [
+        agent({ pid: 1, subscription: 'claude/work', pinned: true }),
+        agent({ pid: 2, subscription: 'claude/work', mail_worker: true }),
+        agent({ pid: 3, subscription: 'claude/work', chat: true }),
+      ],
+      accounts,
+    );
+    expect(counts.byKey.get('claude/work')?.total).toBe(3);
+  });
+
+  it('has nothing to say when nothing is running', () => {
+    const counts = agentCountsBySubscription([], accounts);
+    expect(counts.byKey.size).toBe(0);
+    expect(counts.unattributable).toBe(0);
+  });
+});
+
+describe('agent count badge text', () => {
+  it('is singular for one session', () => {
+    expect(agentCountLabel({ explicit: 1, activeLogin: 0, total: 1 })).toBe('1 agent');
+    expect(agentCountLabel({ explicit: 1, activeLogin: 1, total: 2 })).toBe('2 agents');
+  });
+
+  it('spells out the split so an attributed session is never read as a pinned one', () => {
+    expect(agentCountDetail({ explicit: 2, activeLogin: 1, total: 3 })).toBe(
+      '2 launched on this account · 1 on the active login',
+    );
+    expect(agentCountDetail({ explicit: 0, activeLogin: 3, total: 3 })).toBe(
+      '3 on the active login',
+    );
+    expect(agentCountDetail({ explicit: 2, activeLogin: 0, total: 2 })).toBe(
+      '2 launched on this account',
+    );
   });
 });
 
@@ -532,7 +667,8 @@ describe('createOverviewStore', () => {
     expect(store.state.agents).toHaveLength(1);
     expect(store.state.tasks.available).toBe(true);
 
-    // A second start is a no-op — no duplicate interval.
+    // A second start takes a reference and nothing more — no extra fetch, no
+    // duplicate interval.
     store.start();
     await vi.advanceTimersByTimeAsync(0);
     expect(mock).toHaveBeenCalledTimes(1);
@@ -540,10 +676,46 @@ describe('createOverviewStore', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(mock).toHaveBeenCalledTimes(2);
 
-    // Stopped: the shell-out must not keep running for a user in a workspace.
+    // Stopped by both consumers: the shell-out must not keep running for a
+    // user in a workspace.
+    store.stop();
     store.stop();
     await vi.advanceTimersByTimeAsync(90_000);
     expect(mock).toHaveBeenCalledTimes(2);
+  });
+
+  // The Dashboard and Settings → Subscriptions are mounted at the same time
+  // (App.tsx keeps both scopes mounted, Settings is a layer over them), so
+  // closing Settings must not stop the Dashboard's polling.
+  it('keeps polling while a second consumer is still mounted', async () => {
+    vi.useFakeTimers();
+    const mock = stubOverview();
+    const store = createOverviewStore();
+
+    store.start(); // Dashboard
+    store.start(); // Settings → Subscriptions
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mock).toHaveBeenCalledTimes(1);
+
+    store.stop(); // Settings closed
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(mock).toHaveBeenCalledTimes(2);
+    // Event-driven refreshes keep working too.
+    store.scheduleRefresh();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mock).toHaveBeenCalledTimes(3);
+
+    store.stop(); // Dashboard unmounted: nothing left to feed.
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(mock).toHaveBeenCalledTimes(3);
+
+    // An unbalanced extra stop must not leave the count negative, or the next
+    // start() would take two mounts to begin polling.
+    store.stop();
+    store.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mock).toHaveBeenCalledTimes(4);
+    store.stop();
   });
 
   it('debounces event-driven refreshes and ignores them while stopped', async () => {

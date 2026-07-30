@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, onMount, Show } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { Download, Plus, RefreshCw, ScanSearch, Trash2, X } from 'lucide-solid';
 
 import { Badge, Button, Card, Input } from '@forge/ui';
@@ -21,10 +21,18 @@ import {
   accountHarnesses,
 } from '../../api/types';
 import type { SubmanAccount, SubmanProvider, SubmanUsageReport } from '../../api/types';
+import {
+  agentCountDetail,
+  agentCountLabel,
+  agentCountsBySubscription,
+  overviewStore,
+} from '../../state/overview';
 import { loadUsage, usageLoading, usageReports } from '../../state/subman';
 import type { createSessionStore } from '../../state/session';
 
 type Session = ReturnType<typeof createSessionStore>;
+
+const sessions = (count: number) => `${count} running session${count === 1 ? '' : 's'}`;
 
 const PROVIDER_LABELS: Record<SubmanProvider, string> = {
   claude: 'Claude',
@@ -61,7 +69,45 @@ export default function SubscriptionsPanel(props: {
   onMount(() => {
     void load();
     void loadUsage();
+    // The cross-workspace session snapshot behind the per-account agent
+    // counts. Refcounted, so this does not disturb the Dashboard's polling.
+    overviewStore.start();
   });
+  onCleanup(() => overviewStore.stop());
+
+  // Live sessions per account, refreshed by overview.ts's bus-driven refetch
+  // (500 ms debounce) with its 30 s interval as the backstop — no second
+  // socket, no second timer.
+  const agentCounts = createMemo(() =>
+    agentCountsBySubscription(overviewStore.state.agents, accounts()),
+  );
+  const countFor = (provider: SubmanProvider, name: string) =>
+    agentCounts().byKey.get(`${provider}/${name}`);
+  const totalFor = (provider: SubmanProvider, name: string) => countFor(provider, name)?.total ?? 0;
+
+  // The ticket's "indicate this near the delete/switch actions". Neither
+  // button is ever disabled: an account with a wedged session must stay
+  // switchable and removable.
+  //
+  // The two actions endanger different sessions, so they count different rows.
+  // Removing this account's snapshot matters to the sessions on *it*; making it
+  // active swaps credential files under the sessions on the account that is
+  // active *now* (ref-less ones especially — they silently continue on the new
+  // account's credentials).
+  const removeTitle = (provider: SubmanProvider, name: string) => {
+    const running = totalFor(provider, name);
+    return running > 0
+      ? `Delete the stored account snapshot — ${sessions(running)} still using it`
+      : 'Delete the stored account snapshot';
+  };
+  const switchTitle = (provider: SubmanProvider, name: string) => {
+    const current = accounts().find((a) => a.provider === provider && a.active);
+    const running = current ? totalFor(provider, current.name) : 0;
+    const base = `Make '${name}' the active ${PROVIDER_LABELS[provider]} account`;
+    return current && running > 0
+      ? `${base} — switching swaps credential files under ${sessions(running)} on '${current.name}'`
+      : base;
+  };
 
   // A finished login pane (title "login: <provider>") means new credentials:
   // reload accounts + usage when one disappears.
@@ -109,8 +155,20 @@ export default function SubscriptionsPanel(props: {
       <h2>Subscriptions</h2>
       <p class="sub">
         AI subscriptions managed by aciddog-subman. Switching an account swaps the harness's
-        credential files in place; agents launched afterwards use the active account.
+        credential files in place; agents launched afterwards use the active account. The badge on
+        an account counts the agent sessions running on it right now — including sessions launched
+        with no subscription, which spend whatever account is active for their harness.
       </p>
+      {/* Sessions no card can honestly claim: pi/omp with no subscription (three
+          candidate providers), or a ref naming an account that is no longer
+          stored. Stated rather than dropped, so silence never implies zero. */}
+      <Show when={agentCounts().unattributable > 0}>
+        <p class="sub">
+          {sessions(agentCounts().unattributable)} on an unidentified account — launched with no
+          subscription on a multi-provider harness (pi/omp), or on an account that is no longer
+          stored.
+        </p>
+      </Show>
       <div class="sub-toolbar">
         <Button
           variant="ghost"
@@ -211,6 +269,15 @@ export default function SubscriptionsPanel(props: {
                                   active
                                 </Badge>
                               </Show>
+                              {/* Omitted at 0: a row of grey zeros would bury
+                                  the signal this badge exists for. */}
+                              <Show when={countFor(provider, a.name)}>
+                                {(count) => (
+                                  <span title={agentCountDetail(count())}>
+                                    <Badge tone="info">{agentCountLabel(count())}</Badge>
+                                  </span>
+                                )}
+                              </Show>
                             </div>
                             <Show when={a.label}>
                               <div class="sub-label col-mono">{a.label}</div>
@@ -280,6 +347,7 @@ export default function SubscriptionsPanel(props: {
                                 <Button
                                   size="sm"
                                   disabled={busy() !== null}
+                                  title={switchTitle(provider, a.name)}
                                   onClick={() =>
                                     void run(
                                       `switch-${provider}-${a.name}`,
@@ -296,7 +364,7 @@ export default function SubscriptionsPanel(props: {
                                 variant="ghost"
                                 icon={Trash2}
                                 disabled={busy() !== null}
-                                title="Delete the stored account snapshot"
+                                title={removeTitle(provider, a.name)}
                                 onClick={() =>
                                   void run(
                                     `remove-${provider}-${a.name}`,

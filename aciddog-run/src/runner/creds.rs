@@ -50,6 +50,47 @@ pub fn isolated_providers(harness: &str) -> &'static [&'static str] {
     }
 }
 
+/// The provider whose *globally active* subman account a harness flips at
+/// spawn instead of running under an isolated workspace — the complement of
+/// [`isolated_providers`], and the sole owner of that mapping (used by
+/// `select_subscription` in main.rs and by [`resolve_global_switch`]).
+pub fn global_switch_provider(harness: &str) -> Option<&'static str> {
+    match harness {
+        "copilot" => Some("copilot"),
+        _ => None,
+    }
+}
+
+/// Resolve a `--subscription` spec on the global-switch path to
+/// (provider, account) — [`resolve_subscription`]'s contract for the
+/// harnesses that have no isolated providers. A qualified `provider/name` is
+/// validated against the one provider the harness switches; a bare name takes
+/// that provider.
+///
+/// Both forms are accepted because callers disagree: agent definitions saved
+/// by the web UI always store the qualified form, while a hand-written
+/// `--subscription main` is still legal. Resolving here means session metadata
+/// reports the qualified `provider/name` on this path too, so consumers of
+/// `sessions --json` (the web UI keys its per-account agent counts on that
+/// string) never see a bare name.
+pub fn resolve_global_switch(harness: &str, spec: &str) -> Result<(String, String)> {
+    let provider = global_switch_provider(harness)
+        .with_context(|| format!("--subscription is not supported for harness '{harness}'"))?;
+    let name = match spec.split_once('/') {
+        Some((named, name)) => {
+            anyhow::ensure!(
+                named == provider,
+                "'{named}' subscriptions cannot run on harness '{harness}' \
+                 (supported: {provider})"
+            );
+            name
+        }
+        None => spec,
+    };
+    validate_account_name(name)?;
+    Ok((provider.to_string(), name.to_string()))
+}
+
 /// Resolve a `--subscription` spec to (provider, account). Qualified
 /// `provider/name` is validated against the harness's capability list; a
 /// bare name resolves through the single candidate provider, or — for
@@ -760,5 +801,43 @@ mod tests {
         // Injection-shaped names rejected in either form.
         assert!(resolve_subscription("pi", "claude/-x").is_err());
         assert!(resolve_subscription("copilot", "work").is_err());
+    }
+
+    #[test]
+    fn global_switch_specs_resolve_to_the_qualified_pair() {
+        // Both spellings land on the same pair: the web UI stores the
+        // qualified ref, a hand-written `--subscription main` is still legal,
+        // and session metadata must report `copilot/main` either way.
+        assert_eq!(
+            resolve_global_switch("copilot", "main").unwrap(),
+            ("copilot".to_string(), "main".to_string())
+        );
+        assert_eq!(
+            resolve_global_switch("copilot", "copilot/main").unwrap(),
+            ("copilot".to_string(), "main".to_string())
+        );
+        // Another provider's subscription cannot run here.
+        assert!(resolve_global_switch("copilot", "claude/main").is_err());
+        // Injection-shaped names rejected in either form.
+        assert!(resolve_global_switch("copilot", "../escape").is_err());
+        assert!(resolve_global_switch("copilot", "copilot/Work").is_err());
+        // Harnesses that isolate their credentials go through
+        // resolve_subscription instead; this path refuses them.
+        assert!(resolve_global_switch("claude", "work").is_err());
+        assert!(resolve_global_switch("pi", "claude/work").is_err());
+    }
+
+    #[test]
+    fn every_harness_has_exactly_one_credential_path() {
+        // The two resolvers partition the subscription-capable harnesses: a
+        // harness that isolates has no global switch and vice versa, which is
+        // what run_host's branch relies on.
+        for harness in ["claude", "codex", "pi", "omp", "copilot"] {
+            assert_ne!(
+                isolated_providers(harness).is_empty(),
+                global_switch_provider(harness).is_none(),
+                "harness '{harness}' has no single credential path"
+            );
+        }
     }
 }

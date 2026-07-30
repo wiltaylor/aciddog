@@ -569,6 +569,11 @@ export interface OverviewAgent {
   mail_worker: boolean;
   chat: boolean;
   cwd: string;
+  // The subman account the session was launched on, as the qualified
+  // `provider/name` ref aciddog-run resolved at spawn; null when it carried no
+  // `--subscription` and so runs on whatever account is globally active.
+  // Optional so an older bridge (which omits the field) still parses.
+  subscription?: string | null;
 }
 
 // Per-board counts. `active` = cards outside the board's done column and

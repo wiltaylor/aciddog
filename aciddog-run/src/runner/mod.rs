@@ -224,22 +224,29 @@ fn run_host(
     // The sweep first reclaims dirs left behind by killed hosts.
     creds::sweep(dirs);
     let mut cred_session = None;
-    let mut subscription_ref = subscription.map(str::to_string);
+    let mut subscription_ref = None;
     let mut subscription_provider = String::new();
-    if let Some(spec) = subscription
-        && !creds::isolated_providers(harness).is_empty()
-    {
-        let (provider, name) = creds::resolve_subscription(harness, spec)?;
-        // Session metadata carries the resolved qualified form, so badges
-        // and `sessions --json` stay unambiguous for pi/omp.
+    if let Some(spec) = subscription {
+        // Session metadata carries the resolved qualified form on BOTH paths,
+        // so badges, `sessions --json` and the web UI's per-account agent
+        // counts (which key on `provider/name`) stay unambiguous.
+        let (provider, name) = if creds::isolated_providers(harness).is_empty() {
+            // Global-switch harnesses (copilot): main.rs already flipped the
+            // active account before the spawn, so there is nothing to
+            // materialize here — only the ref to qualify.
+            creds::resolve_global_switch(harness, spec)?
+        } else {
+            let (provider, name) = creds::resolve_subscription(harness, spec)?;
+            // Multi-provider harnesses need model refs scoped to the provider.
+            if matches!(harness, "pi" | "omp") {
+                subscription_provider = creds::pi_provider_key(&provider).to_string();
+            }
+            let (session, cred_env) = creds::materialize(dirs, harness, &provider, &name, pid)?;
+            envs.extend(cred_env);
+            cred_session = Some(session);
+            (provider, name)
+        };
         subscription_ref = Some(format!("{provider}/{name}"));
-        // Multi-provider harnesses need model refs scoped to the provider.
-        if matches!(harness, "pi" | "omp") {
-            subscription_provider = creds::pi_provider_key(&provider).to_string();
-        }
-        let (session, cred_env) = creds::materialize(dirs, harness, &provider, &name, pid)?;
-        envs.extend(cred_env);
-        cred_session = Some(session);
     }
     // Live cross-harness token propagation for the session's workspace.
     let sync_watcher = cred_session.as_ref().and_then(creds::spawn_watcher);

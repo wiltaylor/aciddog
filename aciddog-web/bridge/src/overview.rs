@@ -61,6 +61,13 @@ pub struct OverviewAgent {
     pub mail_worker: bool,
     pub chat: bool,
     pub cwd: String,
+    /// The subman account this session was launched on, as the resolved
+    /// qualified `provider/name` (aciddog-run resolves it at spawn); `None` =
+    /// launched with no `--subscription`, i.e. on whatever account was
+    /// globally active. Subman accounts are machine-global, so the per-account
+    /// agent counts in Settings → Subscriptions have to aggregate across every
+    /// workspace — which is what this route already does.
+    pub subscription: Option<String>,
 }
 
 /// Per-board task counts. `active` = cards outside the done column and equals
@@ -292,6 +299,7 @@ pub async fn overview_handler(
                 mail_worker: s.mail_worker,
                 chat: s.chat,
                 cwd: s.cwd,
+                subscription: s.subscription,
             }
         })
         .collect();

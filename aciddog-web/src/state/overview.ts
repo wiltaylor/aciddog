@@ -1,8 +1,10 @@
 // Dashboard state: the container-global snapshot behind `GET /api/overview` —
 // live agent sessions and per-board task counts across *every* workspace.
 // One module-level store (the subman.ts / taskman.ts pattern), started and
-// stopped by the Dashboard component so the bridge's `aciddog-run sessions`
-// shell-out never runs for users who stay inside a workspace.
+// stopped by its consumers so the bridge's `aciddog-run sessions` shell-out
+// never runs for users who stay inside a workspace. There is more than one
+// consumer now (the Dashboard and Settings → Subscriptions, which can be
+// mounted at the same time), so start()/stop() are refcounted.
 //
 // Live updates ride the existing forge event socket: session.ts forwards
 // `state_changed` / `agent_state` / `task_changed` here (no second socket).
@@ -18,8 +20,11 @@ import type {
   OverviewResources,
   OverviewSnapshot,
   ResourceScope,
+  SubmanAccount,
 } from '../api/types';
+import { PROVIDERS_FOR_HARNESS } from '../api/types';
 import { agentStateBadge, type AgentBadge } from './agentBadge';
+import { qualifySubscription, subscriptionKey } from './subscriptions';
 
 export interface OverviewState {
   // A snapshot has landed at least once. The headline stats show a placeholder
@@ -103,6 +108,93 @@ export function workspaceAgentRows(state: OverviewState): AgentRow[] {
     });
   }
   return rows;
+}
+
+// --- live sessions per subman account ---------------------------------------
+
+export interface SubscriptionAgentCount {
+  // Sessions launched with an explicit `--subscription` naming this account.
+  explicit: number;
+  // Ref-less sessions attributed to this account because it is the active one
+  // for their harness's provider (see agentCountsBySubscription).
+  activeLogin: number;
+  total: number;
+}
+
+export interface SubscriptionAgentCounts {
+  // Keyed by the qualified `provider/name` ref, i.e. subscriptionKey().
+  byKey: Map<string, SubscriptionAgentCount>;
+  // Live sessions that cannot be pinned to a single account, counted so a
+  // missing badge never silently understates what is running.
+  unattributable: number;
+}
+
+// Live agent sessions per subman account, for the badge on each row of
+// Settings → Subscriptions.
+//
+// **Ref-less sessions.** A session launched with no `--subscription` (every
+// agent *pane* is one: OpenPane carries no subscription field) runs on
+// whatever credentials sit in the harness's files right now, so it is counted
+// against the *currently active* account of the provider its harness implies —
+// `subman switch` swaps those files in place and running harnesses re-read
+// them, so the badge is a live statement, not a launch-time one. It is kept as
+// a separate `activeLogin` sub-count because attributing is a rule, not an
+// observation, and the caller must be able to say which is which.
+//
+// A ref-less session is only attributable when its harness has exactly one
+// candidate provider (claude→claude, codex→openai, copilot→copilot) and that
+// provider has an active account. `pi`/`omp` have three candidates each and are
+// genuinely unattributable with no ref, as is any session whose account is no
+// longer stored or whose bare ref stays ambiguous — those land in
+// `unattributable` for the caller to surface as its own line.
+export function agentCountsBySubscription(
+  agents: OverviewAgent[],
+  accounts: SubmanAccount[],
+): SubscriptionAgentCounts {
+  const known = new Set(accounts.map(subscriptionKey));
+  const byKey = new Map<string, SubscriptionAgentCount>();
+  let unattributable = 0;
+
+  const bump = (key: string, field: 'explicit' | 'activeLogin') => {
+    const entry = byKey.get(key) ?? { explicit: 0, activeLogin: 0, total: 0 };
+    entry[field] += 1;
+    entry.total += 1;
+    byKey.set(key, entry);
+  };
+
+  for (const a of agents) {
+    const ref = a.subscription ?? '';
+    if (ref) {
+      // A pre-fix aciddog-run (or a hand-written launch) can still report a
+      // bare account name, so normalize before keying on `provider/name`.
+      const key = qualifySubscription(ref, a.harness, accounts);
+      if (known.has(key)) bump(key, 'explicit');
+      else unattributable += 1;
+      continue;
+    }
+    const providers = PROVIDERS_FOR_HARNESS[a.harness] ?? [];
+    const active =
+      providers.length === 1
+        ? accounts.find((acct) => acct.provider === providers[0] && acct.active)
+        : undefined;
+    if (active) bump(subscriptionKey(active), 'activeLogin');
+    else unattributable += 1;
+  }
+  return { byKey, unattributable };
+}
+
+// Badge text for a row's count. Singular matters: "1 agents" on a settings
+// row reads as a bug in the number.
+export const agentCountLabel = (count: SubscriptionAgentCount): string =>
+  `${count.total} ${count.total === 1 ? 'agent' : 'agents'}`;
+
+// The badge's tooltip, spelling out the D3 split so a rule ("counted here
+// because this account is active") never reads as an observation.
+export function agentCountDetail(count: SubscriptionAgentCount): string {
+  const parts: string[] = [];
+  if (count.explicit > 0) parts.push(`${count.explicit} launched on this account`);
+  if (count.activeLogin > 0) parts.push(`${count.activeLogin} on the active login`);
+  return parts.join(' · ');
 }
 
 export interface TaskRow {
@@ -306,7 +398,10 @@ export function createOverviewStore() {
 
   let timer: number | undefined;
   let debounce: number | undefined;
-  let started = false;
+  // How many mounted consumers want the snapshot live, not a boolean: the
+  // Dashboard and Settings → Subscriptions are mounted at the same time, so a
+  // plain flag would let the one that unmounts first stop the other's polling.
+  let consumers = 0;
   let inFlight = false;
   let pending = false;
 
@@ -345,25 +440,29 @@ export function createOverviewStore() {
   // Coalesce event bursts (a multi-step mutation publishes several) into one
   // round trip.
   function scheduleRefresh(): void {
-    if (!started || debounce != null) return;
+    if (consumers === 0 || debounce != null) return;
     debounce = window.setTimeout(() => {
       debounce = undefined;
       void refresh();
     }, DEBOUNCE_MS);
   }
 
-  // Called from the Dashboard's onMount. Idempotent.
+  // Called from a consumer's onMount (the Dashboard, Settings →
+  // Subscriptions). The poll starts on the 0→1 edge; later starts only take a
+  // reference, so a second consumer never doubles the shell-out.
   function start(): void {
-    if (started) return;
-    started = true;
+    consumers += 1;
+    if (consumers > 1) return;
     void refresh();
     timer = window.setInterval(() => void refresh(), REFRESH_INTERVAL_MS);
   }
 
-  // Called from the Dashboard's onCleanup: the snapshot costs a shell-out, so
-  // it must not keep refreshing for a user working inside a workspace.
+  // Called from a consumer's onCleanup: the snapshot costs a shell-out, so it
+  // must not keep refreshing once nothing is showing it — but it must keep
+  // refreshing while another consumer still is.
   function stop(): void {
-    started = false;
+    consumers = Math.max(0, consumers - 1);
+    if (consumers > 0) return;
     if (timer != null) {
       clearInterval(timer);
       timer = undefined;

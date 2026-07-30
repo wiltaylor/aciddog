@@ -2948,6 +2948,11 @@ body.pane-dragging .pane-frame-head {
   align-items: center;
   gap: 8px;
 }
+/* The Account column is narrow, so the agent-count badge ("11 agents") breaks
+   mid-label without this. */
+.sub-account .fbadge {
+  white-space: nowrap;
+}
 .sub-label {
   color: var(--fg-2);
   font-size: 11px;

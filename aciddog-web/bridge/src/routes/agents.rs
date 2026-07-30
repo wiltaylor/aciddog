@@ -35,9 +35,10 @@ pub(crate) struct RunnerSession {
     /// `run --model` value; absent = the harness default.
     #[serde(default)]
     model: Option<String>,
-    /// subman account from `run --subscription`; absent = the active login.
+    /// subman account from `run --subscription`, as the resolved qualified
+    /// `provider/name`; absent = the active login.
     #[serde(default)]
-    subscription: Option<String>,
+    pub(crate) subscription: Option<String>,
     /// Workspace agent-definition tag from `run --agent-name`.
     #[serde(default)]
     pub(crate) agent_name: Option<String>,
