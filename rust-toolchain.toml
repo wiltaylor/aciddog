@@ -1,0 +1,20 @@
+# The Rust toolchain this repo builds and lints with.
+#
+# rustup reads this file automatically, so a contributor's `cargo clippy` and
+# CI's run the same lint set without either side being told. That matters
+# because clippy gains lints every release: on a floating toolchain, code an
+# agent had proved clean could still redden CI.
+#
+# This replaces the old `.rust-rev` + `scripts/rust-rev.sh` pin, which enforced
+# the same idea with ~990 lines of shell and two workflow audits. That machinery
+# existed because the pin had to *mirror* what the agent container image shipped
+# (fedora:42's rust/cargo/clippy) and nothing in the build could see the image.
+# The image is gone with the monolith, so the mirror has nothing to track and
+# the stock mechanism is enough.
+#
+# The old pin read 1.95.0, which was fedora:42's version, not a choice. This
+# names the toolchain actually in use.
+
+[toolchain]
+channel = "1.97.1"
+components = ["clippy", "rustfmt"]

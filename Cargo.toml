@@ -1,3 +1,27 @@
 [workspace]
 resolver = "3"
-members = []
+members = [
+	"aciddog-core",
+	"aciddog-handler",
+	"aciddog-muzzle",
+	"aciddog-fetch",
+	"aciddog-kennel",
+	"aciddog-track",
+	"aciddog-leash",
+	"aciddog-recall",
+]
+
+# There is deliberately no [workspace.dependencies] block.
+#
+# Hoisting is opt-in per dependency, never the default. These are independently
+# usable tools that happen to share a repo, so a shared version is a claim that
+# two crates genuinely want the same thing — not a tidiness reflex. The old tree
+# hoisted almost everything and then hit a dependency it could not hoist at all:
+# `portable-pty`, where aicore needed 0.9 and the bridge 0.8, and no single
+# entry could express both.
+#
+# Add a hoisted entry only when a second crate reaches for the same version of
+# the same thing, and say in a comment why the two are coupled.
+
+# There is also deliberately no [profile.*] tuning. Nothing is built yet, so
+# there is nothing to have measured.

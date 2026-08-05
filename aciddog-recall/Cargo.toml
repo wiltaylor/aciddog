@@ -1,0 +1,16 @@
+[package]
+name = "aciddog-recall"
+version = "0.0.0"
+edition = "2024"
+description = "Memory: store, recall, scoping and indexing"
+
+# No `license`, `repository` or `publish` key yet: whether these crates are
+# published to crates.io at all is still open, and is owned by #58 (release,
+# versioning and install mechanics). Adding metadata here would bake in an
+# answer this scaffold has no right to give.
+
+[[bin]]
+name = "ai-recall"
+path = "src/main.rs"
+
+[dependencies]

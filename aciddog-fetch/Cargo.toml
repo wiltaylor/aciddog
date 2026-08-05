@@ -1,0 +1,16 @@
+[package]
+name = "aciddog-fetch"
+version = "0.0.0"
+edition = "2024"
+description = "Package manager: authors and deploys harness config, settings and tooling"
+
+# No `license`, `repository` or `publish` key yet: whether these crates are
+# published to crates.io at all is still open, and is owned by #58 (release,
+# versioning and install mechanics). Adding metadata here would bake in an
+# answer this scaffold has no right to give.
+
+[[bin]]
+name = "ai-fetch"
+path = "src/main.rs"
+
+[dependencies]
