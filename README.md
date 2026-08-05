@@ -1,8 +1,13 @@
 # aciddog
 
-An experiment in orchestrating AI coding agents: workspaces, kanban boards,
-agent sessions and a web UI for running a fleet of agents against real repos.
+Being rebuilt. The previous incarnation — one product with a web UI, ~60k lines
+of Rust and ~35k lines of TypeScript — is archived at the tag `archive/monolith`
+and is inspiration only:
 
-**This is an experiment.** It exists so I can explore what agent-driven
-development looks like, and it changes underneath itself constantly. I don't
-recommend anyone use it.
+```sh
+git show archive/monolith:<path>
+git log  archive/monolith -- <dir>
+```
+
+The work is charted as a shared map at [#42](https://github.com/wiltaylor/aciddog/issues/42).
+Nothing is built yet.
